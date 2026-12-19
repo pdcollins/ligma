@@ -65,13 +65,27 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
              negative prompts, tag spam, or weights like (word:1.3). Preserve all user intent.\n\
              Output ONLY the final expanded prompt text, with no markdown fences, commentary, or preamble.",
         ),
-        ModelAdapter::QwenImageEdit => (
-            GUIDE_GENERAL,
-            "Target model: Qwen-Image-Edit-2511 (instruction-driven image editing).\n\
-             Follow the Qwen-Image-Edit rules in the guide: state explicitly what changes and what \
-             must remain unchanged (pose, identity, background, lighting consistency).\n\
-             Output ONLY the final expanded edit prompt text, with no markdown fences or preamble.",
-        ),
+        ModelAdapter::QwenImageEdit => {
+            if item.expand_negative_prompt {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Qwen-Image-Edit-2511 (instruction-driven image editing).\n\
+                     Follow the Qwen-Image-Edit rules in the guide: state explicitly what changes and what \
+                     must remain unchanged (pose, identity, background, lighting consistency).\n\
+                     Also craft a concise negative prompt targeting artifacts to avoid for this edit.\n\
+                     Output ONLY a valid JSON object with exactly two string fields: \
+                     {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
+                )
+            } else {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Qwen-Image-Edit-2511 (instruction-driven image editing).\n\
+                     Follow the Qwen-Image-Edit rules in the guide: state explicitly what changes and what \
+                     must remain unchanged (pose, identity, background, lighting consistency).\n\
+                     Output ONLY the final expanded edit prompt text, with no markdown fences or preamble.",
+                )
+            }
+        }
         ModelAdapter::Ideogram46 => match item.prompt_format {
             PromptFormat::IdeogramJson => (
                 GUIDE_IDEOGRAM_JSON,
@@ -89,15 +103,29 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
                  Output ONLY the final expanded prompt text, with no markdown fences or preamble.",
             ),
         },
-        ModelAdapter::Wan22 => (
-            GUIDE_WAN22,
-            "Target model: Wan 2.2 (video generation: TI2V / I2V / FLF2V).\n\
-             Follow the 4-layer Wan 2.2 prompting formula in the guide: (1) Subject + natural action, \
-             (2) Scene + physics/environment, (3) Camera behavior + lighting, (4) Continuity.\n\
-             Respect locked-off/static camera constraints if the user mentions them.\n\
-             Output ONLY a valid JSON object with exactly two string fields: \
-             {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
-        ),
+        ModelAdapter::Wan22 => {
+            if item.expand_negative_prompt {
+                (
+                    GUIDE_WAN22,
+                    "Target model: Wan 2.2 (video generation: TI2V / I2V / FLF2V).\n\
+                     Follow the 4-layer Wan 2.2 prompting formula in the guide: (1) Subject + natural action, \
+                     (2) Scene + physics/environment, (3) Camera behavior + lighting, (4) Continuity.\n\
+                     Respect locked-off/static camera constraints if the user mentions them.\n\
+                     Also craft a focused negative prompt tailored to the desired video prompt.\n\
+                     Output ONLY a valid JSON object with exactly two string fields: \
+                     {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
+                )
+            } else {
+                (
+                    GUIDE_WAN22,
+                    "Target model: Wan 2.2 (video generation: TI2V / I2V / FLF2V).\n\
+                     Follow the 4-layer Wan 2.2 prompting formula in the guide: (1) Subject + natural action, \
+                     (2) Scene + physics/environment, (3) Camera behavior + lighting, (4) Continuity.\n\
+                     Respect locked-off/static camera constraints if the user mentions them.\n\
+                     Output ONLY the final expanded positive prompt text, with no markdown fences or commentary.",
+                )
+            }
+        }
         ModelAdapter::VideoConcat | ModelAdapter::Mock => (
             GUIDE_GENERAL,
             "Refine and clarify the user's prompt concisely while preserving all original intent.\n\
@@ -245,7 +273,7 @@ pub fn parse_expansion_response(
                 negative_prompt: None,
             })
         }
-        ModelAdapter::Wan22 => {
+        ModelAdapter::Wan22 | ModelAdapter::QwenImageEdit if item.expand_negative_prompt => {
             let json_candidate = extract_first_json_object(&cleaned).unwrap_or(&cleaned);
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate)
                 && let Some(obj) = val.as_object()

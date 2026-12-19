@@ -20,7 +20,7 @@ use crate::ui::help::help_drawer_content;
 use crate::ui::hf_drawer::hf_drawer_content;
 use crate::ui::modals::{
     clear_outputs_confirm_modal, context_menu_overlay, hf_delete_confirm_modal, new_project_modal,
-    preflight_warning_modal,
+    notice_modal, preflight_warning_modal,
 };
 use crate::ui::preview::preview_panel_view;
 use crate::ui::projects::projects_drawer_content;
@@ -369,7 +369,9 @@ pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(hairline(t.separator))
         .child(status_bar);
 
-    if s.new_project_modal_open {
+    if let Some((title, msg)) = &s.notice_modal {
+        root = root.child(notice_modal(title, msg, t, accent));
+    } else if s.new_project_modal_open {
         root = root.child(new_project_modal(s, t, accent));
     } else if s.clear_outputs_modal_open {
         root = root.child(clear_outputs_confirm_modal(s, t, accent));

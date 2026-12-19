@@ -17,6 +17,48 @@ use crate::{
     ContextMenuState, ContextMenuTarget, PreflightPromptState, State, default_projects_parent_dir,
 };
 
+pub(crate) fn notice_modal(title: &str, message: &str, t: Theme, accent: Color) -> El {
+    let dialog = col()
+        .key("notice-modal")
+        .w(420.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(text(title).font(type_::TITLE).color(t.text))
+        .child(
+            text(message)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(primary_button(
+                    "notice-ok",
+                    "OK",
+                    accent,
+                    Color::WHITE,
+                    |s: &mut State| {
+                        s.notice_modal = None;
+                    },
+                )),
+        );
+
+    col()
+        .key("notice-modal-backdrop")
+        .w_full()
+        .h_full()
+        .center()
+        .absolute(0.0, 0.0)
+        .fill(Color::srgba(0x00000073))
+        .child(dialog)
+}
+
 pub(crate) fn context_menu_overlay(
     s: &State,
     menu: &ContextMenuState,

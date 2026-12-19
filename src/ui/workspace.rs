@@ -90,12 +90,22 @@ pub(crate) fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
                             .as_ref()
                             .map(|h| h.project.next_work_item_id("img"))
                             .unwrap_or_else(project::new_uuid_v4);
-                        let label = s
+                        let (label, out_path) = s
                             .active_project
                             .as_ref()
-                            .map(|h| h.project.next_work_item_display_name("Image"))
-                            .unwrap_or_else(|| "Image 1".to_owned());
-                        s.add_work_item(WorkItem::new_image(id, label));
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Image",
+                                    "png",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Image 1".to_owned(), "outputs/image-1.png".to_owned())
+                            });
+                        let mut item = WorkItem::new_image(id, label);
+                        item.output_path = out_path;
+                        s.add_work_item(item);
                     }),
                     tips,
                     "Add a new image generation or editing work item (FLUX.2, Ideogram 4.6, Qwen-Image-Edit)",
@@ -107,12 +117,22 @@ pub(crate) fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
                             .as_ref()
                             .map(|h| h.project.next_work_item_id("vid"))
                             .unwrap_or_else(project::new_uuid_v4);
-                        let label = s
+                        let (label, out_path) = s
                             .active_project
                             .as_ref()
-                            .map(|h| h.project.next_work_item_display_name("Video"))
-                            .unwrap_or_else(|| "Video 1".to_owned());
-                        s.add_work_item(WorkItem::new_video(id, label));
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Video",
+                                    "mp4",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Video 1".to_owned(), "outputs/video-1.mp4".to_owned())
+                            });
+                        let mut item = WorkItem::new_video(id, label);
+                        item.output_path = out_path;
+                        s.add_work_item(item);
                     }),
                     tips,
                     "Add a new video generation work item (Wan 2.2 / Wan 2.1)",
@@ -124,12 +144,22 @@ pub(crate) fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
                             .as_ref()
                             .map(|h| h.project.next_work_item_id("cat"))
                             .unwrap_or_else(project::new_uuid_v4);
-                        let label = s
+                        let (label, out_path) = s
                             .active_project
                             .as_ref()
-                            .map(|h| h.project.next_work_item_display_name("Concat"))
-                            .unwrap_or_else(|| "Concat 1".to_owned());
-                        s.add_work_item(WorkItem::new_concat(id, label));
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Concat",
+                                    "mp4",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Concat 1".to_owned(), "outputs/concat-1.mp4".to_owned())
+                            });
+                        let mut item = WorkItem::new_concat(id, label);
+                        item.output_path = out_path;
+                        s.add_work_item(item);
                     }),
                     tips,
                     "Add an ffmpeg lossless video concatenation step to join prior video clips",

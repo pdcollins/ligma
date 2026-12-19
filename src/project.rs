@@ -318,6 +318,7 @@ pub struct ModelCapabilities {
     pub uses_num_images: bool,
     pub uses_gguf_file: bool,
     pub uses_lora_weights: bool,
+    pub uses_max_reference_dim: bool,
 }
 
 impl ModelAdapter {
@@ -389,6 +390,7 @@ impl ModelAdapter {
                 uses_num_images: false,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: false,
+                uses_max_reference_dim: true,
             },
             ModelAdapter::Ideogram46 => ModelCapabilities {
                 uses_prompt: true,
@@ -405,6 +407,7 @@ impl ModelAdapter {
                 uses_num_images: true,
                 uses_gguf_file: false,
                 uses_lora_weights: true,
+                uses_max_reference_dim: true,
             },
             ModelAdapter::QwenImageEdit => ModelCapabilities {
                 uses_prompt: true,
@@ -421,6 +424,7 @@ impl ModelAdapter {
                 uses_num_images: false,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: false,
+                uses_max_reference_dim: true,
             },
             ModelAdapter::Wan22 => ModelCapabilities {
                 uses_prompt: true,
@@ -437,6 +441,7 @@ impl ModelAdapter {
                 uses_num_images: false,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: false,
+                uses_max_reference_dim: false,
             },
             ModelAdapter::VideoConcat => ModelCapabilities {
                 uses_prompt: false,
@@ -453,6 +458,7 @@ impl ModelAdapter {
                 uses_num_images: false,
                 uses_gguf_file: false,
                 uses_lora_weights: false,
+                uses_max_reference_dim: false,
             },
             ModelAdapter::Mock => ModelCapabilities {
                 uses_prompt: true,
@@ -469,6 +475,7 @@ impl ModelAdapter {
                 uses_num_images: false,
                 uses_gguf_file: false,
                 uses_lora_weights: false,
+                uses_max_reference_dim: false,
             },
         }
     }
@@ -561,6 +568,7 @@ pub struct ModelTuning {
     pub num_images_per_prompt: u32,
     pub gguf_file: Option<String>,
     pub lora_weights: Option<String>,
+    pub max_reference_dim: Option<u32>,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -583,6 +591,7 @@ impl Default for ModelTuning {
             num_images_per_prompt: 1,
             gguf_file: None,
             lora_weights: None,
+            max_reference_dim: None,
             extra: BTreeMap::new(),
         }
     }
@@ -604,6 +613,7 @@ pub struct WorkItem {
     pub prompt_format: PromptFormat,
     pub prompt_file: Option<String>,
     pub expand_prompt: bool,
+    pub expand_negative_prompt: bool,
     pub inputs: Vec<WorkInput>,
     pub tuning: ModelTuning,
     pub output_path: String,
@@ -635,6 +645,7 @@ impl WorkItem {
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
+            expand_negative_prompt: false,
             inputs: Vec::new(),
             tuning: ModelTuning {
                 seed: 42,
@@ -666,6 +677,7 @@ impl WorkItem {
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
+            expand_negative_prompt: true,
             inputs: Vec::new(),
             tuning: ModelTuning {
                 seed: 42,
@@ -702,6 +714,7 @@ impl WorkItem {
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
+            expand_negative_prompt: false,
             inputs: Vec::new(),
             tuning: ModelTuning {
                 steps: 1,
@@ -725,6 +738,7 @@ impl WorkItem {
             && self.prompt_format == prior.prompt_format
             && self.prompt_file == prior.prompt_file
             && self.expand_prompt == prior.expand_prompt
+            && self.expand_negative_prompt == prior.expand_negative_prompt
             && self.inputs == prior.inputs
             && self.tuning == prior.tuning
     }
@@ -956,20 +970,222 @@ impl Project {
         }
     }
 
-    /// Returns a clean, sequential user-facing display name such as `"Image 1"`, `"Video 2"`.
-    pub fn next_work_item_display_name(&self, base: &str) -> String {
-        let existing: HashSet<String> = self
+    /// Returns a guaranteed-unused `(display_name, output_path)` pair that does not collide
+    /// with any active work item name/output, any historical `OutputRecord` path, or any file
+    /// currently on disk under `project_root` (preventing new work items from previewing stale
+    /// outputs after clearing the workspace).
+    pub fn next_unique_work_item_name_and_path(
+        &self,
+        project_root: Option<&Path>,
+        base: &str,
+        ext: &str,
+    ) -> (String, String) {
+        let existing_names: HashSet<String> = self
             .work_items
             .iter()
             .map(|w| w.name.to_ascii_lowercase())
             .collect();
-        for n in 1..10_000 {
+        let mut existing_paths: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.output_path.to_ascii_lowercase())
+            .collect();
+        for rec in &self.output_history {
+            existing_paths.insert(rec.path.to_ascii_lowercase());
+        }
+        for n in 1..100_000 {
             let candidate = format!("{base} {n}");
-            if !existing.contains(&candidate.to_ascii_lowercase()) {
-                return candidate;
+            if existing_names.contains(&candidate.to_ascii_lowercase()) {
+                continue;
+            }
+            let slug = sanitize_name_for_output(&candidate, &format!("item-{n}"));
+            let rel_path = format!("{}/{slug}.{ext}", self.output_dir);
+            if existing_paths.contains(&rel_path.to_ascii_lowercase()) {
+                continue;
+            }
+            if let Some(root) = project_root
+                && root.join(&rel_path).exists()
+            {
+                continue;
+            }
+            return (candidate, rel_path);
+        }
+        let fallback_id = new_uuid_v4();
+        let short = &fallback_id[..8];
+        (
+            format!("{base} {short}"),
+            format!("{}/{short}.{ext}", self.output_dir),
+        )
+    }
+
+    /// Checks whether renaming `work_item_id` to `proposed_name` would conflict with any
+    /// other work item's display name (case-insensitive). Returns `Some(reason)` on conflict.
+    pub fn check_work_item_name_conflict(
+        &self,
+        work_item_id: &str,
+        proposed_name: &str,
+    ) -> Option<String> {
+        let trimmed = proposed_name.trim();
+        if trimmed.is_empty() {
+            return Some("Work item name cannot be empty.".to_owned());
+        }
+        if let Some(other) = self
+            .work_items
+            .iter()
+            .find(|w| w.id != work_item_id && w.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(format!(
+                "A work item named \"{}\" already exists. Please choose a unique name.",
+                other.name
+            ));
+        }
+        None
+    }
+
+    /// Returns the transitive list of work item IDs (in project order) that depend on
+    /// `parent_id` via `WorkInput::WorkItemOutput`.
+    #[allow(dead_code)]
+    pub fn dependent_work_items(&self, parent_id: &str) -> Vec<String> {
+        let mut affected: HashSet<String> = HashSet::new();
+        affected.insert(parent_id.to_owned());
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for item in &self.work_items {
+                if affected.contains(&item.id) {
+                    continue;
+                }
+                let depends = item.inputs.iter().any(|inp| match inp {
+                    WorkInput::WorkItemOutput { work_item_id, .. } => {
+                        affected.contains(work_item_id)
+                    }
+                    _ => false,
+                });
+                if depends {
+                    affected.insert(item.id.clone());
+                    changed = true;
+                }
             }
         }
-        format!("{base} New")
+        affected.remove(parent_id);
+        self.work_items
+            .iter()
+            .filter(|w| affected.contains(&w.id))
+            .map(|w| w.id.clone())
+            .collect()
+    }
+
+    /// Restores ONLY the target work item from `record_id` (without recreating upstream work
+    /// items). Any `WorkInput::WorkItemOutput` references are resolved to the concrete
+    /// `OutputRef` (if a matching historical output record exists) or `AssetFile` path from
+    /// when the item was generated.
+    #[allow(dead_code)]
+    pub fn restore_single_work_item_from_record(
+        &mut self,
+        record_id: &str,
+        project_root: Option<&Path>,
+    ) -> Result<String, String> {
+        let record = self
+            .output_history
+            .iter()
+            .find(|r| r.id == record_id)
+            .cloned()
+            .ok_or_else(|| format!("Output record `{record_id}` not found"))?;
+
+        let mut item = record.work_item_snapshot;
+        let final_id = self.next_work_item_id("wi");
+        let ext = Path::new(&item.output_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(if item.kind == WorkItemKind::ImageGenerate {
+                "png"
+            } else {
+                "mp4"
+            })
+            .to_owned();
+
+        let base_name = if self
+            .work_items
+            .iter()
+            .any(|w| w.name.eq_ignore_ascii_case(&item.name))
+        {
+            format!("{} (restored)", item.name)
+        } else {
+            item.name.clone()
+        };
+        let (unique_name, unique_path) = if self
+            .work_items
+            .iter()
+            .any(|w| w.name.eq_ignore_ascii_case(&base_name))
+        {
+            self.next_unique_work_item_name_and_path(project_root, &base_name, &ext)
+        } else {
+            let slug = sanitize_name_for_output(&base_name, &final_id);
+            let desired = format!("{}/{slug}.{ext}", self.output_dir);
+            let path = if self
+                .output_history
+                .iter()
+                .any(|r| r.path.eq_ignore_ascii_case(&desired))
+                || project_root.is_some_and(|root| root.join(&desired).exists())
+            {
+                let (_, p) =
+                    self.next_unique_work_item_name_and_path(project_root, &base_name, &ext);
+                p
+            } else {
+                desired
+            };
+            (base_name, path)
+        };
+
+        item.id = final_id.clone();
+        item.name = unique_name;
+        item.output_path = unique_path;
+
+        // Resolve upstream WorkItemOutput inputs to the concrete files/outputs from when it ran.
+        let mut resolved_inputs = Vec::with_capacity(item.inputs.len());
+        for inp in item.inputs {
+            match inp {
+                WorkInput::WorkItemOutput { work_item_id, role } => {
+                    if let Some(up_rec) = self
+                        .output_history
+                        .iter()
+                        .find(|r| r.work_item_id == work_item_id)
+                    {
+                        resolved_inputs.push(WorkInput::OutputRef {
+                            output_id: up_rec.id.clone(),
+                            role,
+                        });
+                    } else if let Some(up_snap) = record
+                        .upstream_snapshots
+                        .iter()
+                        .find(|u| u.id == work_item_id)
+                    {
+                        if let Some(up_rec) = self
+                            .output_history
+                            .iter()
+                            .find(|r| r.path == up_snap.output_path)
+                        {
+                            resolved_inputs.push(WorkInput::OutputRef {
+                                output_id: up_rec.id.clone(),
+                                role,
+                            });
+                        } else {
+                            resolved_inputs.push(WorkInput::AssetFile {
+                                path: up_snap.output_path.clone(),
+                                role,
+                            });
+                        }
+                    } else if self.work_items.iter().any(|w| w.id == work_item_id) {
+                        resolved_inputs.push(WorkInput::WorkItemOutput { work_item_id, role });
+                    }
+                }
+                other => resolved_inputs.push(other),
+            }
+        }
+        item.inputs = resolved_inputs;
+
+        self.work_items.push(item);
+        Ok(final_id)
     }
 
     pub fn next_output_record_id(&self) -> String {
@@ -1131,8 +1347,19 @@ impl Project {
 
         let old_abs = project_root.join(old_rel_path);
         let new_abs = project_root.join(&new_rel);
-        if new_abs.exists() {
-            return Err(format!("An output named `{new_rel}` already exists"));
+        if new_abs.exists()
+            || self
+                .output_history
+                .iter()
+                .any(|r| r.path.eq_ignore_ascii_case(&new_rel) && r.path != old_rel_path)
+            || self
+                .work_items
+                .iter()
+                .any(|w| w.output_path.eq_ignore_ascii_case(&new_rel) && w.output_path != old_rel_path)
+        {
+            return Err(format!(
+                "An output named `{new_rel}` already exists. Please choose a unique name."
+            ));
         }
         if old_abs.is_file() {
             fs::rename(&old_abs, &new_abs)
@@ -1655,6 +1882,91 @@ mod tests {
         assert_eq!(deleted, 2);
         assert!(dir.join("outputs").is_dir());
         assert!(dir.join("assets/external_ref.png").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_naming_conflicts_dependents_and_single_restore_work() {
+        let dir = unique_temp_dir("unique-naming-restore");
+        let mut handle = Project::create(&dir, "Naming Demo").unwrap();
+
+        // Simulate a stale output file on disk even when work_items is empty.
+        fs::write(dir.join("outputs/image-1.png"), b"old-png").unwrap();
+        let (name, path) = handle
+            .project
+            .next_unique_work_item_name_and_path(Some(&dir), "Image", "png");
+        assert_eq!(name, "Image 2");
+        assert_eq!(path, "outputs/image-2.png");
+
+        // Build a 3-item chain: img -> vid -> cat.
+        let mut img = WorkItem::new_image("img-1", "Hero");
+        img.output_path = "outputs/hero.png".to_owned();
+        let mut vid = WorkItem::new_video("vid-1", "Motion");
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        vid.output_path = "outputs/motion.mp4".to_owned();
+        let mut cat = WorkItem::new_concat("cat-1", "Final");
+        cat.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "vid-1".to_owned(),
+            role: InputRole::VideoClip,
+        });
+        cat.output_path = "outputs/final.mp4".to_owned();
+        handle.project.work_items = vec![img.clone(), vid.clone(), cat.clone()];
+
+        // Name conflict detection.
+        assert!(
+            handle
+                .project
+                .check_work_item_name_conflict("vid-1", "hero")
+                .is_some()
+        );
+        assert!(
+            handle
+                .project
+                .check_work_item_name_conflict("vid-1", "Motion")
+                .is_none()
+        );
+
+        // Transitive dependent detection.
+        assert_eq!(
+            handle.project.dependent_work_items("img-1"),
+            vec!["vid-1".to_owned(), "cat-1".to_owned()]
+        );
+        assert_eq!(
+            handle.project.dependent_work_items("vid-1"),
+            vec!["cat-1".to_owned()]
+        );
+        assert!(handle.project.dependent_work_items("cat-1").is_empty());
+
+        // Record outputs and test single-item restore (resolves upstream to OutputRef).
+        let img_rec = handle
+            .project
+            .record_output("outputs/hero.png".to_owned(), 100, img.clone(), Vec::new());
+        let vid_rec = handle.project.record_output(
+            "outputs/motion.mp4".to_owned(),
+            200,
+            vid.clone(),
+            vec![img.clone()],
+        );
+        handle.project.work_items.clear();
+
+        let single_id = handle
+            .project
+            .restore_single_work_item_from_record(&vid_rec.id, Some(&dir))
+            .unwrap();
+        assert_eq!(handle.project.work_items.len(), 1);
+        let restored = &handle.project.work_items[0];
+        assert_eq!(restored.id, single_id);
+        assert_eq!(
+            restored.inputs,
+            vec![WorkInput::OutputRef {
+                output_id: img_rec.id,
+                role: InputRole::FirstFrame,
+            }]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -137,9 +137,10 @@ def execute_run_item(
         expanded_pos = item.get("expanded_prompt")
         if isinstance(expanded_pos, str) and expanded_pos.strip():
             item["prompt"] = expanded_pos
-        expanded_neg = item.get("expanded_negative_prompt")
-        if isinstance(expanded_neg, str) and expanded_neg.strip():
-            item["negative_prompt"] = expanded_neg
+        if item.get("expand_negative_prompt", True):
+            expanded_neg = item.get("expanded_negative_prompt")
+            if isinstance(expanded_neg, str) and expanded_neg.strip():
+                item["negative_prompt"] = expanded_neg
 
     configure_cuda_env(system)
 

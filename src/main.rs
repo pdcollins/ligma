@@ -466,6 +466,7 @@ pub(crate) struct State {
     pub(crate) new_project_modal_open: bool,
     pub(crate) new_project_error: Option<String>,
     pub(crate) clear_outputs_modal_open: bool,
+    pub(crate) notice_modal: Option<(String, String)>,
     pub(crate) project_new_name: TextEdit,
     pub(crate) project_new_dir: TextEdit,
     pub(crate) project_open_path: TextEdit,
@@ -570,6 +571,7 @@ impl Default for State {
             new_project_modal_open: false,
             new_project_error: None,
             clear_outputs_modal_open: false,
+            notice_modal: None,
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),
             project_open_path: TextEdit::default(),
@@ -1969,14 +1971,22 @@ impl State {
         if new_name.is_empty() {
             return;
         }
-        if let Some(handle) = self.active_project.as_mut()
-            && let Some(item) = handle.project.work_items.iter_mut().find(|w| w.id == id)
-        {
-            item.name = new_name.clone();
-            self.status_text = format!("Renamed work item to '{new_name}'");
-            self.sync_json_editor_from_selection();
-            self.mark_project_dirty();
-            self.spawn_save_project();
+        if let Some(handle) = self.active_project.as_mut() {
+            if let Some(conflict) = handle
+                .project
+                .check_work_item_name_conflict(&id, &new_name)
+            {
+                self.notice_modal = Some(("Naming Conflict".to_owned(), conflict.clone()));
+                self.status_text = conflict;
+                return;
+            }
+            if let Some(item) = handle.project.work_items.iter_mut().find(|w| w.id == id) {
+                item.name = new_name.clone();
+                self.status_text = format!("Renamed work item to '{new_name}'");
+                self.sync_json_editor_from_selection();
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
         }
     }
 
@@ -2038,6 +2048,7 @@ impl State {
                 self.spawn_scan_project_files();
             }
             Err(err) => {
+                self.notice_modal = Some(("Naming Conflict".to_owned(), err.clone()));
                 self.status_text = format!("Rename output failed: {err}");
             }
         }
@@ -3649,6 +3660,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         if s.open_dropdown.is_some() {
             s.open_dropdown = None;
+            return true;
+        }
+        if s.notice_modal.is_some() {
+            s.notice_modal = None;
             return true;
         }
         if s.clear_outputs_modal_open {

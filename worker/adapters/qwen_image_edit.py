@@ -69,7 +69,7 @@ def run_item(
     tuning = item.get("tuning", {})
     prompt = resolve_prompt_text(project_root, item)
     neg = str(item.get("negative_prompt", "")).strip() or " "
-    max_dim = int(system.get("max_reference_dim", 1024))
+    max_dim = int(tuning.get("max_reference_dim") or system.get("max_reference_dim", 1024))
     ref_paths = inputs_by_role(project_root, resolved_inputs, "reference")
     references = [load_reference_image(p, max_dim=max_dim, align=16) for p in ref_paths]
     if not references:

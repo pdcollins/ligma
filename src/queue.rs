@@ -297,11 +297,27 @@ pub fn annotate_unchanged_steps(
         let reusable = if upstream_regenerated {
             None
         } else {
+            let uses_prompt = step.item.adapter.capabilities(&step.item.model_id).uses_prompt;
             output_history
                 .iter()
                 .find(|r| r.work_item_id == step.item.id)
                 .filter(|r| {
-                    r.work_item_snapshot.matches_prior_run(&step.item)
+                    let prior_llm_enabled = r
+                        .system_snapshot
+                        .as_ref()
+                        .map(|s| s.local_llm.enabled)
+                        .unwrap_or(false);
+                    let prior_llm_model = r
+                        .system_snapshot
+                        .as_ref()
+                        .map(|s| s.local_llm.model_id.as_str())
+                        .unwrap_or("");
+                    let llm_unchanged = !uses_prompt
+                        || (prior_llm_enabled == system.local_llm.enabled
+                            && (!system.local_llm.enabled
+                                || prior_llm_model == system.local_llm.model_id.as_str()));
+                    llm_unchanged
+                        && r.work_item_snapshot.matches_prior_run(&step.item)
                         && project_root.join(&r.path).is_file()
                 })
                 .map(|r| r.path.clone())
@@ -443,6 +459,14 @@ mod tests {
         annotate_unchanged_steps(&dir, &proj.output_history, &proj.system, &mut steps2);
         assert_eq!(steps2[0].skip_unchanged_output, None);
         assert_eq!(steps2[1].skip_unchanged_output, None);
+
+        // Case 3: Restoring prompt skips again, but toggling Local LLM ON invalidates both!
+        proj.work_items[0].prompt = "original prompt".to_owned();
+        proj.system.local_llm.enabled = true;
+        let mut steps3 = plan_execution(&proj.work_items, &["vid-1".to_owned()], true).unwrap();
+        annotate_unchanged_steps(&dir, &proj.output_history, &proj.system, &mut steps3);
+        assert_eq!(steps3[0].skip_unchanged_output, None);
+        assert_eq!(steps3[1].skip_unchanged_output, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
