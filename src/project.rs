@@ -847,7 +847,14 @@ impl WorkItem {
         mix(&mut h, self.negative_prompt.as_bytes());
         mix(&mut h, self.model_id.as_bytes());
         mix(&mut h, self.adapter.id().as_bytes());
-        mix(&mut h, if self.expand_negative_prompt { b"1" } else { b"0" });
+        mix(
+            &mut h,
+            if self.expand_negative_prompt {
+                b"1"
+            } else {
+                b"0"
+            },
+        );
         mix(&mut h, llm_model_id.as_bytes());
         format!("{h:016x}")
     }

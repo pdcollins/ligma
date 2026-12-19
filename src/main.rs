@@ -877,7 +877,10 @@ impl State {
         let model_id = self
             .hf_cached_models
             .iter()
-            .find(|m| m.repo_id.eq_ignore_ascii_case("black-forest-labs/FLUX.2-klein-4B"))
+            .find(|m| {
+                m.repo_id
+                    .eq_ignore_ascii_case("black-forest-labs/FLUX.2-klein-4B")
+            })
             .or_else(|| {
                 self.hf_cached_models.iter().find(|m| {
                     m.category == crate::hf::cache::ModelCategory::ImageGeneration
@@ -3470,7 +3473,12 @@ sys.exit(0 if saved > 0 else 1)
                     .to_owned();
             return;
         }
-        let Some(wi) = handle.project.work_items.iter().find(|w| w.id == work_item_id) else {
+        let Some(wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+        else {
             return;
         };
         let Some(inp) = wi.inputs.get(input_idx) else {
@@ -3482,7 +3490,10 @@ sys.exit(0 if saved > 0 else 1)
                 .project
                 .output_record_by_id(output_id)
                 .map(|r| r.path.clone()),
-            crate::project::WorkInput::WorkItemOutput { work_item_id: up_id, .. } => handle
+            crate::project::WorkInput::WorkItemOutput {
+                work_item_id: up_id,
+                ..
+            } => handle
                 .project
                 .work_items
                 .iter()
@@ -3509,7 +3520,10 @@ sys.exit(0 if saved > 0 else 1)
         };
         let tx = self.event_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.on_demand_gpu_task = Some(format!("Generating reference #{} description...", input_idx + 1));
+        self.on_demand_gpu_task = Some(format!(
+            "Generating reference #{} description...",
+            input_idx + 1
+        ));
         self.on_demand_gpu_cancel = Some(cancel.clone());
         self.status_text = format!("Analyzing reference #{} with Vision LLM...", input_idx + 1);
         let hf_home = self.config.hf_cache_dir.clone();

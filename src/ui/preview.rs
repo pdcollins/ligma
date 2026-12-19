@@ -1328,18 +1328,13 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         .truncate(),
                 );
 
-            let info_col = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(top_row)
-                .child(
-                    text(progress_str)
-                        .w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(phase_color)
-                        .truncate(),
-                );
+            let info_col = col().grow(1.0).min_w(0.0).gap(2.0).child(top_row).child(
+                text(progress_str)
+                    .w_full()
+                    .font(type_::MONO_CAPTION)
+                    .color(phase_color)
+                    .truncate(),
+            );
 
             let mut job_card = row()
                 .key(format!("working-queue-job-{idx}"))

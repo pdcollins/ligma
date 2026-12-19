@@ -854,7 +854,9 @@ pub fn expand_single_work_item_prompt(
     if !cfg.enabled || cfg.model_id.trim().is_empty() {
         return Err(ExpansionFailure {
             summary: "Local LLM is not enabled or no GGUF model is selected".to_owned(),
-            details: "Open System Config -> Local LLM, enable it, and select an installed GGUF model.".to_owned(),
+            details:
+                "Open System Config -> Local LLM, enable it, and select an installed GGUF model."
+                    .to_owned(),
             exit_code: None,
         });
     }
@@ -1172,9 +1174,8 @@ pub fn describe_single_reference_image(
             exit_code: None,
         });
     }
-    let res = request_vision_description(
-        port, cfg, image_path, adapter, ref_idx, role_label, &server,
-    );
+    let res =
+        request_vision_description(port, cfg, image_path, adapter, ref_idx, role_label, &server);
     server.shutdown();
     res
 }
@@ -1324,15 +1325,8 @@ where
             work_item_id: item_id.clone(),
             message: format!("Describing reference #{} with Vision LLM...", i_idx + 1),
         });
-        match request_vision_description(
-            port,
-            cfg,
-            &abs_path,
-            adapter,
-            i_idx,
-            &role_label,
-            &server,
-        ) {
+        match request_vision_description(port, cfg, &abs_path, adapter, i_idx, &role_label, &server)
+        {
             Ok(desc) => {
                 steps[s_idx].item.set_input_description(i_idx, desc.clone());
                 on_event(VisionDescribeEvent::Described {
@@ -1467,7 +1461,8 @@ mod tests {
     fn vision_describe_messages_base64_and_unchanged_expansion_skip_work() {
         assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
         assert_eq!(encode_base64(b"hi"), "aGk=");
-        let (sys_flux, usr_flux) = build_vision_describe_messages(ModelAdapter::Flux2KleinKv, 0, "Reference");
+        let (sys_flux, usr_flux) =
+            build_vision_describe_messages(ModelAdapter::Flux2KleinKv, 0, "Reference");
         assert!(sys_flux.contains("FLUX.2-klein"));
         assert!(usr_flux.contains("Reference #1"));
         let (sys_wan, _) = build_vision_describe_messages(ModelAdapter::Wan22, 1, "First Frame");

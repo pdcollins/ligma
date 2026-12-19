@@ -3174,11 +3174,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
             .justify_between()
             .items_center()
             .gap(8.0)
-            .child(
-                text("Width × Height")
-                    .font(type_::LABEL)
-                    .color(t.text),
-            )
+            .child(text("Width × Height").font(type_::LABEL).color(t.text))
             .child(
                 row()
                     .items_center()
@@ -4059,20 +4055,13 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
         TreeSelection::WorkItemExpandedPrompt(_) | TreeSelection::WorkItemExpandedNegativePrompt(_)
     );
     let gpu_busy = s.is_gpu_busy();
-    let vision_ready = s
-        .active_project
-        .as_ref()
-        .is_some_and(|h| {
-            h.project.system.vision_llm.enabled
-                && !h.project.system.vision_llm.model_id.trim().is_empty()
-        });
-    let text_llm_ready = s
-        .active_project
-        .as_ref()
-        .is_some_and(|h| {
-            h.project.system.local_llm.enabled
-                && !h.project.system.local_llm.model_id.trim().is_empty()
-        });
+    let vision_ready = s.active_project.as_ref().is_some_and(|h| {
+        h.project.system.vision_llm.enabled
+            && !h.project.system.vision_llm.model_id.trim().is_empty()
+    });
+    let text_llm_ready = s.active_project.as_ref().is_some_and(|h| {
+        h.project.system.local_llm.enabled && !h.project.system.local_llm.model_id.trim().is_empty()
+    });
 
     if let TreeSelection::WorkItemInput {
         work_item_id,
@@ -4110,17 +4099,17 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
                     .color(if can_gen { t.knob } else { t.text_secondary }),
             );
         if can_gen {
-            gen_btn = gen_btn
-                .hover_fill(accent.mix(Color::WHITE, 0.14))
-                .on_press(move |s: &mut State| {
+            gen_btn = gen_btn.hover_fill(accent.mix(Color::WHITE, 0.14)).on_press(
+                move |s: &mut State| {
                     s.spawn_describe_reference(wi_gen.clone(), idx_gen);
-                });
+                },
+            );
         }
         header = header.child(tip(gen_btn, tips, gen_tip));
     } else if let TreeSelection::WorkItemPrompt(wi_id)
-        | TreeSelection::WorkItemNegative(wi_id)
-        | TreeSelection::WorkItemExpandedPrompt(wi_id)
-        | TreeSelection::WorkItemExpandedNegativePrompt(wi_id) = &s.tree_selection
+    | TreeSelection::WorkItemNegative(wi_id)
+    | TreeSelection::WorkItemExpandedPrompt(wi_id)
+    | TreeSelection::WorkItemExpandedNegativePrompt(wi_id) = &s.tree_selection
     {
         let wi_exp = wi_id.clone();
         let can_exp = text_llm_ready && !gpu_busy;
@@ -4152,11 +4141,11 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
                     .color(if can_exp { t.knob } else { t.text_secondary }),
             );
         if can_exp {
-            exp_btn = exp_btn
-                .hover_fill(accent.mix(Color::WHITE, 0.14))
-                .on_press(move |s: &mut State| {
+            exp_btn = exp_btn.hover_fill(accent.mix(Color::WHITE, 0.14)).on_press(
+                move |s: &mut State| {
                     s.spawn_expand_single_prompt(wi_exp.clone());
-                });
+                },
+            );
         }
         header = header.child(tip(exp_btn, tips, exp_tip));
     }
