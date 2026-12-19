@@ -11,12 +11,20 @@ use crate::project::{
     WorkItemKind,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConfigEditMode {
+    #[default]
+    Simple,
+    Advanced,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TreeSelection {
     #[default]
     None,
     SystemConfig,
     WorkItemPrompt(String),
+    WorkItemExpandedPrompt(String),
     WorkItemNegative(String),
     WorkItemConfig(String),
     PromptFile(String),
@@ -27,29 +35,41 @@ impl TreeSelection {
     pub fn work_item_id(&self) -> Option<&str> {
         match self {
             TreeSelection::WorkItemPrompt(id)
+            | TreeSelection::WorkItemExpandedPrompt(id)
             | TreeSelection::WorkItemNegative(id)
             | TreeSelection::WorkItemConfig(id) => Some(id.as_str()),
             _ => None,
         }
     }
 
-    pub fn is_json(&self) -> bool {
+    pub fn supports_simple_mode(&self) -> bool {
         matches!(
             self,
             TreeSelection::SystemConfig | TreeSelection::WorkItemConfig(_)
         )
     }
 
+    pub fn is_json(&self) -> bool {
+        self.supports_simple_mode()
+    }
+
     pub fn title(&self, project: Option<&Project>) -> String {
         match self {
-            TreeSelection::None => "Text Editor".to_owned(),
-            TreeSelection::SystemConfig => "System & Offload Config (JSON)".to_owned(),
+            TreeSelection::None => "Editor".to_owned(),
+            TreeSelection::SystemConfig => "System Config".to_owned(),
             TreeSelection::WorkItemPrompt(id) => {
                 let name = project
                     .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
                     .map(|w| w.name.as_str())
                     .unwrap_or(id.as_str());
                 format!("Prompt — {name}")
+            }
+            TreeSelection::WorkItemExpandedPrompt(id) => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Expanded Prompt — {name}")
             }
             TreeSelection::WorkItemNegative(id) => {
                 let name = project
@@ -63,7 +83,7 @@ impl TreeSelection {
                     .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
                     .map(|w| w.name.as_str())
                     .unwrap_or(id.as_str());
-                format!("Inputs & Tuning (JSON) — {name}")
+                format!("Tuning — {name}")
             }
             TreeSelection::PromptFile(rel) => format!("File — {rel}"),
             TreeSelection::OutputFile(rel) => format!("Output — {rel}"),
@@ -88,6 +108,34 @@ impl ProjectFilesSnapshot {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionReport {
+    pub work_item_id: String,
+    pub work_item_name: String,
+    pub stage: String,
+    pub summary: String,
+    pub details: String,
+    pub exit_code: Option<i32>,
+}
+
+impl ExecutionReport {
+    pub fn formatted_text(&self) -> String {
+        let mut out = format!(
+            "Work Item: {} ({})\nStage: {}\nSummary: {}\n",
+            self.work_item_name, self.work_item_id, self.stage, self.summary
+        );
+        if let Some(code) = self.exit_code {
+            out.push_str(&format!("Exit Code: {code}\n"));
+        }
+        if !self.details.trim().is_empty() {
+            out.push_str("\n--- Details / Logs ---\n");
+            out.push_str(self.details.trim());
+            out.push('\n');
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum PreviewContent {
     #[default]
@@ -102,6 +150,7 @@ pub enum PreviewContent {
         rel_path: String,
         bytes_len: u64,
     },
+    Report(ExecutionReport),
 }
 
 /// JSON projection edited when a WorkItem's `Inputs & Tuning` node is selected in the tree.
@@ -161,6 +210,11 @@ pub fn serialize_selection_for_editor(project: &Project, sel: &TreeSelection) ->
             .iter()
             .find(|w| w.id == *id)
             .map(|w| w.prompt.clone()),
+        TreeSelection::WorkItemExpandedPrompt(id) => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|w| w.expanded_prompt.clone().unwrap_or_default()),
         TreeSelection::WorkItemNegative(id) => project
             .work_items
             .iter()
@@ -195,6 +249,20 @@ pub fn apply_editor_text(
                 .find(|w| w.id == *id)
                 .ok_or_else(|| format!("Work item `{id}` not found"))?;
             item.prompt = text.to_owned();
+            Ok(())
+        }
+        TreeSelection::WorkItemExpandedPrompt(id) => {
+            let item = project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == *id)
+                .ok_or_else(|| format!("Work item `{id}` not found"))?;
+            let trimmed = text.trim();
+            item.expanded_prompt = if trimmed.is_empty() {
+                None
+            } else {
+                Some(text.to_owned())
+            };
             Ok(())
         }
         TreeSelection::WorkItemNegative(id) => {

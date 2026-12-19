@@ -43,6 +43,7 @@ pub struct CachedModel {
     pub size_bytes: u64,
     pub snapshot_count: usize,
     pub path: PathBuf,
+    pub gguf_files: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -183,7 +184,7 @@ pub fn scan_hf_cache(
         };
 
         let snapshots_dir = path.join("snapshots");
-        let (snapshot_count, snapshot_files) = inspect_snapshots(&snapshots_dir);
+        let (snapshot_count, snapshot_files, gguf_files) = inspect_snapshots(&snapshots_dir);
 
         let (_, size_bytes) = collect_model_files(&path);
 
@@ -198,6 +199,7 @@ pub fn scan_hf_cache(
             size_bytes,
             snapshot_count,
             path,
+            gguf_files,
         });
     }
 
@@ -246,17 +248,20 @@ pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), Cach
     Ok(())
 }
 
-fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>) {
+fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>) {
     let Ok(entries) = fs::read_dir(snapshots_dir) else {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     };
     let mut count = 0usize;
     let mut files = Vec::new();
+    let mut gguf_files = Vec::new();
+    let mut seen_gguf = HashSet::new();
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             count += 1;
+            let snap_root = entry.path();
             if files.is_empty()
-                && let Ok(inner) = fs::read_dir(entry.path())
+                && let Ok(inner) = fs::read_dir(&snap_root)
             {
                 for item in inner.flatten() {
                     if let Some(name) = item.file_name().to_str() {
@@ -264,9 +269,113 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>) {
                     }
                 }
             }
+            collect_gguf_entries(&snap_root, &snap_root, &mut seen_gguf, &mut gguf_files);
         }
     }
-    (count, files)
+    gguf_files.sort();
+    (count, files, gguf_files)
+}
+
+fn is_selectable_gguf_entry(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return false;
+    }
+    let file_name = Path::new(&lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if file_name.starts_with("mmproj") {
+        return false;
+    }
+    // For multi-shard GGUF files (`*-00001-of-00002.gguf`), only expose shard 00001
+    // because llama-server automatically loads subsequent shards from the same folder.
+    if let Some(idx) = file_name.find("-of-")
+        && idx >= 6
+    {
+        let shard_prefix = &file_name[idx - 6..idx];
+        if shard_prefix.starts_with('-')
+            && shard_prefix[1..].bytes().all(|b| b.is_ascii_digit())
+            && shard_prefix != "-00001"
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_gguf_entries(
+    snap_root: &Path,
+    dir: &Path,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            collect_gguf_entries(snap_root, &p, seen, out);
+        } else if let Ok(rel) = p.strip_prefix(snap_root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_selectable_gguf_entry(&rel_str) && seen.insert(rel_str.clone()) {
+                out.push(rel_str);
+            }
+        }
+    }
+}
+
+/// Resolves an absolute `.gguf` file path for `model_id` (either a direct local `.gguf` path
+/// or a cached Hugging Face repo under `hub_dir`), optionally matching `preferred_file`.
+pub fn resolve_cached_gguf_path(
+    hub_dir: &Path,
+    model_id: &str,
+    preferred_file: Option<&str>,
+) -> Option<PathBuf> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let cache_dir_name = format!("models--{}", trimmed.replace('/', "--"));
+    let snapshots_dir = hub_dir.join(cache_dir_name).join("snapshots");
+    let entries = fs::read_dir(&snapshots_dir).ok()?;
+
+    let preferred = preferred_file.map(str::trim).filter(|s| !s.is_empty());
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let snap_root = entry.path();
+        if let Some(pref) = preferred {
+            let exact = snap_root.join(pref);
+            if exact.exists() {
+                return Some(exact);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        collect_gguf_entries(&snap_root, &snap_root, &mut seen, &mut found);
+        for rel in found {
+            let full = snap_root.join(&rel);
+            if let Some(pref) = preferred
+                && (rel == pref || rel.ends_with(pref))
+            {
+                return Some(full);
+            }
+            candidates.push((rel, full));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.into_iter().next().map(|(_, p)| p)
 }
 
 /// Collects all unique canonical backing files referenced under a model's `blobs/` and

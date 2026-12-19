@@ -61,6 +61,24 @@ pub enum DeviceMode {
     Cpu,
 }
 
+impl DeviceMode {
+    pub const ALL: [DeviceMode; 4] = [
+        DeviceMode::Auto,
+        DeviceMode::Cuda,
+        DeviceMode::Mps,
+        DeviceMode::Cpu,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DeviceMode::Auto => "Auto",
+            DeviceMode::Cuda => "CUDA",
+            DeviceMode::Mps => "MPS (Apple Silicon)",
+            DeviceMode::Cpu => "CPU",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DTypeMode {
@@ -68,6 +86,18 @@ pub enum DTypeMode {
     Bfloat16,
     Float16,
     Float32,
+}
+
+impl DTypeMode {
+    pub const ALL: [DTypeMode; 3] = [DTypeMode::Bfloat16, DTypeMode::Float16, DTypeMode::Float32];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DTypeMode::Bfloat16 => "bfloat16",
+            DTypeMode::Float16 => "float16",
+            DTypeMode::Float32 => "float32",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +110,24 @@ pub enum OffloadMode {
     GroupLeaf,
 }
 
+impl OffloadMode {
+    pub const ALL: [OffloadMode; 4] = [
+        OffloadMode::SequentialCpu,
+        OffloadMode::GroupLeaf,
+        OffloadMode::ModelCpu,
+        OffloadMode::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OffloadMode::None => "None (Full GPU)",
+            OffloadMode::ModelCpu => "Model CPU Offload",
+            OffloadMode::SequentialCpu => "Sequential CPU Offload",
+            OffloadMode::GroupLeaf => "Group Leaf Offload",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuantizationMode {
@@ -89,7 +137,59 @@ pub enum QuantizationMode {
     Gguf,
 }
 
-/// Project-level hardware, Python runtime, and VRAM offload settings shared across work items.
+impl QuantizationMode {
+    pub const ALL: [QuantizationMode; 3] = [
+        QuantizationMode::None,
+        QuantizationMode::BnbNf4,
+        QuantizationMode::Gguf,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            QuantizationMode::None => "None",
+            QuantizationMode::BnbNf4 => "4-bit NF4 (bitsandbytes)",
+            QuantizationMode::Gguf => "GGUF",
+        }
+    }
+}
+
+/// Project-level local LLM configuration (`llama-server`) used to expand queued work item
+/// prompts before image/video generation starts, then shut down to free GPU VRAM.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalLlmConfig {
+    pub enabled: bool,
+    pub server_bin: String,
+    pub model_id: String,
+    pub gguf_file: Option<String>,
+    pub ctx_size: u32,
+    pub gpu_layers: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub startup_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for LocalLlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_bin: "llama-server".to_owned(),
+            model_id: String::new(),
+            gguf_file: None,
+            ctx_size: 4096,
+            gpu_layers: "all".to_owned(),
+            temperature: 0.4,
+            max_tokens: 1024,
+            startup_timeout_secs: 120,
+            request_timeout_secs: 180,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+/// Project-level hardware, Python runtime, VRAM offload, and local LLM settings shared across work items.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemConfig {
@@ -110,6 +210,7 @@ pub struct SystemConfig {
     pub precompute_and_unload_text_encoder: bool,
     pub skip_existing_outputs: bool,
     pub max_reference_dim: u32,
+    pub local_llm: LocalLlmConfig,
 }
 
 impl Default for SystemConfig {
@@ -132,6 +233,7 @@ impl Default for SystemConfig {
             precompute_and_unload_text_encoder: true,
             skip_existing_outputs: true,
             max_reference_dim: 768,
+            local_llm: LocalLlmConfig::default(),
         }
     }
 }
@@ -165,6 +267,26 @@ pub enum ModelAdapter {
     Mock,
 }
 
+/// Describes which parameters a specific model adapter actually uses so Simple mode and
+/// the workspace tree only surface controls relevant to that model/generation kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub uses_prompt: bool,
+    pub uses_negative_prompt: bool,
+    pub uses_prompt_format: bool,
+    pub uses_seed_steps_size: bool,
+    pub uses_guidance_scale: bool,
+    pub uses_guidance_scale_2: bool,
+    pub uses_true_cfg_scale: bool,
+    pub uses_flow_shift: bool,
+    pub uses_scheduler: bool,
+    pub uses_video_timing: bool,
+    pub uses_drop_first_frame: bool,
+    pub uses_num_images: bool,
+    pub uses_gguf_file: bool,
+    pub uses_lora_weights: bool,
+}
+
 impl ModelAdapter {
     pub fn id(self) -> &'static str {
         match self {
@@ -174,6 +296,160 @@ impl ModelAdapter {
             ModelAdapter::Wan22 => "wan22",
             ModelAdapter::VideoConcat => "video_concat",
             ModelAdapter::Mock => "mock",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelAdapter::Flux2KleinKv => "FLUX.2-klein",
+            ModelAdapter::Ideogram46 => "Ideogram 4.6",
+            ModelAdapter::QwenImageEdit => "Qwen-Image-Edit",
+            ModelAdapter::Wan22 => "Wan 2.2 / 2.1 Video",
+            ModelAdapter::VideoConcat => "Video Concat (ffmpeg)",
+            ModelAdapter::Mock => "Mock (Test)",
+        }
+    }
+
+    pub fn for_kind(kind: WorkItemKind) -> &'static [ModelAdapter] {
+        match kind {
+            WorkItemKind::ImageGenerate => &[
+                ModelAdapter::Flux2KleinKv,
+                ModelAdapter::Ideogram46,
+                ModelAdapter::QwenImageEdit,
+                ModelAdapter::Mock,
+            ],
+            WorkItemKind::VideoGenerate => &[ModelAdapter::Wan22, ModelAdapter::Mock],
+            WorkItemKind::VideoConcat => &[ModelAdapter::VideoConcat],
+        }
+    }
+
+    /// Infers the best adapter for a Hugging Face repo ID within a work item kind.
+    pub fn infer_for_model(kind: WorkItemKind, model_id: &str) -> ModelAdapter {
+        let lower = model_id.to_ascii_lowercase();
+        match kind {
+            WorkItemKind::VideoConcat => ModelAdapter::VideoConcat,
+            WorkItemKind::VideoGenerate => {
+                if lower.starts_with("mock/") {
+                    ModelAdapter::Mock
+                } else {
+                    ModelAdapter::Wan22
+                }
+            }
+            WorkItemKind::ImageGenerate => {
+                if lower.starts_with("mock/") {
+                    ModelAdapter::Mock
+                } else if lower.contains("ideogram") {
+                    ModelAdapter::Ideogram46
+                } else if lower.contains("qwen") {
+                    ModelAdapter::QwenImageEdit
+                } else {
+                    ModelAdapter::Flux2KleinKv
+                }
+            }
+        }
+    }
+
+    pub fn capabilities(self, model_id: &str) -> ModelCapabilities {
+        let lower = model_id.to_ascii_lowercase();
+        let is_gguf = lower.contains("gguf");
+        let is_dual_wan = lower.contains("a14b") || lower.contains("14b");
+        match self {
+            ModelAdapter::Flux2KleinKv => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: false,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: true,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: false,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: false,
+            },
+            ModelAdapter::Ideogram46 => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: false,
+                uses_prompt_format: true,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: true,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: true,
+                uses_gguf_file: false,
+                uses_lora_weights: true,
+            },
+            ModelAdapter::QwenImageEdit => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: true,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: true,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: true,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: false,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: false,
+            },
+            ModelAdapter::Wan22 => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: true,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: true,
+                uses_guidance_scale_2: is_dual_wan,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: true,
+                uses_scheduler: true,
+                uses_video_timing: true,
+                uses_drop_first_frame: true,
+                uses_num_images: false,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: false,
+            },
+            ModelAdapter::VideoConcat => ModelCapabilities {
+                uses_prompt: false,
+                uses_negative_prompt: false,
+                uses_prompt_format: false,
+                uses_seed_steps_size: false,
+                uses_guidance_scale: false,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: false,
+                uses_gguf_file: false,
+                uses_lora_weights: false,
+            },
+            ModelAdapter::Mock => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: false,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: false,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: false,
+                uses_gguf_file: false,
+                uses_lora_weights: false,
+            },
         }
     }
 }
@@ -186,6 +462,15 @@ pub enum PromptFormat {
     IdeogramJson,
 }
 
+impl PromptFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            PromptFormat::Plain => "Plain Text",
+            PromptFormat::IdeogramJson => "Ideogram JSON",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputRole {
@@ -194,6 +479,17 @@ pub enum InputRole {
     FirstFrame,
     LastFrame,
     VideoClip,
+}
+
+impl InputRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            InputRole::Reference => "Reference",
+            InputRole::FirstFrame => "First Frame",
+            InputRole::LastFrame => "Last Frame",
+            InputRole::VideoClip => "Video Clip",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +571,8 @@ pub struct WorkItem {
     pub model_id: String,
     pub prompt: String,
     pub negative_prompt: String,
+    pub expanded_prompt: Option<String>,
+    pub expanded_negative_prompt: Option<String>,
     pub prompt_format: PromptFormat,
     pub prompt_file: Option<String>,
     pub expand_prompt: bool,
@@ -303,6 +601,8 @@ impl WorkItem {
             model_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
             prompt: "Editorial portrait with natural lighting and crisp texture.".to_owned(),
             negative_prompt: String::new(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
@@ -331,6 +631,8 @@ impl WorkItem {
             model_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
             prompt: "Subject breathes gently and blinks naturally. Locked-off static camera, zero camera movement. Natural lighting, realistic skin texture.".to_owned(),
             negative_prompt: "camera movement, zoom, pan, tilt, morphing outfit, CGI, plastic skin, blurry".to_owned(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
@@ -364,6 +666,8 @@ impl WorkItem {
             model_id: "ffmpeg-concat".to_owned(),
             prompt: String::new(),
             negative_prompt: String::new(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,

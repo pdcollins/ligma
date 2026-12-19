@@ -1,15 +1,23 @@
-//! Managed Python worker bridge over JSONL stdio (`worker/main.py`).
+//! Managed Python worker bridge over JSONL stdio (`worker/main.py`) with Phase 1
+//! `llama-server` prompt expansion, piped stderr capture, orphan-safe RAII process cleanup,
+//! automatic crash recovery, and DAG-aware continue-on-failure.
+//!
 //! Always invoke `run_queue_blocking` off the Rune UI thread (`rune::task::spawn`).
 
 use serde::Serialize;
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use crate::hf::cache::resolve_hf_hub_dir;
 use crate::project::SystemConfig;
+use crate::prompt_expand::{self, ExpansionEvent};
 use crate::queue::{PlannedStep, ResolvedInput};
+use crate::workspace::ExecutionReport;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueRunEvent {
@@ -19,6 +27,11 @@ pub enum QueueRunEvent {
     ItemStatus {
         work_item_id: String,
         message: String,
+    },
+    ItemPromptExpanded {
+        work_item_id: String,
+        expanded_prompt: String,
+        expanded_negative_prompt: Option<String>,
     },
     ItemProgress {
         work_item_id: String,
@@ -35,6 +48,7 @@ pub enum QueueRunEvent {
     ItemFailed {
         work_item_id: String,
         message: String,
+        report: ExecutionReport,
     },
     QueueFinished {
         completed: usize,
@@ -86,8 +100,137 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
     Err("could not locate worker/main.py".to_owned())
 }
 
-/// Executes `steps` sequentially inside a single managed Python worker process, streaming
-/// JSONL events via `on_event` and honoring cooperative `cancel`.
+/// RAII wrapper around the Python worker child process. Guarantees stderr is continuously
+/// drained (never deadlocking on full pipes) and the child is killed and reaped on Drop.
+struct ManagedWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr_log: Arc<Mutex<Vec<String>>>,
+}
+
+impl ManagedWorker {
+    fn spawn(
+        python_bin: &str,
+        script: &Path,
+        system: &SystemConfig,
+        hf_token: Option<&str>,
+        hf_home: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(python_bin);
+        cmd.arg("-u")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if !system.cuda_alloc_conf.trim().is_empty() {
+            cmd.env("PYTORCH_CUDA_ALLOC_CONF", system.cuda_alloc_conf.trim());
+        }
+        if let Some(tok) = hf_token {
+            cmd.env("HF_TOKEN", tok);
+        }
+        if let Some(home) = hf_home {
+            cmd.env("HF_HOME", home);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to spawn `{python_bin}`: {err}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to open worker stdin pipe".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to open worker stdout pipe".to_owned())?;
+
+        let stderr_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let buf = Arc::clone(&stderr_log);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut guard) = buf.lock() {
+                        guard.push(line);
+                        if guard.len() > 250 {
+                            let drain = guard.len() - 250;
+                            guard.drain(0..drain);
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            stderr_log,
+        })
+    }
+
+    fn stderr_mark(&self) -> usize {
+        self.stderr_log.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn stderr_since(&self, mark: usize) -> String {
+        let Ok(guard) = self.stderr_log.lock() else {
+            return String::new();
+        };
+        let start = mark.min(guard.len());
+        let slice = &guard[start..];
+        if slice.is_empty() {
+            let tail_start = guard.len().saturating_sub(40);
+            guard[tail_start..].join("\n")
+        } else {
+            slice.join("\n")
+        }
+    }
+
+    fn shutdown_gracefully(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, r#"{{"id":0,"op":"shutdown"}}"#);
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn exit_code(&mut self) -> Option<i32> {
+        self.child
+            .try_wait()
+            .ok()
+            .flatten()
+            .and_then(|s| s.code())
+            .or_else(|| self.child.wait().ok().and_then(|s| s.code()))
+    }
+}
+
+impl Drop for ManagedWorker {
+    fn drop(&mut self) {
+        self.shutdown_gracefully();
+    }
+}
+
+/// Executes `steps` in two phases:
+/// 1. **Prompt expansion phase** (if any step has `expand_prompt: true`): starts `llama-server`,
+///    expands all opted-in work item prompts using packaged guides, emits `ItemPromptExpanded`,
+///    then shuts `llama-server` down completely to free GPU VRAM.
+/// 2. **Generation phase**: runs each runnable step inside a managed Python worker process,
+///    streaming JSONL progress/status/done/error events. If an item fails or the Python worker
+///    crashes, records a detailed `ExecutionReport`, skips only downstream dependents of failed
+///    items, automatically respawns a fresh worker if needed, and continues independent items.
 pub fn run_queue_blocking<F>(
     project_root: &Path,
     system: &SystemConfig,
@@ -99,90 +242,200 @@ pub fn run_queue_blocking<F>(
 ) where
     F: FnMut(QueueRunEvent),
 {
+    let mut working_steps: Vec<PlannedStep> = steps.to_vec();
+    let mut failed_ids: HashSet<String> = HashSet::new();
+    let mut completed = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = false;
+
+    // --- Phase 1: Local LLM Prompt Expansion (runs & shuts down before diffusion loads) ---
+    let hub_dir = resolve_hf_hub_dir(hf_home);
+    let llm_failed = prompt_expand::expand_batch_prompts(
+        &system.local_llm,
+        &hub_dir,
+        hf_token,
+        &mut working_steps,
+        cancel,
+        |ev| match ev {
+            ExpansionEvent::Status {
+                work_item_id,
+                message,
+            } => on_event(QueueRunEvent::ItemStatus {
+                work_item_id,
+                message,
+            }),
+            ExpansionEvent::Expanded {
+                work_item_id,
+                result,
+            } => on_event(QueueRunEvent::ItemPromptExpanded {
+                work_item_id,
+                expanded_prompt: result.prompt,
+                expanded_negative_prompt: result.negative_prompt,
+            }),
+            ExpansionEvent::Failed {
+                work_item_id,
+                failure,
+            } => {
+                let item_name = steps
+                    .iter()
+                    .find(|s| s.item.id == work_item_id)
+                    .map(|s| s.item.name.clone())
+                    .unwrap_or_else(|| work_item_id.clone());
+                let report = ExecutionReport {
+                    work_item_id: work_item_id.clone(),
+                    work_item_name: item_name,
+                    stage: "Prompt Expansion (llama-server)".to_owned(),
+                    summary: failure.summary.clone(),
+                    details: failure.details,
+                    exit_code: failure.exit_code,
+                };
+                failed += 1;
+                on_event(QueueRunEvent::ItemFailed {
+                    work_item_id,
+                    message: failure.summary,
+                    report,
+                });
+            }
+        },
+    );
+    for id in llm_failed {
+        failed_ids.insert(id);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        on_event(QueueRunEvent::QueueCancelled);
+        return;
+    }
+
+    // --- Phase 2: Managed Python Worker Execution ---
     let script = match resolve_worker_script() {
         Ok(s) => s,
         Err(msg) => {
-            if let Some(first) = steps.first() {
+            for step in &working_steps {
+                if failed_ids.contains(&step.item.id) {
+                    continue;
+                }
+                failed += 1;
+                failed_ids.insert(step.item.id.clone());
+                let report = ExecutionReport {
+                    work_item_id: step.item.id.clone(),
+                    work_item_name: step.item.name.clone(),
+                    stage: "Python Worker Startup".to_owned(),
+                    summary: msg.clone(),
+                    details:
+                        "Ensure `worker/main.py` exists relative to the ligma workspace or binary."
+                            .to_owned(),
+                    exit_code: None,
+                };
                 on_event(QueueRunEvent::ItemFailed {
-                    work_item_id: first.item.id.clone(),
-                    message: msg,
+                    work_item_id: step.item.id.clone(),
+                    message: msg.clone(),
+                    report,
                 });
             }
-            on_event(QueueRunEvent::QueueFinished {
-                completed: 0,
-                failed: steps.len(),
-            });
+            on_event(QueueRunEvent::QueueFinished { completed, failed });
             return;
         }
     };
 
     let python_bin = resolve_python_bin(&system.python_bin);
-    let mut cmd = Command::new(&python_bin);
-    cmd.arg("-u")
-        .arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+    let mut worker: Option<ManagedWorker> = None;
 
-    if !system.cuda_alloc_conf.trim().is_empty() {
-        cmd.env("PYTORCH_CUDA_ALLOC_CONF", system.cuda_alloc_conf.trim());
-    }
-    if let Some(tok) = hf_token {
-        cmd.env("HF_TOKEN", tok);
-    }
-    if let Some(home) = hf_home {
-        cmd.env("HF_HOME", home);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            if let Some(first) = steps.first() {
-                on_event(QueueRunEvent::ItemFailed {
-                    work_item_id: first.item.id.clone(),
-                    message: format!("failed to spawn `{python_bin}`: {err}"),
-                });
-            }
-            on_event(QueueRunEvent::QueueFinished {
-                completed: 0,
-                failed: steps.len(),
-            });
-            return;
-        }
-    };
-
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        on_event(QueueRunEvent::QueueFinished {
-            completed: 0,
-            failed: steps.len(),
-        });
-        return;
-    };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        on_event(QueueRunEvent::QueueFinished {
-            completed: 0,
-            failed: steps.len(),
-        });
-        return;
-    };
-
-    let mut reader = BufReader::new(stdout);
-    let mut completed = 0usize;
-    let mut failed = 0usize;
-    let mut cancelled = false;
-
-    for (idx, step) in steps.iter().enumerate() {
+    for (idx, step) in working_steps.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
 
-        let job_id = (idx + 1) as u64;
         let item_id = step.item.id.clone();
+        if failed_ids.contains(&item_id) {
+            // Already failed during Phase 1 prompt expansion.
+            continue;
+        }
+
+        // Check if any upstream work item dependency failed.
+        if let Some(failed_dep) = step.resolved_inputs.iter().find_map(|inp| {
+            inp.from_work_item
+                .as_ref()
+                .filter(|dep| failed_ids.contains(*dep))
+                .cloned()
+        }) {
+            failed += 1;
+            failed_ids.insert(item_id.clone());
+            let summary = format!("Skipped because upstream work item `{failed_dep}` failed");
+            let report = ExecutionReport {
+                work_item_id: item_id.clone(),
+                work_item_name: step.item.name.clone(),
+                stage: "Dependency Check".to_owned(),
+                summary: summary.clone(),
+                details: format!(
+                    "Work item `{}` depends on `{failed_dep}`, which failed earlier in this batch. Inspect `{failed_dep}`'s error report to resolve the root cause.",
+                    step.item.name
+                ),
+                exit_code: None,
+            };
+            on_event(QueueRunEvent::ItemFailed {
+                work_item_id: item_id,
+                message: summary,
+                report,
+            });
+            continue;
+        }
+
+        // Lazily spawn (or respawn after a crash) the Python worker.
+        if worker.is_none() {
+            match ManagedWorker::spawn(&python_bin, &script, system, hf_token, hf_home) {
+                Ok(w) => worker = Some(w),
+                Err(msg) => {
+                    failed += 1;
+                    failed_ids.insert(item_id.clone());
+                    let report = ExecutionReport {
+                        work_item_id: item_id.clone(),
+                        work_item_name: step.item.name.clone(),
+                        stage: "Python Worker Startup".to_owned(),
+                        summary: msg.clone(),
+                        details: format!(
+                            "Python binary: {python_bin}\nWorker script: {}\nVerify the Python venv path in System Config.",
+                            script.display()
+                        ),
+                        exit_code: None,
+                    };
+                    on_event(QueueRunEvent::ItemFailed {
+                        work_item_id: item_id,
+                        message: msg,
+                        report,
+                    });
+                    // No point retrying the exact same broken binary on every remaining step.
+                    for rem in &working_steps[idx + 1..] {
+                        if failed_ids.contains(&rem.item.id) {
+                            continue;
+                        }
+                        failed += 1;
+                        failed_ids.insert(rem.item.id.clone());
+                        let rem_summary =
+                            "Skipped because Python worker failed to start".to_owned();
+                        on_event(QueueRunEvent::ItemFailed {
+                            work_item_id: rem.item.id.clone(),
+                            message: rem_summary.clone(),
+                            report: ExecutionReport {
+                                work_item_id: rem.item.id.clone(),
+                                work_item_name: rem.item.name.clone(),
+                                stage: "Python Worker Startup".to_owned(),
+                                summary: rem_summary,
+                                details: format!(
+                                    "Python binary `{python_bin}` could not be spawned."
+                                ),
+                                exit_code: None,
+                            },
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+
+        let job_id = (idx + 1) as u64;
+        let stage_label = format!("Python Worker ({})", step.item.adapter.id());
         on_event(QueueRunEvent::ItemStarted {
             work_item_id: item_id.clone(),
         });
@@ -197,40 +450,92 @@ pub fn run_queue_blocking<F>(
         };
         let Ok(line) = serde_json::to_string(&payload) else {
             failed += 1;
+            failed_ids.insert(item_id.clone());
+            let summary = "Failed to serialize worker command".to_owned();
             on_event(QueueRunEvent::ItemFailed {
-                work_item_id: item_id,
-                message: "failed to serialize worker command".to_owned(),
+                work_item_id: item_id.clone(),
+                message: summary.clone(),
+                report: ExecutionReport {
+                    work_item_id: item_id,
+                    work_item_name: step.item.name.clone(),
+                    stage: stage_label,
+                    summary,
+                    details: String::new(),
+                    exit_code: None,
+                },
             });
-            break;
+            continue;
         };
 
-        if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+        let w = worker.as_mut().unwrap();
+        let stderr_mark = w.stderr_mark();
+        let write_ok = w
+            .stdin
+            .as_mut()
+            .is_some_and(|sin| writeln!(sin, "{line}").is_ok() && sin.flush().is_ok());
+
+        if !write_ok {
+            let code = w.exit_code();
+            let details = w.stderr_since(stderr_mark);
+            worker = None; // Drop & force fresh respawn for next independent item.
             failed += 1;
+            failed_ids.insert(item_id.clone());
+            let summary = "Worker stdin closed unexpectedly".to_owned();
             on_event(QueueRunEvent::ItemFailed {
-                work_item_id: item_id,
-                message: "worker stdin closed unexpectedly".to_owned(),
+                work_item_id: item_id.clone(),
+                message: summary.clone(),
+                report: ExecutionReport {
+                    work_item_id: item_id,
+                    work_item_name: step.item.name.clone(),
+                    stage: stage_label,
+                    summary,
+                    details,
+                    exit_code: code,
+                },
             });
-            break;
+            continue;
         }
 
         let mut raw = String::new();
-        let mut item_done = false;
         let mut cancel_sent = false;
+        let mut worker_crashed = false;
 
         loop {
             if cancel.load(Ordering::Relaxed) && !cancel_sent {
                 cancel_sent = true;
-                let _ = writeln!(stdin, r#"{{"id":{job_id},"op":"cancel"}}"#);
-                let _ = stdin.flush();
+                if let Some(sin) = w.stdin.as_mut() {
+                    let _ = writeln!(sin, r#"{{"id":{job_id},"op":"cancel"}}"#);
+                    let _ = sin.flush();
+                }
             }
 
             raw.clear();
-            match reader.read_line(&mut raw) {
+            match w.stdout.read_line(&mut raw) {
                 Ok(0) => {
+                    // Brief grace window so stderr reader thread finishes draining crash output.
+                    std::thread::sleep(Duration::from_millis(60));
+                    let code = w.exit_code();
+                    let details = w.stderr_since(stderr_mark);
+                    worker_crashed = true;
                     failed += 1;
+                    failed_ids.insert(item_id.clone());
+                    let summary = match code {
+                        Some(c) => format!("Python worker crashed with exit code {c}"),
+                        None => {
+                            "Python worker exited unexpectedly before completing item".to_owned()
+                        }
+                    };
                     on_event(QueueRunEvent::ItemFailed {
                         work_item_id: item_id.clone(),
-                        message: "worker exited before completing work item".to_owned(),
+                        message: summary.clone(),
+                        report: ExecutionReport {
+                            work_item_id: item_id.clone(),
+                            work_item_name: step.item.name.clone(),
+                            stage: stage_label.clone(),
+                            summary,
+                            details,
+                            exit_code: code,
+                        },
                     });
                     break;
                 }
@@ -283,7 +588,6 @@ pub fn run_queue_blocking<F>(
                             let elapsed_ms =
                                 val.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0);
                             completed += 1;
-                            item_done = true;
                             on_event(QueueRunEvent::ItemDone {
                                 work_item_id: item_id.clone(),
                                 output_path,
@@ -302,10 +606,25 @@ pub fn run_queue_blocking<F>(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("unknown worker error")
                                 .to_owned();
+                            let tb = val
+                                .get("details")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| w.stderr_since(stderr_mark));
                             failed += 1;
+                            failed_ids.insert(item_id.clone());
                             on_event(QueueRunEvent::ItemFailed {
                                 work_item_id: item_id.clone(),
-                                message: msg,
+                                message: msg.clone(),
+                                report: ExecutionReport {
+                                    work_item_id: item_id.clone(),
+                                    work_item_name: step.item.name.clone(),
+                                    stage: stage_label.clone(),
+                                    summary: msg,
+                                    details: tb,
+                                    exit_code: None,
+                                },
                             });
                             break;
                         }
@@ -313,25 +632,38 @@ pub fn run_queue_blocking<F>(
                     }
                 }
                 Err(err) => {
+                    let details = w.stderr_since(stderr_mark);
+                    worker_crashed = true;
                     failed += 1;
+                    failed_ids.insert(item_id.clone());
+                    let summary = format!("Failed reading worker output: {err}");
                     on_event(QueueRunEvent::ItemFailed {
                         work_item_id: item_id.clone(),
-                        message: format!("failed reading worker output: {err}"),
+                        message: summary.clone(),
+                        report: ExecutionReport {
+                            work_item_id: item_id.clone(),
+                            work_item_name: step.item.name.clone(),
+                            stage: stage_label.clone(),
+                            summary,
+                            details,
+                            exit_code: None,
+                        },
                     });
                     break;
                 }
             }
         }
 
-        if cancelled || !item_done {
+        if worker_crashed {
+            // Reap crashed worker so the next independent work item gets a fresh process.
+            worker = None;
+        }
+        if cancelled {
             break;
         }
     }
 
-    let _ = writeln!(stdin, r#"{{"id":0,"op":"shutdown"}}"#);
-    let _ = stdin.flush();
-    drop(stdin);
-    let _ = child.wait();
+    drop(worker);
 
     if cancelled {
         on_event(QueueRunEvent::QueueCancelled);
@@ -403,6 +735,110 @@ mod tests {
             QueueRunEvent::QueueFinished {
                 completed: 2,
                 failed: 0
+            }
+        )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continues_independent_items_after_failure_and_worker_crash() {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ligma-worker-resilience-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut handle = Project::create(&dir, "Resilience Test").unwrap();
+        handle.project.system.python_bin = "python3".to_owned();
+        handle.project.system.skip_existing_outputs = false;
+
+        // Item 1 fails via Python exception.
+        let mut wi_fail = WorkItem::new_image("wi-fail", "Failing Item");
+        wi_fail.adapter = ModelAdapter::Mock;
+        wi_fail.model_id = "mock/fail".to_owned();
+        wi_fail.output_path = "outputs/fail.png".to_owned();
+
+        // Item 2 depends on Item 1 -> must be skipped with dependency report.
+        let mut wi_dep = WorkItem::new_image("wi-dep", "Dependent Item");
+        wi_dep.adapter = ModelAdapter::Mock;
+        wi_dep.model_id = "mock/flux2".to_owned();
+        wi_dep.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "wi-fail".to_owned(),
+            role: InputRole::Reference,
+        });
+        wi_dep.output_path = "outputs/dep.png".to_owned();
+
+        // Item 3 hard-crashes the Python worker (os._exit(42)).
+        let mut wi_crash = WorkItem::new_image("wi-crash", "Crashing Item");
+        wi_crash.adapter = ModelAdapter::Mock;
+        wi_crash.model_id = "mock/crash".to_owned();
+        wi_crash.output_path = "outputs/crash.png".to_owned();
+
+        // Item 4 is independent -> worker must respawn and complete Item 4!
+        let mut wi_ok = WorkItem::new_image("wi-ok", "Healthy Item");
+        wi_ok.adapter = ModelAdapter::Mock;
+        wi_ok.model_id = "mock/flux2".to_owned();
+        wi_ok.tuning.steps = 2;
+        wi_ok.tuning.width = 32;
+        wi_ok.tuning.height = 32;
+        wi_ok.output_path = "outputs/ok.png".to_owned();
+
+        let items = vec![wi_fail, wi_dep, wi_crash, wi_ok];
+        let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+        let steps = plan_execution(&items, &ids, true).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut events = Vec::new();
+        run_queue_blocking(
+            &dir,
+            &handle.project.system,
+            &steps,
+            None,
+            None,
+            &cancel,
+            |ev| events.push(ev),
+        );
+
+        assert!(dir.join("outputs/ok.png").is_file());
+        assert!(!dir.join("outputs/dep.png").is_file());
+
+        let crash_report = events.iter().find_map(|e| match e {
+            QueueRunEvent::ItemFailed {
+                work_item_id,
+                report,
+                ..
+            } if work_item_id == "wi-crash" => Some(report),
+            _ => None,
+        });
+        let crash_report = crash_report.expect("expected crash report");
+        assert_eq!(crash_report.exit_code, Some(42));
+        assert!(
+            crash_report
+                .details
+                .contains("Simulated fatal worker crash")
+        );
+
+        let fail_report = events.iter().find_map(|e| match e {
+            QueueRunEvent::ItemFailed {
+                work_item_id,
+                report,
+                ..
+            } if work_item_id == "wi-fail" => Some(report),
+            _ => None,
+        });
+        assert!(
+            fail_report
+                .expect("expected fail report")
+                .details
+                .contains("Traceback")
+        );
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            QueueRunEvent::QueueFinished {
+                completed: 1,
+                failed: 3
             }
         )));
 

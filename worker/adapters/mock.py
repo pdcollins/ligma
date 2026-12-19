@@ -6,7 +6,9 @@ and verifies that all resolved upstream inputs exist on disk.
 
 from __future__ import annotations
 
+import os
 import struct
+import sys
 import time
 import zlib
 from pathlib import Path
@@ -57,6 +59,14 @@ def run_item(
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None],
 ) -> Path:
+    model_id = str(item.get("model_id", ""))
+    if model_id == "mock/fail":
+        raise RuntimeError(f"Simulated failure for work item `{item.get('id')}`")
+    if model_id == "mock/crash":
+        sys.stderr.write(f"Simulated fatal worker crash on `{item.get('id')}`\n")
+        sys.stderr.flush()
+        os._exit(42)
+
     for entry in resolved_inputs:
         input_path = project_root / str(entry["path"])
         if not input_path.is_file():

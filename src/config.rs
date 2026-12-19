@@ -21,11 +21,25 @@ pub struct LinkedProject {
     pub path: PathBuf,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_autosave_interval_secs() -> u64 {
+    30
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub schema_version: u32,
     pub dark_mode: bool,
+    #[serde(default = "default_true")]
+    pub enable_tooltips: bool,
+    #[serde(default = "default_true")]
+    pub autosave_enabled: bool,
+    #[serde(default = "default_autosave_interval_secs")]
+    pub autosave_interval_secs: u64,
     pub linked_projects: Vec<LinkedProject>,
     pub last_project_path: Option<PathBuf>,
     pub hf_cache_dir: Option<PathBuf>,
@@ -37,6 +51,9 @@ impl Default for AppConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             dark_mode: true,
+            enable_tooltips: true,
+            autosave_enabled: true,
+            autosave_interval_secs: default_autosave_interval_secs(),
             linked_projects: Vec::new(),
             last_project_path: None,
             hf_cache_dir: None,

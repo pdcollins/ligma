@@ -10,6 +10,7 @@ mod config;
 mod hf;
 mod icons;
 mod project;
+mod prompt_expand;
 mod queue;
 mod worker;
 mod workspace;
@@ -24,8 +25,8 @@ use std::time::Duration;
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
     Align, AppSpec, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, ImageCache, Key,
-    KeyEvent, Latest, Phase, ScrollSpec, SecretInput, SurfaceFit, TextEdit, Tx, Waker, col, el,
-    hairline, icon, row, secret_input, text, text_input,
+    KeyEvent, Latest, Phase, PointerPress, ScrollSpec, SecretInput, SurfaceFit, TextEdit, Tx,
+    Waker, col, el, hairline, icon, row, secret_input, text, text_input,
 };
 
 use crate::config::AppConfig;
@@ -33,10 +34,16 @@ use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadEvent, DownloadState, HubModelResult};
 use crate::icons::{ICON_APP_L, ICON_FOLDER, ICON_SETTINGS};
-use crate::project::{InputRole, Project, ProjectHandle, WorkInput, WorkItem};
+use crate::project::{
+    DTypeMode, DeviceMode, InputRole, ModelAdapter, OffloadMode, Project, ProjectHandle,
+    PromptFormat, QuantizationMode, SystemConfig, WorkInput, WorkItem, WorkItemKind,
+};
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
-use crate::workspace::{ExpandedWorkItems, PreviewContent, ProjectFilesSnapshot, TreeSelection};
+use crate::workspace::{
+    ConfigEditMode, ExecutionReport, ExpandedWorkItems, PreviewContent, ProjectFilesSnapshot,
+    TreeSelection,
+};
 
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 26.0;
@@ -91,7 +98,11 @@ enum AppEvent {
     ConfigSaved(Result<(), String>),
     ProjectOpened(Result<ProjectHandle, String>),
     ProjectCreated(Result<ProjectHandle, String>),
-    ProjectSaved(Result<String, String>),
+    ProjectSaved {
+        autosave: bool,
+        result: Result<String, String>,
+    },
+    AutosaveTick(u64),
     ProjectFilesScanned(ProjectFilesSnapshot),
     PromptFileLoaded {
         rel_path: String,
@@ -110,12 +121,239 @@ enum AppEvent {
     HfDownload(DownloadEvent),
 }
 
+#[derive(Default)]
+struct SimpleSystemEdits {
+    python_bin: TextEdit,
+    max_reference_dim: TextEdit,
+    llm_server_bin: TextEdit,
+    llm_model_id: TextEdit,
+    llm_ctx_size: TextEdit,
+    llm_gpu_layers: TextEdit,
+    llm_temperature: TextEdit,
+    llm_max_tokens: TextEdit,
+}
+
+impl SimpleSystemEdits {
+    fn from_system(sys: &SystemConfig) -> Self {
+        Self {
+            python_bin: TextEdit::new(&sys.python_bin),
+            max_reference_dim: TextEdit::new(sys.max_reference_dim.to_string()),
+            llm_server_bin: TextEdit::new(&sys.local_llm.server_bin),
+            llm_model_id: TextEdit::new(&sys.local_llm.model_id),
+            llm_ctx_size: TextEdit::new(sys.local_llm.ctx_size.to_string()),
+            llm_gpu_layers: TextEdit::new(&sys.local_llm.gpu_layers),
+            llm_temperature: TextEdit::new(format!("{:.2}", sys.local_llm.temperature)),
+            llm_max_tokens: TextEdit::new(sys.local_llm.max_tokens.to_string()),
+        }
+    }
+
+    fn apply_to(&self, sys: &mut SystemConfig) -> Result<(), String> {
+        let py = self.python_bin.text.trim();
+        if !py.is_empty() {
+            sys.python_bin = py.to_owned();
+        }
+        sys.max_reference_dim = self
+            .max_reference_dim
+            .text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Max reference dimension must be a positive integer".to_owned())?
+            .clamp(64, 4096);
+
+        let srv = self.llm_server_bin.text.trim();
+        sys.local_llm.server_bin = if srv.is_empty() {
+            "llama-server".to_owned()
+        } else {
+            srv.to_owned()
+        };
+        sys.local_llm.model_id = self.llm_model_id.text.trim().to_owned();
+        sys.local_llm.ctx_size = self
+            .llm_ctx_size
+            .text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Local LLM context size must be an integer (e.g. 4096)".to_owned())?
+            .clamp(512, 131_072);
+        let ngl = self.llm_gpu_layers.text.trim();
+        sys.local_llm.gpu_layers = if ngl.is_empty() {
+            "all".to_owned()
+        } else {
+            ngl.to_owned()
+        };
+        sys.local_llm.temperature = self
+            .llm_temperature
+            .text
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| "Local LLM temperature must be a number (e.g. 0.4)".to_owned())?
+            .clamp(0.0, 2.0);
+        sys.local_llm.max_tokens = self
+            .llm_max_tokens
+            .text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Local LLM max tokens must be an integer (e.g. 1024)".to_owned())?
+            .clamp(64, 16_384);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SimpleTuningEdits {
+    model_id: TextEdit,
+    seed: TextEdit,
+    steps: TextEdit,
+    width: TextEdit,
+    height: TextEdit,
+    guidance_scale: TextEdit,
+    guidance_scale_2: TextEdit,
+    true_cfg_scale: TextEdit,
+    flow_shift: TextEdit,
+    num_frames: TextEdit,
+    fps: TextEdit,
+    num_images: TextEdit,
+    lora_weights: TextEdit,
+    output_path: TextEdit,
+}
+
+impl SimpleTuningEdits {
+    fn from_item(item: &WorkItem) -> Self {
+        let opt_f32 = |v: Option<f32>| v.map(|n| format!("{n}")).unwrap_or_default();
+        let opt_u32 = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_default();
+        Self {
+            model_id: TextEdit::new(&item.model_id),
+            seed: TextEdit::new(item.tuning.seed.to_string()),
+            steps: TextEdit::new(item.tuning.steps.to_string()),
+            width: TextEdit::new(item.tuning.width.to_string()),
+            height: TextEdit::new(item.tuning.height.to_string()),
+            guidance_scale: TextEdit::new(opt_f32(item.tuning.guidance_scale)),
+            guidance_scale_2: TextEdit::new(opt_f32(item.tuning.guidance_scale_2)),
+            true_cfg_scale: TextEdit::new(opt_f32(item.tuning.true_cfg_scale)),
+            flow_shift: TextEdit::new(opt_f32(item.tuning.flow_shift)),
+            num_frames: TextEdit::new(opt_u32(item.tuning.num_frames)),
+            fps: TextEdit::new(opt_u32(item.tuning.fps)),
+            num_images: TextEdit::new(item.tuning.num_images_per_prompt.to_string()),
+            lora_weights: TextEdit::new(item.tuning.lora_weights.as_deref().unwrap_or("")),
+            output_path: TextEdit::new(&item.output_path),
+        }
+    }
+
+    fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
+        let caps = item.adapter.capabilities(&item.model_id);
+
+        let mid = self.model_id.text.trim();
+        if !mid.is_empty() {
+            item.model_id = mid.to_owned();
+        }
+        let out = self.output_path.text.trim();
+        if out.is_empty() {
+            return Err("Output path cannot be empty".to_owned());
+        }
+        item.output_path = out.to_owned();
+
+        if caps.uses_seed_steps_size {
+            item.tuning.seed = self
+                .seed
+                .text
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "Seed must be a non-negative integer".to_owned())?;
+            item.tuning.steps = self
+                .steps
+                .text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Steps must be a positive integer".to_owned())?
+                .max(1);
+            item.tuning.width = self
+                .width
+                .text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Width must be a positive integer".to_owned())?
+                .max(16);
+            item.tuning.height = self
+                .height
+                .text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Height must be a positive integer".to_owned())?
+                .max(16);
+        }
+
+        let parse_opt_f32 = |raw: &str, name: &str| -> Result<Option<f32>, String> {
+            let t = raw.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<f32>()
+                    .map(Some)
+                    .map_err(|_| format!("{name} must be a valid number"))
+            }
+        };
+        let parse_opt_u32 = |raw: &str, name: &str| -> Result<Option<u32>, String> {
+            let t = raw.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<u32>()
+                    .map(Some)
+                    .map_err(|_| format!("{name} must be a positive integer"))
+            }
+        };
+
+        if caps.uses_guidance_scale {
+            item.tuning.guidance_scale =
+                parse_opt_f32(&self.guidance_scale.text, "Guidance scale")?;
+        }
+        if caps.uses_guidance_scale_2 {
+            item.tuning.guidance_scale_2 =
+                parse_opt_f32(&self.guidance_scale_2.text, "Guidance scale 2")?;
+        }
+        if caps.uses_true_cfg_scale {
+            item.tuning.true_cfg_scale =
+                parse_opt_f32(&self.true_cfg_scale.text, "True CFG scale")?;
+        }
+        if caps.uses_flow_shift {
+            item.tuning.flow_shift = parse_opt_f32(&self.flow_shift.text, "Flow shift")?;
+        }
+        if caps.uses_video_timing {
+            item.tuning.num_frames = parse_opt_u32(&self.num_frames.text, "Num frames")?;
+            item.tuning.fps = parse_opt_u32(&self.fps.text, "FPS")?;
+        } else if item.adapter == ModelAdapter::VideoConcat {
+            item.tuning.fps = parse_opt_u32(&self.fps.text, "FPS")?;
+        }
+        if caps.uses_num_images {
+            item.tuning.num_images_per_prompt = self
+                .num_images
+                .text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Num images must be a positive integer".to_owned())?
+                .clamp(1, 16);
+        }
+        if caps.uses_lora_weights {
+            let lw = self.lora_weights.text.trim();
+            item.tuning.lora_weights = (!lw.is_empty()).then(|| lw.to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ContextMenuState {
+    work_item_id: String,
+    x: f32,
+    y: f32,
+}
+
 type SearchReply = Result<(String, Vec<HubModelResult>), String>;
 
 struct State {
     active_project: Option<ProjectHandle>,
     status_text: String,
     active_menu: Option<MenuTab>,
+    window_size: (f32, f32),
     drawer_width: f32,
     workspace_split_frac: f32,
     main_split_w: f32,
@@ -124,17 +362,33 @@ struct State {
     hf_size_col_w: f32,
     config: AppConfig,
     config_path: PathBuf,
+    settings_edit_mode: ConfigEditMode,
+    settings_json_edit: TextEdit,
+    settings_json_error: Option<String>,
+    settings_hf_cache_edit: TextEdit,
+    settings_autosave_interval_edit: TextEdit,
     new_project_modal_open: bool,
     new_project_error: Option<String>,
     project_new_name: TextEdit,
     project_new_dir: TextEdit,
     project_open_path: TextEdit,
     project_files: ProjectFilesSnapshot,
+    project_dirty: bool,
+    autosave_gen: u64,
+    autosave_in_flight: bool,
     tree_selection: TreeSelection,
     expanded_items: ExpandedWorkItems,
+    editor_config_mode: ConfigEditMode,
+    open_dropdown: Option<String>,
     editor_text: TextEdit,
     editor_error: Option<String>,
+    simple_sys: SimpleSystemEdits,
+    simple_tuning: SimpleTuningEdits,
+    renaming_work_item_id: Option<String>,
+    rename_edit: TextEdit,
+    context_menu: Option<ContextMenuState>,
     work_item_states: BTreeMap<String, WorkItemRunState>,
+    work_item_reports: BTreeMap<String, ExecutionReport>,
     queue_running: bool,
     queue_cancel: Option<Arc<AtomicBool>>,
     image_cache: Option<ImageCache>,
@@ -159,29 +413,49 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         let (event_tx, event_rx) = mpsc::channel();
+        let config = AppConfig::default();
+        let settings_json = serde_json::to_string_pretty(&config).unwrap_or_default();
+        let autosave_str = config.autosave_interval_secs.to_string();
         Self {
             active_project: None,
             status_text: "Ready".to_owned(),
             active_menu: None,
+            window_size: (1120.0, 720.0),
             drawer_width: DEFAULT_DRAWER_W,
             workspace_split_frac: 0.5,
             main_split_w: 800.0,
-            workspace_editor_split_frac: 0.54,
+            workspace_editor_split_frac: 0.52,
             workspace_panel_h: 620.0,
             hf_size_col_w: DEFAULT_SIZE_COL_W,
-            config: AppConfig::default(),
+            config,
             config_path: config::default_config_path(),
+            settings_edit_mode: ConfigEditMode::Simple,
+            settings_json_edit: TextEdit::new(&settings_json),
+            settings_json_error: None,
+            settings_hf_cache_edit: TextEdit::default(),
+            settings_autosave_interval_edit: TextEdit::new(&autosave_str),
             new_project_modal_open: false,
             new_project_error: None,
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),
             project_open_path: TextEdit::default(),
             project_files: ProjectFilesSnapshot::default(),
+            project_dirty: false,
+            autosave_gen: 0,
+            autosave_in_flight: false,
             tree_selection: TreeSelection::None,
             expanded_items: ExpandedWorkItems::new(),
+            editor_config_mode: ConfigEditMode::Simple,
+            open_dropdown: None,
             editor_text: TextEdit::default(),
             editor_error: None,
+            simple_sys: SimpleSystemEdits::from_system(&SystemConfig::default()),
+            simple_tuning: SimpleTuningEdits::default(),
+            renaming_work_item_id: None,
+            rename_edit: TextEdit::default(),
+            context_menu: None,
             work_item_states: BTreeMap::new(),
+            work_item_reports: BTreeMap::new(),
             queue_running: false,
             queue_cancel: None,
             image_cache: None,
@@ -331,24 +605,137 @@ impl State {
         });
     }
 
-    fn spawn_save_project(&mut self) {
-        let Some(handle) = self.active_project.clone() else {
-            self.status_text = "No active project to save".to_owned();
-            return;
+    fn sync_settings_edits(&mut self) {
+        self.settings_hf_cache_edit = TextEdit::new(
+            self.config
+                .hf_cache_dir
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .as_deref()
+                .unwrap_or(""),
+        );
+        self.settings_autosave_interval_edit =
+            TextEdit::new(self.config.autosave_interval_secs.to_string());
+        if let Ok(json) = serde_json::to_string_pretty(&self.config) {
+            self.settings_json_edit = TextEdit::new(&json);
+        }
+        self.settings_json_error = None;
+    }
+
+    fn apply_simple_settings(&mut self) {
+        let interval = match self
+            .settings_autosave_interval_edit
+            .text
+            .trim()
+            .parse::<u64>()
+        {
+            Ok(v) => v.clamp(5, 3600),
+            Err(_) => {
+                self.settings_json_error =
+                    Some("Autosave interval must be an integer (5–3600 seconds)".to_owned());
+                return;
+            }
         };
+        let hf_raw = self.settings_hf_cache_edit.text.trim();
+        let hf_changed = self
+            .config
+            .hf_cache_dir
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .as_deref()
+            .unwrap_or("")
+            != hf_raw;
+
+        self.config.autosave_interval_secs = interval;
+        self.config.hf_cache_dir = if hf_raw.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(hf_raw))
+        };
+        self.sync_settings_edits();
+        self.status_text = "Application settings updated".to_owned();
+        self.spawn_save_config();
+        if hf_changed {
+            self.spawn_scan_hf_cache();
+        }
+    }
+
+    fn apply_advanced_settings_json(&mut self) {
+        match serde_json::from_str::<AppConfig>(&self.settings_json_edit.text) {
+            Ok(mut cfg) => {
+                cfg.autosave_interval_secs = cfg.autosave_interval_secs.clamp(5, 3600);
+                self.config = cfg;
+                self.sync_settings_edits();
+                self.status_text = "Applied application config JSON".to_owned();
+                self.spawn_save_config();
+                self.spawn_scan_hf_cache();
+            }
+            Err(err) => {
+                self.settings_json_error = Some(format!("Invalid AppConfig JSON: {err}"));
+            }
+        }
+    }
+
+    fn mark_project_dirty(&mut self) {
+        if self.active_project.is_none() {
+            return;
+        }
+        self.project_dirty = true;
+        self.schedule_autosave();
+    }
+
+    fn schedule_autosave(&mut self) {
+        if !self.config.autosave_enabled || self.active_project.is_none() {
+            return;
+        }
         let Some(waker) = self.waker.clone() else {
             return;
         };
+        self.autosave_gen = self.autosave_gen.wrapping_add(1);
+        let epoch = self.autosave_gen;
+        let delay = Duration::from_secs(self.config.autosave_interval_secs.clamp(5, 3600));
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("project-autosave-timer", move || {
+            std::thread::sleep(delay);
+            let _ = tx.send(AppEvent::AutosaveTick(epoch));
+            waker();
+        });
+    }
+
+    fn spawn_save_project(&mut self) {
+        self.spawn_save_project_inner(false);
+    }
+
+    fn spawn_save_project_inner(&mut self, autosave: bool) {
+        // Flush any valid simple-mode form edits before writing to disk.
+        let _ = self.flush_simple_edits_into_project(false);
+        let Some(handle) = self.active_project.clone() else {
+            if !autosave {
+                self.status_text = "No active project to save".to_owned();
+            }
+            return;
+        };
+        self.project_dirty = false;
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        if autosave {
+            self.autosave_in_flight = true;
+        } else {
+            self.status_text = format!("Saving project '{}'...", handle.project.name);
+        }
         let tx = self.event_tx.clone();
         let name = handle.project.name.clone();
-        self.status_text = format!("Saving project '{name}'...");
         let _ = rune::task::spawn("project-save", move || {
             let res = handle
                 .project
                 .save(&handle.root)
                 .map(|()| name)
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AppEvent::ProjectSaved(res));
+            let _ = tx.send(AppEvent::ProjectSaved {
+                autosave,
+                result: res,
+            });
             waker();
         });
     }
@@ -367,9 +754,15 @@ impl State {
             self.expanded_items.insert(first.id.clone());
         }
         self.work_item_states.clear();
+        self.work_item_reports.clear();
+        self.renaming_work_item_id = None;
+        self.context_menu = None;
+        self.open_dropdown = None;
+        self.project_dirty = false;
         self.preview = PreviewContent::Empty;
         self.config.link_project(name.clone(), root.clone());
         self.config.last_project_path = Some(root);
+        self.sync_settings_edits();
         self.active_project = Some(handle);
         self.select_tree_node(first_sel);
         self.status_text = format!("{action} project: {name}");
@@ -392,21 +785,124 @@ impl State {
         });
     }
 
-    fn select_tree_node(&mut self, sel: TreeSelection) {
+    fn sync_simple_edits_from_selection(&mut self) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        match &self.tree_selection {
+            TreeSelection::SystemConfig => {
+                self.simple_sys = SimpleSystemEdits::from_system(&handle.project.system);
+            }
+            TreeSelection::WorkItemConfig(id) => {
+                if let Some(item) = handle.project.work_items.iter().find(|w| w.id == *id) {
+                    self.simple_tuning = SimpleTuningEdits::from_item(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_json_editor_from_selection(&mut self) {
+        if let Some(handle) = &self.active_project
+            && let Some(text) =
+                workspace::serialize_selection_for_editor(&handle.project, &self.tree_selection)
+        {
+            self.editor_text = TextEdit::new(&text);
+        }
+    }
+
+    fn flush_simple_edits_into_project(&mut self, report_error: bool) -> Result<(), String> {
+        if self.editor_config_mode != ConfigEditMode::Simple {
+            return Ok(());
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return Ok(());
+        };
+        let res = match &self.tree_selection {
+            TreeSelection::SystemConfig => self.simple_sys.apply_to(&mut handle.project.system),
+            TreeSelection::WorkItemConfig(id) => {
+                let mut candidate = handle.project.clone();
+                if let Some(item) = candidate.work_items.iter_mut().find(|w| w.id == *id) {
+                    self.simple_tuning.apply_to(item)?;
+                    candidate.validate().map_err(|e| e.to_string())?;
+                    handle.project = candidate;
+                    Ok(())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
+        if let Err(err) = res {
+            if report_error {
+                self.editor_error = Some(err.clone());
+            }
+            return Err(err);
+        }
         self.editor_error = None;
+        Ok(())
+    }
+
+    fn set_editor_config_mode(&mut self, mode: ConfigEditMode) {
+        if self.editor_config_mode == mode {
+            return;
+        }
+        self.open_dropdown = None;
+        if mode == ConfigEditMode::Advanced {
+            // Flush current simple edits so the JSON view reflects any unapplied simple inputs.
+            let _ = self.flush_simple_edits_into_project(false);
+            self.sync_json_editor_from_selection();
+        } else {
+            // If switching back to Simple from Advanced, try parsing any valid JSON edits first.
+            if let Some(handle) = self.active_project.as_mut() {
+                let _ = workspace::apply_editor_text(
+                    &mut handle.project,
+                    &self.tree_selection,
+                    &self.editor_text.text,
+                );
+            }
+            self.sync_simple_edits_from_selection();
+        }
+        self.editor_error = None;
+        self.editor_config_mode = mode;
+    }
+
+    fn select_tree_node(&mut self, sel: TreeSelection) {
+        // Persist in-flight simple form edits silently before switching selection.
+        let _ = self.flush_simple_edits_into_project(false);
+        self.editor_error = None;
+        self.open_dropdown = None;
+        self.context_menu = None;
         self.tree_selection = sel.clone();
 
-        if let Some(handle) = &self.active_project {
-            if let Some(text) = workspace::serialize_selection_for_editor(&handle.project, &sel) {
-                self.editor_text = TextEdit::new(&text);
-                if let Some(id) = sel.work_item_id()
-                    && let Some(item) = handle.project.work_items.iter().find(|w| w.id == id)
-                {
-                    let out = item.output_path.clone();
+        let editor_and_preview = self.active_project.as_ref().and_then(|handle| {
+            let text = workspace::serialize_selection_for_editor(&handle.project, &sel)?;
+            let out_path = sel.work_item_id().and_then(|id| {
+                handle
+                    .project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.output_path.clone())
+            });
+            Some((text, out_path))
+        });
+
+        if let Some((text, out_path)) = editor_and_preview {
+            self.editor_text = TextEdit::new(&text);
+            self.sync_simple_edits_from_selection();
+            if let Some(id) = sel.work_item_id() {
+                if let Some(report) = self.work_item_reports.get(id).cloned() {
+                    self.preview = PreviewContent::Report(report);
+                    return;
+                }
+                if let Some(out) = out_path {
                     self.spawn_load_preview(out);
                 }
-                return;
             }
+            return;
+        }
+        if self.active_project.is_some() {
             match sel {
                 TreeSelection::PromptFile(rel) => {
                     self.spawn_load_prompt_file(rel);
@@ -416,6 +912,47 @@ impl State {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn begin_rename_work_item(&mut self, id: String) {
+        self.context_menu = None;
+        if let Some(handle) = &self.active_project
+            && let Some(item) = handle.project.work_items.iter().find(|w| w.id == id)
+        {
+            self.rename_edit = TextEdit::new(&item.name);
+            self.renaming_work_item_id = Some(id);
+        }
+    }
+
+    fn commit_rename_work_item(&mut self) {
+        let Some(id) = self.renaming_work_item_id.take() else {
+            return;
+        };
+        let new_name = self.rename_edit.text.trim().to_owned();
+        if new_name.is_empty() {
+            return;
+        }
+        if let Some(handle) = self.active_project.as_mut()
+            && let Some(item) = handle.project.work_items.iter_mut().find(|w| w.id == id)
+        {
+            item.name = new_name.clone();
+            self.status_text = format!("Renamed work item to '{new_name}'");
+            self.sync_json_editor_from_selection();
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
+    }
+
+    fn cancel_rename_work_item(&mut self) {
+        self.renaming_work_item_id = None;
+    }
+
+    fn show_work_item_report(&mut self, work_item_id: &str) {
+        self.context_menu = None;
+        if let Some(report) = self.work_item_reports.get(work_item_id).cloned() {
+            self.preview = PreviewContent::Report(report);
+            self.status_text = format!("Viewing failure report for {work_item_id}");
         }
     }
 
@@ -482,8 +1019,22 @@ impl State {
     }
 
     fn apply_workspace_editor(&mut self) {
-        let Some(handle) = self.active_project.as_mut() else {
+        if self.active_project.is_none() {
             self.editor_error = Some("Open or create a project first.".to_owned());
+            return;
+        }
+        if self.tree_selection.supports_simple_mode()
+            && self.editor_config_mode == ConfigEditMode::Simple
+        {
+            if self.flush_simple_edits_into_project(true).is_ok() {
+                self.sync_json_editor_from_selection();
+                self.status_text = "Applied config edits".to_owned();
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+            return;
+        }
+        let Some(handle) = self.active_project.as_mut() else {
             return;
         };
         match &self.tree_selection {
@@ -511,7 +1062,9 @@ impl State {
                 match workspace::apply_editor_text(&mut handle.project, sel, &text) {
                     Ok(()) => {
                         self.editor_error = None;
+                        self.sync_simple_edits_from_selection();
                         self.status_text = "Applied edits to project".to_owned();
+                        self.mark_project_dirty();
                         self.spawn_save_project();
                     }
                     Err(err) => {
@@ -567,12 +1120,23 @@ impl State {
             return;
         }
         let removed = handle.project.work_items.remove(idx);
+        // Clean up any downstream references pointing to the removed work item.
+        for item in &mut handle.project.work_items {
+            item.inputs.retain(|inp| {
+                !matches!(inp, WorkInput::WorkItemOutput { work_item_id, .. } if work_item_id == &removed.id)
+            });
+        }
         self.expanded_items.remove(&removed.id);
         self.work_item_states.remove(&removed.id);
+        self.work_item_reports.remove(&removed.id);
+        if self.renaming_work_item_id.as_deref() == Some(removed.id.as_str()) {
+            self.renaming_work_item_id = None;
+        }
         if self.tree_selection.work_item_id() == Some(removed.id.as_str()) {
             self.select_tree_node(TreeSelection::SystemConfig);
         }
         self.status_text = format!("Removed work item: {}", removed.name);
+        self.mark_project_dirty();
         self.spawn_save_project();
     }
 
@@ -642,11 +1206,8 @@ impl State {
     }
 
     fn spawn_run_queue(&mut self) {
-        if self.queue_running {
-            self.status_text = "Queue is already running".to_owned();
-            return;
-        }
-        let Some(handle) = self.active_project.clone() else {
+        let _ = self.flush_simple_edits_into_project(false);
+        let Some(handle) = self.active_project.as_ref() else {
             self.status_text = "Open a project with work items first".to_owned();
             return;
         };
@@ -657,8 +1218,29 @@ impl State {
             .filter(|w| w.queued)
             .map(|w| w.id.clone())
             .collect();
+        self.spawn_run_work_items(queued_ids);
+    }
 
-        let steps = match queue::plan_execution(&handle.project.work_items, &queued_ids, true) {
+    fn spawn_run_single_work_item(&mut self, work_item_id: String) {
+        let _ = self.flush_simple_edits_into_project(false);
+        self.context_menu = None;
+        self.spawn_run_work_items(vec![work_item_id]);
+    }
+
+    fn spawn_run_work_items(&mut self, target_ids: Vec<String>) {
+        if self.queue_running {
+            self.status_text = "Queue is already running".to_owned();
+            return;
+        }
+        if self.project_dirty {
+            self.spawn_save_project_inner(true);
+        }
+        let Some(handle) = self.active_project.clone() else {
+            self.status_text = "Open a project with work items first".to_owned();
+            return;
+        };
+
+        let steps = match queue::plan_execution(&handle.project.work_items, &target_ids, true) {
             Ok(s) => s,
             Err(err) => {
                 self.status_text = format!("Queue error: {err}");
@@ -669,6 +1251,7 @@ impl State {
         for step in &steps {
             self.work_item_states
                 .insert(step.item.id.clone(), WorkItemRunState::Queued);
+            self.work_item_reports.remove(&step.item.id);
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.queue_running = true;
@@ -936,11 +1519,15 @@ impl State {
             AppEvent::ConfigLoaded(Ok(cfg)) => {
                 let last_path = cfg.last_project_path.clone();
                 self.config = cfg;
+                self.sync_settings_edits();
                 self.status_text = "Ready".to_owned();
                 if let Some(path) = last_path
                     && !rune::is_headless()
                 {
                     self.spawn_open_project(path);
+                }
+                if !rune::is_headless() && !self.hf_cache_loaded && !self.hf_cache_scanning {
+                    self.spawn_scan_hf_cache();
                 }
                 true
             }
@@ -979,13 +1566,38 @@ impl State {
                 self.status_text = format!("Create project failed: {err}");
                 true
             }
-            AppEvent::ProjectSaved(Ok(name)) => {
-                self.status_text = format!("Saved project: {name}");
+            AppEvent::ProjectSaved { autosave, result } => {
+                if autosave {
+                    self.autosave_in_flight = false;
+                }
+                match result {
+                    Ok(name) => {
+                        self.status_text = if autosave {
+                            format!("Autosaved project: {name}")
+                        } else {
+                            format!("Saved project: {name}")
+                        };
+                        if self.project_dirty {
+                            self.schedule_autosave();
+                        }
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Save project failed: {err}");
+                    }
+                }
                 true
             }
-            AppEvent::ProjectSaved(Err(err)) => {
-                self.status_text = format!("Save project failed: {err}");
-                true
+            AppEvent::AutosaveTick(epoch) => {
+                if epoch == self.autosave_gen
+                    && self.project_dirty
+                    && !self.autosave_in_flight
+                    && self.config.autosave_enabled
+                {
+                    self.spawn_save_project_inner(true);
+                    true
+                } else {
+                    false
+                }
             }
             AppEvent::ProjectFilesScanned(snap) => {
                 self.project_files = snap;
@@ -1041,6 +1653,7 @@ impl State {
             }
             AppEvent::QueueEvent(ev) => match ev {
                 QueueRunEvent::ItemStarted { work_item_id } => {
+                    self.work_item_reports.remove(&work_item_id);
                     self.work_item_states.insert(
                         work_item_id.clone(),
                         WorkItemRunState::Running {
@@ -1067,6 +1680,33 @@ impl State {
                     self.status_text = message;
                     true
                 }
+                QueueRunEvent::ItemPromptExpanded {
+                    work_item_id,
+                    expanded_prompt,
+                    expanded_negative_prompt,
+                } => {
+                    if let Some(handle) = self.active_project.as_mut()
+                        && let Some(item) = handle
+                            .project
+                            .work_items
+                            .iter_mut()
+                            .find(|w| w.id == work_item_id)
+                    {
+                        item.expanded_prompt = Some(expanded_prompt);
+                        if let Some(neg) = expanded_negative_prompt {
+                            item.expanded_negative_prompt = Some(neg);
+                        }
+                        if self.tree_selection
+                            == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
+                        {
+                            self.sync_json_editor_from_selection();
+                        }
+                        self.mark_project_dirty();
+                        self.spawn_save_project_inner(true);
+                    }
+                    self.status_text = format!("Expanded prompt saved for {work_item_id}");
+                    true
+                }
                 QueueRunEvent::ItemProgress {
                     work_item_id,
                     step,
@@ -1090,6 +1730,7 @@ impl State {
                     skipped,
                     elapsed_ms,
                 } => {
+                    self.work_item_reports.remove(&work_item_id);
                     self.work_item_states.insert(
                         work_item_id.clone(),
                         if skipped {
@@ -1113,11 +1754,22 @@ impl State {
                 QueueRunEvent::ItemFailed {
                     work_item_id,
                     message,
+                    report,
                 } => {
                     self.work_item_states.insert(
                         work_item_id.clone(),
                         WorkItemRunState::Failed(message.clone()),
                     );
+                    self.work_item_reports
+                        .insert(work_item_id.clone(), report.clone());
+                    if self.tree_selection.work_item_id() == Some(work_item_id.as_str())
+                        || matches!(
+                            self.preview,
+                            PreviewContent::Empty | PreviewContent::Missing(_)
+                        )
+                    {
+                        self.preview = PreviewContent::Report(report);
+                    }
                     self.status_text = format!("Work item `{work_item_id}` failed: {message}");
                     true
                 }
@@ -1293,7 +1945,23 @@ fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.key == Key::Enter && s.renaming_work_item_id.is_some() {
+        s.commit_rename_work_item();
+        return true;
+    }
     if ev.key == Key::Escape {
+        if s.renaming_work_item_id.is_some() {
+            s.cancel_rename_work_item();
+            return true;
+        }
+        if s.context_menu.is_some() {
+            s.context_menu = None;
+            return true;
+        }
+        if s.open_dropdown.is_some() {
+            s.open_dropdown = None;
+            return true;
+        }
         if s.hf_confirm_delete.is_some() {
             s.hf_confirm_delete = None;
             return true;
@@ -1306,8 +1974,13 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
+fn tip(el: El, enabled: bool, msg: impl Into<String>) -> El {
+    if enabled { el.help(msg) } else { el }
+}
+
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let dark = s.config.dark_mode;
+    let tips = s.config.enable_tooltips;
     let t = tok::theme(dark);
     let accent = tok::accent(0, dark);
 
@@ -1339,7 +2012,13 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .fill(t.card);
 
     for tab in MenuTab::ALL {
-        menu_bar = menu_bar.child(menu_rail_button(tab, s.active_menu == Some(tab), t, accent));
+        menu_bar = menu_bar.child(menu_rail_button(
+            tab,
+            s.active_menu == Some(tab),
+            tips,
+            t,
+            accent,
+        ));
     }
 
     let workspace_panel = workspace_panel_view(s, t, accent);
@@ -1382,14 +2061,28 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .h(STATUS_BAR_H)
         .px(12.0)
+        .justify_between()
         .items_center()
+        .gap(8.0)
         .fill(t.card)
         .child(
             text(s.status_text.clone())
                 .key("status-bar-text")
+                .shrink()
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
                 .truncate(),
+        )
+        .child(
+            text(if s.project_dirty {
+                "unsaved"
+            } else if s.active_project.is_some() && s.config.autosave_enabled {
+                "autosave on"
+            } else {
+                ""
+            })
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary),
         );
 
     let mut root = col()
@@ -1397,6 +2090,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .min_h(0.0)
         .fill(t.bg)
+        .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+            tx.live_only();
+            if rect[2] > 10.0 && rect[3] > 10.0 {
+                s.window_size = (rect[2], rect[3]);
+            }
+        })
         .child(title_bar)
         .child(hairline(t.separator))
         .child(body)
@@ -1412,12 +2111,15 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             t,
             accent,
         ));
+    } else if let Some(menu) = &s.context_menu {
+        root = root.child(work_item_context_menu(s, menu, t, accent));
     }
 
     root
 }
 
 fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
     let queued_count = s
         .active_project
         .as_ref()
@@ -1425,30 +2127,38 @@ fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
         .unwrap_or(0);
 
     let run_or_cancel = if s.queue_running {
-        secondary_button("queue-cancel-btn", "Cancel", t, accent, |s: &mut State| {
-            s.cancel_queue_run()
-        })
+        tip(
+            secondary_button("queue-cancel-btn", "Cancel", t, accent, |s: &mut State| {
+                s.cancel_queue_run()
+            }),
+            tips,
+            "Stop the currently running batch queue and free GPU memory",
+        )
     } else {
         let label = if queued_count > 0 {
             format!("Run Queue ({queued_count})")
         } else {
             "Run Queue".to_owned()
         };
-        el().key("queue-run-btn")
-            .role("button")
-            .label("Run queued work items")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .px(10.0)
-            .py(4.0)
-            .radius(radius::SM)
-            .center()
-            .fill(accent)
-            .hover_fill(accent.mix(Color::WHITE, 0.14))
-            .press_fill(accent.mix(Color::BLACK, 0.14))
-            .motion(motion::SNAPPY)
-            .on_press(|s: &mut State| s.spawn_run_queue())
-            .child(text(label).font(type_::MONO_CAPTION).color(t.knob))
+        tip(
+            el().key("queue-run-btn")
+                .role("button")
+                .label("Run queued work items")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(10.0)
+                .py(4.0)
+                .radius(radius::SM)
+                .center()
+                .fill(accent)
+                .hover_fill(accent.mix(Color::WHITE, 0.14))
+                .press_fill(accent.mix(Color::BLACK, 0.14))
+                .motion(motion::SNAPPY)
+                .on_press(|s: &mut State| s.spawn_run_queue())
+                .child(text(label).font(type_::MONO_CAPTION).color(t.knob)),
+            tips,
+            "Run all queued work items in dependency order (expands prompts via Local LLM first if enabled)",
+        )
     };
 
     let toolbar = row()
@@ -1464,30 +2174,34 @@ fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
             row()
                 .gap(6.0)
                 .items_center()
-                .child(compact_button("wi-add-image", "+ Image", t, accent, |s| {
-                    let id = s
-                        .active_project
-                        .as_ref()
-                        .map(|h| h.project.next_work_item_id("img"))
-                        .unwrap_or_else(|| "img-001".to_owned());
-                    let label = format!("Image {}", id.trim_start_matches("img-"));
-                    s.add_work_item(WorkItem::new_image(id, label));
-                }))
-                .child(compact_button("wi-add-video", "+ Video", t, accent, |s| {
-                    let id = s
-                        .active_project
-                        .as_ref()
-                        .map(|h| h.project.next_work_item_id("vid"))
-                        .unwrap_or_else(|| "vid-001".to_owned());
-                    let label = format!("Video {}", id.trim_start_matches("vid-"));
-                    s.add_work_item(WorkItem::new_video(id, label));
-                }))
-                .child(compact_button(
-                    "wi-add-concat",
-                    "+ Concat",
-                    t,
-                    accent,
-                    |s| {
+                .child(tip(
+                    compact_button("wi-add-image", "+ Image", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("img"))
+                            .unwrap_or_else(|| "img-001".to_owned());
+                        let label = format!("Image {}", id.trim_start_matches("img-"));
+                        s.add_work_item(WorkItem::new_image(id, label));
+                    }),
+                    tips,
+                    "Add a new image generation or editing work item (FLUX.2, Ideogram 4.6, Qwen-Image-Edit)",
+                ))
+                .child(tip(
+                    compact_button("wi-add-video", "+ Video", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("vid"))
+                            .unwrap_or_else(|| "vid-001".to_owned());
+                        let label = format!("Video {}", id.trim_start_matches("vid-"));
+                        s.add_work_item(WorkItem::new_video(id, label));
+                    }),
+                    tips,
+                    "Add a new video generation work item (Wan 2.2 / Wan 2.1)",
+                ))
+                .child(tip(
+                    compact_button("wi-add-concat", "+ Concat", t, accent, |s| {
                         let id = s
                             .active_project
                             .as_ref()
@@ -1495,7 +2209,9 @@ fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
                             .unwrap_or_else(|| "cat-001".to_owned());
                         let label = format!("Concat {}", id.trim_start_matches("cat-"));
                         s.add_work_item(WorkItem::new_concat(id, label));
-                    },
+                    }),
+                    tips,
+                    "Add an ffmpeg lossless video concatenation step to join prior video clips",
                 )),
         )
         .child(run_or_cancel);
@@ -1556,6 +2272,7 @@ fn workspace_horizontal_handle(t: Theme, accent: Color) -> El {
 }
 
 fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
     let mut tree = col()
         .key("workspace-tree")
         .grow(s.workspace_editor_split_frac)
@@ -1576,7 +2293,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 .border(1.0, t.card_border)
                 .child(text("No project open").font(type_::LABEL).color(t.text))
                 .child(
-                    text("Open or create a project from the Projects menu to manage work items, prompts, and system offload settings.")
+                    text("Open or create a project from the Projects menu to manage work items, prompts, and System Config.")
                         .font(type_::BODY)
                         .color(t.text_secondary)
                         .wrap(),
@@ -1585,15 +2302,19 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     };
 
     let sys_selected = s.tree_selection == TreeSelection::SystemConfig;
-    tree = tree.child(tree_row(
-        "tree-system-config",
-        "System & Offload Config",
-        Some("project.json"),
-        sys_selected,
-        0.0,
-        t,
-        accent,
-        |s: &mut State| s.select_tree_node(TreeSelection::SystemConfig),
+    tree = tree.child(tip(
+        tree_row(
+            "tree-system-config",
+            "System Config",
+            Some("project.json"),
+            sys_selected,
+            0.0,
+            t,
+            accent,
+            |s: &mut State| s.select_tree_node(TreeSelection::SystemConfig),
+        ),
+        tips,
+        "Project-level hardware, Python runtime, VRAM offload, and Local LLM (llama-server) settings",
     ));
 
     tree = tree.child(
@@ -1615,7 +2336,9 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
 
         for (idx, item) in handle.project.work_items.iter().enumerate() {
             let expanded = s.expanded_items.contains(&item.id);
+            let is_renaming = s.renaming_work_item_id.as_deref() == Some(item.id.as_str());
             let run_state = s.work_item_states.get(&item.id);
+            let has_report = s.work_item_reports.contains_key(&item.id);
             let status_tag = run_state
                 .map(WorkItemRunState::short_label)
                 .unwrap_or_default();
@@ -1628,6 +2351,10 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
 
             let item_id_toggle = item.id.clone();
             let item_id_select = item.id.clone();
+            let item_id_rename = item.id.clone();
+            let item_id_ctx = item.id.clone();
+            let item_id_report = item.id.clone();
+            let caps = item.adapter.capabilities(&item.model_id);
 
             let mut header_row = row()
                 .key(format!("tree-wi-{idx}"))
@@ -1645,14 +2372,105 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         t.card
                     },
                 )
-                .border(1.0, t.card_border);
+                .border(1.0, t.card_border)
+                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                    s.open_dropdown = None;
+                    s.context_menu = Some(ContextMenuState {
+                        work_item_id: item_id_ctx.clone(),
+                        x: pos.x,
+                        y: pos.y,
+                    });
+                });
+
+            let name_widget = if is_renaming {
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(4.0)
+                    .child(
+                        text_input(&s.rename_edit, type_::LABEL)
+                            .key(format!("tree-wi-rename-input-{idx}"))
+                            .label("Rename work item")
+                            .autofocus()
+                            .grow(1.0)
+                            .min_w(40.0)
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(t.bg)
+                            .border(1.0, accent)
+                            .color(t.text)
+                            .on_edit(|s: &mut State| &mut s.rename_edit),
+                    )
+                    .child(tip(
+                        el().key(format!("tree-wi-rename-ok-{idx}"))
+                            .role("button")
+                            .label("Save name")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(accent)
+                            .on_press(|s: &mut State| s.commit_rename_work_item())
+                            .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                        tips,
+                        "Confirm new name (Enter)",
+                    ))
+                    .child(tip(
+                        el().key(format!("tree-wi-rename-cancel-{idx}"))
+                            .role("button")
+                            .label("Cancel rename")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .on_press(|s: &mut State| s.cancel_rename_work_item())
+                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        tips,
+                        "Cancel rename (Esc)",
+                    ))
+            } else {
+                let default_sel = if caps.uses_prompt {
+                    TreeSelection::WorkItemPrompt(item_id_select.clone())
+                } else {
+                    TreeSelection::WorkItemConfig(item_id_select.clone())
+                };
+                tip(
+                    el().key(format!("tree-wi-select-{idx}"))
+                        .role("button")
+                        .label(format!("Select {}", item.name))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_press(move |s: &mut State| {
+                            s.expanded_items.insert(item_id_select.clone());
+                            s.select_tree_node(default_sel.clone());
+                        })
+                        .on_double_press(move |s: &mut State| {
+                            s.begin_rename_work_item(item_id_rename.clone());
+                        })
+                        .child(
+                            text(item.name.clone())
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                    tips,
+                    "Click to select · Double-click to rename · Right-click for actions",
+                )
+            };
 
             let left_part = row()
                 .grow(1.0)
                 .min_w(0.0)
                 .items_center()
                 .gap(6.0)
-                .child(
+                .child(tip(
                     el().key(format!("tree-wi-expand-{idx}"))
                         .role("button")
                         .label(format!("Toggle {}", item.name))
@@ -1672,7 +2490,9 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text_secondary),
                         ),
-                )
+                    tips,
+                    "Expand or collapse work item details",
+                ))
                 .child(
                     el().px(5.0)
                         .py(1.0)
@@ -1684,38 +2504,39 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .color(accent),
                         ),
                 )
-                .child(
-                    el().key(format!("tree-wi-select-{idx}"))
-                        .role("button")
-                        .label(format!("Select {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .on_press(move |s: &mut State| {
-                            s.expanded_items.insert(item_id_select.clone());
-                            s.select_tree_node(TreeSelection::WorkItemPrompt(
-                                item_id_select.clone(),
-                            ));
-                        })
-                        .child(
-                            text(item.name.clone())
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                        ),
-                );
+                .child(name_widget);
 
             let mut actions = row().items_center().gap(4.0);
             if !status_tag.is_empty() {
-                actions = actions.child(
-                    text(status_tag)
-                        .font(type_::MONO_CAPTION)
-                        .color(status_color),
-                );
+                if has_report {
+                    actions = actions.child(tip(
+                        el().key(format!("wi-failed-badge-{idx}"))
+                            .role("button")
+                            .label(format!("View error report for {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(danger.alpha(0.18))
+                            .hover_fill(danger.alpha(0.32))
+                            .on_press(move |s: &mut State| {
+                                s.show_work_item_report(&item_id_report);
+                            })
+                            .child(text(status_tag).font(type_::MONO_CAPTION).color(danger)),
+                        tips,
+                        "Failed — click to open the full error report & logs in the Preview panel",
+                    ));
+                } else {
+                    actions = actions.child(
+                        text(status_tag)
+                            .font(type_::MONO_CAPTION)
+                            .color(status_color),
+                    );
+                }
             }
 
-            actions = actions.child(
+            actions = actions.child(tip(
                 el().key(format!("wi-toggle-queue-{idx}"))
                     .role("button")
                     .label(format!("Toggle queue for {}", item.name))
@@ -1740,10 +2561,16 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 t.text_secondary
                             }),
                     ),
-            );
+                tips,
+                if item.queued {
+                    "Queued for batch run — click to exclude"
+                } else {
+                    "Not queued — click to include in batch run"
+                },
+            ));
 
             if idx > 0 {
-                actions = actions.child(
+                actions = actions.child(tip(
                     el().key(format!("wi-chain-prev-{idx}"))
                         .role("button")
                         .label(format!("Chain previous output into {}", item.name))
@@ -1760,11 +2587,13 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text_secondary),
                         ),
-                );
+                    tips,
+                    "Chain the previous work item's output as an input to this work item",
+                ));
             }
 
             actions = actions
-                .child(
+                .child(tip(
                     el().key(format!("wi-dup-{idx}"))
                         .role("button")
                         .label(format!("Duplicate {}", item.name))
@@ -1781,8 +2610,10 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text_secondary),
                         ),
-                )
-                .child(
+                    tips,
+                    "Duplicate this work item with a new output path",
+                ))
+                .child(tip(
                     el().key(format!("wi-del-{idx}"))
                         .role("button")
                         .label(format!("Delete {}", item.name))
@@ -1795,67 +2626,137 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         .press_fill(danger.alpha(0.45))
                         .on_press(move |s: &mut State| s.delete_work_item(idx))
                         .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                );
+                    tips,
+                    "Delete this work item from the project",
+                ));
 
             header_row = header_row.child(left_part).child(actions);
             tree = tree.child(header_row);
 
             if expanded {
                 let id_p = item.id.clone();
+                let id_exp = item.id.clone();
                 let id_n = item.id.clone();
                 let id_c = item.id.clone();
+                let id_rep = item.id.clone();
                 let out_rel = item.output_path.clone();
-                let inputs_meta = format!("{} inputs · {}", item.inputs.len(), item.adapter.id());
+                let inputs_meta = format!("{} in · {}", item.inputs.len(), item.adapter.label());
+
+                if caps.uses_prompt {
+                    tree = tree.child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-prompt"),
+                            "Prompt".to_owned(),
+                            None,
+                            s.tree_selection == TreeSelection::WorkItemPrompt(item.id.clone()),
+                            18.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::WorkItemPrompt(id_p.clone()));
+                            },
+                        ),
+                        tips,
+                        "Primary prompt describing what to generate or edit (always preserved verbatim)",
+                    ));
+                }
+
+                if caps.uses_prompt && (item.expanded_prompt.is_some() || item.expand_prompt) {
+                    let exp_meta = if item.expanded_prompt.is_some() {
+                        Some("LLM".to_owned())
+                    } else {
+                        Some("pending".to_owned())
+                    };
+                    tree = tree.child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-expanded"),
+                            "Expanded Prompt".to_owned(),
+                            exp_meta,
+                            s.tree_selection
+                                == TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
+                            18.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::WorkItemExpandedPrompt(
+                                    id_exp.clone(),
+                                ));
+                            },
+                        ),
+                        tips,
+                        "Prompt expanded by the local LLM at run time; saved separately so your original prompt is never overwritten",
+                    ));
+                }
+
+                if caps.uses_negative_prompt {
+                    tree = tree.child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-neg"),
+                            "Negative Prompt".to_owned(),
+                            None,
+                            s.tree_selection == TreeSelection::WorkItemNegative(item.id.clone()),
+                            18.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::WorkItemNegative(id_n.clone()));
+                            },
+                        ),
+                        tips,
+                        "Negative prompt: artifacts, styles, or motion to discourage during generation (used by Qwen-Image-Edit and Wan 2.2)",
+                    ));
+                }
 
                 tree = tree
-                    .child(tree_row_owned(
-                        format!("tree-wi-{idx}-prompt"),
-                        "Prompt".to_owned(),
-                        None,
-                        s.tree_selection == TreeSelection::WorkItemPrompt(item.id.clone()),
-                        18.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::WorkItemPrompt(id_p.clone()));
-                        },
+                    .child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-config"),
+                            "Tuning".to_owned(),
+                            Some(inputs_meta),
+                            s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
+                            18.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::WorkItemConfig(id_c.clone()));
+                            },
+                        ),
+                        tips,
+                        "Model selection, chained inputs, resolution, seed, steps, and model-specific tuning parameters",
                     ))
-                    .child(tree_row_owned(
-                        format!("tree-wi-{idx}-neg"),
-                        "Negative Prompt".to_owned(),
-                        None,
-                        s.tree_selection == TreeSelection::WorkItemNegative(item.id.clone()),
-                        18.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::WorkItemNegative(id_n.clone()));
-                        },
-                    ))
-                    .child(tree_row_owned(
-                        format!("tree-wi-{idx}-config"),
-                        "Inputs & Tuning (JSON)".to_owned(),
-                        Some(inputs_meta),
-                        s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
-                        18.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::WorkItemConfig(id_c.clone()));
-                        },
-                    ))
-                    .child(tree_row_owned(
-                        format!("tree-wi-{idx}-output"),
-                        format!("Output: {}", item.output_path),
-                        None,
-                        s.tree_selection == TreeSelection::OutputFile(item.output_path.clone()),
-                        18.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
-                        },
+                    .child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-output"),
+                            format!("Output: {}", item.output_path),
+                            None,
+                            s.tree_selection == TreeSelection::OutputFile(item.output_path.clone()),
+                            18.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
+                            },
+                        ),
+                        tips,
+                        "Click to preview this work item's generated output file",
                     ));
+
+                if has_report {
+                    tree = tree.child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-report"),
+                            "Error Report".to_owned(),
+                            Some("failed".to_owned()),
+                            matches!(&s.preview, PreviewContent::Report(r) if r.work_item_id == item.id),
+                            18.0,
+                            t,
+                            danger,
+                            move |s: &mut State| s.show_work_item_report(&id_rep),
+                        ),
+                        tips,
+                        "Open the read-only failure report and captured worker/LLM logs in the Preview panel",
+                    ));
+                }
             }
         }
     }
@@ -1868,17 +2769,21 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         );
         for (idx, rel) in s.project_files.prompts.iter().enumerate() {
             let rel_clone = rel.clone();
-            tree = tree.child(tree_row_owned(
-                format!("tree-prompt-file-{idx}"),
-                rel.clone(),
-                None,
-                s.tree_selection == TreeSelection::PromptFile(rel.clone()),
-                8.0,
-                t,
-                accent,
-                move |s: &mut State| {
-                    s.select_tree_node(TreeSelection::PromptFile(rel_clone.clone()))
-                },
+            tree = tree.child(tip(
+                tree_row_owned(
+                    format!("tree-prompt-file-{idx}"),
+                    rel.clone(),
+                    None,
+                    s.tree_selection == TreeSelection::PromptFile(rel.clone()),
+                    8.0,
+                    t,
+                    accent,
+                    move |s: &mut State| {
+                        s.select_tree_node(TreeSelection::PromptFile(rel_clone.clone()))
+                    },
+                ),
+                tips,
+                "Open and edit this prompt file from the project's prompts/ folder",
             ));
         }
     }
@@ -1891,15 +2796,19 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         );
         for (idx, rel) in s.project_files.assets.iter().enumerate() {
             let rel_clone = rel.clone();
-            tree = tree.child(tree_row_owned(
-                format!("tree-asset-{idx}"),
-                rel.clone(),
-                Some("+Ref".to_owned()),
-                false,
-                8.0,
-                t,
-                accent,
-                move |s: &mut State| s.add_asset_to_selected_work_item(rel_clone.clone()),
+            tree = tree.child(tip(
+                tree_row_owned(
+                    format!("tree-asset-{idx}"),
+                    rel.clone(),
+                    Some("+Ref".to_owned()),
+                    false,
+                    8.0,
+                    t,
+                    accent,
+                    move |s: &mut State| s.add_asset_to_selected_work_item(rel_clone.clone()),
+                ),
+                tips,
+                "Attach this project asset as a reference input on the selected work item",
             ));
         }
     }
@@ -1912,17 +2821,21 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         );
         for (idx, rel) in s.project_files.outputs.iter().enumerate() {
             let rel_clone = rel.clone();
-            tree = tree.child(tree_row_owned(
-                format!("tree-output-{idx}"),
-                rel.clone(),
-                None,
-                s.tree_selection == TreeSelection::OutputFile(rel.clone()),
-                8.0,
-                t,
-                accent,
-                move |s: &mut State| {
-                    s.select_tree_node(TreeSelection::OutputFile(rel_clone.clone()))
-                },
+            tree = tree.child(tip(
+                tree_row_owned(
+                    format!("tree-output-{idx}"),
+                    rel.clone(),
+                    None,
+                    s.tree_selection == TreeSelection::OutputFile(rel.clone()),
+                    8.0,
+                    t,
+                    accent,
+                    move |s: &mut State| {
+                        s.select_tree_node(TreeSelection::OutputFile(rel_clone.clone()))
+                    },
+                ),
+                tips,
+                "Preview this generated file in the Preview panel",
             ));
         }
     }
@@ -1930,7 +2843,1313 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     tree
 }
 
+fn mode_segmented_toggle(
+    key_prefix: &'static str,
+    mode: ConfigEditMode,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    on_simple: fn(&mut State),
+    on_advanced: fn(&mut State),
+) -> El {
+    let simple_active = mode == ConfigEditMode::Simple;
+    row()
+        .key(format!("{key_prefix}-mode-toggle"))
+        .padding(2.0)
+        .gap(2.0)
+        .radius(radius::SM)
+        .fill(t.control_track)
+        .border(1.0, t.card_border)
+        .child(tip(
+            el().key(format!("{key_prefix}-mode-simple"))
+                .role("button")
+                .label("Simple mode")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(if simple_active {
+                    accent
+                } else {
+                    t.control_track.alpha(0.02)
+                })
+                .hover_fill(if simple_active {
+                    accent.mix(Color::WHITE, 0.12)
+                } else {
+                    t.hover
+                })
+                .on_press(on_simple)
+                .child(
+                    text("Simple")
+                        .font(type_::MONO_CAPTION)
+                        .color(if simple_active {
+                            t.knob
+                        } else {
+                            t.text_secondary
+                        }),
+                ),
+            tips,
+            "Simple form editor with dropdowns, toggles, and model-relevant fields",
+        ))
+        .child(tip(
+            el().key(format!("{key_prefix}-mode-advanced"))
+                .role("button")
+                .label("Advanced JSON mode")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(if !simple_active {
+                    accent
+                } else {
+                    t.control_track.alpha(0.02)
+                })
+                .hover_fill(if !simple_active {
+                    accent.mix(Color::WHITE, 0.12)
+                } else {
+                    t.hover
+                })
+                .on_press(on_advanced)
+                .child(
+                    text("Advanced")
+                        .font(type_::MONO_CAPTION)
+                        .color(if !simple_active {
+                            t.knob
+                        } else {
+                            t.text_secondary
+                        }),
+                ),
+            tips,
+            "Advanced raw JSON editor exposing every configuration field",
+        ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simple_field_row(
+    key: &'static str,
+    label_text: &'static str,
+    tooltip: &'static str,
+    edit: &TextEdit,
+    placeholder: &'static str,
+    tips: bool,
+    t: Theme,
+    on_edit: fn(&mut State) -> &mut TextEdit,
+) -> El {
+    tip(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(label_text)
+                    .w(108.0)
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(
+                text_input(edit, type_::MONO_CAPTION)
+                    .key(key)
+                    .label(label_text)
+                    .placeholder(placeholder, t.text_secondary)
+                    .grow(1.0)
+                    .min_w(60.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(radius::SM)
+                    .clip_rounded(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .color(t.text)
+                    .on_edit(on_edit),
+            ),
+        tips,
+        tooltip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simple_toggle_row<F>(
+    key: &'static str,
+    knob_key: &'static str,
+    label_text: &'static str,
+    tooltip: &'static str,
+    checked: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    tip(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .py(2.0)
+            .child(
+                text(label_text)
+                    .shrink()
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .truncate(),
+            )
+            .child(
+                el().key(key)
+                    .role("switch")
+                    .label(label_text)
+                    .checked(checked)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .size(40.0, 22.0)
+                    .radius(11.0)
+                    .fill(if checked { accent } else { t.control_off })
+                    .hover_fill(if checked {
+                        accent.mix(Color::WHITE, 0.12)
+                    } else {
+                        t.control_off.mix(t.text, 0.12)
+                    })
+                    .motion(motion::SNAPPY)
+                    .on_press(on_press)
+                    .child(
+                        el().key(knob_key)
+                            .size(18.0, 18.0)
+                            .radius(9.0)
+                            .fill(t.knob)
+                            .shadow(1.0, 3.0, t.knob_shadow)
+                            .absolute(if checked { 20.0 } else { 2.0 }, 2.0)
+                            .motion(motion::SNAPPY),
+                    ),
+            ),
+        tips,
+        tooltip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simple_dropdown<F>(
+    dropdown_id: &'static str,
+    label_text: &'static str,
+    tooltip: &'static str,
+    current_label: String,
+    options: Vec<(String, String)>,
+    is_open: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    on_select: F,
+) -> El
+where
+    F: Fn(&mut State, String) + Clone + 'static,
+{
+    let id_toggle = dropdown_id.to_owned();
+    let trigger = tip(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(label_text)
+                    .w(128.0)
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(
+                el().key(format!("dd-{dropdown_id}"))
+                    .role("button")
+                    .label(format!("{label_text}: {current_label}"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .grow(1.0)
+                    .min_w(60.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .hover_fill(t.hover)
+                    .border(1.0, if is_open { accent } else { t.card_border })
+                    .on_press(move |s: &mut State| {
+                        if s.open_dropdown.as_deref() == Some(id_toggle.as_str()) {
+                            s.open_dropdown = None;
+                        } else {
+                            s.open_dropdown = Some(id_toggle.clone());
+                        }
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(current_label.clone())
+                                    .shrink()
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(if is_open { "^" } else { "v" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    ),
+            ),
+        tips,
+        tooltip,
+    );
+
+    let mut wrapper = col().w_full().gap(4.0).child(trigger);
+    if is_open {
+        let mut menu = col()
+            .key(format!("dd-menu-{dropdown_id}"))
+            .w_full()
+            .max_h(180.0)
+            .scroll(ScrollSpec::default())
+            .padding(4.0)
+            .gap(2.0)
+            .radius(radius::SM)
+            .fill(t.card)
+            .border(1.0, accent.alpha(0.6));
+
+        for (i, (val, display)) in options.into_iter().enumerate() {
+            let selected = display == current_label || val == current_label;
+            let cb = on_select.clone();
+            let val_clone = val.clone();
+            menu = menu.child(
+                el().key(format!("dd-opt-{dropdown_id}-{i}"))
+                    .role("button")
+                    .label(display.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(4.0)
+                    .fill(if selected {
+                        accent.alpha(0.18)
+                    } else {
+                        t.bg.alpha(0.0)
+                    })
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut State| {
+                        s.open_dropdown = None;
+                        cb(s, val_clone.clone());
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(display)
+                                    .shrink()
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if selected { accent } else { t.text })
+                                    .truncate(),
+                            )
+                            .child(
+                                text(if selected { "*" } else { "" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                    ),
+            );
+        }
+        wrapper = wrapper.child(menu);
+    }
+    wrapper
+}
+
+fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let Some(handle) = &s.active_project else {
+        return col();
+    };
+    let sys = &handle.project.system;
+
+    let device_opts: Vec<(String, String)> = DeviceMode::ALL
+        .iter()
+        .map(|d| (format!("{d:?}"), d.label().to_owned()))
+        .collect();
+    let dtype_opts: Vec<(String, String)> = DTypeMode::ALL
+        .iter()
+        .map(|d| (format!("{d:?}"), d.label().to_owned()))
+        .collect();
+    let offload_opts: Vec<(String, String)> = OffloadMode::ALL
+        .iter()
+        .map(|o| (format!("{o:?}"), o.label().to_owned()))
+        .collect();
+    let quant_opts: Vec<(String, String)> = QuantizationMode::ALL
+        .iter()
+        .map(|q| (format!("{q:?}"), q.label().to_owned()))
+        .collect();
+
+    // Installed local LLM models from HF cache for llama-server.
+    let mut llm_model_opts: Vec<(String, String)> = s
+        .hf_cached_models
+        .iter()
+        .filter(|m| m.category == ModelCategory::LocalInference)
+        .map(|m| {
+            (
+                m.repo_id.clone(),
+                format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
+            )
+        })
+        .collect();
+    if llm_model_opts.is_empty() {
+        llm_model_opts.push((
+            "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
+            "unsloth/Qwen4-35B-A3B-GGUF (not cached)".to_owned(),
+        ));
+    }
+
+    let selected_llm_ggufs: Vec<(String, String)> = s
+        .hf_cached_models
+        .iter()
+        .find(|m| m.repo_id == sys.local_llm.model_id)
+        .map(|m| {
+            let mut v = vec![(String::new(), "Auto-select first GGUF".to_owned())];
+            v.extend(m.gguf_files.iter().map(|f| (f.clone(), f.clone())));
+            v
+        })
+        .unwrap_or_default();
+
+    let mut form = col()
+        .key("simple-system-config")
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .padding(12.0)
+        .gap(10.0)
+        .child(
+            text("COMPUTE & VRAM OFFLOAD")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(simple_dropdown(
+            "sys-device",
+            "Device",
+            "Compute device passed to PyTorch (Auto selects CUDA on Linux or MPS on Apple Silicon)",
+            sys.device.label().to_owned(),
+            device_opts,
+            s.open_dropdown.as_deref() == Some("sys-device"),
+            tips,
+            t,
+            accent,
+            |s, val| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.device = match val.as_str() {
+                        "Cuda" => DeviceMode::Cuda,
+                        "Mps" => DeviceMode::Mps,
+                        "Cpu" => DeviceMode::Cpu,
+                        _ => DeviceMode::Auto,
+                    };
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(simple_dropdown(
+            "sys-dtype",
+            "Precision",
+            "Tensor floating-point dtype used for diffusion models (bfloat16 recommended on RTX 30xx/40xx)",
+            sys.dtype.label().to_owned(),
+            dtype_opts,
+            s.open_dropdown.as_deref() == Some("sys-dtype"),
+            tips,
+            t,
+            accent,
+            |s, val| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.dtype = match val.as_str() {
+                        "Float16" => DTypeMode::Float16,
+                        "Float32" => DTypeMode::Float32,
+                        _ => DTypeMode::Bfloat16,
+                    };
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(simple_dropdown(
+            "sys-offload",
+            "Offload Mode",
+            "Controls how model layers move between CPU RAM and GPU VRAM (Sequential CPU or Group Leaf fits 12 GB VRAM)",
+            sys.offload_mode.label().to_owned(),
+            offload_opts,
+            s.open_dropdown.as_deref() == Some("sys-offload"),
+            tips,
+            t,
+            accent,
+            |s, val| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.offload_mode = match val.as_str() {
+                        "None" => OffloadMode::None,
+                        "ModelCpu" => OffloadMode::ModelCpu,
+                        "GroupLeaf" => OffloadMode::GroupLeaf,
+                        _ => OffloadMode::SequentialCpu,
+                    };
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(simple_dropdown(
+            "sys-quant",
+            "Quantization",
+            "Weight quantization mode (None, 4-bit NF4 via bitsandbytes, or GGUF)",
+            sys.quantization.label().to_owned(),
+            quant_opts,
+            s.open_dropdown.as_deref() == Some("sys-quant"),
+            tips,
+            t,
+            accent,
+            |s, val| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.quantization = match val.as_str() {
+                        "BnbNf4" => QuantizationMode::BnbNf4,
+                        "Gguf" => QuantizationMode::Gguf,
+                        _ => QuantizationMode::None,
+                    };
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(simple_field_row(
+            "sys-max-ref-dim",
+            "Max Ref Dim",
+            "Maximum pixel edge length when downscaling reference images before encoding (saves VRAM)",
+            &s.simple_sys.max_reference_dim,
+            "768",
+            tips,
+            t,
+            |s| &mut s.simple_sys.max_reference_dim,
+        ))
+        .child(simple_field_row(
+            "sys-python-bin",
+            "Python Binary",
+            "Path to the Python interpreter with torch/diffusers installed (e.g. .venv/bin/python)",
+            &s.simple_sys.python_bin,
+            ".venv/bin/python",
+            tips,
+            t,
+            |s| &mut s.simple_sys.python_bin,
+        ))
+        .child(simple_toggle_row(
+            "sys-vae-tiling",
+            "sys-vae-tiling-knob",
+            "VAE Tiling",
+            "Decodes high-resolution latents in tiles to avoid VRAM spikes during VAE decode",
+            sys.vae_tiling,
+            tips,
+            t,
+            accent,
+            |s| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.vae_tiling = !h.project.system.vae_tiling;
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(simple_toggle_row(
+            "sys-vae-slicing",
+            "sys-vae-slicing-knob",
+            "VAE Slicing",
+            "Processes batch latents one slice at a time to reduce peak VAE memory",
+            sys.vae_slicing,
+            tips,
+            t,
+            accent,
+            |s| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.vae_slicing = !h.project.system.vae_slicing;
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(simple_toggle_row(
+            "sys-reuse-pipe",
+            "sys-reuse-pipe-knob",
+            "Reuse Pipeline",
+            "Keeps the loaded pipeline in memory across consecutive queued items sharing the same model",
+            sys.reuse_pipeline_across_items,
+            tips,
+            t,
+            accent,
+            |s| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.reuse_pipeline_across_items =
+                        !h.project.system.reuse_pipeline_across_items;
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(simple_toggle_row(
+            "sys-skip-existing",
+            "sys-skip-existing-knob",
+            "Skip Existing Outputs",
+            "Skips regenerating a work item if its output file already exists on disk",
+            sys.skip_existing_outputs,
+            tips,
+            t,
+            accent,
+            |s| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.skip_existing_outputs =
+                        !h.project.system.skip_existing_outputs;
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(hairline(t.separator))
+        .child(
+            text("LOCAL INFERENCE (LLAMA-SERVER PROMPT EXPANSION)")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(simple_toggle_row(
+            "sys-llm-enabled",
+            "sys-llm-enabled-knob",
+            "Enable Local LLM",
+            "Starts llama-server at queue start to expand opted-in prompts using packaged model guides, then shuts it down to free GPU VRAM before generation",
+            sys.local_llm.enabled,
+            tips,
+            t,
+            accent,
+            |s| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.local_llm.enabled = !h.project.system.local_llm.enabled;
+                    // Auto-pick first installed local inference model if empty.
+                    if h.project.system.local_llm.enabled
+                        && h.project.system.local_llm.model_id.is_empty()
+                        && let Some(first_llm) = s
+                            .hf_cached_models
+                            .iter()
+                            .find(|m| m.category == ModelCategory::LocalInference)
+                    {
+                        h.project.system.local_llm.model_id = first_llm.repo_id.clone();
+                        s.simple_sys.llm_model_id = TextEdit::new(&first_llm.repo_id);
+                    }
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ));
+
+    if sys.local_llm.enabled {
+        let current_llm_label = if sys.local_llm.model_id.is_empty() {
+            "Select installed text model...".to_owned()
+        } else {
+            sys.local_llm.model_id.clone()
+        };
+        form = form
+            .child(simple_dropdown(
+                "sys-llm-model",
+                "LLM Model",
+                "Installed Hugging Face local inference GGUF model to serve with llama-server",
+                current_llm_label,
+                llm_model_opts,
+                s.open_dropdown.as_deref() == Some("sys-llm-model"),
+                tips,
+                t,
+                accent,
+                |s, val| {
+                    if let Some(h) = s.active_project.as_mut() {
+                        h.project.system.local_llm.model_id = val.clone();
+                        h.project.system.local_llm.gguf_file = None;
+                        s.simple_sys.llm_model_id = TextEdit::new(&val);
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                    }
+                },
+            ))
+            .child(simple_field_row(
+                "sys-llm-model-custom",
+                "Model / Path",
+                "Hugging Face repo ID or direct local .gguf file path for llama-server",
+                &s.simple_sys.llm_model_id,
+                "unsloth/Qwen4-35B-A3B-GGUF or /path/to/model.gguf",
+                tips,
+                t,
+                |s| &mut s.simple_sys.llm_model_id,
+            ));
+
+        if selected_llm_ggufs.len() > 1 {
+            let cur_gguf = sys
+                .local_llm
+                .gguf_file
+                .clone()
+                .unwrap_or_else(|| "Auto-select first GGUF".to_owned());
+            form = form.child(simple_dropdown(
+                "sys-llm-gguf",
+                "GGUF Quant",
+                "Specific GGUF quantization file inside the selected cached model repository",
+                cur_gguf,
+                selected_llm_ggufs,
+                s.open_dropdown.as_deref() == Some("sys-llm-gguf"),
+                tips,
+                t,
+                accent,
+                |s, val| {
+                    if let Some(h) = s.active_project.as_mut() {
+                        h.project.system.local_llm.gguf_file = (!val.is_empty()).then_some(val);
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                    }
+                },
+            ));
+        }
+
+        form = form
+            .child(simple_field_row(
+                "sys-llm-bin",
+                "llama-server",
+                "Executable name or full path to llama.cpp's llama-server binary",
+                &s.simple_sys.llm_server_bin,
+                "llama-server",
+                tips,
+                t,
+                |s| &mut s.simple_sys.llm_server_bin,
+            ))
+            .child(simple_field_row(
+                "sys-llm-ctx",
+                "Context Size",
+                "Context window size (-c) for llama-server (4096–8192 is plenty for prompt guides)",
+                &s.simple_sys.llm_ctx_size,
+                "4096",
+                tips,
+                t,
+                |s| &mut s.simple_sys.llm_ctx_size,
+            ))
+            .child(simple_field_row(
+                "sys-llm-ngl",
+                "GPU Layers (-ngl)",
+                "Number of layers offloaded to GPU ('all', 'auto', or an integer if VRAM is tight)",
+                &s.simple_sys.llm_gpu_layers,
+                "all",
+                tips,
+                t,
+                |s| &mut s.simple_sys.llm_gpu_layers,
+            ))
+            .child(simple_field_row(
+                "sys-llm-temp",
+                "Temperature",
+                "Sampling temperature for prompt expansion (0.3–0.5 keeps results faithful and creative)",
+                &s.simple_sys.llm_temperature,
+                "0.40",
+                tips,
+                t,
+                |s| &mut s.simple_sys.llm_temperature,
+            ))
+            .child(simple_field_row(
+                "sys-llm-max-tok",
+                "Max Tokens",
+                "Maximum tokens generated per expanded prompt",
+                &s.simple_sys.llm_max_tokens,
+                "1024",
+                tips,
+                t,
+                |s| &mut s.simple_sys.llm_max_tokens,
+            ));
+    }
+
+    form
+}
+
+fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let Some(handle) = &s.active_project else {
+        return col();
+    };
+    let Some(item) = handle.project.work_items.iter().find(|w| w.id == item_id) else {
+        return col();
+    };
+    let caps = item.adapter.capabilities(&item.model_id);
+    let llm_enabled = handle.project.system.local_llm.enabled;
+    let id_for_cb = item.id.clone();
+
+    // Build installed model list matching this work item's generation kind.
+    let target_cat = match item.kind {
+        WorkItemKind::ImageGenerate => Some(ModelCategory::ImageGeneration),
+        WorkItemKind::VideoGenerate => Some(ModelCategory::VideoGeneration),
+        WorkItemKind::VideoConcat => None,
+    };
+
+    let mut model_opts: Vec<(String, String)> = Vec::new();
+    if let Some(cat) = target_cat {
+        for m in s.hf_cached_models.iter().filter(|m| m.category == cat) {
+            model_opts.push((
+                m.repo_id.clone(),
+                format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
+            ));
+        }
+        // Ensure current model or sensible defaults are always selectable.
+        if model_opts.is_empty() {
+            match cat {
+                ModelCategory::ImageGeneration => {
+                    model_opts.push((
+                        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                    ));
+                    model_opts.push((
+                        "ideogram-ai/Ideogram-4.6-dev".to_owned(),
+                        "ideogram-ai/Ideogram-4.6-dev".to_owned(),
+                    ));
+                    model_opts.push((
+                        "Qwen/Qwen-Image-Edit-2511".to_owned(),
+                        "Qwen/Qwen-Image-Edit-2511".to_owned(),
+                    ));
+                }
+                ModelCategory::VideoGeneration => {
+                    model_opts.push((
+                        "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+                        "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+                    ));
+                    model_opts.push((
+                        "Wan-AI/Wan2.2-I2V-A14B-Diffusers".to_owned(),
+                        "Wan-AI/Wan2.2-I2V-A14B-Diffusers".to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        model_opts.push((
+            "mock/test".to_owned(),
+            "mock/test (Offline Mock)".to_owned(),
+        ));
+    }
+
+    let adapter_opts: Vec<(String, String)> = ModelAdapter::for_kind(item.kind)
+        .iter()
+        .map(|a| (a.id().to_owned(), a.label().to_owned()))
+        .collect();
+
+    let mut form = col()
+        .key("simple-tuning-config")
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .padding(12.0)
+        .gap(10.0)
+        .child(
+            text(format!("MODEL & OUTPUT ({})", item.kind.badge()))
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        );
+
+    if item.kind != WorkItemKind::VideoConcat {
+        let id_model = id_for_cb.clone();
+        let kind_copy = item.kind;
+        form = form.child(simple_dropdown(
+            "wi-model",
+            "Installed Model",
+            "Pick any installed Hugging Face model matching this work item's generation type (auto-selects adapter)",
+            item.model_id.clone(),
+            model_opts,
+            s.open_dropdown.as_deref() == Some("wi-model"),
+            tips,
+            t,
+            accent,
+            move |s, val| {
+                if let Some(h) = s.active_project.as_mut()
+                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_model)
+                {
+                    wi.model_id = val.clone();
+                    wi.adapter = ModelAdapter::infer_for_model(kind_copy, &val);
+                    wi.tuning.gguf_file = None;
+                    s.simple_tuning.model_id = TextEdit::new(&val);
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ));
+
+        let id_adapter = id_for_cb.clone();
+        form = form.child(simple_dropdown(
+            "wi-adapter",
+            "Adapter",
+            "Python pipeline adapter used to load and run this model",
+            item.adapter.label().to_owned(),
+            adapter_opts,
+            s.open_dropdown.as_deref() == Some("wi-adapter"),
+            tips,
+            t,
+            accent,
+            move |s, val| {
+                if let Some(h) = s.active_project.as_mut()
+                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_adapter)
+                {
+                    wi.adapter = match val.as_str() {
+                        "ideogram46" => ModelAdapter::Ideogram46,
+                        "qwen_image_edit" => ModelAdapter::QwenImageEdit,
+                        "wan22" => ModelAdapter::Wan22,
+                        "video_concat" => ModelAdapter::VideoConcat,
+                        "mock" => ModelAdapter::Mock,
+                        _ => ModelAdapter::Flux2KleinKv,
+                    };
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ));
+
+        if caps.uses_gguf_file {
+            let gguf_opts: Vec<(String, String)> = s
+                .hf_cached_models
+                .iter()
+                .find(|m| m.repo_id == item.model_id)
+                .map(|m| {
+                    let mut v = vec![(String::new(), "Auto-select GGUF".to_owned())];
+                    v.extend(m.gguf_files.iter().map(|f| (f.clone(), f.clone())));
+                    v
+                })
+                .unwrap_or_default();
+            if !gguf_opts.is_empty() {
+                let id_gguf = id_for_cb.clone();
+                let cur_gguf = item
+                    .tuning
+                    .gguf_file
+                    .clone()
+                    .unwrap_or_else(|| "Auto-select GGUF".to_owned());
+                form = form.child(simple_dropdown(
+                    "wi-gguf",
+                    "GGUF File",
+                    "Select which quantized .gguf weight file to load from this cached repo",
+                    cur_gguf,
+                    gguf_opts,
+                    s.open_dropdown.as_deref() == Some("wi-gguf"),
+                    tips,
+                    t,
+                    accent,
+                    move |s, val| {
+                        if let Some(h) = s.active_project.as_mut()
+                            && let Some(wi) =
+                                h.project.work_items.iter_mut().find(|w| w.id == id_gguf)
+                        {
+                            wi.tuning.gguf_file = (!val.is_empty()).then_some(val);
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                        }
+                    },
+                ));
+            }
+        }
+    }
+
+    if caps.uses_prompt_format {
+        let id_pf = id_for_cb.clone();
+        form = form.child(simple_dropdown(
+            "wi-prompt-format",
+            "Prompt Format",
+            "Ideogram 4.6 supports both natural language and structured JSON prompts with 0–1000 bbox layout",
+            item.prompt_format.label().to_owned(),
+            vec![
+                ("plain".to_owned(), PromptFormat::Plain.label().to_owned()),
+                (
+                    "ideogram_json".to_owned(),
+                    PromptFormat::IdeogramJson.label().to_owned(),
+                ),
+            ],
+            s.open_dropdown.as_deref() == Some("wi-prompt-format"),
+            tips,
+            t,
+            accent,
+            move |s, val| {
+                if let Some(h) = s.active_project.as_mut()
+                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_pf)
+                {
+                    wi.prompt_format = if val == "ideogram_json" {
+                        PromptFormat::IdeogramJson
+                    } else {
+                        PromptFormat::Plain
+                    };
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ));
+    }
+
+    if caps.uses_prompt {
+        let id_exp = id_for_cb.clone();
+        let exp_tip = if llm_enabled {
+            "When queued and run, llama-server expands this prompt using the packaged model guide and saves the result separately while preserving your original prompt"
+        } else {
+            "Expand prompt at run time via Local LLM (configure & enable Local LLM in System Config first)"
+        };
+        form = form.child(simple_toggle_row(
+            "wi-expand-prompt",
+            "wi-expand-prompt-knob",
+            "Expand Prompt (Local LLM)",
+            exp_tip,
+            item.expand_prompt,
+            tips,
+            t,
+            accent,
+            move |s| {
+                if let Some(h) = s.active_project.as_mut()
+                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_exp)
+                {
+                    wi.expand_prompt = !wi.expand_prompt;
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ));
+    }
+
+    form = form.child(simple_field_row(
+        "wi-output-path",
+        "Output Path",
+        "Project-relative path where this work item's output image or video will be saved",
+        &s.simple_tuning.output_path,
+        "outputs/shot-001.png",
+        tips,
+        t,
+        |s| &mut s.simple_tuning.output_path,
+    ));
+
+    if caps.uses_seed_steps_size {
+        form = form
+            .child(hairline(t.separator))
+            .child(
+                text("GENERATION PARAMETERS")
+                    .font(type_::SECTION)
+                    .color(t.text_secondary),
+            )
+            .child(simple_field_row(
+                "wi-seed",
+                "Seed",
+                "Deterministic RNG seed for reproducible outputs",
+                &s.simple_tuning.seed,
+                "42",
+                tips,
+                t,
+                |s| &mut s.simple_tuning.seed,
+            ))
+            .child(simple_field_row(
+                "wi-steps",
+                "Steps",
+                "Number of denoising inference steps (e.g. 4–8 for FLUX.2-klein, 30–40 for Wan 2.2)",
+                &s.simple_tuning.steps,
+                "8",
+                tips,
+                t,
+                |s| &mut s.simple_tuning.steps,
+            ))
+            .child(simple_field_row(
+                "wi-width",
+                "Width",
+                "Output width in pixels (prefer multiples of 16 or 32)",
+                &s.simple_tuning.width,
+                "1024",
+                tips,
+                t,
+                |s| &mut s.simple_tuning.width,
+            ))
+            .child(simple_field_row(
+                "wi-height",
+                "Height",
+                "Output height in pixels (prefer multiples of 16 or 32)",
+                &s.simple_tuning.height,
+                "1024",
+                tips,
+                t,
+                |s| &mut s.simple_tuning.height,
+            ));
+    }
+
+    if caps.uses_guidance_scale {
+        form = form.child(simple_field_row(
+            "wi-guidance",
+            "Guidance Scale",
+            "Classifier-free guidance strength (higher follows prompt more strictly; leave blank for model default)",
+            &s.simple_tuning.guidance_scale,
+            "default",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.guidance_scale,
+        ));
+    }
+    if caps.uses_guidance_scale_2 {
+        form = form.child(simple_field_row(
+            "wi-guidance-2",
+            "Guidance Scale 2",
+            "Low-noise transformer guidance scale used by dual-stage Wan 2.2 14B models",
+            &s.simple_tuning.guidance_scale_2,
+            "3.5",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.guidance_scale_2,
+        ));
+    }
+    if caps.uses_true_cfg_scale {
+        form = form.child(simple_field_row(
+            "wi-true-cfg",
+            "True CFG Scale",
+            "Qwen-Image-Edit true classifier-free guidance scale (recommended ~4.0 alongside negative prompt)",
+            &s.simple_tuning.true_cfg_scale,
+            "4.0",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.true_cfg_scale,
+        ));
+    }
+    if caps.uses_flow_shift {
+        form = form.child(simple_field_row(
+            "wi-flow-shift",
+            "Flow Shift",
+            "Wan 2.2 UniPC/FlowMatch timestep shift (3.0–3.5 for 480p/5B, 5.0 for 720p/14B)",
+            &s.simple_tuning.flow_shift,
+            "3.5",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.flow_shift,
+        ));
+    }
+    if caps.uses_scheduler {
+        let id_sched = id_for_cb.clone();
+        let cur_sched = item
+            .tuning
+            .scheduler
+            .clone()
+            .unwrap_or_else(|| "unipc".to_owned());
+        form = form.child(simple_dropdown(
+            "wi-scheduler",
+            "Scheduler",
+            "Diffusion sampler scheduler used by Wan 2.2",
+            cur_sched,
+            vec![
+                ("unipc".to_owned(), "UniPC Multistep".to_owned()),
+                ("flow_match_euler".to_owned(), "FlowMatch Euler".to_owned()),
+                (String::new(), "Pipeline Default".to_owned()),
+            ],
+            s.open_dropdown.as_deref() == Some("wi-scheduler"),
+            tips,
+            t,
+            accent,
+            move |s, val| {
+                if let Some(h) = s.active_project.as_mut()
+                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_sched)
+                {
+                    wi.tuning.scheduler = (!val.is_empty()).then_some(val);
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ));
+    }
+    if caps.uses_video_timing {
+        let id_drop = id_for_cb.clone();
+        form = form
+            .child(simple_field_row(
+                "wi-frames",
+                "Frames (4n+1)",
+                "Video frame count — Wan 2.2 requires 4n+1 frames (e.g. 49, 81, 121)",
+                &s.simple_tuning.num_frames,
+                "121",
+                tips,
+                t,
+                |s| &mut s.simple_tuning.num_frames,
+            ))
+            .child(simple_field_row(
+                "wi-fps",
+                "FPS",
+                "Output video frames per second (default 24)",
+                &s.simple_tuning.fps,
+                "24",
+                tips,
+                t,
+                |s| &mut s.simple_tuning.fps,
+            ))
+            .child(simple_toggle_row(
+                "wi-drop-first",
+                "wi-drop-first-knob",
+                "Drop First Frame",
+                "Drops frame 0 when exporting chained continuation clips to avoid a duplicate frame at splice points",
+                item.tuning.drop_first_frame,
+                tips,
+                t,
+                accent,
+                move |s| {
+                    if let Some(h) = s.active_project.as_mut()
+                        && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_drop)
+                    {
+                        wi.tuning.drop_first_frame = !wi.tuning.drop_first_frame;
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                    }
+                },
+            ));
+    } else if item.adapter == ModelAdapter::VideoConcat {
+        form = form.child(simple_field_row(
+            "wi-fps",
+            "FPS",
+            "Target frame rate metadata for concatenated video output",
+            &s.simple_tuning.fps,
+            "24",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.fps,
+        ));
+    }
+    if caps.uses_num_images {
+        form = form.child(simple_field_row(
+            "wi-num-images",
+            "Num Images",
+            "Number of image variations generated per prompt",
+            &s.simple_tuning.num_images,
+            "1",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.num_images,
+        ));
+    }
+    if caps.uses_lora_weights {
+        form = form.child(simple_field_row(
+            "wi-lora",
+            "LoRA Weights",
+            "Optional LoRA repo ID or path (e.g. TurboTime 8-step LoRA for Ideogram 4.6)",
+            &s.simple_tuning.lora_weights,
+            "optional LoRA repo/path",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.lora_weights,
+        ));
+    }
+
+    // Inputs management card (show chained upstream items & assets, remove or add easily).
+    let mut inputs_card = col().w_full().gap(6.0).child(hairline(t.separator)).child(
+        text(format!("INPUTS ({})", item.inputs.len()))
+            .font(type_::SECTION)
+            .color(t.text_secondary),
+    );
+
+    if item.inputs.is_empty() {
+        inputs_card = inputs_card.child(
+            text("No inputs attached. Click an asset in the tree or add an upstream work item below.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        let danger = tok::accent(2, s.config.dark_mode);
+        for (inp_idx, inp) in item.inputs.iter().enumerate() {
+            let desc = match inp {
+                WorkInput::AssetFile { path, role } => format!("[{}] {}", role.label(), path),
+                WorkInput::WorkItemOutput { work_item_id, role } => {
+                    format!("[{}] output of {}", role.label(), work_item_id)
+                }
+            };
+            let id_rm = id_for_cb.clone();
+            inputs_card = inputs_card.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(6.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(
+                        text(desc)
+                            .shrink()
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(tip(
+                        el().key(format!("wi-rm-input-{inp_idx}"))
+                            .role("button")
+                            .label("Remove input")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .size(18.0, 18.0)
+                            .radius(4.0)
+                            .center()
+                            .hover_fill(danger.alpha(0.25))
+                            .on_press(move |s: &mut State| {
+                                if let Some(h) = s.active_project.as_mut()
+                                    && let Some(wi) =
+                                        h.project.work_items.iter_mut().find(|w| w.id == id_rm)
+                                    && inp_idx < wi.inputs.len()
+                                {
+                                    wi.inputs.remove(inp_idx);
+                                    s.sync_json_editor_from_selection();
+                                    s.mark_project_dirty();
+                                }
+                            })
+                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        tips,
+                        "Detach this input from the work item",
+                    )),
+            );
+        }
+    }
+
+    // Add upstream work item dropdown if other work items exist in the project.
+    let upstream_opts: Vec<(String, String)> = handle
+        .project
+        .work_items
+        .iter()
+        .filter(|w| w.id != item.id)
+        .map(|w| (w.id.clone(), format!("{} ({})", w.name, w.id)))
+        .collect();
+    if !upstream_opts.is_empty() {
+        let id_add_up = id_for_cb.clone();
+        inputs_card = inputs_card.child(simple_dropdown(
+            "wi-add-upstream",
+            "Chain Upstream",
+            "Add another work item's generated output as an input to this work item",
+            "Add upstream output...".to_owned(),
+            upstream_opts,
+            s.open_dropdown.as_deref() == Some("wi-add-upstream"),
+            tips,
+            t,
+            accent,
+            move |s, up_id| {
+                if let Some(h) = s.active_project.as_mut()
+                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_add_up)
+                {
+                    let role = workspace::default_chain_role(wi);
+                    let next = WorkInput::WorkItemOutput {
+                        work_item_id: up_id,
+                        role,
+                    };
+                    if !wi.inputs.contains(&next) {
+                        wi.inputs.push(next);
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                    }
+                }
+            },
+        ));
+    }
+
+    form.child(inputs_card)
+}
+
 fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
     let title = s
         .tree_selection
         .title(s.active_project.as_ref().map(|h| &h.project));
@@ -1938,8 +4157,10 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
         s.tree_selection,
         TreeSelection::None | TreeSelection::OutputFile(_)
     );
+    let show_mode_toggle = s.tree_selection.supports_simple_mode() && s.active_project.is_some();
 
-    let header = row()
+    let mut header = row()
+        .key("editor-header")
         .w_full()
         .px(12.0)
         .py(6.0)
@@ -1949,18 +4170,34 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
         .child(
             text(title)
                 .key("editor-title")
-                .shrink()
+                .grow(1.0)
+                .min_w(0.0)
                 .font(type_::SECTION)
                 .color(t.text_secondary)
                 .truncate(),
-        )
-        .child(primary_button(
+        );
+    if show_mode_toggle {
+        header = header.child(mode_segmented_toggle(
+            "editor",
+            s.editor_config_mode,
+            tips,
+            t,
+            accent,
+            |s| s.set_editor_config_mode(ConfigEditMode::Simple),
+            |s| s.set_editor_config_mode(ConfigEditMode::Advanced),
+        ));
+    }
+    header = header.child(tip(
+        primary_button(
             "editor-apply-btn",
             "Apply & Save",
             accent,
             t.knob,
             |s: &mut State| s.apply_workspace_editor(),
-        ));
+        ),
+        tips,
+        "Validate edits and save project.json immediately (autosave also runs periodically)",
+    ));
 
     let mut editor_pane = col()
         .key("workspace-editor")
@@ -1988,7 +4225,17 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
         );
     }
 
-    if can_edit {
+    if show_mode_toggle && s.editor_config_mode == ConfigEditMode::Simple {
+        match &s.tree_selection {
+            TreeSelection::SystemConfig => {
+                editor_pane = editor_pane.child(simple_system_config_view(s, t, accent));
+            }
+            TreeSelection::WorkItemConfig(id) => {
+                editor_pane = editor_pane.child(simple_tuning_view(s, id, t, accent));
+            }
+            _ => {}
+        }
+    } else if can_edit {
         let font = if s.tree_selection.is_json() {
             type_::MONO_CAPTION
         } else {
@@ -2026,7 +4273,7 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
                 .padding(16.0)
                 .center()
                 .child(
-                    text("Select a prompt, work item config, or System Config in the tree above to edit.")
+                    text("Select a prompt, Tuning, or System Config in the tree above to edit.")
                         .font(type_::BODY)
                         .color(t.text_secondary)
                         .wrap(),
@@ -2038,6 +4285,7 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
 }
 
 fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
     let subtitle = match &s.preview {
         PreviewContent::Image {
             rel_path,
@@ -2049,6 +4297,7 @@ fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
             bytes_len,
         } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
         PreviewContent::Missing(rel) => Some(rel.clone()),
+        PreviewContent::Report(r) => Some(format!("Error Report · {}", r.work_item_name)),
         PreviewContent::Empty => None,
     };
 
@@ -2121,6 +4370,120 @@ fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
                             .color(t.text_secondary),
                     ),
             ),
+        PreviewContent::Report(report) => {
+            let danger = tok::accent(2, s.config.dark_mode);
+            let copy_text = report.formatted_text();
+            let exit_label = report
+                .exit_code
+                .map(|c| format!("Exit code {c}"))
+                .unwrap_or_else(|| "Process / runtime error".to_owned());
+
+            col()
+                .key("preview-report-body")
+                .grow(1.0)
+                .w_full()
+                .min_h(0.0)
+                .padding(14.0)
+                .gap(10.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .shrink()
+                                .child(
+                                    el().px(7.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(danger.alpha(0.22))
+                                        .child(
+                                            text("FAILED")
+                                                .font(type_::MONO_CAPTION)
+                                                .color(danger),
+                                        ),
+                                )
+                                .child(
+                                    text(format!("{} — {}", report.work_item_name, report.stage))
+                                        .shrink()
+                                        .font(type_::LABEL)
+                                        .color(t.text)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(tip(
+                            el().key("preview-report-copy")
+                                .role("button")
+                                .label("Copy error report")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(radius::SM)
+                                .fill(t.card)
+                                .hover_fill(t.hover)
+                                .border(1.0, t.card_border)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    tx.copy(copy_text.clone());
+                                    s.status_text = "Copied error report to clipboard".to_owned();
+                                })
+                                .child(
+                                    text("Copy Log")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text),
+                                ),
+                            tips,
+                            "Copy the full error summary and traceback/stderr log to your clipboard",
+                        )),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .padding(10.0)
+                        .gap(4.0)
+                        .radius(radius::SM)
+                        .fill(danger.alpha(0.12))
+                        .border(1.0, danger.alpha(0.35))
+                        .child(
+                            text(report.summary.clone())
+                                .key("preview-report-summary")
+                                .font(type_::LABEL)
+                                .color(danger)
+                                .wrap(),
+                        )
+                        .child(
+                            text(exit_label)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .w_full()
+                        .min_h(0.0)
+                        .scroll(ScrollSpec::default())
+                        .padding(10.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .child(
+                            text(if report.details.trim().is_empty() {
+                                "(No additional stderr or traceback captured.)".to_owned()
+                            } else {
+                                report.details.clone()
+                            })
+                            .key("preview-report-details")
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text)
+                            .wrap(),
+                        ),
+                )
+        }
         PreviewContent::Missing(rel) => col()
             .grow(1.0)
             .w_full()
@@ -2152,7 +4515,7 @@ fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
                     .color(t.text_secondary),
             )
             .child(
-                text("Generated images and videos will render here.")
+                text("Generated images, videos, and read-only failure reports will appear here.")
                     .font(type_::BODY)
                     .color(t.text_secondary)
                     .wrap(),
@@ -2169,6 +4532,158 @@ fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
         .child(header)
         .child(hairline(t.separator))
         .child(body)
+}
+
+fn work_item_context_menu(s: &State, menu: &ContextMenuState, t: Theme, accent: Color) -> El {
+    let Some(handle) = &s.active_project else {
+        return el();
+    };
+    let Some((idx, item)) = handle
+        .project
+        .work_items
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.id == menu.work_item_id)
+    else {
+        return el();
+    };
+
+    let menu_w = 196.0;
+    let menu_h = 220.0;
+    let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
+    let top = menu.y.clamp(8.0, (s.window_size.1 - menu_h - 8.0).max(8.0));
+    let danger = tok::accent(2, s.config.dark_mode);
+    let has_report = s.work_item_reports.contains_key(&item.id);
+
+    let id_rename = item.id.clone();
+    let id_run = item.id.clone();
+    let id_tuning = item.id.clone();
+    let id_report = item.id.clone();
+
+    let mut card = col()
+        .key("work-item-context-menu")
+        .w(menu_w)
+        .padding(5.0)
+        .gap(2.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(6.0, 18.0, t.shadow)
+        .absolute(left, top)
+        .child(context_menu_item(
+            "ctx-rename",
+            "Rename",
+            t.text,
+            t.hover,
+            move |s| s.begin_rename_work_item(id_rename.clone()),
+        ))
+        .child(context_menu_item(
+            "ctx-run-one",
+            "Run This Item",
+            accent,
+            t.hover,
+            move |s| s.spawn_run_single_work_item(id_run.clone()),
+        ))
+        .child(context_menu_item(
+            "ctx-toggle-queue",
+            if item.queued {
+                "Remove from Queue"
+            } else {
+                "Add to Queue"
+            },
+            t.text,
+            t.hover,
+            move |s| {
+                s.context_menu = None;
+                s.toggle_work_item_queued(idx);
+            },
+        ))
+        .child(context_menu_item(
+            "ctx-open-tuning",
+            "Edit Tuning",
+            t.text,
+            t.hover,
+            move |s| {
+                s.context_menu = None;
+                s.expanded_items.insert(id_tuning.clone());
+                s.select_tree_node(TreeSelection::WorkItemConfig(id_tuning.clone()));
+            },
+        ))
+        .child(context_menu_item(
+            "ctx-duplicate",
+            "Duplicate",
+            t.text,
+            t.hover,
+            move |s| {
+                s.context_menu = None;
+                s.duplicate_work_item(idx);
+            },
+        ));
+
+    if idx > 0 {
+        card = card.child(context_menu_item(
+            "ctx-chain-prev",
+            "Chain Previous Output",
+            t.text,
+            t.hover,
+            move |s| {
+                s.context_menu = None;
+                s.chain_previous_work_item(idx);
+            },
+        ));
+    }
+
+    if has_report {
+        card = card.child(context_menu_item(
+            "ctx-view-report",
+            "View Error Report",
+            danger,
+            t.hover,
+            move |s| s.show_work_item_report(&id_report),
+        ));
+    }
+
+    card = card.child(hairline(t.separator)).child(context_menu_item(
+        "ctx-delete",
+        "Delete Work Item",
+        danger,
+        danger.alpha(0.18),
+        move |s| {
+            s.context_menu = None;
+            s.delete_work_item(idx);
+        },
+    ));
+
+    el().key("context-menu-backdrop")
+        .w_full()
+        .h_full()
+        .absolute(0.0, 0.0)
+        .on_press(|s: &mut State| s.context_menu = None)
+        .child(card)
+}
+
+fn context_menu_item<F>(
+    key: &'static str,
+    label_text: &'static str,
+    text_color: Color,
+    hover_bg: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(label_text)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(4.0)
+        .hover_fill(hover_bg)
+        .on_press(on_press)
+        .child(text(label_text).font(type_::LABEL).color(text_color))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2406,28 +4921,36 @@ fn drawer_resize_handle(t: Theme, accent: Color) -> El {
         .child(el().w(1.0).h_full().fill(t.separator))
 }
 
-fn menu_rail_button(tab: MenuTab, active: bool, t: Theme, accent: Color) -> El {
+fn menu_rail_button(tab: MenuTab, active: bool, tips: bool, t: Theme, accent: Color) -> El {
     let icon_color = if active { accent } else { t.text_secondary };
     let glyph = match tab.icon() {
         Some(ic) => icon(ic, 18.0).color(icon_color),
         None => text("HF").font(type_::SECTION).color(icon_color),
     };
-    let mut btn = el()
-        .key(tab.key())
-        .role("tab")
-        .label(tab.label())
-        .a11y_selected(active)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .size(34.0, 34.0)
-        .radius(radius::SM)
-        .center()
-        .fill(if active { t.hover } else { t.card.alpha(0.0) })
-        .hover_fill(t.hover)
-        .press_fill(t.press)
-        .motion(motion::SNAPPY)
-        .on_press(move |s: &mut State| s.toggle_menu(tab))
-        .child(glyph);
+    let tooltip = match tab {
+        MenuTab::Settings => "Application Settings (theme, tooltips, autosave, AppConfig JSON)",
+        MenuTab::Projects => "Projects (create, open, save, and switch linked projects)",
+        MenuTab::HuggingFace => "Hugging Face (account auth, local model cache, search & download)",
+    };
+    let mut btn = tip(
+        el().key(tab.key())
+            .role("tab")
+            .label(tab.label())
+            .a11y_selected(active)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(34.0, 34.0)
+            .radius(radius::SM)
+            .center()
+            .fill(if active { t.hover } else { t.card.alpha(0.0) })
+            .hover_fill(t.hover)
+            .press_fill(t.press)
+            .motion(motion::SNAPPY)
+            .on_press(move |s: &mut State| s.toggle_menu(tab))
+            .child(glyph),
+        tips,
+        tooltip,
+    );
 
     if active {
         btn = btn.child(
@@ -2470,133 +4993,325 @@ fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
 }
 
 fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
     let cfg_path_str = s.config_path.display().to_string();
     let linked_count = format!("{} linked", s.config.linked_projects.len());
+    let danger = tok::accent(2, s.config.dark_mode);
 
-    col()
-        .key("settings-drawer")
+    let mode_header = row()
         .w_full()
-        .gap(12.0)
-        .child(
-            text("APPEARANCE")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap(10.0)
-                .padding(10.0)
-                .radius(radius::MD)
-                .fill(t.bg)
-                .border(1.0, t.card_border)
-                .child(
-                    col()
-                        .shrink()
-                        .gap(2.0)
-                        .child(text("Dark theme").font(type_::LABEL).color(t.text))
-                        .child(
-                            text(if s.config.dark_mode { "Dark" } else { "Light" })
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                )
-                .child(toggle_switch(
-                    "theme-switch",
-                    "theme-knob",
-                    "Dark theme",
-                    s.config.dark_mode,
-                    t,
-                    accent,
-                    |s: &mut State| {
-                        s.config.dark_mode = !s.config.dark_mode;
-                        s.status_text = if s.config.dark_mode {
-                            "Theme: Dark".to_owned()
-                        } else {
-                            "Theme: Light".to_owned()
-                        };
-                        s.spawn_save_config();
-                    },
-                )),
-        )
+        .justify_between()
+        .items_center()
+        .gap(8.0)
         .child(
             text("APPLICATION CONFIG")
                 .font(type_::SECTION)
                 .color(t.text_secondary),
         )
-        .child(
-            col()
-                .key("settings-config-info")
+        .child(mode_segmented_toggle(
+            "settings",
+            s.settings_edit_mode,
+            tips,
+            t,
+            accent,
+            |s| {
+                s.settings_edit_mode = ConfigEditMode::Simple;
+                s.sync_settings_edits();
+            },
+            |s| {
+                s.settings_edit_mode = ConfigEditMode::Advanced;
+                s.sync_settings_edits();
+            },
+        ));
+
+    let mut root = col()
+        .key("settings-drawer")
+        .w_full()
+        .gap(12.0)
+        .child(mode_header);
+
+    if let Some(err) = &s.settings_json_error {
+        root = root.child(
+            row()
+                .key("settings-config-error")
                 .w_full()
-                .padding(10.0)
-                .gap(6.0)
-                .radius(radius::MD)
-                .fill(t.bg)
-                .border(1.0, t.card_border)
-                .child(text("Config file").font(type_::LABEL).color(t.text))
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(danger.alpha(0.15))
                 .child(
-                    text(cfg_path_str)
-                        .key("settings-config-path")
-                        .w_full()
+                    text(err.clone())
                         .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .truncate(),
-                )
-                .child(hairline(t.separator))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(text("Projects").font(type_::LABEL).color(t.text))
-                        .child(
-                            text(linked_count)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
+                        .color(danger)
+                        .wrap(),
                 ),
-        )
+        );
+    }
+
+    if s.settings_edit_mode == ConfigEditMode::Advanced {
+        root = root
+            .child(
+                text_input(&s.settings_json_edit, type_::MONO_CAPTION)
+                    .key("settings-json-editor")
+                    .label("Application config JSON editor")
+                    .return_inserts_newline(true)
+                    .w_full()
+                    .min_h(260.0)
+                    .padding(10.0)
+                    .radius(radius::SM)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .color(t.text)
+                    .on_edit(|s: &mut State| &mut s.settings_json_edit),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        tip(
+                            primary_button(
+                                "settings-json-apply",
+                                "Apply JSON",
+                                accent,
+                                t.knob,
+                                |s: &mut State| s.apply_advanced_settings_json(),
+                            ),
+                            tips,
+                            "Validate and save the edited AppConfig JSON",
+                        )
+                        .grow(1.0),
+                    )
+                    .child(tip(
+                        secondary_button(
+                            "settings-json-reload",
+                            "Reset",
+                            t,
+                            accent,
+                            |s: &mut State| s.sync_settings_edits(),
+                        ),
+                        tips,
+                        "Discard unsaved JSON edits and reload from current config",
+                    )),
+            );
+    } else {
+        root = root
+            .child(
+                col()
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(
+                        tip(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap(10.0)
+                                .child(
+                                    col()
+                                        .shrink()
+                                        .gap(2.0)
+                                        .child(text("Dark theme").font(type_::LABEL).color(t.text))
+                                        .child(
+                                            text(if s.config.dark_mode { "Dark" } else { "Light" })
+                                                .font(type_::MONO_CAPTION)
+                                                .color(t.text_secondary),
+                                        ),
+                                )
+                                .child(toggle_switch(
+                                    "theme-switch",
+                                    "theme-knob",
+                                    "Dark theme",
+                                    s.config.dark_mode,
+                                    t,
+                                    accent,
+                                    |s: &mut State| {
+                                        s.config.dark_mode = !s.config.dark_mode;
+                                        s.sync_settings_edits();
+                                        s.status_text = if s.config.dark_mode {
+                                            "Theme: Dark".to_owned()
+                                        } else {
+                                            "Theme: Light".to_owned()
+                                        };
+                                        s.spawn_save_config();
+                                    },
+                                )),
+                            tips,
+                            "Switch between dark and light UI themes",
+                        ),
+                    )
+                    .child(hairline(t.separator))
+                    .child(simple_toggle_row(
+                        "tooltips-switch",
+                        "tooltips-knob",
+                        "Enable Tooltips",
+                        "Show helpful hover tooltips on buttons, work item nodes, and configuration fields",
+                        s.config.enable_tooltips,
+                        tips,
+                        t,
+                        accent,
+                        |s: &mut State| {
+                            s.config.enable_tooltips = !s.config.enable_tooltips;
+                            s.sync_settings_edits();
+                            s.status_text = if s.config.enable_tooltips {
+                                "Tooltips enabled".to_owned()
+                            } else {
+                                "Tooltips disabled".to_owned()
+                            };
+                            s.spawn_save_config();
+                        },
+                    ))
+                    .child(hairline(t.separator))
+                    .child(simple_toggle_row(
+                        "autosave-switch",
+                        "autosave-knob",
+                        "Autosave Project",
+                        "Periodically saves project.json in the background after edits",
+                        s.config.autosave_enabled,
+                        tips,
+                        t,
+                        accent,
+                        |s: &mut State| {
+                            s.config.autosave_enabled = !s.config.autosave_enabled;
+                            s.sync_settings_edits();
+                            if s.config.autosave_enabled && s.project_dirty {
+                                s.schedule_autosave();
+                            }
+                            s.status_text = if s.config.autosave_enabled {
+                                "Autosave enabled".to_owned()
+                            } else {
+                                "Autosave disabled".to_owned()
+                            };
+                            s.spawn_save_config();
+                        },
+                    )),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(simple_field_row(
+                        "settings-autosave-secs",
+                        "Autosave (sec)",
+                        "Seconds to wait after edits before autosaving project.json (5–3600)",
+                        &s.settings_autosave_interval_edit,
+                        "30",
+                        tips,
+                        t,
+                        |s| &mut s.settings_autosave_interval_edit,
+                    ))
+                    .child(simple_field_row(
+                        "settings-hf-cache-dir",
+                        "HF Cache Dir",
+                        "Optional override for Hugging Face cache folder (blank uses ~/.cache/huggingface/hub)",
+                        &s.settings_hf_cache_edit,
+                        "~/.cache/huggingface",
+                        tips,
+                        t,
+                        |s| &mut s.settings_hf_cache_edit,
+                    ))
+                    .child(tip(
+                        primary_button(
+                            "settings-simple-apply",
+                            "Save Settings",
+                            accent,
+                            t.knob,
+                            |s: &mut State| s.apply_simple_settings(),
+                        )
+                        .w_full(),
+                        tips,
+                        "Apply autosave interval and HF cache directory changes to config.json",
+                    )),
+            );
+    }
+
+    root.child(
+        col()
+            .key("settings-config-info")
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(text("Config file").font(type_::LABEL).color(t.text))
+            .child(
+                text(cfg_path_str)
+                    .key("settings-config-path")
+                    .w_full()
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(hairline(t.separator))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(text("Projects").font(type_::LABEL).color(t.text))
+                    .child(
+                        text(linked_count)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    ),
+            ),
+    )
 }
 
 fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
     let quick_actions = row()
         .w_full()
         .gap(8.0)
         .child(
-            primary_button(
-                "project-new-modal-btn",
-                "New Project...",
-                accent,
-                t.knob,
-                |s| {
-                    s.open_new_project_modal();
-                },
+            tip(
+                primary_button(
+                    "project-new-modal-btn",
+                    "New Project...",
+                    accent,
+                    t.knob,
+                    |s| {
+                        s.open_new_project_modal();
+                    },
+                ),
+                tips,
+                "Create a new portable project folder with project.json, assets/, prompts/, and outputs/",
             )
             .grow(1.0),
         )
         .child(
-            secondary_button_tx(
-                "project-open-browse-btn",
-                "Open Folder...",
-                t,
-                accent,
-                |s, tx| {
-                    let start_dir = default_projects_parent_dir(s.active_project.as_ref());
-                    let opts = FileDialogOptions {
-                        title: "Open ligma project folder".to_owned(),
-                        directory: Some(start_dir),
-                        ..FileDialogOptions::default()
-                    };
-                    tx.open_folder::<State>(opts, |s, result, _tx| match result {
-                        Ok(Some(path)) => s.spawn_open_project(path),
-                        Ok(None) => {}
-                        Err(err) => {
-                            s.status_text = format!("Folder browser unavailable: {err}");
-                        }
-                    });
-                },
+            tip(
+                secondary_button_tx(
+                    "project-open-browse-btn",
+                    "Open Folder...",
+                    t,
+                    accent,
+                    |s, tx| {
+                        let start_dir = default_projects_parent_dir(s.active_project.as_ref());
+                        let opts = FileDialogOptions {
+                            title: "Open ligma project folder".to_owned(),
+                            directory: Some(start_dir),
+                            ..FileDialogOptions::default()
+                        };
+                        tx.open_folder::<State>(opts, |s, result, _tx| match result {
+                            Ok(Some(path)) => s.spawn_open_project(path),
+                            Ok(None) => {}
+                            Err(err) => {
+                                s.status_text = format!("Folder browser unavailable: {err}");
+                            }
+                        });
+                    },
+                ),
+                tips,
+                "Browse for an existing ligma project directory containing project.json",
             )
             .grow(1.0),
         );
@@ -2634,12 +5349,16 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                                     .truncate(),
                             ),
                     )
-                    .child(primary_button(
-                        "project-save-btn",
-                        "Save",
-                        accent,
-                        t.knob,
-                        |s: &mut State| s.spawn_save_project(),
+                    .child(tip(
+                        primary_button(
+                            "project-save-btn",
+                            "Save",
+                            accent,
+                            t.knob,
+                            |s: &mut State| s.spawn_save_project(),
+                        ),
+                        tips,
+                        "Write project.json to disk now",
                     )),
             ),
         None => col()
@@ -2973,6 +5692,7 @@ fn new_project_modal(s: &State, t: Theme, accent: Color) -> El {
 }
 
 fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
     let auth_card = match &s.hf_auth {
         HfAuthState::SignedIn { username, source } => col()
             .key("hf-auth-card")
@@ -3005,12 +5725,16 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                                     .color(t.text_secondary),
                             ),
                     )
-                    .child(secondary_button(
-                        "hf-logout-btn",
-                        "Sign Out",
-                        t,
-                        accent,
-                        |s: &mut State| s.spawn_hf_logout(),
+                    .child(tip(
+                        secondary_button(
+                            "hf-logout-btn",
+                            "Sign Out",
+                            t,
+                            accent,
+                            |s: &mut State| s.spawn_hf_logout(),
+                        ),
+                        tips,
+                        "Remove stored Hugging Face token from OS keychain",
                     )),
             ),
         HfAuthState::Verifying => col()
@@ -3091,11 +5815,15 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                     .color(t.text_secondary),
             )
     } else {
-        secondary_button("hf-cache-refresh", "Refresh", t, accent, |s: &mut State| {
-            s.spawn_scan_hf_cache()
-        })
-        .w(84.0)
-        .h(26.0)
+        tip(
+            secondary_button("hf-cache-refresh", "Refresh", t, accent, |s: &mut State| {
+                s.spawn_scan_hf_cache()
+            })
+            .w(84.0)
+            .h(26.0),
+            tips,
+            "Rescan the local Hugging Face hub cache for downloaded models and disk sizes",
+        )
     };
 
     let mut cache_section = col().key("hf-cache-section").w_full().gap(8.0).child(
@@ -3779,25 +6507,30 @@ fn main() {
                 s.hf_cache_loaded = true;
                 s.hf_cached_models = vec![
                     CachedModel {
-                        repo_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
+                        repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
                         category: ModelCategory::LocalInference,
-                        size_bytes: 5_368_709_120,
+                        size_bytes: 60_800_000_000,
                         snapshot_count: 1,
-                        path: PathBuf::from("/cache/qwen3"),
+                        path: PathBuf::from("/cache/qwen4"),
+                        gguf_files: vec![
+                            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
+                        ],
                     },
                     CachedModel {
                         repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
                         category: ModelCategory::ImageGeneration,
-                        size_bytes: 29_527_900_160,
+                        size_bytes: 34_725_000_000,
                         snapshot_count: 1,
                         path: PathBuf::from("/cache/flux2"),
+                        gguf_files: Vec::new(),
                     },
                     CachedModel {
                         repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
                         category: ModelCategory::VideoGeneration,
-                        size_bytes: 14_495_514_624,
+                        size_bytes: 34_200_000_000,
                         snapshot_count: 1,
                         path: PathBuf::from("/cache/wan22"),
+                        gguf_files: Vec::new(),
                     },
                 ];
                 s.hf_search_input.text = "flux".to_owned();
@@ -3828,9 +6561,10 @@ fn main() {
                 s.hf_cached_models = vec![CachedModel {
                     repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
                     category: ModelCategory::ImageGeneration,
-                    size_bytes: 29_527_900_160,
+                    size_bytes: 34_725_000_000,
                     snapshot_count: 1,
                     path: PathBuf::from("/cache/flux2"),
+                    gguf_files: Vec::new(),
                 }];
                 s.hf_download = DownloadState::Downloading {
                     repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
@@ -3843,6 +6577,103 @@ fn main() {
             ("light", |s| {
                 s.config.dark_mode = false;
                 s.active_menu = Some(MenuTab::Settings);
+            }),
+            ("tuning", |s| {
+                let mut proj = Project::new("Editorial Studio");
+                let mut img = WorkItem::new_image("img-001", "Hero Portrait");
+                img.expand_prompt = true;
+                let mut vid = WorkItem::new_video("vid-001", "Slow Zoom Clip");
+                vid.inputs.push(WorkInput::WorkItemOutput {
+                    work_item_id: "img-001".to_owned(),
+                    role: InputRole::FirstFrame,
+                });
+                proj.work_items = vec![img, vid];
+                proj.system.local_llm.enabled = true;
+                proj.system.local_llm.model_id = "unsloth/Qwen4-35B-A3B-GGUF".to_owned();
+                s.hf_cached_models = vec![
+                    CachedModel {
+                        repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
+                        category: ModelCategory::LocalInference,
+                        size_bytes: 60_800_000_000,
+                        snapshot_count: 1,
+                        path: PathBuf::from("/cache/qwen4"),
+                        gguf_files: vec![
+                            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
+                        ],
+                    },
+                    CachedModel {
+                        repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                        category: ModelCategory::ImageGeneration,
+                        size_bytes: 34_725_000_000,
+                        snapshot_count: 1,
+                        path: PathBuf::from("/cache/flux2"),
+                        gguf_files: Vec::new(),
+                    },
+                    CachedModel {
+                        repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+                        category: ModelCategory::VideoGeneration,
+                        size_bytes: 34_200_000_000,
+                        snapshot_count: 1,
+                        path: PathBuf::from("/cache/wan22"),
+                        gguf_files: Vec::new(),
+                    },
+                ];
+                s.active_project = Some(ProjectHandle {
+                    root: PathBuf::from("/projects/editorial-studio"),
+                    project: proj,
+                });
+                s.expanded_items.insert("img-001".to_owned());
+                s.expanded_items.insert("vid-001".to_owned());
+                s.select_tree_node(TreeSelection::WorkItemConfig("vid-001".to_owned()));
+                s.status_text = "Editing Tuning (Simple mode)".to_owned();
+            }),
+            ("system-config", |s| {
+                let mut proj = Project::new("Editorial Studio");
+                proj.system.local_llm.enabled = true;
+                proj.system.local_llm.model_id = "unsloth/Qwen4-35B-A3B-GGUF".to_owned();
+                s.hf_cached_models = vec![CachedModel {
+                    repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
+                    category: ModelCategory::LocalInference,
+                    size_bytes: 60_800_000_000,
+                    snapshot_count: 1,
+                    path: PathBuf::from("/cache/qwen4"),
+                    gguf_files: vec![
+                        "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
+                    ],
+                }];
+                s.active_project = Some(ProjectHandle {
+                    root: PathBuf::from("/projects/editorial-studio"),
+                    project: proj,
+                });
+                s.select_tree_node(TreeSelection::SystemConfig);
+                s.status_text = "Editing System Config (Simple mode)".to_owned();
+            }),
+            ("report", |s| {
+                let mut proj = Project::new("Editorial Studio");
+                let wi = WorkItem::new_video("vid-001", "Slow Zoom Clip");
+                proj.work_items = vec![wi];
+                s.active_project = Some(ProjectHandle {
+                    root: PathBuf::from("/projects/editorial-studio"),
+                    project: proj,
+                });
+                s.expanded_items.insert("vid-001".to_owned());
+                let rep = ExecutionReport {
+                    work_item_id: "vid-001".to_owned(),
+                    work_item_name: "Slow Zoom Clip".to_owned(),
+                    stage: "Python Worker (wan22)".to_owned(),
+                    summary: "CUDA out of memory. Tried to allocate 1.42 GiB".to_owned(),
+                    details: "Traceback (most recent call last):\n  File \"worker/main.py\", line 142, in execute_run_item\n    adapter.run_item(...)\ntorch.OutOfMemoryError: CUDA out of memory.".to_owned(),
+                    exit_code: None,
+                };
+                s.work_item_states.insert(
+                    "vid-001".to_owned(),
+                    WorkItemRunState::Failed(rep.summary.clone()),
+                );
+                s.work_item_reports
+                    .insert("vid-001".to_owned(), rep.clone());
+                s.preview = PreviewContent::Report(rep);
+                s.select_tree_node(TreeSelection::WorkItemPrompt("vid-001".to_owned()));
+                s.status_text = "Work item `vid-001` failed: CUDA out of memory".to_owned();
             }),
         ],
         ..AppSpec::new("ligma", (1120.0, 720.0), State::default, view)
@@ -4069,6 +6900,7 @@ mod tests {
                     size_bytes: 1024,
                     snapshot_count: 1,
                     path: PathBuf::from("/tmp/flux"),
+                    gguf_files: Vec::new(),
                 }])))
         );
         let (hx, hy) = rt.find("menu-hf").unwrap();
@@ -4206,6 +7038,13 @@ mod tests {
         rt.pointer_down(px, py);
         rt.pointer_up(px, py);
         rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.tree_selection,
+            TreeSelection::WorkItemPrompt("img-001".to_owned()),
+            "clicking tree-wi-0-prompt at ({px},{py}) should select img-001 prompt, presented={:?}, tree={:?}",
+            rt.presented("tree-wi-0-prompt"),
+            rt.presented("workspace-tree"),
+        );
         rt.state.editor_text = TextEdit::new("Custom studio lighting prompt");
         let (ax, ay) = rt.find("editor-apply-btn").unwrap();
         rt.pointer_down(ax, ay);
@@ -4213,7 +7052,10 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             rt.state.active_project.as_ref().unwrap().project.work_items[0].prompt,
-            "Custom studio lighting prompt"
+            "Custom studio lighting prompt",
+            "editor_error={:?}, apply=({ax},{ay}), apply_rect={:?}",
+            rt.state.editor_error,
+            rt.presented("editor-apply-btn"),
         );
     }
 
@@ -4234,5 +7076,159 @@ mod tests {
 
         assert!(s.apply_event(AppEvent::ConfigSaved(Err("disk full".to_owned()))));
         assert!(s.status_text.contains("disk full"));
+    }
+
+    #[test]
+    fn simple_advanced_modes_model_specific_fields_tooltips_rename_and_reports_work() {
+        let mut proj = Project::new("Studio");
+        let flux_item = WorkItem::new_image("img-001", "Flux Shot");
+        let wan_item = WorkItem::new_video("vid-001", "Wan Clip");
+        let mut qwen_item = WorkItem::new_image("img-002", "Qwen Edit");
+        qwen_item.adapter = ModelAdapter::QwenImageEdit;
+        qwen_item.model_id = "unsloth/Qwen-Image-Edit-2511-GGUF".to_owned();
+        proj.work_items = vec![flux_item, wan_item, qwen_item];
+
+        let mut init_state = State::default();
+        assert!(
+            init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+                root: PathBuf::from("/tmp/studio"),
+                project: proj,
+            })))
+        );
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+        // FLUX.2-klein must NOT show Negative Prompt in the tree; Wan 2.2 and Qwen-Image-Edit MUST.
+        // img-001 starts expanded from ProjectOpened.
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("tree-wi-0-neg").is_none());
+
+        // Collapse img-001 and expand vid-001 via UI expand buttons.
+        let (e0x, e0y) = rt.find("tree-wi-expand-0").unwrap();
+        rt.pointer_down(e0x, e0y);
+        rt.pointer_up(e0x, e0y);
+        rt.frame(1.0 / 60.0);
+
+        let (e1x, e1y) = rt.find("tree-wi-expand-1").unwrap();
+        rt.pointer_down(e1x, e1y);
+        rt.pointer_up(e1x, e1y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("tree-wi-1-neg").is_some());
+
+        // Verify model-specific capability matrix directly.
+        let flux_caps =
+            ModelAdapter::Flux2KleinKv.capabilities("black-forest-labs/FLUX.2-klein-9b-kv");
+        assert!(!flux_caps.uses_negative_prompt);
+        assert!(!flux_caps.uses_video_timing);
+        let wan_caps = ModelAdapter::Wan22.capabilities("Wan-AI/Wan2.2-I2V-A14B-Diffusers");
+        assert!(wan_caps.uses_negative_prompt);
+        assert!(wan_caps.uses_video_timing);
+        assert!(wan_caps.uses_guidance_scale_2);
+        let qwen_caps =
+            ModelAdapter::QwenImageEdit.capabilities("unsloth/Qwen-Image-Edit-2511-GGUF");
+        assert!(qwen_caps.uses_negative_prompt);
+        assert!(qwen_caps.uses_true_cfg_scale);
+        assert!(qwen_caps.uses_gguf_file);
+
+        // Open Tuning for vid-001 via tree click -> defaults to Simple mode.
+        rt.click("tree-wi-1-config");
+        assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Simple);
+        assert!(rt.find("simple-tuning-config").is_some());
+        assert!(rt.find("dd-wi-model").is_some());
+        assert!(rt.find("wi-true-cfg").is_none());
+
+        // Toggle Advanced mode -> raw JSON editor appears; toggle back -> Simple form appears.
+        rt.click("editor-mode-advanced");
+        assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Advanced);
+        assert!(rt.find("workspace-text-editor").is_some());
+
+        rt.click("editor-mode-simple");
+        assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Simple);
+        assert!(rt.find("simple-tuning-config").is_some());
+
+        // Collapse vid-001 and expand img-002 (Qwen-Image-Edit) -> Negative Prompt shown.
+        rt.click("tree-wi-expand-1");
+        rt.click("tree-wi-expand-2");
+        assert!(rt.find("tree-wi-2-neg").is_some());
+
+        // Rename work item cleanly.
+        rt.state.begin_rename_work_item("img-001".to_owned());
+        rt.state.rename_edit = TextEdit::new("Hero Portrait");
+        rt.state.commit_rename_work_item();
+        assert_eq!(
+            rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
+            "Hero Portrait"
+        );
+
+        // Prompt expansion preserves original prompt and stores expanded_prompt separately.
+        let orig_prompt = rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .prompt
+            .clone();
+        assert!(
+            rt.state
+                .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemPromptExpanded {
+                    work_item_id: "img-001".to_owned(),
+                    expanded_prompt: "Expanded rich studio lighting portrait".to_owned(),
+                    expanded_negative_prompt: None,
+                }))
+        );
+        let wi0 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert_eq!(wi0.prompt, orig_prompt);
+        assert_eq!(
+            wi0.expanded_prompt.as_deref(),
+            Some("Expanded rich studio lighting portrait")
+        );
+
+        // Failure event populates read-only ExecutionReport in Preview panel.
+        let rep = ExecutionReport {
+            work_item_id: "vid-001".to_owned(),
+            work_item_name: "Wan Clip".to_owned(),
+            stage: "Python Worker (wan22)".to_owned(),
+            summary: "CUDA OOM".to_owned(),
+            details: "Traceback: OOM".to_owned(),
+            exit_code: Some(1),
+        };
+        assert!(
+            rt.state
+                .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemFailed {
+                    work_item_id: "vid-001".to_owned(),
+                    message: "CUDA OOM".to_owned(),
+                    report: rep,
+                }))
+        );
+        // Trigger UI click on the failed badge to open the read-only report in Preview.
+        let (e2x, e2y) = rt.find("tree-wi-expand-2").unwrap();
+        rt.pointer_down(e2x, e2y);
+        rt.pointer_up(e2x, e2y);
+        rt.frame(1.0 / 60.0);
+        let (fx, fy) = rt.find("wi-failed-badge-1").unwrap();
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("preview-report-body").is_some());
+        assert!(rt.find("preview-report-copy").is_some());
+
+        // Settings drawer supports Simple <-> Advanced JSON toggle and Enable Tooltips toggle.
+        let (mx, my) = rt.find("menu-settings").unwrap();
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.config.enable_tooltips);
+        assert!(rt.find("tooltips-switch").is_some());
+        let (tx, ty) = rt.find("tooltips-switch").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.config.enable_tooltips);
+
+        let (sax, say) = rt.find("settings-mode-advanced").unwrap();
+        rt.pointer_down(sax, say);
+        rt.pointer_up(sax, say);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-json-editor").is_some());
     }
 }

@@ -8,10 +8,14 @@ Protocol:
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
+import signal
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +92,34 @@ class PipelineManager:
             cleanup_gpu()
 
 
+def _install_parent_death_watchdog() -> None:
+    """Guarantees the worker terminates cleanly if the parent `ligma` process dies or is killed."""
+    orig_ppid = os.getppid()
+    if sys.platform == "linux":
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            PR_SET_PDEATHSIG = 1
+            libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+        except Exception:
+            pass
+
+    def _on_signal(*_args: object) -> None:
+        os._exit(1)
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+    except Exception:
+        pass
+
+    def _watch_ppid() -> None:
+        while True:
+            time.sleep(1.0)
+            if os.getppid() != orig_ppid:
+                os._exit(1)
+
+    threading.Thread(target=_watch_ppid, daemon=True).start()
+
+
 def execute_run_item(
     manager: PipelineManager,
     cmd: dict[str, Any],
@@ -98,6 +130,16 @@ def execute_run_item(
     system = dict(cmd.get("system", {}))
     item = dict(cmd["item"])
     resolved_inputs = list(cmd.get("resolved_inputs", []))
+
+    # Use expanded prompts when prompt expansion is enabled and present, without mutating
+    # the user's saved original prompts.
+    if item.get("expand_prompt"):
+        expanded_pos = item.get("expanded_prompt")
+        if isinstance(expanded_pos, str) and expanded_pos.strip():
+            item["prompt"] = expanded_pos
+        expanded_neg = item.get("expanded_negative_prompt")
+        if isinstance(expanded_neg, str) and expanded_neg.strip():
+            item["negative_prompt"] = expanded_neg
 
     configure_cuda_env(system)
 
@@ -161,10 +203,19 @@ def execute_run_item(
     except CancelledError:
         emit_event({"id": job_id, "event": "cancelled"})
     except Exception as exc:
-        emit_event({"id": job_id, "event": "error", "message": str(exc)})
+        tb = traceback.format_exc()
+        sys.stderr.write(tb + "\n")
+        sys.stderr.flush()
+        # Free VRAM after failures (especially OOM) so subsequent independent items can proceed.
+        if "out of memory" in str(exc).lower() or "cuda" in str(exc).lower():
+            manager.unload()
+        else:
+            cleanup_gpu()
+        emit_event({"id": job_id, "event": "error", "message": str(exc), "details": tb})
 
 
 def main() -> int:
+    _install_parent_death_watchdog()
     manager = PipelineManager()
     cancel_flag = threading.Event()
     active_thread: threading.Thread | None = None
