@@ -5,7 +5,7 @@ edition = "2024"
 description = "Local Image Generation and Media Application"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "477074258972d2fed0321a2c11b7a625d91f47d7", default-features = true }
+rune = { git = "https://github.com/anomalyco/rune", rev = "477074258972d2fed0321a2c11b7a625d91f47d7", default-features = true, features = ["native-file-dialog"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "3"
