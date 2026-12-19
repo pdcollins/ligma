@@ -2,19 +2,143 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump mode (auto inspects Conventional Commits since last tag)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    name: Compute SemVer tag
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.semver.outputs.should_release }}
+      tag: ${{ steps.semver.outputs.tag }}
+      version: ${{ steps.semver.outputs.version }}
+      bump: ${{ steps.semver.outputs.bump }}
+      create_tag: ${{ steps.semver.outputs.create_tag }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine next SemVer version
+        id: semver
+        shell: bash
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          set -euo pipefail
+
+          # Manual tag push (e.g. v1.0.0) uses that exact tag directly.
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "bump=manual" >> "$GITHUB_OUTPUT"
+            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+            echo "Using manually pushed tag ${TAG}"
+            exit 0
+          fi
+
+          # Respect explicit [skip release] opt-out in HEAD commit message.
+          HEAD_MSG="$(git log -1 --pretty=%B)"
+          if [[ "$INPUT_BUMP" == "auto" ]] && grep -qi '\[skip release\]' <<< "$HEAD_MSG"; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping release due to [skip release] in HEAD commit message."
+            exit 0
+          fi
+
+          # Skip if HEAD is already tagged with a SemVer tag (unless forced via workflow_dispatch).
+          EXISTING_HEAD_TAG="$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*' | head -n1 || true)"
+          if [[ "$INPUT_BUMP" == "auto" && -n "$EXISTING_HEAD_TAG" ]]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "HEAD is already tagged with ${EXISTING_HEAD_TAG}; skipping duplicate release."
+            exit 0
+          fi
+
+          LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)"
+          if [[ -z "$LAST_TAG" ]]; then
+            MAJOR=0; MINOR=0; PATCH=0
+            RANGE="HEAD"
+          else
+            VER="${LAST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+            RANGE="${LAST_TAG}..HEAD"
+          fi
+
+          if [[ "$INPUT_BUMP" != "auto" ]]; then
+            BUMP="$INPUT_BUMP"
+          else
+            SUBJECTS="$(git log --format=%s "$RANGE")"
+            BODIES="$(git log --format=%b "$RANGE")"
+            if grep -Eq '^[a-zA-Z0-9_-]+(\([^)]+\))?!:' <<< "$SUBJECTS" \
+               || grep -Eq '(^|[[:space:]])BREAKING[ -]CHANGE:' <<< "$BODIES"; then
+              BUMP="major"
+            elif grep -Eq '^feat(\([^)]+\))?:' <<< "$SUBJECTS"; then
+              BUMP="minor"
+            else
+              BUMP="patch"
+            fi
+          fi
+
+          case "$BUMP" in
+            major)
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+              ;;
+            minor)
+              MINOR=$((MINOR + 1))
+              PATCH=0
+              ;;
+            patch)
+              PATCH=$((PATCH + 1))
+              ;;
+            *)
+              echo "Unknown bump type: $BUMP" >&2
+              exit 1
+              ;;
+          esac
+
+          NEXT_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          NEXT_TAG="v${NEXT_VERSION}"
+          echo "Last tag: ${LAST_TAG:-none} -> Bump: ${BUMP} -> Next tag: ${NEXT_TAG}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "bump=${BUMP}" >> "$GITHUB_OUTPUT"
+          echo "create_tag=true" >> "$GITHUB_OUTPUT"
+
   build:
     name: Package (${{ matrix.artifact }})
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -68,9 +192,9 @@ jobs:
       - name: Package macOS .app and .dmg
         if: matrix.os == 'macos-latest'
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.1.0"; fi
           APP_DIR="dist/dmg-root/Ligma.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp target/release/ligma "$APP_DIR/Contents/MacOS/ligma"
@@ -115,11 +239,29 @@ jobs:
           path: dist/${{ matrix.artifact }}.${{ matrix.ext }}
 
   publish:
-    name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Tag & Publish GitHub Release
+    needs: [version, build]
+    if: needs.version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        if: needs.version.outputs.create_tag == 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Create and push annotated SemVer tag
+        if: needs.version.outputs.create_tag == 'true'
+        shell: bash
+        env:
+          NEXT_TAG: ${{ needs.version.outputs.tag }}
+          BUMP: ${{ needs.version.outputs.bump }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEXT_TAG" "${GITHUB_SHA}" -m "Release ${NEXT_TAG} (${BUMP} bump)"
+          git push origin "$NEXT_TAG"
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -133,6 +275,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
           files: release-assets/*
           generate_release_notes: true
           draft: false

@@ -16,6 +16,7 @@ Load this file whenever adding features, changing UI layout/behavior, adding dep
 | **Module structure, worker protocol, or LAN API** | [`docs/architecture.md`](../architecture.md) (and `docs/context/*.md` if a pinned API changed) |
 | **OS-specific code or bundled paths** | Gate with `#[cfg(target_os = "...")]` for **macOS, Linux, and Windows**; verify no unused warnings on non-host OSes; keep `worker/` lookup compatible with packaged `.app`/`.tar.gz`/`.zip` layouts |
 | **CI, build prerequisites, or release packaging** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml), [`.github/workflows/release.yml`](../../.github/workflows/release.yml), [`CONTRIBUTING.md`](../../CONTRIBUTING.md), [`README.md`](../../README.md) |
+| **Commit message on `main`** | Use Conventional Commits to drive automatic SemVer tagging in `release.yml`: `feat!:` / `BREAKING CHANGE:` (major), `feat:` (minor), `fix:` / other (patch), or `[skip release]` to skip |
 
 ---
 

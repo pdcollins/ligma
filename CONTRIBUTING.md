@@ -41,6 +41,15 @@ cargo run -- --snap target/preview.png
 cargo run -- --tree target/tree.json --settle
 ```
 
+## Commit Conventions & Automated Releases
+
+Merges to `main` automatically bump the SemVer tag (`vX.Y.Z`) and publish a GitHub Release via [`.github/workflows/release.yml`](.github/workflows/release.yml) based on Conventional Commit prefixes:
+
+- `feat!:` / `fix!:` or `BREAKING CHANGE:` in commit body → **major** (`X+1.0.0`)
+- `feat:` / `feat(scope):` → **minor** (`X.Y+1.0`)
+- `fix:`, `perf:`, `refactor:`, `docs:`, `build:`, `chore:` (or other commits) → **patch** (`X.Y.Z+1`)
+- Include `[skip release]` in the commit message to skip creating a release for trivial changes.
+
 ## License
 
 By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
