@@ -1044,7 +1044,6 @@ impl Project {
 
     /// Returns the transitive list of work item IDs (in project order) that depend on
     /// `parent_id` via `WorkInput::WorkItemOutput`.
-    #[allow(dead_code)]
     pub fn dependent_work_items(&self, parent_id: &str) -> Vec<String> {
         let mut affected: HashSet<String> = HashSet::new();
         affected.insert(parent_id.to_owned());
@@ -1079,7 +1078,6 @@ impl Project {
     /// items). Any `WorkInput::WorkItemOutput` references are resolved to the concrete
     /// `OutputRef` (if a matching historical output record exists) or `AssetFile` path from
     /// when the item was generated.
-    #[allow(dead_code)]
     pub fn restore_single_work_item_from_record(
         &mut self,
         record_id: &str,

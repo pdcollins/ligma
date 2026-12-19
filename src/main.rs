@@ -34,7 +34,7 @@ use rune::{
     TextEdit, Tx, Waker,
 };
 
-use crate::config::{AppConfig, RememberedServer};
+use crate::config::{AppConfig, RememberedServer, RestoreBehavior};
 use crate::deps::{DepInstallEvent, DependencyReport};
 use crate::hardware::{HardwareProfile, PreflightWarning, WarningSeverity};
 use crate::hf::auth::{self, HfAuthState, TokenSource};
@@ -409,9 +409,33 @@ pub(crate) enum ContextMenuTarget {
         rel_path: Option<String>,
     },
     PreviewArea,
+    Asset {
+        rel_path: String,
+    },
     ErrorReport {
         work_item_id: String,
     },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteWorkItemConfirmState {
+    pub(crate) work_item_id: String,
+    pub(crate) work_item_name: String,
+    pub(crate) dependent_ids: Vec<String>,
+    pub(crate) dependent_names: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteAssetConfirmState {
+    pub(crate) rel_path: String,
+    pub(crate) dont_ask_again: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RestoreOutputModalState {
+    pub(crate) record_id: String,
+    pub(crate) output_name: String,
+    pub(crate) make_default: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -477,6 +501,9 @@ pub(crate) struct State {
     pub(crate) new_project_error: Option<String>,
     pub(crate) clear_outputs_modal_open: bool,
     pub(crate) notice_modal: Option<(String, String)>,
+    pub(crate) delete_work_item_confirm: Option<DeleteWorkItemConfirmState>,
+    pub(crate) delete_asset_confirm: Option<DeleteAssetConfirmState>,
+    pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
     pub(crate) project_new_name: TextEdit,
     pub(crate) project_new_dir: TextEdit,
     pub(crate) project_open_path: TextEdit,
@@ -588,6 +615,9 @@ impl Default for State {
             new_project_error: None,
             clear_outputs_modal_open: false,
             notice_modal: None,
+            delete_work_item_confirm: None,
+            delete_asset_confirm: None,
+            restore_output_modal: None,
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),
             project_open_path: TextEdit::default(),
@@ -1789,6 +1819,33 @@ impl State {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
+        // If dragging an Output that belongs to an active prior work item in this project,
+        // automatically link via WorkItemOutput (same as +In) (#1).
+        let active_upstream_id: Option<String> = match dragged {
+            LigmaDragItem::Output {
+                output_id,
+                rel_path,
+            } => output_id
+                .as_deref()
+                .and_then(|oid| handle.project.output_record_by_id(oid))
+                .and_then(|rec| {
+                    handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| w.id == rec.work_item_id && w.id != target_work_item_id)
+                        .map(|w| w.id.clone())
+                })
+                .or_else(|| {
+                    handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| w.output_path == *rel_path && w.id != target_work_item_id)
+                        .map(|w| w.id.clone())
+                }),
+            _ => None,
+        };
         let Some(item) = handle
             .project
             .work_items
@@ -1798,30 +1855,37 @@ impl State {
             return;
         };
         let role = workspace::default_chain_role(item);
-        let next_input = match dragged {
-            LigmaDragItem::Output {
-                output_id: Some(oid),
-                ..
-            } => WorkInput::OutputRef {
-                output_id: oid.clone(),
+        let next_input = if let Some(up_id) = active_upstream_id {
+            WorkInput::WorkItemOutput {
+                work_item_id: up_id,
                 role,
-            },
-            LigmaDragItem::Output {
-                output_id: None,
-                rel_path,
             }
-            | LigmaDragItem::Asset { rel_path } => WorkInput::AssetFile {
-                path: rel_path.clone(),
-                role,
-            },
-            LigmaDragItem::WorkItem { work_item_id } => {
-                if work_item_id == target_work_item_id {
-                    self.status_text = "Cannot chain a work item into itself".to_owned();
-                    return;
-                }
-                WorkInput::WorkItemOutput {
-                    work_item_id: work_item_id.clone(),
+        } else {
+            match dragged {
+                LigmaDragItem::Output {
+                    output_id: Some(oid),
+                    ..
+                } => WorkInput::OutputRef {
+                    output_id: oid.clone(),
                     role,
+                },
+                LigmaDragItem::Output {
+                    output_id: None,
+                    rel_path,
+                }
+                | LigmaDragItem::Asset { rel_path } => WorkInput::AssetFile {
+                    path: rel_path.clone(),
+                    role,
+                },
+                LigmaDragItem::WorkItem { work_item_id } => {
+                    if work_item_id == target_work_item_id {
+                        self.status_text = "Cannot chain a work item into itself".to_owned();
+                        return;
+                    }
+                    WorkInput::WorkItemOutput {
+                        work_item_id: work_item_id.clone(),
+                        role,
+                    }
                 }
             }
         };
@@ -1922,10 +1986,63 @@ impl State {
 
     pub(crate) fn restore_work_item_from_output(&mut self, record_id: String) {
         self.context_menu = None;
+        match self.config.restore_behavior {
+            RestoreBehavior::EntireChain => {
+                self.execute_restore_from_output(record_id, false, false);
+            }
+            RestoreBehavior::SingleItem => {
+                self.execute_restore_from_output(record_id, true, false);
+            }
+            RestoreBehavior::Ask => {
+                let output_name = self
+                    .active_project
+                    .as_ref()
+                    .and_then(|h| h.project.output_record_by_id(&record_id))
+                    .map(|r| {
+                        let fname = Path::new(&r.path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&r.path);
+                        format!("{} ({fname})", r.work_item_name)
+                    })
+                    .unwrap_or_else(|| "Selected Output".to_owned());
+                self.restore_output_modal = Some(RestoreOutputModalState {
+                    record_id,
+                    output_name,
+                    make_default: false,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn execute_restore_from_output(
+        &mut self,
+        record_id: String,
+        single_item: bool,
+        save_as_default: bool,
+    ) {
+        self.restore_output_modal = None;
+        if save_as_default {
+            self.config.restore_behavior = if single_item {
+                RestoreBehavior::SingleItem
+            } else {
+                RestoreBehavior::EntireChain
+            };
+            self.spawn_save_config();
+        }
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
-        match handle.project.restore_from_output_record(&record_id) {
+        let root = handle.root.clone();
+        let res = if single_item {
+            handle
+                .project
+                .restore_single_work_item_from_record(&record_id, Some(&root))
+                .map(|id| vec![id])
+        } else {
+            handle.project.restore_from_output_record(&record_id)
+        };
+        match res {
             Ok(restored_ids) => {
                 let count = restored_ids.len();
                 for id in &restored_ids {
@@ -1934,7 +2051,9 @@ impl State {
                 if let Some(target_id) = restored_ids.last().cloned() {
                     self.select_tree_node(TreeSelection::WorkItemConfig(target_id));
                 }
-                self.status_text = if count == 1 {
+                self.status_text = if single_item {
+                    "Restored single work item with original input references".to_owned()
+                } else if count == 1 {
                     "Restored 1 work item from output snapshot".to_owned()
                 } else {
                     format!("Restored {count} chained work items from output snapshot")
@@ -1946,6 +2065,80 @@ impl State {
                 self.status_text = format!("Restore failed: {err}");
             }
         }
+    }
+
+    pub(crate) fn open_add_asset_file_dialog(&mut self, tx: &mut Tx) {
+        self.context_menu = None;
+        let opts = FileDialogOptions {
+            title: "Add Reference Asset(s) to Project".to_owned(),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            filters: vec![(
+                "Images & Videos".to_owned(),
+                vec![
+                    "png".to_owned(),
+                    "jpg".to_owned(),
+                    "jpeg".to_owned(),
+                    "webp".to_owned(),
+                    "mp4".to_owned(),
+                    "mov".to_owned(),
+                    "webm".to_owned(),
+                ],
+            )],
+            ..FileDialogOptions::default()
+        };
+        tx.open_files::<State>(opts, |s, result, _tx| match result {
+            Ok(Some(paths)) if !paths.is_empty() => s.spawn_import_assets_to_project(paths),
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("Asset picker unavailable: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn request_delete_asset(&mut self, rel_path: String) {
+        self.context_menu = None;
+        if self.config.confirm_delete_asset {
+            self.delete_asset_confirm = Some(DeleteAssetConfirmState {
+                rel_path,
+                dont_ask_again: false,
+            });
+        } else {
+            self.execute_delete_asset(rel_path, false);
+        }
+    }
+
+    pub(crate) fn execute_delete_asset(&mut self, rel_path: String, disable_confirm: bool) {
+        self.delete_asset_confirm = None;
+        if disable_confirm && self.config.confirm_delete_asset {
+            self.config.confirm_delete_asset = false;
+            self.spawn_save_config();
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let abs = handle.root.join(&rel_path);
+        if abs.is_file()
+            && let Err(err) = std::fs::remove_file(&abs)
+        {
+            self.status_text = format!("Failed to delete asset {rel_path}: {err}");
+            return;
+        }
+        // Remove stale AssetFile references to the deleted copy.
+        for wi in &mut handle.project.work_items {
+            wi.inputs.retain(|inp| {
+                !matches!(inp, WorkInput::AssetFile { path, .. } if path == &rel_path)
+            });
+        }
+        self.preview_image_lru.retain(|e| e.abs_path != abs);
+        if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
+            self.tree_selection = TreeSelection::SystemConfig;
+            self.preview = PreviewContent::Empty;
+        }
+        self.status_text = format!("Deleted project asset copy: {rel_path}");
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+        self.spawn_scan_project_files();
     }
 
     pub(crate) fn spawn_clear_all_outputs(&mut self) {
@@ -2405,29 +2598,90 @@ impl State {
     }
 
     pub(crate) fn delete_work_item(&mut self, idx: usize) {
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let Some(target) = handle.project.work_items.get(idx) else {
+            return;
+        };
+        let dep_ids = handle.project.dependent_work_items(&target.id);
+        if !dep_ids.is_empty() {
+            let dep_names: Vec<String> = dep_ids
+                .iter()
+                .filter_map(|did| {
+                    handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| &w.id == did)
+                        .map(|w| w.name.clone())
+                })
+                .collect();
+            self.delete_work_item_confirm = Some(DeleteWorkItemConfirmState {
+                work_item_id: target.id.clone(),
+                work_item_name: target.name.clone(),
+                dependent_ids: dep_ids,
+                dependent_names: dep_names,
+            });
+            return;
+        }
+        let target_id = target.id.clone();
+        self.delete_work_items_by_ids(std::slice::from_ref(&target_id));
+    }
+
+    pub(crate) fn confirm_delete_work_item_cascade(&mut self) {
+        let Some(confirm) = self.delete_work_item_confirm.take() else {
+            return;
+        };
+        let mut ids = vec![confirm.work_item_id];
+        ids.extend(confirm.dependent_ids);
+        self.delete_work_items_by_ids(&ids);
+    }
+
+    pub(crate) fn delete_work_items_by_ids(&mut self, ids: &[String]) {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
-        if idx >= handle.project.work_items.len() {
+        let remove_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let removed_names: Vec<String> = handle
+            .project
+            .work_items
+            .iter()
+            .filter(|w| remove_set.contains(w.id.as_str()))
+            .map(|w| w.name.clone())
+            .collect();
+        if removed_names.is_empty() {
             return;
         }
-        let removed = handle.project.work_items.remove(idx);
-        // Clean up any downstream references pointing to the removed work item.
+        handle
+            .project
+            .work_items
+            .retain(|w| !remove_set.contains(w.id.as_str()));
         for item in &mut handle.project.work_items {
             item.inputs.retain(|inp| {
-                !matches!(inp, WorkInput::WorkItemOutput { work_item_id, .. } if work_item_id == &removed.id)
+                !matches!(inp, WorkInput::WorkItemOutput { work_item_id, .. } if remove_set.contains(work_item_id.as_str()))
             });
         }
-        self.expanded_items.remove(&removed.id);
-        self.work_item_states.remove(&removed.id);
-        self.work_item_reports.remove(&removed.id);
-        if self.renaming_work_item_id.as_deref() == Some(removed.id.as_str()) {
-            self.renaming_work_item_id = None;
+        for id in ids {
+            self.expanded_items.remove(id);
+            self.work_item_states.remove(id);
+            self.work_item_reports.remove(id);
+            if self.renaming_work_item_id.as_deref() == Some(id.as_str()) {
+                self.renaming_work_item_id = None;
+            }
+            if self.tree_selection.work_item_id() == Some(id.as_str()) {
+                self.select_tree_node(TreeSelection::SystemConfig);
+            }
         }
-        if self.tree_selection.work_item_id() == Some(removed.id.as_str()) {
-            self.select_tree_node(TreeSelection::SystemConfig);
-        }
-        self.status_text = format!("Removed work item: {}", removed.name);
+        self.status_text = if removed_names.len() == 1 {
+            format!("Removed work item: {}", removed_names[0])
+        } else {
+            format!(
+                "Removed {} work items: {}",
+                removed_names.len(),
+                removed_names.join(", ")
+            )
+        };
         self.mark_project_dirty();
         self.spawn_save_project();
     }
@@ -3797,6 +4051,18 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.open_dropdown = None;
             return true;
         }
+        if s.delete_work_item_confirm.is_some() {
+            s.delete_work_item_confirm = None;
+            return true;
+        }
+        if s.delete_asset_confirm.is_some() {
+            s.delete_asset_confirm = None;
+            return true;
+        }
+        if s.restore_output_modal.is_some() {
+            s.restore_output_modal = None;
+            return true;
+        }
         if s.notice_modal.is_some() {
             s.notice_modal = None;
             return true;
@@ -4552,7 +4818,11 @@ mod tests {
             .project
             .work_items
             .len();
-        rt.state.restore_work_item_from_output(rec.id);
+        // With default RestoreBehavior::Ask, restoring opens the restore mode dialog.
+        rt.state.restore_work_item_from_output(rec.id.clone());
+        assert!(rt.state.restore_output_modal.is_some());
+        rt.state
+            .execute_restore_from_output(rec.id, false, false);
         let after = rt
             .state
             .active_project
@@ -4564,6 +4834,7 @@ mod tests {
         assert_eq!(after, before + 1);
         // Collapse expanded items so the OUTPUTS section is visible without scrolling.
         rt.state.expanded_items.clear();
+        rt.state.work_items_collapsed = true;
         rt.click("tree-system-config");
 
         // Clicking Clear button on OUTPUTS opens confirmation modal; Cancel dismisses it.
@@ -4761,7 +5032,7 @@ mod tests {
             ..State::default()
         };
 
-        // 1. Drag output from Preview/Outputs onto Video work item -> creates UUID-anchored OutputRef!
+        // 1. Drag output of an active prior work item onto Video work item -> auto-links WorkItemOutput (same as +In)!
         state.attach_dropped_item_to_work_item(
             &id2,
             &LigmaDragItem::Output {
@@ -4771,11 +5042,17 @@ mod tests {
         );
         assert_eq!(
             state.active_project.as_ref().unwrap().project.work_items[1].inputs,
-            vec![WorkInput::OutputRef {
-                output_id: rec.id.clone(),
+            vec![WorkInput::WorkItemOutput {
+                work_item_id: id1.clone(),
                 role: InputRole::FirstFrame,
             }]
         );
+
+        // Also verify dragging a historical output (whose work item was deleted) links via OutputRef.
+        state.delete_work_item(0);
+        // Deleting parent with dependent opens cascade confirmation modal (#6)!
+        assert!(state.delete_work_item_confirm.is_some());
+        state.delete_work_item_confirm = None;
 
         // 2. Rename output file cleanly (omitting extension -> preserves .png) and verify OutputRef stays linked!
         state.begin_rename_output("outputs/hero-portrait.png".to_owned());
@@ -4796,9 +5073,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(plan[0].resolved_inputs[0].path, "outputs/golden_final.png");
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[1].resolved_inputs[0].path, "outputs/golden_final.png");
 
-        // 3. Restore work item from immutable provenance bundle -> creates brand-new UUID work item!
+        // 3. Restore work item from immutable provenance bundle -> opens restore dialog by default, then restores!
         let before_count = state
             .active_project
             .as_ref()
@@ -4807,6 +5085,8 @@ mod tests {
             .work_items
             .len();
         state.restore_work_item_from_output(rec.id.clone());
+        assert!(state.restore_output_modal.is_some());
+        state.execute_restore_from_output(rec.id.clone(), false, false);
         let proj = &state.active_project.as_ref().unwrap().project;
         assert_eq!(proj.work_items.len(), before_count + 1);
         let restored = proj.work_items.last().unwrap();

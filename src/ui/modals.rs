@@ -14,8 +14,306 @@ use crate::project;
 use crate::ui::widgets::{field_input, primary_button, secondary_button, secondary_button_tx, tip};
 use crate::workspace::TreeSelection;
 use crate::{
-    ContextMenuState, ContextMenuTarget, PreflightPromptState, State, default_projects_parent_dir,
+    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteWorkItemConfirmState,
+    PreflightPromptState, RestoreOutputModalState, State, default_projects_parent_dir,
 };
+
+pub(crate) fn delete_work_item_confirm_modal(
+    confirm: &DeleteWorkItemConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let deps_list = confirm.dependent_names.join(", ");
+
+    let dialog = col()
+        .key("delete-wi-confirm-modal")
+        .w(460.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, danger.alpha(0.55))
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            text(format!("Delete \"{}\" and Dependents?", confirm.work_item_name))
+                .font(type_::TITLE)
+                .color(danger),
+        )
+        .child(
+            text(format!(
+                "The following {} dependent work item(s) rely on \"{}\" as an input and will also be cleared:",
+                confirm.dependent_names.len(),
+                confirm.work_item_name
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .radius(radius::SM)
+                .fill(danger.alpha(0.10))
+                .border(1.0, danger.alpha(0.30))
+                .child(
+                    text(deps_list)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text)
+                        .wrap(),
+                ),
+        )
+        .child(
+            text("Note: Previously generated files in Outputs are kept intact — you can restore any of these work items from Outputs later if needed.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(secondary_button(
+                    "delete-wi-cancel",
+                    "Cancel",
+                    t,
+                    accent,
+                    |s: &mut State| s.delete_work_item_confirm = None,
+                ))
+                .child(primary_button(
+                    "delete-wi-confirm",
+                    "Delete All",
+                    danger,
+                    Color::WHITE,
+                    |s: &mut State| s.confirm_delete_work_item_cascade(),
+                )),
+        );
+
+    col()
+        .key("delete-wi-confirm-backdrop")
+        .w_full()
+        .h_full()
+        .center()
+        .absolute(0.0, 0.0)
+        .fill(Color::srgba(0x00000073))
+        .child(dialog)
+}
+
+pub(crate) fn delete_asset_confirm_modal(
+    confirm: &DeleteAssetConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let dont_ask = confirm.dont_ask_again;
+
+    let dialog = col()
+        .key("delete-asset-confirm-modal")
+        .w(440.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            text("Delete Imported Asset Copy?")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "Remove `{}` from this project and delete the copied file from disk?",
+                confirm.rel_path
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        )
+        .child(
+            text("This only deletes the copy stored inside this project's assets/ folder. Your original source file outside the project will NOT be deleted.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("delete-asset-dont-ask-row")
+                .items_center()
+                .gap(8.0)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    if let Some(c) = s.delete_asset_confirm.as_mut() {
+                        c.dont_ask_again = !c.dont_ask_again;
+                    }
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(if dont_ask { accent } else { t.control_off })
+                        .border(1.0, t.card_border)
+                        .child(
+                            text(if dont_ask { "✓" } else { "" })
+                                .font(type_::MONO_CAPTION)
+                                .color(Color::WHITE),
+                        ),
+                )
+                .child(
+                    text("Don't ask again (can be re-enabled in Settings)")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(secondary_button(
+                    "delete-asset-cancel",
+                    "Cancel",
+                    t,
+                    accent,
+                    |s: &mut State| s.delete_asset_confirm = None,
+                ))
+                .child(primary_button(
+                    "delete-asset-confirm",
+                    "Delete Copy",
+                    danger,
+                    Color::WHITE,
+                    |s: &mut State| {
+                        if let Some(c) = s.delete_asset_confirm.clone() {
+                            s.execute_delete_asset(c.rel_path, c.dont_ask_again);
+                        }
+                    },
+                )),
+        );
+
+    col()
+        .key("delete-asset-confirm-backdrop")
+        .w_full()
+        .h_full()
+        .center()
+        .absolute(0.0, 0.0)
+        .fill(Color::srgba(0x00000073))
+        .child(dialog)
+}
+
+pub(crate) fn restore_output_modal(
+    modal: &RestoreOutputModalState,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let make_default = modal.make_default;
+
+    let dialog = col()
+        .key("restore-output-modal")
+        .w(470.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            text("Restore Work Item from Output")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "How would you like to restore `{}`?",
+                modal.output_name
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        )
+        .child(
+            text("• Restore Entire Chain: recreates this work item plus all upstream work items that fed into it.\n• Restore Single Work Item: creates only this work item, wired directly to the exact input files/outputs used when it was generated.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("restore-output-default-row")
+                .items_center()
+                .gap(8.0)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    if let Some(m) = s.restore_output_modal.as_mut() {
+                        m.make_default = !m.make_default;
+                    }
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(if make_default { accent } else { t.control_off })
+                        .border(1.0, t.card_border)
+                        .child(
+                            text(if make_default { "✓" } else { "" })
+                                .font(type_::MONO_CAPTION)
+                                .color(Color::WHITE),
+                        ),
+                )
+                .child(
+                    text("Make default behavior & don't ask again (changeable in Settings)")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(secondary_button(
+                    "restore-cancel",
+                    "Cancel",
+                    t,
+                    accent,
+                    |s: &mut State| s.restore_output_modal = None,
+                ))
+                .child(secondary_button(
+                    "restore-single-btn",
+                    "Restore Single Work Item",
+                    t,
+                    accent,
+                    |s: &mut State| {
+                        if let Some(m) = s.restore_output_modal.clone() {
+                            s.execute_restore_from_output(m.record_id, true, m.make_default);
+                        }
+                    },
+                ))
+                .child(primary_button(
+                    "restore-chain-btn",
+                    "Restore Entire Chain",
+                    accent,
+                    Color::WHITE,
+                    |s: &mut State| {
+                        if let Some(m) = s.restore_output_modal.clone() {
+                            s.execute_restore_from_output(m.record_id, false, m.make_default);
+                        }
+                    },
+                )),
+        );
+
+    col()
+        .key("restore-output-backdrop")
+        .w_full()
+        .h_full()
+        .center()
+        .absolute(0.0, 0.0)
+        .fill(Color::srgba(0x00000073))
+        .child(dialog)
+}
 
 pub(crate) fn notice_modal(title: &str, message: &str, t: Theme, accent: Color) -> El {
     let dialog = col()
@@ -309,13 +607,22 @@ pub(crate) fn context_menu_overlay(
                 ));
 
             if let Some(rel) = rel_path.clone() {
-                c = c.child(context_menu_item(
-                    "ctx-ref-reveal",
-                    "Show in File Browser",
-                    t.text,
-                    t.hover,
-                    move |s| s.spawn_reveal_in_file_browser(rel.clone()),
-                ));
+                let rel_exp = rel.clone();
+                c = c
+                    .child(context_menu_item(
+                        "ctx-ref-reveal",
+                        "Show in File Browser",
+                        t.text,
+                        t.hover,
+                        move |s| s.spawn_reveal_in_file_browser(rel.clone()),
+                    ))
+                    .child(context_menu_item_tx(
+                        "ctx-ref-export",
+                        "Export to Location...",
+                        accent,
+                        t.hover,
+                        move |s, tx| s.open_export_file_dialog(rel_exp.clone(), tx),
+                    ));
             }
 
             c.child(hairline(t.separator)).child(context_menu_item(
@@ -336,6 +643,66 @@ pub(crate) fn context_menu_overlay(
                     }
                 },
             ))
+        }
+        ContextMenuTarget::Asset { rel_path } => {
+            let rel_prev = rel_path.clone();
+            let rel_add = rel_path.clone();
+            let rel_show = rel_path.clone();
+            let rel_export = rel_path.clone();
+            let rel_del = rel_path.clone();
+
+            col()
+                .key("asset-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item(
+                    "ctx-asset-preview",
+                    "Preview Asset",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.select_tree_node(TreeSelection::OutputFile(rel_prev.clone()));
+                    },
+                ))
+                .child(context_menu_item(
+                    "ctx-asset-attach",
+                    "Add to Selected Work Item",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.add_asset_to_selected_work_item(rel_add.clone());
+                    },
+                ))
+                .child(context_menu_item(
+                    "ctx-asset-reveal",
+                    "Show in File Browser",
+                    t.text,
+                    t.hover,
+                    move |s| s.spawn_reveal_in_file_browser(rel_show.clone()),
+                ))
+                .child(context_menu_item_tx(
+                    "ctx-asset-export",
+                    "Export to Location...",
+                    accent,
+                    t.hover,
+                    move |s, tx| s.open_export_file_dialog(rel_export.clone(), tx),
+                ))
+                .child(hairline(t.separator))
+                .child(context_menu_item(
+                    "ctx-asset-delete",
+                    "Delete Asset Copy...",
+                    danger,
+                    danger.alpha(0.18),
+                    move |s| s.request_delete_asset(rel_del.clone()),
+                ))
         }
         ContextMenuTarget::PreviewArea => col()
             .key("preview-area-context-menu")

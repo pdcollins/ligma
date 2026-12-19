@@ -100,6 +100,26 @@ fn default_autosave_interval_secs() -> u64 {
     30
 }
 
+/// Default behavior when restoring a work item from a retained output snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreBehavior {
+    #[default]
+    Ask,
+    EntireChain,
+    SingleItem,
+}
+
+impl RestoreBehavior {
+    pub fn label(self) -> &'static str {
+        match self {
+            RestoreBehavior::Ask => "Ask every time",
+            RestoreBehavior::EntireChain => "Restore Entire Chain",
+            RestoreBehavior::SingleItem => "Restore Single Work Item",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -109,6 +129,10 @@ pub struct AppConfig {
     pub enable_tooltips: bool,
     #[serde(default = "default_true")]
     pub preview_enabled: bool,
+    #[serde(default = "default_true")]
+    pub confirm_delete_asset: bool,
+    #[serde(default)]
+    pub restore_behavior: RestoreBehavior,
     #[serde(default = "default_true")]
     pub autosave_enabled: bool,
     #[serde(default = "default_autosave_interval_secs")]
@@ -128,6 +152,8 @@ impl Default for AppConfig {
             dark_mode: true,
             enable_tooltips: true,
             preview_enabled: true,
+            confirm_delete_asset: true,
+            restore_behavior: RestoreBehavior::Ask,
             autosave_enabled: true,
             autosave_interval_secs: default_autosave_interval_secs(),
             linked_projects: Vec::new(),

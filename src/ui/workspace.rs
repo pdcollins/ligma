@@ -479,7 +479,8 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             .fill(t.bg)
                             .border(1.0, accent)
                             .color(t.text)
-                            .on_edit(|s: &mut State| &mut s.rename_edit),
+                            .on_edit(|s: &mut State| &mut s.rename_edit)
+                            .on_submit(|s: &mut State, _tx: &mut Tx| s.commit_rename_work_item()),
                     )
                     .child(tip(
                         el().key(format!("tree-wi-rename-ok-{idx}"))
@@ -815,16 +816,57 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     "Model selection, chained inputs, resolution, seed, steps, and model-specific tuning parameters",
                 ));
 
-                // Reference images / inputs directly inside the work item dropdown.
+                // Reference images / inputs directly inside the work item dropdown (also a drop target).
+                let ref_drop_key = format!("wi-refs-drop-{}", item.id);
+                let ref_drop_key_p = ref_drop_key.clone();
+                let ref_drop_key_f = ref_drop_key.clone();
+                let ref_drop_id_p = item.id.clone();
+                let ref_drop_id_f = item.id.clone();
+                let ref_drop_hovered = s.drag_hover_target.as_deref() == Some(ref_drop_key.as_str());
+
                 wi_section = wi_section.child(
                     row()
+                        .key(format!("tree-wi-{idx}-refs-header"))
                         .w_full()
                         .pl(26.0)
                         .pr(8.0)
-                        .py(2.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .fill(if ref_drop_hovered {
+                            accent.alpha(0.18)
+                        } else {
+                            t.bg.alpha(0.0)
+                        })
                         .justify_between()
                         .items_center()
                         .gap(6.0)
+                        .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
+                            if hover.phase() == PayloadHoverPhase::Leave {
+                                if s.drag_hover_target.as_deref() == Some(ref_drop_key_p.as_str()) {
+                                    s.drag_hover_target = None;
+                                }
+                            } else {
+                                s.drag_hover_target = Some(ref_drop_key_p.clone());
+                            }
+                        })
+                        .on_payload_drop_as(
+                            move |s: &mut State, dragged: &LigmaDragItem, _pt, _tx: &mut Tx| {
+                                s.attach_dropped_item_to_work_item(&ref_drop_id_p, dragged);
+                            },
+                        )
+                        .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+                            if hovered {
+                                s.drag_hover_target = Some(ref_drop_key_f.clone());
+                            } else if s.drag_hover_target.as_deref() == Some(ref_drop_key_f.as_str()) {
+                                s.drag_hover_target = None;
+                            }
+                        })
+                        .on_drop_files(move |s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
+                            s.drag_hover_target = None;
+                            if !files.is_empty() {
+                                s.spawn_import_reference_files(ref_drop_id_f.clone(), files.to_vec());
+                            }
+                        })
                         .child(
                             text(format!("References ({})", item.inputs.len()))
                                 .font(type_::MONO_CAPTION)
@@ -850,7 +892,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         .color(accent),
                                 ),
                             tips,
-                            "Browse your computer for reference image(s) — copies them into the project's assets/ folder so the project stays portable",
+                            "Browse your computer for reference image(s) — copies them into the project's assets/ folder, or drag previews/assets right here",
                         )),
                 );
 
@@ -982,39 +1024,115 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&out_rel)
                     .to_owned();
-                wi_section = wi_section.child(tip(
-                    tree_row_owned(
-                        format!("tree-wi-{idx}-output"),
-                        format!("Output: {out_rel}"),
-                        out_size_meta,
-                        s.tree_selection == TreeSelection::OutputFile(out_rel.clone()),
-                        18.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
-                        },
-                    )
-                    .drag_payload(LigmaDragItem::Output {
-                        output_id: out_rec_id.clone(),
-                        rel_path: out_rel_ctx.clone(),
-                    })
-                    .drag_preview_label(format!("Output: {out_drag_name}"))
-                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                        s.open_dropdown = None;
-                        s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: out_rel_ctx.clone(),
-                                output_record_id: out_rec_id.clone(),
-                                from_preview: false,
+                let is_renaming_wi_out =
+                    s.renaming_output_rel_path.as_deref() == Some(out_rel.as_str());
+                if is_renaming_wi_out {
+                    wi_section = wi_section.child(
+                        row()
+                            .key(format!("tree-wi-{idx}-output-rename"))
+                            .w_full()
+                            .items_center()
+                            .gap(4.0)
+                            .pl(18.0)
+                            .pr(4.0)
+                            .py(3.0)
+                            .radius(radius::SM)
+                            .fill(t.card)
+                            .border(1.0, accent)
+                            .child(
+                                text_input(&s.rename_output_edit, type_::MONO_CAPTION)
+                                    .key(format!("tree-wi-{idx}-output-rename-input"))
+                                    .label("Rename output file")
+                                    .autofocus()
+                                    .grow(1.0)
+                                    .min_w(60.0)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(t.bg)
+                                    .border(1.0, t.card_border)
+                                    .color(t.text)
+                                    .on_edit(|s: &mut State| &mut s.rename_output_edit)
+                                    .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                        s.commit_rename_output()
+                                    }),
+                            )
+                            .child(tip(
+                                el().key(format!("tree-wi-{idx}-output-rename-ok"))
+                                    .role("button")
+                                    .label("Save output filename")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(5.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(accent)
+                                    .on_press(|s: &mut State| s.commit_rename_output())
+                                    .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                                tips,
+                                "Confirm output filename (Enter)",
+                            ))
+                            .child(tip(
+                                el().key(format!("tree-wi-{idx}-output-rename-cancel"))
+                                    .role("button")
+                                    .label("Cancel rename")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(5.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(t.control_track)
+                                    .on_press(|s: &mut State| s.cancel_rename_output())
+                                    .child(
+                                        text("x")
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.text_secondary),
+                                    ),
+                                tips,
+                                "Cancel rename (Esc)",
+                            )),
+                    );
+                } else {
+                    let out_rel_dbl = out_rel.clone();
+                    wi_section = wi_section.child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-output"),
+                            format!("Output: {out_rel}"),
+                            out_size_meta,
+                            s.tree_selection == TreeSelection::OutputFile(out_rel.clone()),
+                            18.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
                             },
-                            x: pos.x,
-                            y: pos.y,
-                        });
-                    }),
-                    tips,
-                    "Click to preview · Double-click to rename · Drag onto any work item to use as input · Right-click to rename, show in file browser, export, or restore",
-                ));
+                        )
+                        .on_double_press(move |s: &mut State| {
+                            s.begin_rename_output(out_rel_dbl.clone());
+                        })
+                        .drag_payload(LigmaDragItem::Output {
+                            output_id: out_rec_id.clone(),
+                            rel_path: out_rel_ctx.clone(),
+                        })
+                        .drag_preview_label(format!("Output: {out_drag_name}"))
+                        .on_secondary_press(
+                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                s.open_dropdown = None;
+                                s.context_menu = Some(ContextMenuState {
+                                    target: ContextMenuTarget::Output {
+                                        rel_path: out_rel_ctx.clone(),
+                                        output_record_id: out_rec_id.clone(),
+                                        from_preview: false,
+                                    },
+                                    x: pos.x,
+                                    y: pos.y,
+                                });
+                            },
+                        ),
+                        tips,
+                        "Click to preview · Double-click to rename · Drag onto any work item to use as input · Right-click to rename, show in file browser, export, or restore",
+                    ));
+                }
             }
         }
         }
@@ -1123,23 +1241,54 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     "External reference images/videos copied into this project's assets/ folder. Click to expand or collapse.",
                 ))
                 .child(
-                    text(cache::format_bytes(s.project_files.assets_bytes))
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(cache::format_bytes(s.project_files.assets_bytes))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        )
+                        .child(tip(
+                            el().key("assets-add-btn")
+                                .role("button")
+                                .label("Add reference asset")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(t.hover)
+                                .on_press(|s: &mut State, tx: &mut Tx| {
+                                    s.assets_collapsed = false;
+                                    s.open_add_asset_file_dialog(tx);
+                                })
+                                .child(
+                                    text("+ Add Reference")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(accent),
+                                ),
+                            tips,
+                            "Select an external image or video file to copy into this project's assets/ folder for previewing and dragging into work items",
+                        )),
                 ),
         );
     if !s.assets_collapsed {
+        let asset_danger = tok::accent(2, s.config.dark_mode);
         if s.project_files.assets.is_empty() {
             assets_section = assets_section.child(
-                text("Imported external reference files live here. Drop files here or add references to preview and drag onto work items.")
+                text("External reference images/videos copied into assets/ live here. Click + Add Reference or drop files to import.")
                     .font(type_::MONO_CAPTION)
                     .color(t.text_secondary)
                     .wrap(),
             );
         } else {
             for (idx, rel) in s.project_files.assets.iter().enumerate() {
-                let rel_clone = rel.clone();
+                let rel_prev = rel.clone();
                 let rel_drag = rel.clone();
+                let rel_ctx = rel.clone();
+                let rel_del = rel.clone();
                 let fname = Path::new(rel)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1149,24 +1298,73 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     .project_files
                     .file_sizes
                     .get(rel)
-                    .map(|&b| format!("+Ref · {}", cache::format_bytes(b)))
-                    .unwrap_or_else(|| "+Ref".to_owned());
-                assets_section = assets_section.child(tip(
-                    tree_row_owned(
-                        format!("tree-asset-{idx}"),
-                        rel.clone(),
-                        Some(meta),
-                        false,
-                        8.0,
-                        t,
-                        accent,
-                        move |s: &mut State| s.add_asset_to_selected_work_item(rel_clone.clone()),
-                    )
-                    .drag_payload(LigmaDragItem::Asset { rel_path: rel_drag })
-                    .drag_preview_label(format!("Asset: {fname}")),
-                    tips,
-                    "Click to attach to selected work item · Drag onto any work item to use as reference",
-                ));
+                    .map(|&b| cache::format_bytes(b));
+                assets_section = assets_section.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            tip(
+                                tree_row_owned(
+                                    format!("tree-asset-{idx}"),
+                                    fname.clone(),
+                                    meta,
+                                    s.tree_selection == TreeSelection::OutputFile(rel.clone()),
+                                    8.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(TreeSelection::OutputFile(
+                                            rel_prev.clone(),
+                                        ));
+                                    },
+                                )
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .drag_payload(LigmaDragItem::Asset { rel_path: rel_drag })
+                                .drag_preview_label(format!("Asset: {fname}"))
+                                .on_secondary_press(
+                                    move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                        s.open_dropdown = None;
+                                        s.context_menu = Some(ContextMenuState {
+                                            target: ContextMenuTarget::Asset {
+                                                rel_path: rel_ctx.clone(),
+                                            },
+                                            x: pos.x,
+                                            y: pos.y,
+                                        });
+                                    },
+                                ),
+                                tips,
+                                "Click to preview · Drag onto any work item to use as reference · Right-click to attach, export, or delete copy",
+                            )
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .child(tip(
+                            el().key(format!("tree-asset-del-{idx}"))
+                                .role("button")
+                                .label(format!("Delete asset copy {fname}"))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(asset_danger.alpha(0.24))
+                                .on_press(move |s: &mut State| {
+                                    s.request_delete_asset(rel_del.clone());
+                                })
+                                .child(
+                                    text("x")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                ),
+                            tips,
+                            "Remove this imported asset copy from the project and delete it from assets/ (does not delete your original source file)",
+                        )),
+                );
             }
         }
     }

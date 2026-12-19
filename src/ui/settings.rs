@@ -4,6 +4,7 @@
 use rune::tok::{self, Theme, radius, type_};
 use rune::{Color, Cursor, El, ScrollSpec, col, el, hairline, row, text, text_input};
 
+use crate::config::RestoreBehavior;
 use crate::ui::widgets::{
     field_input, mode_segmented_toggle, primary_button, secondary_button, section_header_with_help,
     simple_field_row, simple_toggle_row, tip, toggle_switch,
@@ -206,7 +207,76 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                             };
                             s.spawn_save_config();
                         },
-                    )),
+                    ))
+                    .child(hairline(t.separator))
+                    .child(simple_toggle_row(
+                        "settings-preview-enabled",
+                        "settings-preview-enabled-knob",
+                        "Enable Previews",
+                        "Show image/video previews in the right-hand Preview panel (can also be toggled from the Preview bar or right-click menu)",
+                        s.config.preview_enabled,
+                        tips,
+                        t,
+                        accent,
+                        |s: &mut State| s.toggle_preview_enabled(),
+                    ))
+                    .child(hairline(t.separator))
+                    .child(simple_toggle_row(
+                        "settings-confirm-asset-del",
+                        "settings-confirm-asset-del-knob",
+                        "Confirm Asset Delete",
+                        "Ask for confirmation before deleting an imported asset copy from the project's assets/ folder",
+                        s.config.confirm_delete_asset,
+                        tips,
+                        t,
+                        accent,
+                        |s: &mut State| {
+                            s.config.confirm_delete_asset = !s.config.confirm_delete_asset;
+                            s.sync_settings_edits();
+                            s.spawn_save_config();
+                        },
+                    ))
+                    .child(hairline(t.separator))
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(
+                                text("Restore Work Items Default")
+                                    .font(type_::LABEL)
+                                    .color(t.text),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(4.0)
+                                    .child(restore_behavior_pill(
+                                        "settings-restore-ask",
+                                        RestoreBehavior::Ask,
+                                        s.config.restore_behavior == RestoreBehavior::Ask,
+                                        tips,
+                                        t,
+                                        accent,
+                                    ))
+                                    .child(restore_behavior_pill(
+                                        "settings-restore-chain",
+                                        RestoreBehavior::EntireChain,
+                                        s.config.restore_behavior == RestoreBehavior::EntireChain,
+                                        tips,
+                                        t,
+                                        accent,
+                                    ))
+                                    .child(restore_behavior_pill(
+                                        "settings-restore-single",
+                                        RestoreBehavior::SingleItem,
+                                        s.config.restore_behavior == RestoreBehavior::SingleItem,
+                                        tips,
+                                        t,
+                                        accent,
+                                    )),
+                            ),
+                    ),
             )
             .child(
                 col()
@@ -285,6 +355,47 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                 ),
         )
         .child(settings_hardware_and_deps_section(s, t, accent))
+}
+
+fn restore_behavior_pill(
+    key: &'static str,
+    behavior: RestoreBehavior,
+    active: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let help = match behavior {
+        RestoreBehavior::Ask => "Show a dialog asking whether to restore the entire chain or a single work item",
+        RestoreBehavior::EntireChain => "Always restore the target work item plus all upstream work items in its chain",
+        RestoreBehavior::SingleItem => "Always restore only the single work item wired to its original input files",
+    };
+    tip(
+        el().key(key)
+            .role("radio")
+            .checked(active)
+            .label(behavior.label())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(7.0)
+            .py(3.0)
+            .radius(4.0)
+            .fill(if active { accent } else { t.control_track })
+            .hover_fill(if active { accent } else { t.hover })
+            .on_press(move |s: &mut State| {
+                s.config.restore_behavior = behavior;
+                s.sync_settings_edits();
+                s.status_text = format!("Restore default: {}", behavior.label());
+                s.spawn_save_config();
+            })
+            .child(
+                text(behavior.label())
+                    .font(type_::MONO_CAPTION)
+                    .color(if active { Color::WHITE } else { t.text }),
+            ),
+        tips,
+        help,
+    )
 }
 
 fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
