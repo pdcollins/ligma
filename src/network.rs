@@ -749,6 +749,14 @@ impl JobCoordinator {
             .collect()
     }
 
+    pub fn has_active_job(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let Ok(guard) = lock.lock() else {
+            return false;
+        };
+        guard.records.values().any(|r| r.summary.phase.is_active())
+    }
+
     pub fn clear_finished(&self) {
         let (lock, _) = &*self.inner;
         if let Ok(mut guard) = lock.lock() {
@@ -1425,6 +1433,181 @@ fn handle_http_connection(
             let queue = coordinator.snapshot_queue();
             write_json_response(&mut writer_stream, "200 OK", &queue);
         }
+        ("POST", "/api/v1/vision-describe") => {
+            if coordinator.has_active_job() {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "409 Conflict",
+                    "text/plain",
+                    b"Server GPU is busy running a queued job; wait for it to finish or cancel it first.",
+                );
+                return;
+            }
+            let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(300)));
+            let max_bytes: u64 = 32 * 1024 * 1024;
+            let mut body_bytes = Vec::new();
+            let read_ok = if let Some(len) = head.content_length
+                && len > 0
+                && len <= max_bytes
+            {
+                reader.take(len).read_to_end(&mut body_bytes).is_ok()
+            } else {
+                false
+            };
+            if !read_ok {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid or oversized vision-describe request body",
+                );
+                return;
+            }
+            let Ok(req) = serde_json::from_slice::<RemoteVisionDescribeRequest>(&body_bytes) else {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid JSON for vision-describe",
+                );
+                return;
+            };
+            let Ok(img_bytes) = crate::prompt_expand::decode_base64(&req.image_b64) else {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid base64 image payload",
+                );
+                return;
+            };
+            let ext = match req.image_ext.to_ascii_lowercase().as_str() {
+                "jpg" | "jpeg" => "jpg",
+                "webp" => "webp",
+                "gif" => "gif",
+                _ => "png",
+            };
+            let tmp_img = std::env::temp_dir().join(format!(
+                "ligma-remote-ref-{}.{ext}",
+                crate::project::new_uuid_v4()
+            ));
+            if let Err(e) = fs::write(&tmp_img, &img_bytes) {
+                let resp = RemoteVisionDescribeResponse {
+                    ok: false,
+                    description: None,
+                    summary: Some(format!("Server failed to stage reference image: {e}")),
+                    details: None,
+                };
+                write_json_response(&mut writer_stream, "500 Internal Server Error", &resp);
+                return;
+            }
+            let snap = node.read().map(|g| g.clone()).unwrap_or_default();
+            let hub_dir = crate::hf::cache::resolve_hf_hub_dir(snap.hf_home.as_deref());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let res = crate::prompt_expand::describe_single_reference_image(
+                &req.vision_llm,
+                &hub_dir,
+                snap.hf_token.as_deref(),
+                &tmp_img,
+                req.adapter,
+                req.ref_idx,
+                &req.role_label,
+                &cancel,
+            );
+            let _ = fs::remove_file(&tmp_img);
+            match res {
+                Ok(desc) => {
+                    let resp = RemoteVisionDescribeResponse {
+                        ok: true,
+                        description: Some(desc),
+                        summary: None,
+                        details: None,
+                    };
+                    write_json_response(&mut writer_stream, "200 OK", &resp);
+                }
+                Err(fail) => {
+                    let resp = RemoteVisionDescribeResponse {
+                        ok: false,
+                        description: None,
+                        summary: Some(fail.summary),
+                        details: Some(fail.details),
+                    };
+                    write_json_response(&mut writer_stream, "200 OK", &resp);
+                }
+            }
+        }
+        ("POST", "/api/v1/expand-prompt") => {
+            if coordinator.has_active_job() {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "409 Conflict",
+                    "text/plain",
+                    b"Server GPU is busy running a queued job; wait for it to finish or cancel it first.",
+                );
+                return;
+            }
+            let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(300)));
+            let max_bytes: u64 = 4 * 1024 * 1024;
+            let mut body_bytes = Vec::new();
+            let read_ok = if let Some(len) = head.content_length
+                && len > 0
+                && len <= max_bytes
+            {
+                reader.take(len).read_to_end(&mut body_bytes).is_ok()
+            } else {
+                false
+            };
+            if !read_ok {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid or oversized expand-prompt request body",
+                );
+                return;
+            }
+            let Ok(req) = serde_json::from_slice::<RemoteExpandPromptRequest>(&body_bytes) else {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid JSON for expand-prompt",
+                );
+                return;
+            };
+            let snap = node.read().map(|g| g.clone()).unwrap_or_default();
+            let hub_dir = crate::hf::cache::resolve_hf_hub_dir(snap.hf_home.as_deref());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let res = crate::prompt_expand::expand_single_work_item_prompt(
+                &req.local_llm,
+                &hub_dir,
+                snap.hf_token.as_deref(),
+                &req.item,
+                &cancel,
+            );
+            match res {
+                Ok(exp) => {
+                    let resp = RemoteExpandPromptResponse {
+                        ok: true,
+                        prompt: Some(exp.prompt),
+                        negative_prompt: exp.negative_prompt,
+                        summary: None,
+                        details: None,
+                    };
+                    write_json_response(&mut writer_stream, "200 OK", &resp);
+                }
+                Err(fail) => {
+                    let resp = RemoteExpandPromptResponse {
+                        ok: false,
+                        prompt: None,
+                        negative_prompt: None,
+                        summary: Some(fail.summary),
+                        details: Some(fail.details),
+                    };
+                    write_json_response(&mut writer_stream, "200 OK", &resp);
+                }
+            }
+        }
         ("POST", "/api/v1/jobs") => {
             let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
             let staging_dir = std::env::temp_dir()
@@ -1585,6 +1768,184 @@ fn short_http_agent(timeout_secs: u64) -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .build()
         .into()
+}
+
+#[derive(Serialize, Deserialize)]
+struct RemoteVisionDescribeRequest {
+    vision_llm: crate::project::VisionLlmConfig,
+    adapter: crate::project::ModelAdapter,
+    ref_idx: usize,
+    role_label: String,
+    image_ext: String,
+    image_b64: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RemoteVisionDescribeResponse {
+    ok: bool,
+    description: Option<String>,
+    summary: Option<String>,
+    details: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RemoteExpandPromptRequest {
+    local_llm: crate::project::LocalLlmConfig,
+    item: crate::project::WorkItem,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RemoteExpandPromptResponse {
+    ok: bool,
+    prompt: Option<String>,
+    negative_prompt: Option<String>,
+    summary: Option<String>,
+    details: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_describe_reference(
+    host: &str,
+    port: u16,
+    vision_llm: &crate::project::VisionLlmConfig,
+    image_path: &Path,
+    adapter: crate::project::ModelAdapter,
+    ref_idx: usize,
+    role_label: &str,
+) -> Result<String, crate::prompt_expand::ExpansionFailure> {
+    let bytes = fs::read(image_path).map_err(|e| crate::prompt_expand::ExpansionFailure {
+        summary: format!("Failed to read reference image: {e}"),
+        details: image_path.display().to_string(),
+        exit_code: None,
+    })?;
+    let image_ext = image_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_owned();
+    let req = RemoteVisionDescribeRequest {
+        vision_llm: vision_llm.clone(),
+        adapter,
+        ref_idx,
+        role_label: role_label.to_owned(),
+        image_ext,
+        image_b64: crate::prompt_expand::encode_base64(&bytes),
+    };
+    let req_json =
+        serde_json::to_string(&req).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Failed serializing remote vision request: {e}"),
+            details: String::new(),
+            exit_code: None,
+        })?;
+    let url = format!("http://{}:{port}/api/v1/vision-describe", host.trim());
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(
+            vision_llm.request_timeout_secs.max(180) + 60,
+        )))
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(req_json)
+        .map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Remote Vision LLM request failed: {e}"),
+            details: format!("Target server: {url}"),
+            exit_code: None,
+        })?;
+    let text =
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| crate::prompt_expand::ExpansionFailure {
+                summary: format!("Failed reading remote Vision LLM response: {e}"),
+                details: String::new(),
+                exit_code: None,
+            })?;
+    let parsed: RemoteVisionDescribeResponse =
+        serde_json::from_str(&text).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Invalid JSON from remote Vision LLM: {e}"),
+            details: text.clone(),
+            exit_code: None,
+        })?;
+    if parsed.ok {
+        parsed
+            .description
+            .ok_or_else(|| crate::prompt_expand::ExpansionFailure {
+                summary: "Remote Vision LLM returned empty description".to_owned(),
+                details: String::new(),
+                exit_code: None,
+            })
+    } else {
+        Err(crate::prompt_expand::ExpansionFailure {
+            summary: parsed
+                .summary
+                .unwrap_or_else(|| "Remote Vision LLM failed".to_owned()),
+            details: parsed.details.unwrap_or_default(),
+            exit_code: None,
+        })
+    }
+}
+
+pub fn remote_expand_prompt(
+    host: &str,
+    port: u16,
+    local_llm: &crate::project::LocalLlmConfig,
+    item: &crate::project::WorkItem,
+) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
+    let req = RemoteExpandPromptRequest {
+        local_llm: local_llm.clone(),
+        item: item.clone(),
+    };
+    let req_json =
+        serde_json::to_string(&req).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Failed serializing remote expand request: {e}"),
+            details: String::new(),
+            exit_code: None,
+        })?;
+    let url = format!("http://{}:{port}/api/v1/expand-prompt", host.trim());
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(
+            local_llm.request_timeout_secs.max(180) + 60,
+        )))
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(req_json)
+        .map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Remote Prompt Expansion request failed: {e}"),
+            details: format!("Target server: {url}"),
+            exit_code: None,
+        })?;
+    let text =
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| crate::prompt_expand::ExpansionFailure {
+                summary: format!("Failed reading remote Prompt Expansion response: {e}"),
+                details: String::new(),
+                exit_code: None,
+            })?;
+    let parsed: RemoteExpandPromptResponse =
+        serde_json::from_str(&text).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Invalid JSON from remote Prompt Expansion: {e}"),
+            details: text.clone(),
+            exit_code: None,
+        })?;
+    if parsed.ok {
+        Ok(crate::prompt_expand::ExpandedPromptResult {
+            prompt: parsed.prompt.unwrap_or_default(),
+            negative_prompt: parsed.negative_prompt,
+        })
+    } else {
+        Err(crate::prompt_expand::ExpansionFailure {
+            summary: parsed
+                .summary
+                .unwrap_or_else(|| "Remote Prompt Expansion failed".to_owned()),
+            details: parsed.details.unwrap_or_default(),
+            exit_code: None,
+        })
+    }
 }
 
 /// Fetches full `ServerInfo` (hardware, dependencies, cached models, queue) from a LAN server.

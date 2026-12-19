@@ -30,8 +30,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rune::{
-    AppSpec, FileDialogOptions, Icon, Image, ImageCache, Key, KeyEvent, Latest, SecretInput,
-    TextEdit, Tx, Waker,
+    AppSpec, FileDialogOptions, Icon, Image, ImageCache, Key, KeyEvent, Latest, Pixels,
+    SecretInput, TextEdit, Tx, Waker,
 };
 
 use crate::config::{AppConfig, RememberedServer, RestoreBehavior};
@@ -143,9 +143,10 @@ pub(crate) enum AppEvent {
     },
     VideoFramesLoaded {
         rel_path: String,
+        width: u32,
+        height: u32,
         fps: f32,
-        frame_paths: Vec<PathBuf>,
-        temp_dir: Option<PathBuf>,
+        frames: Vec<Arc<[u8]>>,
         error: Option<String>,
     },
     VideoPlaybackTick {
@@ -517,13 +518,14 @@ pub(crate) struct State {
     pub(crate) preview_pan_start: (f32, f32),
     pub(crate) preview_viewport_size: (f32, f32),
     pub(crate) video_preview_path: Option<String>,
-    pub(crate) video_preview_frames: Vec<Image>,
+    pub(crate) video_preview_surface: Pixels,
+    pub(crate) video_preview_frames: Vec<Arc<[u8]>>,
+    pub(crate) video_preview_dims: (u32, u32),
     pub(crate) video_preview_fps: f32,
     pub(crate) video_preview_frame_idx: usize,
     pub(crate) video_preview_playing: bool,
     pub(crate) video_preview_loading: bool,
     pub(crate) video_preview_error: Option<String>,
-    pub(crate) video_preview_temp_dir: Option<PathBuf>,
     pub(crate) video_playback_cancel: Option<Arc<AtomicBool>>,
     pub(crate) hf_auth: HfAuthState,
     pub(crate) hf_token_input: SecretInput,
@@ -652,13 +654,14 @@ impl Default for State {
             preview_pan_start: (0.0, 0.0),
             preview_viewport_size: (480.0, 360.0),
             video_preview_path: None,
+            video_preview_surface: Pixels::new(),
             video_preview_frames: Vec::new(),
+            video_preview_dims: (0, 0),
             video_preview_fps: 10.0,
             video_preview_frame_idx: 0,
             video_preview_playing: false,
             video_preview_loading: false,
             video_preview_error: None,
-            video_preview_temp_dir: None,
             video_playback_cancel: None,
             hf_auth: HfAuthState::SignedOut,
             hf_token_input: SecretInput::empty().single_line(),
@@ -2908,20 +2911,27 @@ impl State {
         if self.video_preview_frames.is_empty() {
             return;
         }
-        self.video_preview_frame_idx = idx.min(self.video_preview_frames.len() - 1);
+        let next = idx.min(self.video_preview_frames.len() - 1);
+        self.video_preview_frame_idx = next;
+        let (w, h) = self.video_preview_dims;
+        if w > 0 && h > 0 {
+            self.video_preview_surface.set_shared(
+                w,
+                h,
+                Arc::clone(&self.video_preview_frames[next]),
+            );
+        }
     }
 
     pub(crate) fn clear_video_preview(&mut self) {
         self.stop_video_playback_timer();
         self.video_preview_path = None;
         self.video_preview_frames.clear();
+        self.video_preview_dims = (0, 0);
         self.video_preview_frame_idx = 0;
         self.video_preview_playing = false;
         self.video_preview_loading = false;
         self.video_preview_error = None;
-        if let Some(dir) = self.video_preview_temp_dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     pub(crate) fn spawn_decode_video_preview(&mut self, rel_path: String, abs_path: PathBuf) {
@@ -2946,93 +2956,143 @@ impl State {
             ".venv/bin/python"
         });
         let _ = rune::task::spawn("video-preview-decode", move || {
-            let tmp_dir = std::env::temp_dir()
-                .join(format!("ligma-vid-prev-{}", crate::project::new_uuid_v4()));
-            if let Err(err) = std::fs::create_dir_all(&tmp_dir) {
-                let _ = tx.send(AppEvent::VideoFramesLoaded {
-                    rel_path,
-                    fps: 10.0,
-                    frame_paths: Vec::new(),
-                    temp_dir: None,
-                    error: Some(format!("Failed to create video preview temp dir: {err}")),
+            let mut decoded_w = 0u32;
+            let mut decoded_h = 0u32;
+            let mut frames: Vec<Arc<[u8]>> = Vec::new();
+
+            // Primary path: ffprobe dimensions + ffmpeg raw RGBA stream directly into RAM
+            // (zero disk temp files, zero async decode stutter/black frames).
+            let probed_dims = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=width,height",
+                    "-of",
+                    "csv=p=0:s=x",
+                ])
+                .arg(&abs_path)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    let (ws, hs) = s.trim().split_once('x')?;
+                    let w: u32 = ws.trim().parse().ok()?;
+                    let h: u32 = hs.trim().parse().ok()?;
+                    if w > 0 && h > 0 { Some((w, h)) } else { None }
                 });
-                waker();
-                return;
+
+            if let Some((orig_w, orig_h)) = probed_dims {
+                let out_w = (orig_w.min(640) & !1).max(2);
+                let out_h = (((orig_h as u64 * out_w as u64) / orig_w as u64) as u32 & !1).max(2);
+                let vf = format!("fps=10,scale={out_w}:{out_h}");
+                if let Ok(out) = std::process::Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&abs_path)
+                    .args([
+                        "-vf",
+                        &vf,
+                        "-frames:v",
+                        "100",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "rgba",
+                        "pipe:1",
+                    ])
+                    .output()
+                    && out.status.success()
+                {
+                    let frame_bytes = (out_w as usize) * (out_h as usize) * 4;
+                    if frame_bytes > 0 && out.stdout.len() >= frame_bytes {
+                        let count = (out.stdout.len() / frame_bytes).min(100);
+                        frames.reserve(count);
+                        for i in 0..count {
+                            let start = i * frame_bytes;
+                            let end = start + frame_bytes;
+                            frames.push(Arc::<[u8]>::from(&out.stdout[start..end]));
+                        }
+                        decoded_w = out_w;
+                        decoded_h = out_h;
+                    }
+                }
             }
 
-            let out_pattern = tmp_dir.join("frame_%04d.png");
-            let ffmpeg_ok = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-y", "-i"])
-                .arg(&abs_path)
-                .args(["-vf", "fps=10,scale='min(720,iw)':-2", "-frames:v", "100"])
-                .arg(&out_pattern)
-                .status()
-                .map(|st| st.success())
-                .unwrap_or(false);
-
-            let collect_frames = |dir: &Path| -> Vec<PathBuf> {
-                let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.ok().map(|entry| entry.path()))
-                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
-                    .collect();
-                paths.sort();
-                paths
-            };
-
-            let mut frames = if ffmpeg_ok {
-                collect_frames(&tmp_dir)
-            } else {
-                Vec::new()
-            };
-
             if frames.is_empty() {
-                // Fallback: extract preview frames using Python (imageio/av/cv2) if ffmpeg isn't on PATH.
+                // Fallback: extract raw RGBA frames via Python (imageio/PIL) if ffmpeg isn't on PATH.
                 let py_exe = if python_bin.exists() {
                     python_bin
                 } else {
                     PathBuf::from("python3")
                 };
                 let script = r#"
-import os, sys
-src, dst = sys.argv[1], sys.argv[2]
-saved = 0
+import struct, sys
+src = sys.argv[1]
 try:
     import imageio.v3 as iio
     from PIL import Image
     meta = iio.immeta(src)
     fps = float(meta.get("fps", 16.0) or 16.0)
     step = max(1, int(round(fps / 10.0)))
+    out_w, out_h = 0, 0
+    bufs = []
     for idx, frame in enumerate(iio.imiter(src)):
         if idx % step != 0:
             continue
-        im = Image.fromarray(frame)
-        im.thumbnail((720, 720))
-        im.save(os.path.join(dst, f"frame_{saved:04d}.png"))
-        saved += 1
-        if saved >= 100:
+        im = Image.fromarray(frame).convert("RGBA")
+        if out_w == 0:
+            im.thumbnail((640, 640))
+            out_w, out_h = im.size
+        elif im.size != (out_w, out_h):
+            im = im.resize((out_w, out_h))
+        bufs.append(im.tobytes())
+        if len(bufs) >= 100:
             break
+    if bufs and out_w > 0 and out_h > 0:
+        sys.stdout.buffer.write(struct.pack("<II", out_w, out_h))
+        for b in bufs:
+            sys.stdout.buffer.write(b)
+        sys.stdout.buffer.flush()
+        sys.exit(0)
 except Exception:
     pass
-sys.exit(0 if saved > 0 else 1)
+sys.exit(1)
 "#;
-                let _ = std::process::Command::new(py_exe)
+                if let Ok(out) = std::process::Command::new(py_exe)
                     .args(["-c", script])
                     .arg(&abs_path)
-                    .arg(&tmp_dir)
-                    .status();
-                frames = collect_frames(&tmp_dir);
+                    .output()
+                    && out.status.success()
+                    && out.stdout.len() > 8
+                {
+                    let w = u32::from_le_bytes(out.stdout[0..4].try_into().unwrap_or([0; 4]));
+                    let h = u32::from_le_bytes(out.stdout[4..8].try_into().unwrap_or([0; 4]));
+                    let frame_bytes = (w as usize) * (h as usize) * 4;
+                    let payload = &out.stdout[8..];
+                    if w > 0 && h > 0 && frame_bytes > 0 && payload.len() >= frame_bytes {
+                        let count = (payload.len() / frame_bytes).min(100);
+                        frames.reserve(count);
+                        for i in 0..count {
+                            let start = i * frame_bytes;
+                            let end = start + frame_bytes;
+                            frames.push(Arc::<[u8]>::from(&payload[start..end]));
+                        }
+                        decoded_w = w;
+                        decoded_h = h;
+                    }
+                }
             }
 
             if frames.is_empty() {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
                 let _ = tx.send(AppEvent::VideoFramesLoaded {
                     rel_path,
+                    width: 0,
+                    height: 0,
                     fps: 10.0,
-                    frame_paths: Vec::new(),
-                    temp_dir: None,
+                    frames: Vec::new(),
                     error: Some(
                         "Unable to decode video preview (install ffmpeg or imageio in the Python venv)."
                             .to_owned(),
@@ -3041,9 +3101,10 @@ sys.exit(0 if saved > 0 else 1)
             } else {
                 let _ = tx.send(AppEvent::VideoFramesLoaded {
                     rel_path,
+                    width: decoded_w,
+                    height: decoded_h,
                     fps: 10.0,
-                    frame_paths: frames,
-                    temp_dir: Some(tmp_dir),
+                    frames,
                     error: None,
                 });
             }
@@ -3515,33 +3576,64 @@ sys.exit(0 if saved > 0 else 1)
             crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id)
         };
         let role_label = inp.role().label().to_owned();
+        let remote_target = handle
+            .project
+            .system
+            .execution_server_id
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .remembered_servers
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+            });
         let Some(waker) = self.waker.clone() else {
             return;
         };
         let tx = self.event_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
+        let target_label = remote_target
+            .as_ref()
+            .map(|(_, _, n)| format!(" on {n}"))
+            .unwrap_or_default();
         self.on_demand_gpu_task = Some(format!(
-            "Generating reference #{} description...",
+            "Generating reference #{} description{target_label}...",
             input_idx + 1
         ));
         self.on_demand_gpu_cancel = Some(cancel.clone());
-        self.status_text = format!("Analyzing reference #{} with Vision LLM...", input_idx + 1);
+        self.status_text = format!(
+            "Analyzing reference #{} with Vision LLM{target_label}...",
+            input_idx + 1
+        );
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("vision-describe-ref", move || {
-            let store = rune::credentials::Credentials::system();
-            let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
-            let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
-            let result = crate::prompt_expand::describe_single_reference_image(
-                &vision_cfg,
-                &hub_dir,
-                hf_token.as_deref(),
-                &abs_path,
-                adapter,
-                input_idx,
-                &role_label,
-                &cancel,
-            );
+            let result = if let Some((host, port, _)) = remote_target {
+                network::remote_describe_reference(
+                    &host,
+                    port,
+                    &vision_cfg,
+                    &abs_path,
+                    adapter,
+                    input_idx,
+                    &role_label,
+                )
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+                let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::prompt_expand::describe_single_reference_image(
+                    &vision_cfg,
+                    &hub_dir,
+                    hf_token.as_deref(),
+                    &abs_path,
+                    adapter,
+                    input_idx,
+                    &role_label,
+                    &cancel,
+                )
+            };
             let _ = tx.send(AppEvent::OnDemandReferenceDescribed {
                 work_item_id,
                 input_idx,
@@ -3580,27 +3672,51 @@ sys.exit(0 if saved > 0 else 1)
         if wi.adapter != crate::project::ModelAdapter::Mock {
             wi.adapter = crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id);
         }
+        let remote_target = handle
+            .project
+            .system
+            .execution_server_id
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .remembered_servers
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+            });
         let Some(waker) = self.waker.clone() else {
             return;
         };
         let tx = self.event_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.on_demand_gpu_task = Some(format!("Expanding prompt for {}...", wi.name));
+        let target_label = remote_target
+            .as_ref()
+            .map(|(_, _, n)| format!(" on {n}"))
+            .unwrap_or_default();
+        self.on_demand_gpu_task =
+            Some(format!("Expanding prompt for {}{target_label}...", wi.name));
         self.on_demand_gpu_cancel = Some(cancel.clone());
-        self.status_text = format!("Expanding prompt for {} with Local LLM...", wi.name);
+        self.status_text = format!(
+            "Expanding prompt for {} with Local LLM{target_label}...",
+            wi.name
+        );
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("llm-expand-single", move || {
-            let store = rune::credentials::Credentials::system();
-            let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
-            let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
-            let result = crate::prompt_expand::expand_single_work_item_prompt(
-                &llm_cfg,
-                &hub_dir,
-                hf_token.as_deref(),
-                &wi,
-                &cancel,
-            );
+            let result = if let Some((host, port, _)) = remote_target {
+                network::remote_expand_prompt(&host, port, &llm_cfg, &wi)
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+                let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::prompt_expand::expand_single_work_item_prompt(
+                    &llm_cfg,
+                    &hub_dir,
+                    hf_token.as_deref(),
+                    &wi,
+                    &cancel,
+                )
+            };
             let _ = tx.send(AppEvent::OnDemandPromptExpanded {
                 work_item_id,
                 result,
@@ -4493,30 +4609,27 @@ sys.exit(0 if saved > 0 else 1)
             }
             AppEvent::VideoFramesLoaded {
                 rel_path,
+                width,
+                height,
                 fps,
-                frame_paths,
-                temp_dir,
+                frames,
                 error,
             } => {
                 if self.video_preview_path.as_deref() != Some(rel_path.as_str()) {
-                    if let Some(dir) = temp_dir {
-                        let _ = std::fs::remove_dir_all(dir);
-                    }
                     return false;
                 }
                 self.video_preview_loading = false;
                 self.video_preview_fps = fps;
                 self.video_preview_error = error;
-                self.video_preview_temp_dir = temp_dir;
-                self.video_preview_frames.clear();
+                self.video_preview_dims = (width, height);
+                self.video_preview_frames = frames;
                 self.video_preview_frame_idx = 0;
-                if let Some(cache) = self.image_cache.as_ref() {
-                    let preview_pt = (self.window_size.0 * (1.0 - self.workspace_split_frac))
-                        .clamp(480.0, 960.0);
-                    for path in frame_paths {
-                        self.video_preview_frames
-                            .push(cache.file_scaled(&path, preview_pt, 1.5));
-                    }
+                if let Some(first) = self.video_preview_frames.first()
+                    && width > 0
+                    && height > 0
+                {
+                    self.video_preview_surface
+                        .set_shared(width, height, Arc::clone(first));
                 }
                 if self.video_preview_frames.len() > 1 {
                     self.video_preview_playing = true;
@@ -4536,8 +4649,16 @@ sys.exit(0 if saved > 0 else 1)
                         PreviewContent::Video { rel_path: cur, .. } if cur == &rel_path
                     );
                 if still_viewing {
-                    self.video_preview_frame_idx =
-                        (self.video_preview_frame_idx + 1) % self.video_preview_frames.len();
+                    let next = (self.video_preview_frame_idx + 1) % self.video_preview_frames.len();
+                    self.video_preview_frame_idx = next;
+                    let (w, h) = self.video_preview_dims;
+                    if w > 0 && h > 0 {
+                        self.video_preview_surface.set_shared(
+                            w,
+                            h,
+                            Arc::clone(&self.video_preview_frames[next]),
+                        );
+                    }
                     true
                 } else {
                     self.stop_video_playback_timer();

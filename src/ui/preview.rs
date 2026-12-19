@@ -363,11 +363,15 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                     }
                 };
                 let is_this_video = s.video_preview_path.as_deref() == Some(rel_path.as_str());
-                let active_frame = if is_this_video && !s.video_preview_frames.is_empty() {
+                let active_frame = if is_this_video
+                    && !s.video_preview_frames.is_empty()
+                    && s.video_preview_dims.0 > 0
+                    && s.video_preview_dims.1 > 0
+                {
                     let idx = s
                         .video_preview_frame_idx
                         .min(s.video_preview_frames.len() - 1);
-                    Some((idx, s.video_preview_frames.len(), &s.video_preview_frames[idx]))
+                    Some((idx, s.video_preview_frames.len()))
                 } else {
                     None
                 };
@@ -392,7 +396,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         });
                     });
 
-                if let Some((frame_idx, total_frames, frame_img)) = active_frame {
+                if let Some((frame_idx, total_frames)) = active_frame {
                     let zoom = s.preview_zoom;
                     let (pan_x, pan_y) = s.preview_pan;
                     let zoomed_in = zoom > 1.01;
@@ -400,7 +404,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         .key("preview-video-surface")
                         .w_full()
                         .h_full()
-                        .pixels_fit(frame_img.pixels(), SurfaceFit::Fit);
+                        .pixels_fit(&s.video_preview_surface, SurfaceFit::Fit);
                     if zoomed_in {
                         vid_surface = vid_surface
                             .transform_matrix([zoom, 0.0, 0.0, zoom, pan_x, pan_y]);
