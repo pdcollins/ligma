@@ -1085,6 +1085,23 @@ pub(crate) fn preflight_warning_modal(
             "Open Settings and automatically create .venv with PyTorch, Diffusers, and FFmpeg",
         ));
     }
+    if !pf.auto_adjust_preview.is_empty() {
+        let adjust_tip = format!(
+            "Automatically apply recommended fixes and start the queue:\n• {}",
+            pf.auto_adjust_preview.join("\n• ")
+        );
+        action_row = action_row.child(tip(
+            primary_button(
+                "preflight-auto-adjust",
+                "Auto-Adjust & Run",
+                accent,
+                Color::WHITE,
+                |s: &mut State| s.auto_adjust_and_run_queue(),
+            ),
+            tips,
+            adjust_tip,
+        ));
+    }
     action_row = action_row.child(tip(
         el().key("preflight-run-anyway")
             .role("button")

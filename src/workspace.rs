@@ -26,6 +26,7 @@ pub enum TreeSelection {
     WorkItemPrompt(String),
     WorkItemExpandedPrompt(String),
     WorkItemNegative(String),
+    WorkItemExpandedNegativePrompt(String),
     WorkItemConfig(String),
     WorkItemInput {
         work_item_id: String,
@@ -41,6 +42,7 @@ impl TreeSelection {
             TreeSelection::WorkItemPrompt(id)
             | TreeSelection::WorkItemExpandedPrompt(id)
             | TreeSelection::WorkItemNegative(id)
+            | TreeSelection::WorkItemExpandedNegativePrompt(id)
             | TreeSelection::WorkItemConfig(id)
             | TreeSelection::WorkItemInput {
                 work_item_id: id, ..
@@ -84,6 +86,13 @@ impl TreeSelection {
                     .map(|w| w.name.as_str())
                     .unwrap_or(id.as_str());
                 format!("Negative Prompt — {name}")
+            }
+            TreeSelection::WorkItemExpandedNegativePrompt(id) => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Expanded Negative Prompt — {name}")
             }
             TreeSelection::WorkItemConfig(id) => {
                 let name = project
@@ -316,6 +325,11 @@ pub fn serialize_selection_for_editor(project: &Project, sel: &TreeSelection) ->
             .iter()
             .find(|w| w.id == *id)
             .map(|w| w.negative_prompt.clone()),
+        TreeSelection::WorkItemExpandedNegativePrompt(id) => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|w| w.expanded_negative_prompt.clone().unwrap_or_default()),
         TreeSelection::WorkItemConfig(id) => project
             .work_items
             .iter()
@@ -379,6 +393,20 @@ pub fn apply_editor_text(
             }
             Ok(())
         }
+        TreeSelection::WorkItemExpandedNegativePrompt(id) => {
+            let item = project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == *id)
+                .ok_or_else(|| format!("Work item `{id}` not found"))?;
+            let trimmed = text.trim();
+            item.expanded_negative_prompt = if trimmed.is_empty() {
+                None
+            } else {
+                Some(text.to_owned())
+            };
+            Ok(())
+        }
         TreeSelection::WorkItemConfig(id) => {
             let patch: WorkItemConfigPatch =
                 serde_json::from_str(text).map_err(|e| format!("Invalid WorkItem JSON: {e}"))?;
@@ -422,6 +450,201 @@ pub fn default_chain_role(downstream: &WorkItem) -> InputRole {
 /// Tracks which work items are expanded in the top project tree.
 pub type ExpandedWorkItems = BTreeSet<String>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AspectPreset {
+    Landscape16x9,
+    Portrait9x16,
+    Square1x1,
+}
+
+impl AspectPreset {
+    pub const ALL: [AspectPreset; 3] = [
+        AspectPreset::Landscape16x9,
+        AspectPreset::Portrait9x16,
+        AspectPreset::Square1x1,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AspectPreset::Landscape16x9 => "16:9 Landscape",
+            AspectPreset::Portrait9x16 => "9:16 Portrait",
+            AspectPreset::Square1x1 => "1:1 Square",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizePreset {
+    Small,
+    Medium,
+    Large,
+}
+
+impl SizePreset {
+    pub const ALL: [SizePreset; 3] = [SizePreset::Small, SizePreset::Medium, SizePreset::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SizePreset::Small => "Small",
+            SizePreset::Medium => "Medium",
+            SizePreset::Large => "Large",
+        }
+    }
+}
+
+/// Returns precomputed mid-range-GPU `(width, height)` aligned to each model's required
+/// spatial grid (16 px for FLUX.2-klein / Qwen-Image-Edit / fallback; 32 px for Ideogram 4.6
+/// and Wan 2.2 TI2V-5B / I2V-A14B).
+pub fn dimensions_for_preset(
+    adapter: ModelAdapter,
+    aspect: AspectPreset,
+    size: SizePreset,
+) -> (u32, u32) {
+    use AspectPreset::*;
+    use SizePreset::*;
+    match adapter {
+        ModelAdapter::Flux2KleinKv => match (aspect, size) {
+            (Landscape16x9, Small) => (896, 512),
+            (Landscape16x9, Medium) => (1280, 720),
+            (Landscape16x9, Large) => (1536, 864),
+            (Portrait9x16, Small) => (512, 896),
+            (Portrait9x16, Medium) => (720, 1280),
+            (Portrait9x16, Large) => (864, 1536),
+            (Square1x1, Small) => (768, 768),
+            (Square1x1, Medium) => (1024, 1024),
+            (Square1x1, Large) => (1280, 1280),
+        },
+        ModelAdapter::Ideogram46 => match (aspect, size) {
+            (Landscape16x9, Small) => (896, 512),
+            (Landscape16x9, Medium) => (1280, 736),
+            (Landscape16x9, Large) => (1536, 864),
+            (Portrait9x16, Small) => (512, 896),
+            (Portrait9x16, Medium) => (736, 1280),
+            (Portrait9x16, Large) => (864, 1536),
+            (Square1x1, Small) => (768, 768),
+            (Square1x1, Medium) => (1024, 1024),
+            (Square1x1, Large) => (1280, 1280),
+        },
+        ModelAdapter::QwenImageEdit => match (aspect, size) {
+            (Landscape16x9, Small) => (896, 512),
+            (Landscape16x9, Medium) => (1280, 720),
+            (Landscape16x9, Large) => (1440, 816),
+            (Portrait9x16, Small) => (512, 896),
+            (Portrait9x16, Medium) => (720, 1280),
+            (Portrait9x16, Large) => (816, 1440),
+            (Square1x1, Small) => (768, 768),
+            (Square1x1, Medium) => (1024, 1024),
+            (Square1x1, Large) => (1280, 1280),
+        },
+        ModelAdapter::Wan22 => match (aspect, size) {
+            (Landscape16x9, Small) => (640, 384),
+            (Landscape16x9, Medium) => (832, 480),
+            (Landscape16x9, Large) => (1280, 704),
+            (Portrait9x16, Small) => (384, 640),
+            (Portrait9x16, Medium) => (480, 832),
+            (Portrait9x16, Large) => (704, 1280),
+            (Square1x1, Small) => (512, 512),
+            (Square1x1, Medium) => (704, 704),
+            (Square1x1, Large) => (960, 960),
+        },
+        ModelAdapter::VideoConcat | ModelAdapter::Mock => match (aspect, size) {
+            (Landscape16x9, Small) => (768, 432),
+            (Landscape16x9, Medium) => (1024, 576),
+            (Landscape16x9, Large) => (1280, 720),
+            (Portrait9x16, Small) => (432, 768),
+            (Portrait9x16, Medium) => (576, 1024),
+            (Portrait9x16, Large) => (720, 1280),
+            (Square1x1, Small) => (512, 512),
+            (Square1x1, Medium) => (768, 768),
+            (Square1x1, Large) => (1024, 1024),
+        },
+    }
+}
+
+/// Checks if `(w, h)` exactly matches one of the precomputed `(AspectPreset, SizePreset)`
+/// combinations for `adapter`. Returns `None` if manually customized.
+pub fn detect_dimension_preset(
+    adapter: ModelAdapter,
+    w: u32,
+    h: u32,
+) -> Option<(AspectPreset, SizePreset)> {
+    for aspect in AspectPreset::ALL {
+        for size in SizePreset::ALL {
+            if dimensions_for_preset(adapter, aspect, size) == (w, h) {
+                return Some((aspect, size));
+            }
+        }
+    }
+    None
+}
+
+/// Model-specific Simple Mode `(min, max, default)` guidance scale range (snaps to 0.1).
+pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
+    match adapter {
+        ModelAdapter::Flux2KleinKv => (0.0, 7.0, 1.0),
+        ModelAdapter::Ideogram46 => (1.0, 10.0, 4.5),
+        ModelAdapter::QwenImageEdit => (0.5, 8.0, 1.0),
+        ModelAdapter::Wan22 => (1.0, 10.0, 3.5),
+        ModelAdapter::VideoConcat | ModelAdapter::Mock => (0.0, 10.0, 3.5),
+    }
+}
+
+/// Model-specific Simple Mode `(min, max, default)` denoising steps range (integer snap).
+pub fn steps_range(adapter: ModelAdapter) -> (u32, u32, u32) {
+    match adapter {
+        ModelAdapter::Flux2KleinKv => (1, 16, 4),
+        ModelAdapter::Ideogram46 => (4, 50, 28),
+        ModelAdapter::QwenImageEdit => (4, 50, 20),
+        ModelAdapter::Wan22 => (10, 60, 30),
+        ModelAdapter::VideoConcat | ModelAdapter::Mock => (1, 50, 8),
+    }
+}
+
+/// Model-specific Simple Mode `(min, max, default)` flow shift range (snaps to 0.1).
+pub fn flow_shift_range(adapter: ModelAdapter) -> (f32, f32, f32) {
+    match adapter {
+        ModelAdapter::Wan22 => (1.0, 12.0, 3.5),
+        _ => (1.0, 10.0, 3.0),
+    }
+}
+
+/// Simple Mode `(min, max, default)` True CFG Scale range for Qwen-Image-Edit.
+pub fn true_cfg_range() -> (f32, f32, f32) {
+    (1.0, 10.0, 4.0)
+}
+
+/// Returns `(small, medium, large)` presets and the model default for `max_reference_dim`.
+pub fn max_ref_dim_spec(adapter: ModelAdapter) -> ([u32; 3], u32) {
+    match adapter {
+        ModelAdapter::Flux2KleinKv => ([512, 768, 1024], 768),
+        ModelAdapter::Ideogram46 | ModelAdapter::QwenImageEdit => ([512, 768, 1024], 1024),
+        _ => ([512, 768, 1024], 768),
+    }
+}
+
+/// Generates a random valid seed in `1..=2_147_483_647` without `unsafe` or external crates.
+pub fn random_valid_seed() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEED_CTR: AtomicU64 = AtomicU64::new(1);
+    let seq = SEED_CTR.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(nanos);
+    h.write_u64(seq);
+    (h.finish() % 2_147_483_646) + 1
+}
+
+/// Rounds `v` to the nearest tenth (`0.1`).
+pub fn round_tenth(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +679,54 @@ mod tests {
             role: InputRole::FirstFrame,
         });
         assert_eq!(default_chain_role(&vid), InputRole::LastFrame);
+    }
+
+    #[test]
+    fn all_model_aspect_size_presets_are_valid_aligned_and_roundtrip() {
+        let adapters = [
+            (ModelAdapter::Flux2KleinKv, 16u32),
+            (ModelAdapter::Ideogram46, 32u32),
+            (ModelAdapter::QwenImageEdit, 16u32),
+            (ModelAdapter::Wan22, 32u32),
+            (ModelAdapter::Mock, 16u32),
+        ];
+        for (adapter, grid) in adapters {
+            for aspect in AspectPreset::ALL {
+                let mut prev_area = 0u64;
+                for size in SizePreset::ALL {
+                    let (w, h) = dimensions_for_preset(adapter, aspect, size);
+                    assert!(w > 0 && h > 0, "{adapter:?} {aspect:?} {size:?}");
+                    assert_eq!(
+                        w % grid,
+                        0,
+                        "{adapter:?} {aspect:?} {size:?} width {w} not divisible by {grid}"
+                    );
+                    assert_eq!(
+                        h % grid,
+                        0,
+                        "{adapter:?} {aspect:?} {size:?} height {h} not divisible by {grid}"
+                    );
+                    match aspect {
+                        AspectPreset::Landscape16x9 => assert!(w > h),
+                        AspectPreset::Portrait9x16 => assert!(h > w),
+                        AspectPreset::Square1x1 => assert_eq!(w, h),
+                    }
+                    let area = (w as u64) * (h as u64);
+                    assert!(area > prev_area, "Size presets must strictly grow");
+                    prev_area = area;
+                    assert_eq!(
+                        detect_dimension_preset(adapter, w, h),
+                        Some((aspect, size)),
+                        "preset must round-trip"
+                    );
+                }
+            }
+            // Manual non-preset resolution must return None.
+            assert_eq!(detect_dimension_preset(adapter, 1111, 777), None);
+        }
+        let s1 = random_valid_seed();
+        let s2 = random_valid_seed();
+        assert!((1..=2_147_483_647).contains(&s1));
+        assert!((1..=2_147_483_647).contains(&s2));
     }
 }

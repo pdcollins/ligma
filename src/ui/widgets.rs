@@ -1,7 +1,9 @@
 //! Reusable Rune UI widget primitives shared across ligma drawers and panels.
 
 use rune::tok::{Theme, motion, radius, type_};
-use rune::{Color, Cursor, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{
+    Color, Cursor, Drag, El, Phase, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input,
+};
 
 use crate::{State, workspace::ConfigEditMode};
 
@@ -142,7 +144,7 @@ pub(crate) fn simple_toggle_row<F>(
     key: &'static str,
     knob_key: &'static str,
     label_text: &'static str,
-    tooltip: &'static str,
+    tooltip: impl Into<String>,
     checked: bool,
     tips: bool,
     t: Theme,
@@ -646,4 +648,229 @@ pub(crate) fn toggle_switch(
         .motion(motion::SNAPPY)
         .on_press(on_press)
         .child(knob)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simple_slider_row<FSet, FDef>(
+    key: &'static str,
+    label: &'static str,
+    help: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    is_int: bool,
+    use_default: bool,
+    out_of_range_override: bool,
+    default_label: String,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    on_change: FSet,
+    on_toggle_default: Option<FDef>,
+) -> El
+where
+    FSet: Fn(&mut State, f32) + Clone + 'static,
+    FDef: Fn(&mut State) + 'static,
+{
+    let track_w = 152.0f32;
+    let span = (max - min).max(0.0001);
+    let clamped = value.clamp(min, max);
+    let frac = ((clamped - min) / span).clamp(0.0, 1.0);
+    let disabled = use_default || out_of_range_override;
+
+    let display_val = if use_default {
+        format!("{default_label} (def)")
+    } else if is_int {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{:.1}", (value * 10.0).round() / 10.0)
+    };
+
+    let effective_tip = if out_of_range_override {
+        format!(
+            "Disabled because this value ({display_val}) was overridden outside Simple mode's range ({min}–{max}) in Advanced mode. Click Use Default to re-enable Simple control."
+        )
+    } else if use_default {
+        format!("Using model default ({default_label}). Turn off Use Default to adjust manually. {help}")
+    } else {
+        help.to_owned()
+    };
+
+    let snap_val = move |raw: f32| -> f32 {
+        let c = raw.clamp(min, max);
+        let stepped = min + ((c - min) / step).round() * step;
+        if is_int {
+            stepped.round().clamp(min, max)
+        } else {
+            (stepped * 10.0).round() / 10.0
+        }
+    };
+
+    let on_drag_cb = on_change.clone();
+    let on_dec_cb = on_change.clone();
+    let on_inc_cb = on_change;
+
+    let mut track = el()
+        .key(format!("{key}-track"))
+        .w(track_w)
+        .h(20.0)
+        .items_center()
+        .cursor(if disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .opacity(if disabled { 0.40 } else { 1.0 })
+        .child(
+            el().w(track_w)
+                .h(5.0)
+                .radius(2.5)
+                .fill(t.control_track)
+                .child(
+                    el().w((track_w * frac).max(0.0))
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(if disabled { t.text_secondary } else { accent }),
+                ),
+        )
+        .child(
+            el().key(format!("{key}-thumb"))
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .fill(if disabled { t.control_off } else { t.knob })
+                .border(1.5, if disabled { t.card_border } else { accent })
+                .absolute((frac * (track_w - 14.0)).clamp(0.0, track_w - 14.0), 3.0),
+        );
+
+    if !disabled {
+        track = track.on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+            match drag.phase {
+                Phase::Down => drag.data = frac,
+                Phase::Move | Phase::Up => {
+                    let next_frac = (drag.data + drag.dx / track_w).clamp(0.0, 1.0);
+                    let next_val = snap_val(min + next_frac * span);
+                    on_drag_cb(s, next_val);
+                }
+            }
+        });
+    }
+
+    let mut dec_btn = el()
+        .key(format!("{key}-dec"))
+        .role("button")
+        .label(format!("Decrease {label}"))
+        .focusable(!disabled)
+        .cursor(if disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .fill(t.control_track)
+        .opacity(if disabled { 0.35 } else { 1.0 })
+        .child(text("-").font(type_::MONO_CAPTION).color(t.text));
+    if !disabled {
+        let next_dec = snap_val(clamped - step);
+        dec_btn = dec_btn
+            .hover_fill(t.hover)
+            .on_press(move |s: &mut State| on_dec_cb(s, next_dec));
+    }
+
+    let mut inc_btn = el()
+        .key(format!("{key}-inc"))
+        .role("button")
+        .label(format!("Increase {label}"))
+        .focusable(!disabled)
+        .cursor(if disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .fill(t.control_track)
+        .opacity(if disabled { 0.35 } else { 1.0 })
+        .child(text("+").font(type_::MONO_CAPTION).color(t.text));
+    if !disabled {
+        let next_inc = snap_val(clamped + step);
+        inc_btn = inc_btn
+            .hover_fill(t.hover)
+            .on_press(move |s: &mut State| on_inc_cb(s, next_inc));
+    }
+
+    let mut right_row = row()
+        .items_center()
+        .gap(6.0)
+        .child(dec_btn)
+        .child(track)
+        .child(inc_btn)
+        .child(
+            el().min_w(58.0).child(
+                text(display_val)
+                    .key(format!("{key}-val"))
+                    .font(type_::MONO_CAPTION)
+                    .color(if disabled { t.text_secondary } else { t.text }),
+            ),
+        );
+
+    if let Some(toggle_cb) = on_toggle_default {
+        right_row = right_row.child(
+            el().key(format!("{key}-default"))
+                .role("checkbox")
+                .checked(use_default)
+                .label(format!("Use default {label}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(if use_default {
+                    accent.alpha(0.22)
+                } else {
+                    t.control_track
+                })
+                .hover_fill(t.hover)
+                .border(
+                    1.0,
+                    if use_default {
+                        accent.alpha(0.55)
+                    } else {
+                        t.card_border
+                    },
+                )
+                .on_press(toggle_cb)
+                .child(
+                    text("Use Default")
+                        .font(type_::MONO_CAPTION)
+                        .color(if use_default { accent } else { t.text_secondary }),
+                ),
+        );
+    }
+
+    tip(
+        row()
+            .key(key)
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(label)
+                    .w(120.0)
+                    .font(type_::LABEL)
+                    .color(if out_of_range_override {
+                        t.text_secondary
+                    } else {
+                        t.text
+                    }),
+            )
+            .child(right_row),
+        tips,
+        effective_tip,
+    )
 }

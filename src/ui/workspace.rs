@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
     Color, Cursor, Drag, El, PayloadHoverPhase, Phase, PointerPress, ScrollSpec, TextEdit, Tx, col,
-    el, hairline, row, text, text_input,
+    el, hairline, icon, row, text, text_input,
 };
 
 use crate::hf::cache::{self, ModelCategory};
+use crate::icons::{ICON_LANDSCAPE, ICON_PORTRAIT, ICON_REFRESH, ICON_SQUARE};
 use crate::project::{
     self, DTypeMode, DeviceMode, ModelAdapter, OffloadMode, PromptFormat, QuantizationMode,
     WorkInput, WorkItem, WorkItemKind,
@@ -18,9 +19,9 @@ use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{
     compact_button, mode_segmented_toggle, panel_header_with_meta, primary_button,
     secondary_button_tx, section_header_with_help, simple_dropdown, simple_field_row,
-    simple_toggle_row, tip, tree_row, tree_row_owned,
+    simple_slider_row, simple_toggle_row, tip, tree_row, tree_row_owned,
 };
-use crate::workspace::{self, ConfigEditMode, TreeSelection};
+use crate::workspace::{self, AspectPreset, ConfigEditMode, SizePreset, TreeSelection};
 use crate::{
     ContextMenuState, ContextMenuTarget, LigmaDragItem, MAX_SPLIT_FRAC, MIN_SPLIT_FRAC,
     RemoteServerState, State,
@@ -735,6 +736,8 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let inputs_meta = format!("{} in · {}", item.inputs.len(), item.adapter.label());
 
                 if caps.uses_prompt {
+                    let id_exp_neg = item.id.clone();
+                    // 1. User-authored Prompt first (#26)
                     wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-prompt"),
@@ -751,15 +754,47 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         tips,
                         "Primary prompt describing what to generate or edit (always preserved verbatim)",
                     ));
-                }
 
-                if caps.uses_prompt && (item.expanded_prompt.is_some() || item.expand_prompt) {
+                    // 2. User-authored Negative Prompt (when model supports negative prompts)
+                    if caps.uses_negative_prompt {
+                        wi_section = wi_section.child(tip(
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-neg"),
+                                "Negative Prompt".to_owned(),
+                                None,
+                                s.tree_selection
+                                    == TreeSelection::WorkItemNegative(item.id.clone()),
+                                18.0,
+                                t,
+                                accent,
+                                move |s: &mut State| {
+                                    s.select_tree_node(TreeSelection::WorkItemNegative(
+                                        id_n.clone(),
+                                    ));
+                                },
+                            ),
+                            tips,
+                            "Negative prompt: artifacts, styles, or motion to discourage during generation (used by Qwen-Image-Edit and Wan 2.2)",
+                        ));
+                    }
+
+                    // 3. Expanded Prompt (always shown; disabled/greyed when Local LLM is off or expansion disabled) (#26)
+                    let exp_active = llm_on && item.expand_prompt;
                     let exp_meta = if item.expanded_prompt.is_some() {
                         Some("LLM".to_owned())
-                    } else {
+                    } else if exp_active {
                         Some("pending".to_owned())
+                    } else {
+                        Some("disabled".to_owned())
                     };
-                    wi_section = wi_section.child(tip(
+                    let exp_tip = if !llm_on {
+                        "Expanded Prompt (disabled): Enable Local LLM above or in System Config to autotune prompts for this model."
+                    } else if !item.expand_prompt {
+                        "Expanded Prompt (disabled): Enable 'Expand / Autotune Prompt' in this work item's Tuning panel to generate an expanded prompt."
+                    } else {
+                        "Prompt autotuned by the local LLM for this model at run time; saved separately so your original prompt is never overwritten."
+                    };
+                    let exp_row = if exp_active || item.expanded_prompt.is_some() {
                         tree_row_owned(
                             format!("tree-wi-{idx}-expanded"),
                             "Expanded Prompt".to_owned(),
@@ -774,29 +809,80 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     id_exp.clone(),
                                 ));
                             },
-                        ),
-                        tips,
-                        "Prompt expanded by the local LLM at run time; saved separately so your original prompt is never overwritten",
-                    ));
-                }
-
-                if caps.uses_negative_prompt {
-                    wi_section = wi_section.child(tip(
+                        )
+                    } else {
                         tree_row_owned(
-                            format!("tree-wi-{idx}-neg"),
-                            "Negative Prompt".to_owned(),
-                            None,
-                            s.tree_selection == TreeSelection::WorkItemNegative(item.id.clone()),
+                            format!("tree-wi-{idx}-expanded"),
+                            "Expanded Prompt".to_owned(),
+                            exp_meta,
+                            false,
                             18.0,
                             t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::WorkItemNegative(id_n.clone()));
-                            },
-                        ),
-                        tips,
-                        "Negative prompt: artifacts, styles, or motion to discourage during generation (used by Qwen-Image-Edit and Wan 2.2)",
-                    ));
+                            t.text_secondary,
+                            |_| {},
+                        )
+                        .opacity(0.48)
+                        .aria_disabled(true)
+                    };
+                    wi_section = wi_section.child(tip(exp_row, tips, exp_tip));
+
+                    // 4. Expanded Negative Prompt (always shown; disabled if model lacks negative prompt support or Local LLM/expansion off) (#26)
+                    let exp_neg_active =
+                        caps.uses_negative_prompt && llm_on && item.expand_prompt && item.expand_negative_prompt;
+                    let exp_neg_meta = if !caps.uses_negative_prompt {
+                        Some("n/a".to_owned())
+                    } else if item.expanded_negative_prompt.is_some() {
+                        Some("LLM".to_owned())
+                    } else if exp_neg_active {
+                        Some("pending".to_owned())
+                    } else {
+                        Some("disabled".to_owned())
+                    };
+                    let exp_neg_tip = if !caps.uses_negative_prompt {
+                        "Expanded Negative Prompt (not supported): The selected model does not use negative prompts."
+                    } else if !llm_on {
+                        "Expanded Negative Prompt (disabled): Enable Local LLM to auto-generate negative prompts."
+                    } else if !item.expand_prompt || !item.expand_negative_prompt {
+                        "Expanded Negative Prompt (disabled): Enable 'Expand / Autotune Prompt' and 'Auto-generate Negative Prompt' in Tuning."
+                    } else {
+                        "Negative prompt auto-generated by the local LLM tailored to your positive prompt."
+                    };
+                    let exp_neg_row =
+                        if exp_neg_active || (caps.uses_negative_prompt && item.expanded_negative_prompt.is_some()) {
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-expanded-neg"),
+                                "Expanded Negative Prompt".to_owned(),
+                                exp_neg_meta,
+                                s.tree_selection
+                                    == TreeSelection::WorkItemExpandedNegativePrompt(
+                                        item.id.clone(),
+                                    ),
+                                18.0,
+                                t,
+                                accent,
+                                move |s: &mut State| {
+                                    s.select_tree_node(
+                                        TreeSelection::WorkItemExpandedNegativePrompt(
+                                            id_exp_neg.clone(),
+                                        ),
+                                    );
+                                },
+                            )
+                        } else {
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-expanded-neg"),
+                                "Expanded Negative Prompt".to_owned(),
+                                exp_neg_meta,
+                                false,
+                                18.0,
+                                t,
+                                t.text_secondary,
+                                |_| {},
+                            )
+                            .opacity(0.45)
+                            .aria_disabled(true)
+                        };
+                    wi_section = wi_section.child(tip(exp_neg_row, tips, exp_neg_tip));
                 }
 
                 wi_section = wi_section.child(tip(
@@ -1914,16 +2000,6 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
             },
         ))
         .child(simple_field_row(
-            "sys-max-ref-dim",
-            "Max Ref Dim",
-            "Maximum pixel edge length when downscaling reference images before encoding (saves VRAM)",
-            &s.simple_sys.max_reference_dim,
-            "768",
-            tips,
-            t,
-            |s| &mut s.simple_sys.max_reference_dim,
-        ))
-        .child(simple_field_row(
             "sys-python-bin",
             "Python Binary",
             "Path to the Python interpreter with torch/diffusers installed (e.g. .venv/bin/python)",
@@ -2030,37 +2106,27 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
         } else {
             sys.local_llm.model_id.clone()
         };
-        form = form
-            .child(simple_dropdown(
-                "sys-llm-model",
-                "LLM Model",
-                "Installed Hugging Face local inference GGUF model to serve with llama-server",
-                current_llm_label,
-                llm_model_opts,
-                s.open_dropdown.as_deref() == Some("sys-llm-model"),
-                tips,
-                t,
-                accent,
-                |s, val| {
-                    if let Some(h) = s.active_project.as_mut() {
-                        h.project.system.local_llm.model_id = val.clone();
-                        h.project.system.local_llm.gguf_file = None;
-                        s.simple_sys.llm_model_id = TextEdit::new(&val);
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                    }
-                },
-            ))
-            .child(simple_field_row(
-                "sys-llm-model-custom",
-                "Model / Path",
-                "Hugging Face repo ID or direct local .gguf file path for llama-server",
-                &s.simple_sys.llm_model_id,
-                "unsloth/Qwen4-35B-A3B-GGUF or /path/to/model.gguf",
-                tips,
-                t,
-                |s| &mut s.simple_sys.llm_model_id,
-            ));
+        form = form.child(simple_dropdown(
+            "sys-llm-model",
+            "LLM Model",
+            "Installed Hugging Face local inference GGUF model to serve with llama-server (to enter a custom path, switch to Advanced JSON)",
+            current_llm_label,
+            llm_model_opts,
+            s.open_dropdown.as_deref() == Some("sys-llm-model"),
+            tips,
+            t,
+            accent,
+            |s, val| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.local_llm.model_id = val.clone();
+                    h.project.system.local_llm.gguf_file = None;
+                    s.simple_sys.llm_model_id = TextEdit::new(&val);
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                    s.spawn_save_project();
+                }
+            },
+        ));
 
         if selected_llm_ggufs.len() > 1 {
             let cur_gguf = sys
@@ -2083,61 +2149,193 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
                         h.project.system.local_llm.gguf_file = (!val.is_empty()).then_some(val);
                         s.sync_json_editor_from_selection();
                         s.mark_project_dirty();
+                        s.spawn_save_project();
                     }
                 },
             ));
         }
 
+        // Guided Local LLM presets & sliders (#31)
+        let ctx_val = sys.local_llm.ctx_size;
+        let max_tok_val = sys.local_llm.max_tokens;
+        let temp_val = sys.local_llm.temperature;
+        let ngl_val = sys.local_llm.gpu_layers.trim().to_ascii_lowercase();
+
+        let mut ctx_pills = row().items_center().gap(4.0);
+        for &c in &[4096u32, 8192, 16384] {
+            let active = ctx_val == c;
+            ctx_pills = ctx_pills.child(
+                el().key(format!("sys-llm-ctx-{c}"))
+                    .role("radio")
+                    .checked(active)
+                    .label(format!("{c} context"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        if let Some(h) = s.active_project.as_mut() {
+                            h.project.system.local_llm.ctx_size = c;
+                            s.simple_sys.llm_ctx_size = TextEdit::new(c.to_string());
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                            s.spawn_save_project();
+                        }
+                    })
+                    .child(
+                        text(if c == 8192 {
+                            "8192 (Rec)".to_owned()
+                        } else {
+                            c.to_string()
+                        })
+                        .font(type_::MONO_CAPTION)
+                        .color(if active { Color::WHITE } else { t.text }),
+                    ),
+            );
+        }
+
+        let mut tok_pills = row().items_center().gap(4.0);
+        for &mt in &[512u32, 1024, 2048, 4096] {
+            let active = max_tok_val == mt;
+            tok_pills = tok_pills.child(
+                el().key(format!("sys-llm-tok-{mt}"))
+                    .role("radio")
+                    .checked(active)
+                    .label(format!("{mt} max tokens"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        if let Some(h) = s.active_project.as_mut() {
+                            h.project.system.local_llm.max_tokens = mt;
+                            s.simple_sys.llm_max_tokens = TextEdit::new(mt.to_string());
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                            s.spawn_save_project();
+                        }
+                    })
+                    .child(
+                        text(if mt == 2048 {
+                            "2048 (Rec)".to_owned()
+                        } else {
+                            mt.to_string()
+                        })
+                        .font(type_::MONO_CAPTION)
+                        .color(if active { Color::WHITE } else { t.text }),
+                    ),
+            );
+        }
+
+        let mut ngl_pills = row().items_center().gap(4.0);
+        for (val, label) in [
+            ("all", "All GPU"),
+            ("auto", "Auto"),
+            ("24", "24 Layers"),
+            ("0", "CPU Only"),
+        ] {
+            let active = ngl_val == val;
+            ngl_pills = ngl_pills.child(
+                el().key(format!("sys-llm-ngl-{val}"))
+                    .role("radio")
+                    .checked(active)
+                    .label(label)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        if let Some(h) = s.active_project.as_mut() {
+                            h.project.system.local_llm.gpu_layers = val.to_owned();
+                            s.simple_sys.llm_gpu_layers = TextEdit::new(val);
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                            s.spawn_save_project();
+                        }
+                    })
+                    .child(
+                        text(label)
+                            .font(type_::MONO_CAPTION)
+                            .color(if active { Color::WHITE } else { t.text }),
+                    ),
+            );
+        }
+
         form = form
-            .child(simple_field_row(
-                "sys-llm-bin",
-                "llama-server",
-                "Executable name or full path to llama.cpp's llama-server binary",
-                &s.simple_sys.llm_server_bin,
-                "llama-server",
+            .child(tip(
+                row()
+                    .key("sys-llm-ctx-row")
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("Context Size").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(ctx_pills),
                 tips,
-                t,
-                |s| &mut s.simple_sys.llm_server_bin,
+                "Context window (-c) for llama-server. 8192 is recommended so packaged model prompting guides + user prompt + thinking + JSON output fit comfortably.",
             ))
-            .child(simple_field_row(
-                "sys-llm-ctx",
-                "Context Size",
-                "Context window size (-c) for llama-server (4096–8192 is plenty for prompt guides)",
-                &s.simple_sys.llm_ctx_size,
-                "4096",
+            .child(tip(
+                row()
+                    .key("sys-llm-tok-row")
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("Max Tokens").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(tok_pills),
                 tips,
-                t,
-                |s| &mut s.simple_sys.llm_ctx_size,
+                "Maximum tokens generated per expanded prompt. 2048 is recommended for thinking models (Qwen3/Qwen4) and structured video/JSON prompts.",
             ))
-            .child(simple_field_row(
-                "sys-llm-ngl",
-                "GPU Layers (-ngl)",
-                "Number of layers offloaded to GPU ('all', 'auto', or an integer if VRAM is tight)",
-                &s.simple_sys.llm_gpu_layers,
-                "all",
-                tips,
-                t,
-                |s| &mut s.simple_sys.llm_gpu_layers,
-            ))
-            .child(simple_field_row(
-                "sys-llm-temp",
+            .child(simple_slider_row(
+                "sys-llm-temp-slider",
                 "Temperature",
                 "Sampling temperature for prompt expansion (0.3–0.5 keeps results faithful and creative)",
-                &s.simple_sys.llm_temperature,
-                "0.40",
+                temp_val,
+                0.0,
+                1.5,
+                0.1,
+                false,
+                false,
+                !(0.0..=1.5).contains(&temp_val),
+                "0.4".to_owned(),
                 tips,
                 t,
-                |s| &mut s.simple_sys.llm_temperature,
+                accent,
+                |s: &mut State, v: f32| {
+                    let snapped = workspace::round_tenth(v);
+                    if let Some(h) = s.active_project.as_mut() {
+                        h.project.system.local_llm.temperature = snapped;
+                        s.simple_sys.llm_temperature = TextEdit::new(format!("{snapped:.1}"));
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                        s.spawn_save_project();
+                    }
+                },
+                Option::<fn(&mut State)>::None,
             ))
-            .child(simple_field_row(
-                "sys-llm-max-tok",
-                "Max Tokens",
-                "Maximum tokens generated per expanded prompt",
-                &s.simple_sys.llm_max_tokens,
-                "1024",
+            .child(tip(
+                row()
+                    .key("sys-llm-ngl-row")
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("GPU Layers").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(ngl_pills),
                 tips,
-                t,
-                |s| &mut s.simple_sys.llm_max_tokens,
+                "Number of LLM layers offloaded to GPU (-ngl). Use 'All GPU' for fast expansion or '24 Layers'/'Auto' if VRAM is tight.",
             ));
     }
 
@@ -2378,30 +2576,50 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
 
     if caps.uses_prompt {
         let id_exp = id_for_cb.clone();
+        let adapter_name = item.adapter.label();
         let exp_tip = if llm_enabled {
-            "When queued and run, llama-server expands this prompt using the packaged model guide and saves the result separately while preserving your original prompt"
+            format!(
+                "When queued and run, llama-server autotunes this prompt using the packaged {adapter_name} prompting guide and saves the result in Expanded Prompt while keeping your original prompt verbatim."
+            )
         } else {
-            "Expand prompt at run time via Local LLM (configure & enable Local LLM in System Config first)"
+            format!(
+                "Autotune prompt for {adapter_name} at run time via Local LLM (enable Local LLM in the Work Items bar or System Config first)."
+            )
         };
         form = form.child(simple_toggle_row(
             "wi-expand-prompt",
             "wi-expand-prompt-knob",
-            "Expand Prompt (Local LLM)",
+            "Expand / Autotune Prompt",
             exp_tip,
             item.expand_prompt,
             tips,
             t,
             accent,
             move |s| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_exp)
-                {
+                s.mutate_work_item_autosave(&id_exp, |wi| {
                     wi.expand_prompt = !wi.expand_prompt;
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
+                });
             },
         ));
+
+        if caps.uses_negative_prompt && item.expand_prompt {
+            let id_exp_neg = id_for_cb.clone();
+            form = form.child(simple_toggle_row(
+                "wi-expand-neg-prompt",
+                "wi-expand-neg-prompt-knob",
+                "Auto-generate Negative Prompt",
+                "Ask the local LLM to also craft a model-tailored negative prompt derived from your positive prompt (saved in Expanded Negative Prompt)",
+                item.expand_negative_prompt,
+                tips,
+                t,
+                accent,
+                move |s| {
+                    s.mutate_work_item_autosave(&id_exp_neg, |wi| {
+                        wi.expand_negative_prompt = !wi.expand_negative_prompt;
+                    });
+                },
+            ));
+        }
     }
 
     form = form.child(simple_field_row(
@@ -2416,6 +2634,276 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     ));
 
     if caps.uses_seed_steps_size {
+        let adapter = item.adapter;
+        let cur_w = item.tuning.width;
+        let cur_h = item.tuning.height;
+        let matched_preset = workspace::detect_dimension_preset(adapter, cur_w, cur_h);
+        let active_aspect = matched_preset.map(|(a, _)| a);
+        let active_size = matched_preset.map(|(_, sz)| sz);
+
+        // Aspect Ratio radio buttons with icons (#14, #17)
+        let mut aspect_row = row().items_center().flex_wrap().gap(5.0);
+        for aspect in AspectPreset::ALL {
+            let selected = active_aspect == Some(aspect);
+            let target_size = active_size.unwrap_or(SizePreset::Medium);
+            let (pw, ph) = workspace::dimensions_for_preset(adapter, aspect, target_size);
+            let id_a = id_for_cb.clone();
+            let ic = match aspect {
+                AspectPreset::Landscape16x9 => &ICON_LANDSCAPE,
+                AspectPreset::Portrait9x16 => &ICON_PORTRAIT,
+                AspectPreset::Square1x1 => &ICON_SQUARE,
+            };
+            let key_name = match aspect {
+                AspectPreset::Landscape16x9 => "wi-aspect-16x9",
+                AspectPreset::Portrait9x16 => "wi-aspect-9x16",
+                AspectPreset::Square1x1 => "wi-aspect-1x1",
+            };
+            aspect_row = aspect_row.child(tip(
+                el().key(key_name)
+                    .role("radio")
+                    .checked(selected)
+                    .label(aspect.label())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(radius::SM)
+                    .fill(if selected { accent } else { t.control_track })
+                    .hover_fill(if selected { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        s.mutate_work_item_autosave(&id_a, |wi| {
+                            wi.tuning.width = pw;
+                            wi.tuning.height = ph;
+                        });
+                    })
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(5.0)
+                            .child(icon(ic, 13.0).color(if selected {
+                                Color::WHITE
+                            } else {
+                                t.text_secondary
+                            }))
+                            .child(
+                                text(aspect.label())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if selected { Color::WHITE } else { t.text }),
+                            ),
+                    ),
+                tips,
+                format!(
+                    "Set {} aspect ratio ({pw}×{ph} for {} {})",
+                    aspect.label(),
+                    adapter.label(),
+                    target_size.label()
+                ),
+            ));
+        }
+
+        // Size radio buttons (Small / Medium / Large) (#14, #17)
+        let mut size_row = row().items_center().flex_wrap().gap(5.0);
+        for sz in SizePreset::ALL {
+            let selected = active_size == Some(sz);
+            let target_aspect = active_aspect.unwrap_or(if item.kind == WorkItemKind::VideoGenerate {
+                AspectPreset::Portrait9x16
+            } else {
+                AspectPreset::Square1x1
+            });
+            let (pw, ph) = workspace::dimensions_for_preset(adapter, target_aspect, sz);
+            let id_sz = id_for_cb.clone();
+            let key_name = match sz {
+                SizePreset::Small => "wi-size-small",
+                SizePreset::Medium => "wi-size-medium",
+                SizePreset::Large => "wi-size-large",
+            };
+            size_row = size_row.child(tip(
+                el().key(key_name)
+                    .role("radio")
+                    .checked(selected)
+                    .label(sz.label())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(9.0)
+                    .py(4.0)
+                    .radius(radius::SM)
+                    .fill(if selected { accent } else { t.control_track })
+                    .hover_fill(if selected { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        s.mutate_work_item_autosave(&id_sz, |wi| {
+                            wi.tuning.width = pw;
+                            wi.tuning.height = ph;
+                        });
+                    })
+                    .child(
+                        text(format!("{} ({pw}×{ph})", sz.label()))
+                            .font(type_::MONO_CAPTION)
+                            .color(if selected { Color::WHITE } else { t.text }),
+                    ),
+                tips,
+                format!(
+                    "Set {} resolution ({pw}×{ph}) tuned for {} on mid-range GPUs",
+                    sz.label(),
+                    adapter.label()
+                ),
+            ));
+        }
+
+        // Exact Width / Height row (manual edits automatically deselect preset radios & autosave)
+        let wh_row = row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(text("Width × Height").w(120.0).font(type_::LABEL).color(t.text))
+            .child(
+                text_input(&s.simple_tuning.width, type_::MONO_CAPTION)
+                    .key("wi-width")
+                    .label("Output width in pixels")
+                    .w(78.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .color(t.text)
+                    .on_edit(|s: &mut State| &mut s.simple_tuning.width)
+                    .on_submit(|s: &mut State, _tx: &mut Tx| s.autosave_simple_tuning_from_edits()),
+            )
+            .child(text("×").font(type_::LABEL).color(t.text_secondary))
+            .child(
+                text_input(&s.simple_tuning.height, type_::MONO_CAPTION)
+                    .key("wi-height")
+                    .label("Output height in pixels")
+                    .w(78.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .color(t.text)
+                    .on_edit(|s: &mut State| &mut s.simple_tuning.height)
+                    .on_submit(|s: &mut State, _tx: &mut Tx| s.autosave_simple_tuning_from_edits()),
+            )
+            .child(tip(
+                el().key("wi-wh-apply")
+                    .role("button")
+                    .label("Apply custom dimensions")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(7.0)
+                    .py(4.0)
+                    .radius(4.0)
+                    .fill(t.control_track)
+                    .hover_fill(t.hover)
+                    .on_press(|s: &mut State| s.autosave_simple_tuning_from_edits())
+                    .child(text("Set").font(type_::MONO_CAPTION).color(t.text)),
+                tips,
+                "Apply custom width/height (press Enter in either field or click Set)",
+            ));
+
+        // Seed row with Refresh randomizer button (#14)
+        let id_seed = id_for_cb.clone();
+        let seed_row = tip(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text("Seed").w(120.0).font(type_::LABEL).color(t.text))
+                .child(
+                    text_input(&s.simple_tuning.seed, type_::MONO_CAPTION)
+                        .key("wi-seed")
+                        .label("RNG seed")
+                        .grow(1.0)
+                        .min_w(90.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .color(t.text)
+                        .on_edit(|s: &mut State| &mut s.simple_tuning.seed)
+                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                            s.autosave_simple_tuning_from_edits()
+                        }),
+                )
+                .child(tip(
+                    el().key("wi-seed-refresh")
+                        .role("button")
+                        .label("Randomize seed")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(radius::SM)
+                        .fill(t.control_track)
+                        .hover_fill(t.hover)
+                        .on_press(move |s: &mut State| {
+                            let next_seed = workspace::random_valid_seed();
+                            s.mutate_work_item_autosave(&id_seed, |wi| {
+                                wi.tuning.seed = next_seed;
+                            });
+                        })
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(4.0)
+                                .child(icon(&ICON_REFRESH, 13.0).color(accent))
+                                .child(
+                                    text("Random")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text),
+                                ),
+                        ),
+                    tips,
+                    "Pick a random valid seed (1 to 2,147,483,647) and save immediately",
+                )),
+            tips,
+            "Deterministic RNG seed for reproducible outputs. Press Enter to apply a custom seed or click Random.",
+        );
+
+        // Steps slider (#16)
+        let (st_min, st_max, st_def) = workspace::steps_range(adapter);
+        let cur_steps = item.tuning.steps;
+        let steps_out_of_range = cur_steps < st_min || cur_steps > st_max;
+        let id_steps_set = id_for_cb.clone();
+        let id_steps_def = id_for_cb.clone();
+        let steps_slider = simple_slider_row(
+            "wi-steps",
+            "Steps",
+            "Number of denoising inference steps (snaps to integers for this model's recommended range)",
+            cur_steps as f32,
+            st_min as f32,
+            st_max as f32,
+            1.0,
+            true,
+            cur_steps == st_def && !steps_out_of_range,
+            steps_out_of_range,
+            st_def.to_string(),
+            tips,
+            t,
+            accent,
+            move |s: &mut State, v: f32| {
+                let stepped = v.round().clamp(st_min as f32, st_max as f32) as u32;
+                s.mutate_work_item_autosave(&id_steps_set, |wi| {
+                    wi.tuning.steps = stepped;
+                });
+            },
+            Some(move |s: &mut State| {
+                s.mutate_work_item_autosave(&id_steps_def, |wi| {
+                    if wi.tuning.steps == st_def {
+                        // Stepping off default by +1 (or -1 if at max) enables manual slider immediately.
+                        wi.tuning.steps = if st_def < st_max {
+                            st_def + 1
+                        } else {
+                            st_def.saturating_sub(1).max(st_min)
+                        };
+                    } else {
+                        wi.tuning.steps = st_def;
+                    }
+                });
+            }),
+        );
+
         form = form
             .child(hairline(t.separator))
             .child(section_header_with_help(
@@ -2426,94 +2914,184 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                 t,
                 accent,
             ))
-            .child(simple_field_row(
-                "wi-seed",
-                "Seed",
-                "Deterministic RNG seed for reproducible outputs",
-                &s.simple_tuning.seed,
-                "42",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.seed,
-            ))
-            .child(simple_field_row(
-                "wi-steps",
-                "Steps",
-                "Number of denoising inference steps (e.g. 4–8 for FLUX.2-klein, 30–40 for Wan 2.2)",
-                &s.simple_tuning.steps,
-                "8",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.steps,
-            ))
-            .child(simple_field_row(
-                "wi-width",
-                "Width",
-                "Output width in pixels (prefer multiples of 16 or 32)",
-                &s.simple_tuning.width,
-                "1024",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.width,
-            ))
-            .child(simple_field_row(
-                "wi-height",
-                "Height",
-                "Output height in pixels (prefer multiples of 16 or 32)",
-                &s.simple_tuning.height,
-                "1024",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.height,
-            ));
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("Aspect Ratio").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(aspect_row),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("Output Size").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(size_row),
+            )
+            .child(wh_row)
+            .child(seed_row)
+            .child(steps_slider);
     }
 
     if caps.uses_guidance_scale {
-        form = form.child(simple_field_row(
+        let (g_min, g_max, g_def) = workspace::guidance_range(item.adapter);
+        let use_def = item.tuning.guidance_scale.is_none();
+        let cur_g = item.tuning.guidance_scale.unwrap_or(g_def);
+        let out_of_range = !use_def && (cur_g < g_min || cur_g > g_max);
+        let id_g_set = id_for_cb.clone();
+        let id_g_def = id_for_cb.clone();
+        form = form.child(simple_slider_row(
             "wi-guidance",
             "Guidance Scale",
-            "Classifier-free guidance strength (higher follows prompt more strictly; leave blank for model default)",
-            &s.simple_tuning.guidance_scale,
-            "default",
+            "Classifier-free guidance strength (snaps to 0.1; higher follows prompt more strictly)",
+            cur_g,
+            g_min,
+            g_max,
+            0.1,
+            false,
+            use_def,
+            out_of_range,
+            format!("{g_def:.1}"),
             tips,
             t,
-            |s| &mut s.simple_tuning.guidance_scale,
+            accent,
+            move |s: &mut State, v: f32| {
+                let snapped = workspace::round_tenth(v);
+                s.mutate_work_item_autosave(&id_g_set, |wi| {
+                    wi.tuning.guidance_scale = Some(snapped);
+                });
+            },
+            Some(move |s: &mut State| {
+                s.mutate_work_item_autosave(&id_g_def, |wi| {
+                    wi.tuning.guidance_scale = if wi.tuning.guidance_scale.is_some() {
+                        None
+                    } else {
+                        Some(g_def)
+                    };
+                });
+            }),
         ));
     }
     if caps.uses_guidance_scale_2 {
-        form = form.child(simple_field_row(
+        let use_def = item.tuning.guidance_scale_2.is_none();
+        let cur_g2 = item.tuning.guidance_scale_2.unwrap_or(3.5);
+        let out_of_range = !use_def && !(1.0..=10.0).contains(&cur_g2);
+        let id_g2_set = id_for_cb.clone();
+        let id_g2_def = id_for_cb.clone();
+        form = form.child(simple_slider_row(
             "wi-guidance-2",
             "Guidance Scale 2",
             "Low-noise transformer guidance scale used by dual-stage Wan 2.2 14B models",
-            &s.simple_tuning.guidance_scale_2,
-            "3.5",
+            cur_g2,
+            1.0,
+            10.0,
+            0.1,
+            false,
+            use_def,
+            out_of_range,
+            "3.5".to_owned(),
             tips,
             t,
-            |s| &mut s.simple_tuning.guidance_scale_2,
+            accent,
+            move |s: &mut State, v: f32| {
+                let snapped = workspace::round_tenth(v);
+                s.mutate_work_item_autosave(&id_g2_set, |wi| {
+                    wi.tuning.guidance_scale_2 = Some(snapped);
+                });
+            },
+            Some(move |s: &mut State| {
+                s.mutate_work_item_autosave(&id_g2_def, |wi| {
+                    wi.tuning.guidance_scale_2 = if wi.tuning.guidance_scale_2.is_some() {
+                        None
+                    } else {
+                        Some(3.5)
+                    };
+                });
+            }),
         ));
     }
     if caps.uses_true_cfg_scale {
-        form = form.child(simple_field_row(
+        let (tc_min, tc_max, tc_def) = workspace::true_cfg_range();
+        let use_def = item.tuning.true_cfg_scale.is_none();
+        let cur_tc = item.tuning.true_cfg_scale.unwrap_or(tc_def);
+        let out_of_range = !use_def && (cur_tc < tc_min || cur_tc > tc_max);
+        let id_tc_set = id_for_cb.clone();
+        let id_tc_def = id_for_cb.clone();
+        form = form.child(simple_slider_row(
             "wi-true-cfg",
             "True CFG Scale",
             "Qwen-Image-Edit true classifier-free guidance scale (recommended ~4.0 alongside negative prompt)",
-            &s.simple_tuning.true_cfg_scale,
-            "4.0",
+            cur_tc,
+            tc_min,
+            tc_max,
+            0.1,
+            false,
+            use_def,
+            out_of_range,
+            format!("{tc_def:.1}"),
             tips,
             t,
-            |s| &mut s.simple_tuning.true_cfg_scale,
+            accent,
+            move |s: &mut State, v: f32| {
+                let snapped = workspace::round_tenth(v);
+                s.mutate_work_item_autosave(&id_tc_set, |wi| {
+                    wi.tuning.true_cfg_scale = Some(snapped);
+                });
+            },
+            Some(move |s: &mut State| {
+                s.mutate_work_item_autosave(&id_tc_def, |wi| {
+                    wi.tuning.true_cfg_scale = if wi.tuning.true_cfg_scale.is_some() {
+                        None
+                    } else {
+                        Some(tc_def)
+                    };
+                });
+            }),
         ));
     }
     if caps.uses_flow_shift {
-        form = form.child(simple_field_row(
+        let (fs_min, fs_max, fs_def) = workspace::flow_shift_range(item.adapter);
+        let use_def = item.tuning.flow_shift.is_none();
+        let cur_fs = item.tuning.flow_shift.unwrap_or(fs_def);
+        let out_of_range = !use_def && (cur_fs < fs_min || cur_fs > fs_max);
+        let id_fs_set = id_for_cb.clone();
+        let id_fs_def = id_for_cb.clone();
+        form = form.child(simple_slider_row(
             "wi-flow-shift",
             "Flow Shift",
             "Wan 2.2 UniPC/FlowMatch timestep shift (3.0–3.5 for 480p/5B, 5.0 for 720p/14B)",
-            &s.simple_tuning.flow_shift,
-            "3.5",
+            cur_fs,
+            fs_min,
+            fs_max,
+            0.1,
+            false,
+            use_def,
+            out_of_range,
+            format!("{fs_def:.1}"),
             tips,
             t,
-            |s| &mut s.simple_tuning.flow_shift,
+            accent,
+            move |s: &mut State, v: f32| {
+                let snapped = workspace::round_tenth(v);
+                s.mutate_work_item_autosave(&id_fs_set, |wi| {
+                    wi.tuning.flow_shift = Some(snapped);
+                });
+            },
+            Some(move |s: &mut State| {
+                s.mutate_work_item_autosave(&id_fs_def, |wi| {
+                    wi.tuning.flow_shift = if wi.tuning.flow_shift.is_some() {
+                        None
+                    } else {
+                        Some(fs_def)
+                    };
+                });
+            }),
         ));
     }
     if caps.uses_scheduler {
@@ -2550,38 +3128,101 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
             t,
             accent,
             move |s, val| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_sched)
-                {
+                s.mutate_work_item_autosave(&id_sched, |wi| {
                     wi.tuning.scheduler = (!val.is_empty()).then_some(val);
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
+                });
             },
         ));
     }
     if caps.uses_video_timing {
         let id_drop = id_for_cb.clone();
+        let cur_frames = item.tuning.num_frames.unwrap_or(121);
+        let cur_fps = item.tuning.fps.unwrap_or(24);
+
+        let mut frame_pills = row().items_center().flex_wrap().gap(5.0);
+        for &(f, dur) in &[(49u32, "~2s"), (81, "~3.4s"), (121, "~5s"), (161, "~6.7s")] {
+            let active = cur_frames == f;
+            let id_f = id_for_cb.clone();
+            frame_pills = frame_pills.child(
+                el().key(format!("wi-frames-{f}"))
+                    .role("radio")
+                    .checked(active)
+                    .label(format!("{f} frames"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        s.mutate_work_item_autosave(&id_f, |wi| {
+                            wi.tuning.num_frames = Some(f);
+                        });
+                    })
+                    .child(
+                        text(format!("{f} ({dur})"))
+                            .font(type_::MONO_CAPTION)
+                            .color(if active { Color::WHITE } else { t.text }),
+                    ),
+            );
+        }
+
+        let mut fps_pills = row().items_center().gap(5.0);
+        for &fps_v in &[16u32, 24] {
+            let active = cur_fps == fps_v;
+            let id_fps = id_for_cb.clone();
+            fps_pills = fps_pills.child(
+                el().key(format!("wi-fps-{fps_v}"))
+                    .role("radio")
+                    .checked(active)
+                    .label(format!("{fps_v} fps"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(9.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        s.mutate_work_item_autosave(&id_fps, |wi| {
+                            wi.tuning.fps = Some(fps_v);
+                        });
+                    })
+                    .child(
+                        text(format!("{fps_v} fps"))
+                            .font(type_::MONO_CAPTION)
+                            .color(if active { Color::WHITE } else { t.text }),
+                    ),
+            );
+        }
+
         form = form
-            .child(simple_field_row(
-                "wi-frames",
-                "Frames (4n+1)",
-                "Video frame count — Wan 2.2 requires 4n+1 frames (e.g. 49, 81, 121)",
-                &s.simple_tuning.num_frames,
-                "121",
+            .child(tip(
+                row()
+                    .key("wi-frames")
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("Frames (4n+1)").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(frame_pills),
                 tips,
-                t,
-                |s| &mut s.simple_tuning.num_frames,
+                "Video frame count — Wan 2.2 requires 4n+1 frames (49, 81, 121, 161). For custom frame counts, use Advanced JSON.",
             ))
-            .child(simple_field_row(
-                "wi-fps",
-                "FPS",
-                "Output video frames per second (default 24)",
-                &s.simple_tuning.fps,
-                "24",
+            .child(tip(
+                row()
+                    .key("wi-fps")
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("FPS").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(fps_pills),
                 tips,
-                t,
-                |s| &mut s.simple_tuning.fps,
+                "Output video frames per second (24 fps for TI2V-5B, 16 fps for I2V-A14B)",
             ))
             .child(simple_toggle_row(
                 "wi-drop-first",
@@ -2593,25 +3234,124 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                 t,
                 accent,
                 move |s| {
-                    if let Some(h) = s.active_project.as_mut()
-                        && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_drop)
-                    {
+                    s.mutate_work_item_autosave(&id_drop, |wi| {
                         wi.tuning.drop_first_frame = !wi.tuning.drop_first_frame;
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                    }
+                    });
                 },
             ));
     } else if item.adapter == ModelAdapter::VideoConcat {
-        form = form.child(simple_field_row(
-            "wi-fps",
-            "FPS",
-            "Target frame rate metadata for concatenated video output",
-            &s.simple_tuning.fps,
-            "24",
+        let cur_fps = item.tuning.fps.unwrap_or(24);
+        let mut fps_pills = row().items_center().gap(5.0);
+        for &fps_v in &[16u32, 24, 30] {
+            let active = cur_fps == fps_v;
+            let id_fps = id_for_cb.clone();
+            fps_pills = fps_pills.child(
+                el().key(format!("wi-fps-{fps_v}"))
+                    .role("radio")
+                    .checked(active)
+                    .label(format!("{fps_v} fps"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(9.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        s.mutate_work_item_autosave(&id_fps, |wi| {
+                            wi.tuning.fps = Some(fps_v);
+                        });
+                    })
+                    .child(
+                        text(format!("{fps_v} fps"))
+                            .font(type_::MONO_CAPTION)
+                            .color(if active { Color::WHITE } else { t.text }),
+                    ),
+            );
+        }
+        form = form.child(tip(
+            row()
+                .key("wi-fps")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(text("FPS").w(120.0).font(type_::LABEL).color(t.text))
+                .child(fps_pills),
             tips,
-            t,
-            |s| &mut s.simple_tuning.fps,
+            "Target frame rate metadata for concatenated video output",
+        ));
+    }
+
+    if caps.uses_max_reference_dim {
+        let (presets, def_dim) = workspace::max_ref_dim_spec(item.adapter);
+        let cur_dim = item.tuning.max_reference_dim;
+        let labels = ["Small", "Medium", "Large"];
+        let mut ref_dim_pills = row().items_center().flex_wrap().gap(5.0);
+        for (i, &dim) in presets.iter().enumerate() {
+            let active = cur_dim == Some(dim);
+            let id_rd = id_for_cb.clone();
+            ref_dim_pills = ref_dim_pills.child(
+                el().key(format!("wi-max-ref-{dim}"))
+                    .role("radio")
+                    .checked(active)
+                    .label(format!("{} ({dim}px)", labels[i]))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        s.mutate_work_item_autosave(&id_rd, |wi| {
+                            wi.tuning.max_reference_dim = Some(dim);
+                        });
+                    })
+                    .child(
+                        text(format!("{} ({dim}px)", labels[i]))
+                            .font(type_::MONO_CAPTION)
+                            .color(if active { Color::WHITE } else { t.text }),
+                    ),
+            );
+        }
+        let id_rd_def = id_for_cb.clone();
+        let def_active = cur_dim.is_none();
+        ref_dim_pills = ref_dim_pills.child(
+            el().key("wi-max-ref-default")
+                .role("radio")
+                .checked(def_active)
+                .label("Default max ref dim")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(3.0)
+                .radius(4.0)
+                .fill(if def_active { accent } else { t.control_track })
+                .hover_fill(if def_active { accent } else { t.hover })
+                .on_press(move |s: &mut State| {
+                    s.mutate_work_item_autosave(&id_rd_def, |wi| {
+                        wi.tuning.max_reference_dim = None;
+                    });
+                })
+                .child(
+                    text(format!("Default ({def_dim}px)"))
+                        .font(type_::MONO_CAPTION)
+                        .color(if def_active { Color::WHITE } else { t.text }),
+                ),
+        );
+        form = form.child(tip(
+            row()
+                .key("wi-max-ref-dim")
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(text("Max Ref Dim").w(120.0).font(type_::LABEL).color(t.text))
+                .child(ref_dim_pills),
+            tips,
+            "Maximum pixel edge length when downscaling reference images for this work item (higher preserves fine detail; lower saves VRAM)",
         ));
     }
     if caps.uses_num_images {
@@ -2884,17 +3624,28 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
             |s| s.set_editor_config_mode(ConfigEditMode::Advanced),
         ));
     }
-    header = header.child(tip(
-        primary_button(
-            "editor-apply-btn",
-            "Apply & Save",
-            accent,
-            t.knob,
-            |s: &mut State| s.apply_workspace_editor(),
-        ),
-        tips,
-        "Validate edits and save project.json immediately (autosave also runs periodically)",
-    ));
+    let is_simple_tuning = matches!(s.tree_selection, TreeSelection::WorkItemConfig(_))
+        && s.editor_config_mode == ConfigEditMode::Simple;
+    if is_simple_tuning {
+        header = header.child(
+            text("Autosaves on edit")
+                .key("tuning-autosave-badge")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    } else {
+        header = header.child(tip(
+            primary_button(
+                "editor-apply-btn",
+                "Apply & Save",
+                accent,
+                t.knob,
+                |s: &mut State| s.apply_workspace_editor(),
+            ),
+            tips,
+            "Validate edits and save project.json immediately (autosave also runs periodically)",
+        ));
+    }
 
     let mut editor_pane = col()
         .key("workspace-editor")

@@ -172,6 +172,7 @@ pub(crate) struct PreflightPromptState {
     pub(crate) target_ids: Vec<String>,
     pub(crate) warnings: Vec<PreflightWarning>,
     pub(crate) missing_deps: bool,
+    pub(crate) auto_adjust_preview: Vec<String>,
 }
 
 #[derive(Default)]
@@ -2916,16 +2917,81 @@ impl State {
         }
 
         if !warnings.is_empty() {
+            let auto_adjust_preview = self
+                .active_project
+                .as_ref()
+                .zip(self.hardware.as_ref())
+                .map(|(h, hw)| {
+                    let mut preview_proj = h.project.clone();
+                    hardware::auto_adjust_project_for_preflight(hw, &mut preview_proj, &target_ids)
+                })
+                .unwrap_or_default();
             self.preflight_modal = Some(PreflightPromptState {
                 target_ids,
                 warnings,
                 missing_deps,
+                auto_adjust_preview,
             });
             self.status_text = "Review hardware & dependency warnings before running".to_owned();
             return;
         }
 
         self.execute_planned_queue(target_ids);
+    }
+
+    pub(crate) fn auto_adjust_and_run_queue(&mut self) {
+        let Some(pf) = self.preflight_modal.take() else {
+            return;
+        };
+        let target_ids = pf.target_ids;
+        if let (Some(hw), Some(handle)) = (self.hardware.clone(), self.active_project.as_mut()) {
+            let changes =
+                hardware::auto_adjust_project_for_preflight(&hw, &mut handle.project, &target_ids);
+            if !changes.is_empty() {
+                self.status_text = format!("Auto-adjusted: {}", changes.join("; "));
+                self.sync_json_editor_from_selection();
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+        }
+        self.execute_planned_queue(target_ids);
+    }
+
+    /// Mutates a work item in-place and immediately syncs & autosaves `project.json` (#34).
+    pub(crate) fn mutate_work_item_autosave(
+        &mut self,
+        item_id: &str,
+        f: impl FnOnce(&mut WorkItem),
+    ) {
+        if let Some(h) = self.active_project.as_mut()
+            && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == item_id)
+        {
+            f(wi);
+            self.sync_json_editor_from_selection();
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
+    }
+
+    /// Attempts to apply the currently edited Simple Tuning text fields immediately on edit (#34).
+    pub(crate) fn autosave_simple_tuning_from_edits(&mut self) {
+        let TreeSelection::WorkItemConfig(id) = self.tree_selection.clone() else {
+            return;
+        };
+        if let Some(h) = self.active_project.as_mut()
+            && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id)
+        {
+            match self.simple_tuning.apply_to(wi) {
+                Ok(()) => {
+                    self.editor_error = None;
+                    self.mark_project_dirty();
+                    self.spawn_save_project();
+                }
+                Err(err) => {
+                    self.editor_error = Some(err);
+                }
+            }
+        }
     }
 
     pub(crate) fn execute_planned_queue(&mut self, target_ids: Vec<String>) {
@@ -4420,7 +4486,7 @@ mod tests {
         let mut rt = Runtime::new(
             init_state,
             view,
-            (1120.0, 720.0),
+            (1120.0, 920.0),
             Env {
                 system_dark: true,
                 scale: 2.0,
@@ -4532,7 +4598,7 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+        let mut rt = Runtime::new(init_state, view, (1120.0, 920.0), env);
         // FLUX.2-klein must NOT show Negative Prompt in the tree; Wan 2.2 and Qwen-Image-Edit MUST.
         // img-001 starts expanded from ProjectOpened.
         rt.frame(1.0 / 60.0);
@@ -4772,7 +4838,7 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+        let mut rt = Runtime::new(init_state, view, (1120.0, 920.0), env);
         rt.frame(1.0 / 60.0);
 
         // Disk sizes appear in Workspace header, Work Items header, and Outputs header.

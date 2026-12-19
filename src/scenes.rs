@@ -303,6 +303,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.preflight_modal = Some(PreflightPromptState {
             target_ids: vec!["img-001".to_owned()],
             missing_deps: true,
+            auto_adjust_preview: vec!["Offload Mode -> Group Leaf Offload".to_owned()],
             warnings: vec![
                 PreflightWarning {
                     severity: WarningSeverity::Critical,

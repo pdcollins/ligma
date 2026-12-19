@@ -875,6 +875,145 @@ pub fn evaluate_queue_compatibility(
     warnings
 }
 
+/// Automatically adjusts fixable project/work-item settings flagged by
+/// `evaluate_queue_compatibility` (such as precision, offload mode, VAE tiling/slicing,
+/// resolution grid alignment, and Wan 2.2 `4n+1` frame counts), returning human-readable
+/// descriptions of every change applied (#30).
+pub fn auto_adjust_project_for_preflight(
+    hw: &HardwareProfile,
+    project: &mut crate::project::Project,
+    target_ids: &[String],
+) -> Vec<String> {
+    let mut changes = Vec::new();
+    let vram_gb = hw.vram_mb as f32 / 1024.0;
+
+    if hw.backend != GpuBackend::CpuOnly
+        && project.system.dtype == DTypeMode::Bfloat16
+        && !hw.supports_bf16
+    {
+        project.system.dtype = DTypeMode::Float16;
+        changes.push("Precision: bfloat16 -> float16".to_owned());
+    }
+
+    let targets: std::collections::HashSet<&str> =
+        target_ids.iter().map(String::as_str).collect();
+    let any_expand = project
+        .work_items
+        .iter()
+        .any(|w| (targets.is_empty() || targets.contains(w.id.as_str())) && w.expand_prompt);
+    if any_expand && project.system.local_llm.enabled {
+        let llm_lower = project.system.local_llm.model_id.to_ascii_lowercase();
+        let is_large_llm = llm_lower.contains("35b")
+            || llm_lower.contains("32b")
+            || llm_lower.contains("70b")
+            || llm_lower.contains("72b");
+        if is_large_llm
+            && vram_gb < 20.0
+            && !hw.unified_memory
+            && project
+                .system
+                .local_llm
+                .gpu_layers
+                .trim()
+                .eq_ignore_ascii_case("all")
+        {
+            project.system.local_llm.gpu_layers = "24".to_owned();
+            changes.push("Local LLM GPU Layers: all -> 24".to_owned());
+        }
+    }
+
+    let mut need_offload_upgrade = false;
+    let mut need_vae_opts = false;
+
+    for item in &mut project.work_items {
+        if !targets.is_empty() && !targets.contains(item.id.as_str()) {
+            continue;
+        }
+        match item.adapter {
+            ModelAdapter::Flux2KleinKv | ModelAdapter::QwenImageEdit => {
+                if hw.backend != GpuBackend::CpuOnly && vram_gb < 24.0 {
+                    need_offload_upgrade = true;
+                }
+                let nw = ((item.tuning.width.max(16) + 8) / 16) * 16;
+                let nh = ((item.tuning.height.max(16) + 8) / 16) * 16;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} (16px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+            }
+            ModelAdapter::Ideogram46 => {
+                if hw.backend != GpuBackend::CpuOnly && vram_gb < 40.0 {
+                    need_offload_upgrade = true;
+                }
+                let nw = ((item.tuning.width.max(32) + 16) / 32) * 32;
+                let nh = ((item.tuning.height.max(32) + 16) / 32) * 32;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} (32px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+            }
+            ModelAdapter::Wan22 => {
+                if hw.backend != GpuBackend::CpuOnly && vram_gb < 24.0 {
+                    need_offload_upgrade = true;
+                    need_vae_opts = true;
+                }
+                let grid = if item.model_id.to_ascii_lowercase().contains("5b") {
+                    32
+                } else {
+                    16
+                };
+                let nw = ((item.tuning.width.max(grid) + grid / 2) / grid) * grid;
+                let nh = ((item.tuning.height.max(grid) + grid / 2) / grid) * grid;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} ({grid}px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && frames > 1
+                    && (frames - 1) % 4 != 0
+                {
+                    let snapped = ((frames - 1 + 2) / 4) * 4 + 1;
+                    changes.push(format!(
+                        "{}: frames {frames} -> {snapped} (4n+1)",
+                        item.name
+                    ));
+                    item.tuning.num_frames = Some(snapped);
+                }
+            }
+            ModelAdapter::VideoConcat | ModelAdapter::Mock => {}
+        }
+    }
+
+    if need_offload_upgrade
+        && matches!(
+            project.system.offload_mode,
+            OffloadMode::None | OffloadMode::ModelCpu
+        )
+    {
+        project.system.offload_mode = OffloadMode::GroupLeaf;
+        changes.push("Offload Mode -> Group Leaf Offload".to_owned());
+    }
+    if need_vae_opts && (!project.system.vae_tiling || !project.system.vae_slicing) {
+        project.system.vae_tiling = true;
+        project.system.vae_slicing = true;
+        changes.push("Enabled VAE Tiling & Slicing".to_owned());
+    }
+
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
