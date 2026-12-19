@@ -157,8 +157,11 @@ pub const KB_ARTICLES: &[KbArticle] = &[
 • `GPU Layers (-ngl)`: Use `all` if the GGUF fits entirely in VRAM. On a 12 GB GPU running a 35B GGUF (~22 GB), set `-ngl` to a partial number (e.g., `24` or `auto`) so excess layers stay in your 64 GB system RAM cleanly without OOM.",
             },
             KbSection {
-                heading: "Packaged Prompt Guides & Preservation",
-                body: "ligma compiles its model-specific prompting guides directly into the application binary. Configure your Local LLM once in System Config, then enable the per-work-item `Expand & Autotune Prompt` toggle directly beneath `Prompt` on any work item (greyed out until Local LLM is enabled in System Config). Each Reference input can also carry its own optional description; ligma automatically composites all reference descriptions `0..N` ahead of your base prompt and feeds the full composite into both Local LLM expansion (positive + optional negative) and diffusion inference. Expanded Prompts are read-only (selectable/copyable) and automatically clear whenever you edit the base prompt.",
+                heading: "Packaged Prompt Guides, Vision I2T & GPU Mutual Exclusion",
+                body: "ligma compiles its model-specific prompting guides directly into the application binary and supports two Local LLM scopes in System Config:\n\
+• Prompt Expansion LLM: Enable per-work-item `Prompt Expansion` beneath `Prompt` / `Negative Prompt`, or click **Expand Now** in the editor to review the result before queuing. Unchanged prompts auto-skip re-expansion on subsequent runs, and editing the base prompt automatically clears stale expanded text.\n\
+• Vision LLM (Image-to-Text References): Configure a vision-capable GGUF model (companion `*mmproj*.gguf` is auto-detected from your HF cache) to click **Generate** in any Reference Description editor—or enable `Auto-Generate on Queue` so missing reference descriptions are generated in Phase 0 before Phase 1 expansion and Phase 2 diffusion.\n\
+• Strict GPU Mutual Exclusion: Only one GPU-intensive task (Queue Run, Vision I2T Generate, or Expand Now) runs at a time, shutting down `llama-server` between phases so 100% of VRAM is freed for diffusion.",
             },
         ],
         related: &["system-config", "models", "dependencies"],
