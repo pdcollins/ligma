@@ -1013,6 +1013,159 @@ pub fn auto_adjust_project_for_preflight(
     changes
 }
 
+/// Live CPU / RAM / GPU / VRAM utilization snapshot sampled off the UI thread (#1).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SystemUsageSnapshot {
+    pub sampled: bool,
+    pub cpu_pct: f32,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub gpu_util_pct: Option<f32>,
+    pub vram_used_mb: Option<u64>,
+    pub vram_total_mb: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CpuSample {
+    pub total: u64,
+    pub idle: u64,
+}
+
+pub fn parse_proc_meminfo(raw: &str) -> (u64, u64) {
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    let used_kb = total_kb.saturating_sub(avail_kb);
+    (used_kb / 1024, total_kb / 1024)
+}
+
+pub fn parse_nvidia_usage_csv(stdout: &str) -> Option<(f32, u64, u64)> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let util = parts[0].parse::<f32>().ok()?.clamp(0.0, 100.0);
+    let used = parts[1].parse::<f64>().ok()? as u64;
+    let total = parts[2].parse::<f64>().ok()? as u64;
+    Some((util, used, total))
+}
+
+/// Samples current CPU, RAM, and GPU/VRAM usage. Always invoke off the Rune UI thread.
+pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnapshot {
+    let mut snap = SystemUsageSnapshot {
+        sampled: true,
+        ..SystemUsageSnapshot::default()
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string("/proc/stat")
+            && let Some(first) = stat.lines().next()
+            && first.starts_with("cpu ")
+        {
+            let nums: Vec<u64> = first
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|v| v.parse::<u64>().ok())
+                .collect();
+            if nums.len() >= 4 {
+                let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+                let total: u64 = nums.iter().sum();
+                if let Some(prev) = *prev_cpu {
+                    let dt = total.saturating_sub(prev.total);
+                    let di = idle.saturating_sub(prev.idle);
+                    if dt > 0 {
+                        snap.cpu_pct =
+                            ((dt.saturating_sub(di)) as f32 / dt as f32 * 100.0).clamp(0.0, 100.0);
+                    }
+                }
+                *prev_cpu = Some(CpuSample { total, idle });
+            }
+        }
+        if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
+            let (used, total) = parse_proc_meminfo(&mem);
+            snap.ram_used_mb = used;
+            snap.ram_total_mb = total;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = prev_cpu;
+        if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+            && out.status.success()
+        {
+            let bytes = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0);
+            snap.ram_total_mb = bytes / (1024 * 1024);
+        }
+        if let Ok(out) = Command::new("vm_stat").output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut page_size = 16384u64;
+            let mut active = 0u64;
+            let mut wired = 0u64;
+            for line in text.lines() {
+                if let Some(pos) = line.find("page size of ") {
+                    let rest = &line[pos + 13..];
+                    if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                        page_size = n;
+                    }
+                } else if line.starts_with("Pages active:") {
+                    active = line
+                        .split(':')
+                        .nth(1)
+                        .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                        .unwrap_or(0);
+                } else if line.starts_with("Pages wired down:") {
+                    wired = line
+                        .split(':')
+                        .nth(1)
+                        .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+            snap.ram_used_mb = (active + wired).saturating_mul(page_size) / (1024 * 1024);
+        }
+    }
+
+    // Try NVIDIA GPU usage first.
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        && out.status.success()
+        && let Some((util, used, total)) =
+            parse_nvidia_usage_csv(&String::from_utf8_lossy(&out.stdout))
+    {
+        snap.gpu_util_pct = Some(util);
+        snap.vram_used_mb = Some(used);
+        snap.vram_total_mb = Some(total);
+    }
+
+    snap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

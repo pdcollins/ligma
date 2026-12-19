@@ -36,7 +36,9 @@ use rune::{
 
 use crate::config::{AppConfig, RememberedServer, RestoreBehavior};
 use crate::deps::{DepInstallEvent, DependencyReport};
-use crate::hardware::{HardwareProfile, PreflightWarning, WarningSeverity};
+use crate::hardware::{
+    HardwareProfile, PreflightWarning, SystemUsageSnapshot, WarningSeverity,
+};
 use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadEvent, DownloadState, HubModelResult};
@@ -113,6 +115,7 @@ pub(crate) enum AppEvent {
     ConfigLoaded(Result<AppConfig, String>),
     ConfigSaved(Result<(), String>),
     HardwareDetected(HardwareProfile),
+    SystemUsageUpdated(SystemUsageSnapshot),
     DepsChecked(DependencyReport),
     DepInstall(DepInstallEvent),
     ProjectOpened(Result<ProjectHandle, String>),
@@ -459,6 +462,7 @@ pub(crate) struct State {
     pub(crate) work_item_states: BTreeMap<String, WorkItemRunState>,
     pub(crate) work_item_reports: BTreeMap<String, ExecutionReport>,
     pub(crate) hardware: Option<HardwareProfile>,
+    pub(crate) system_usage: SystemUsageSnapshot,
     pub(crate) deps: DependencyReport,
     pub(crate) dep_installing: bool,
     pub(crate) dep_install_cancel: Option<Arc<AtomicBool>>,
@@ -576,6 +580,7 @@ impl Default for State {
             work_item_states: BTreeMap::new(),
             work_item_reports: BTreeMap::new(),
             hardware: None,
+            system_usage: SystemUsageSnapshot::default(),
             deps: DependencyReport::default(),
             dep_installing: false,
             dep_install_cancel: None,
@@ -649,6 +654,34 @@ impl State {
         if self.drawer_width < 380.0 {
             self.drawer_width = 410.0;
         }
+    }
+
+    pub(crate) fn spawn_resource_monitor(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("resource-monitor", move || {
+            let mut prev_cpu = None;
+            let mut last_key: Option<(u32, u64, Option<u32>, Option<u64>)> = None;
+            loop {
+                let snap = hardware::sample_system_usage(&mut prev_cpu);
+                let key = (
+                    snap.cpu_pct.round() as u32,
+                    snap.ram_used_mb / 128,
+                    snap.gpu_util_pct.map(|v| v.round() as u32),
+                    snap.vram_used_mb.map(|v| v / 64),
+                );
+                if last_key != Some(key) {
+                    last_key = Some(key);
+                    if tx.send(AppEvent::SystemUsageUpdated(snap)).is_err() {
+                        break;
+                    }
+                    waker();
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
     }
 
     pub(crate) fn spawn_detect_hardware(&mut self) {
@@ -3596,6 +3629,10 @@ impl State {
                 self.status_text = format!("Config save failed: {err}");
                 true
             }
+            AppEvent::SystemUsageUpdated(usage) => {
+                self.system_usage = usage;
+                true
+            }
             AppEvent::HardwareDetected(hw) => {
                 self.hardware = Some(hw);
                 self.sync_node_snapshot();
@@ -4285,6 +4322,7 @@ fn setup(s: &mut State, waker: Waker) {
         s.spawn_check_hf_auth();
         s.spawn_detect_hardware();
         s.spawn_check_dependencies();
+        s.spawn_resource_monitor();
     }
 }
 
