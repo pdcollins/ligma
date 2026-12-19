@@ -25,9 +25,9 @@ Status: **stub UI shell only**. No Python worker, model loader, or prompt expand
 1. **Shell (current):** Minimal Rune app from `examples/hello` pattern with mode tabs (`Image (FLUX)` / `Video (WAN)`), prompt-expansion toggle, headless `--snap`/`--tree` verification, and unit tests.
 2. **Prompt input & job model:** Add `TextEdit` prompt box, explicit job state machine (`rune::machine`), seed/steps/resolution fields, and cancel action.
 3. **Worker bridge:** Spawn managed Python subprocess from `App::on_ready` / `rune::task::serve`; stream JSONL status updates without blocking the UI thread.
-4. **FLUX image generation:** Wire `FluxPipeline`, save PNG to `outputs/`, and render preview via Rune `ImageCache` / `Pixels`.
-5. **WAN video generation:** Wire `WanPipeline`, export MP4 to `outputs/`, preview frames/clips via Rune media APIs.
-6. **Prompt expansion (optional):** Local small LLM pass to expand user prompts before queuing generation.
+4. **Image generation & editing:** Wire `Flux2KleinKVPipeline` (`FLUX.2-klein-9b-kv`), `Ideogram46Pipeline` (`Ideogram-4.6-dev`), and `QwenImageEditPlusPipeline` (`Qwen-Image-Edit-2511-GGUF`); save PNG to `outputs/` and render preview via Rune `ImageCache` / `Pixels`.
+5. **Video generation:** Wire `WanImageToVideoPipeline` / `WanPipeline` (`Wan2.2-TI2V-5B` / `I2V-A14B`), export MP4 to `outputs/`, preview frames/clips via Rune media APIs.
+6. **Prompt expansion (optional):** Local small LLM pass (`llama-server`) applying model-specific prompting rules (`prompt-engineering.md`, `ideogram-4.6-json.md`, `wan22-prompting.md`) before queuing generation.
 
 ## Key rules
 

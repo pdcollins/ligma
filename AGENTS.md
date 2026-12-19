@@ -1,18 +1,29 @@
 # AGENTS.md — ligma
 
-Local Image Generation and Media Application. Native Rust UI built with Rune (`github.com/anomalyco/rune`). Future backend invokes PyTorch/diffusers for FLUX (image), WAN (video), and local LLM prompt expansion.
+Local Image Generation and Media Application. Native Rust UI built with Rune (`github.com/anomalyco/rune`). Future backend invokes PyTorch/diffusers for image generation/editing (`FLUX.2-klein`, `Ideogram-4.6`, `Qwen-Image-Edit`), video (`Wan 2.2`), and local LLM prompt expansion.
 
 ## Start here (short-context LLMs)
 
 Do not load everything at once. Read only the compact reference files you need in [`docs/context/`](docs/context/README.md):
 
+**Core UI, Rust & Worker:**
 - [`docs/context/rune.md`](docs/context/rune.md) — Rune model, layout traps, centering table, headless CLI.
 - [`docs/context/rune-api.md`](docs/context/rune-api.md) — Exact verified `El`/`AppSpec`/`tok`/`Runtime` signatures.
 - [`docs/context/rust.md`](docs/context/rust.md) — Rust 2024 rules and cross-platform hygiene.
 - [`docs/context/python-worker.md`](docs/context/python-worker.md) — Planned Python venv & JSONL stdio IPC.
-- [`docs/context/flux-wan.md`](docs/context/flux-wan.md) — Planned `FluxPipeline`, `WanPipeline`, and prompt expansion notes.
 - [`docs/context/huggingface.md`](docs/context/huggingface.md) — Planned `huggingface_hub` auth (token + OAuth PKCE), `hf` CLI, and `rune::credentials`.
 - [`docs/context/local-llm.md`](docs/context/local-llm.md) — Planned `llama-server` / `llama-cli` task-by-task prompt expansion & alternatives.
+
+**Model Inference (`diffusers` + PyTorch):**
+- [`docs/context/flux2-klein.md`](docs/context/flux2-klein.md) — `FLUX.2-klein-9b-kv` (`Flux2KleinKVPipeline`), 4-step KV-cache, variants, offload.
+- [`docs/context/ideogram-4.6.md`](docs/context/ideogram-4.6.md) — `Ideogram-4.6-dev` (`Ideogram46Pipeline`), `reference_images=[[...]]`, group offload / 4-bit BnB, TurboTime LoRA.
+- [`docs/context/qwen-image-edit.md`](docs/context/qwen-image-edit.md) — `Qwen-Image-Edit-2511-GGUF` (`QwenImageEditPlusPipeline`), `true_cfg_scale`, GGUF loading.
+- [`docs/context/wan22.md`](docs/context/wan22.md) — `Wan 2.2` TI2V-5B / I2V-A14B (`WanImageToVideoPipeline`, FP32 `AutoencoderKLWan`, `4n+1` frames).
+
+**Prompt Engineering (for Local LLM Expansion & Agents):**
+- [`docs/context/prompt-engineering.md`](docs/context/prompt-engineering.md) — Cross-model image prompting (`FLUX.2-klein` vs `Qwen-Image-Edit` vs `Ideogram 4.6`).
+- [`docs/context/ideogram-4.6-json.md`](docs/context/ideogram-4.6-json.md) — Ideogram 4.6 T2I & edit JSON schemas (`bbox` 0–1000 grid), validator, NL→JSON system prompt.
+- [`docs/context/wan22-prompting.md`](docs/context/wan22-prompting.md) — Wan 2.2 TI2V/I2V 4-layer prompt formula, negative prompts, multi-clip continuity.
 
 Overview: [`docs/architecture.md`](docs/architecture.md). Dependencies & install guide: [`docs/dependencies.md`](docs/dependencies.md). Task queue & worker loop: [`docs/tasks/README.md`](docs/tasks/README.md).
 

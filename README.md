@@ -48,9 +48,15 @@ docs/
     rune-api.md
     rust.md
     python-worker.md
-    flux-wan.md
     huggingface.md
     local-llm.md
+    flux2-klein.md
+    ideogram-4.6.md
+    ideogram-4.6-json.md
+    qwen-image-edit.md
+    wan22.md
+    prompt-engineering.md
+    wan22-prompting.md
   tasks/                   # Git-native task queue & single-worker loop (INBOX.md, ready/, done/)
 ```
 

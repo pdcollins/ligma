@@ -1,6 +1,8 @@
 # Local LLM Inference (Prompt Expansion)
 
-Status: **planned** (not wired in code yet). Goal: boot a small local LLM (e.g., Qwen4 GGUF) **per task** to expand/enhance a prompt, then unload/exit so 100% of VRAM/unified memory is free for FLUX/WAN.
+Status: **planned** (not wired in code yet). Goal: boot a small local LLM (e.g., Qwen4 GGUF) **per task** to expand/enhance a prompt, then unload/exit so 100% of VRAM/unified memory is free for image/video models.
+
+For model-specific system prompts and output formats, see [prompt-engineering.md](prompt-engineering.md) (FLUX.2 / Qwen-Image-Edit / Ideogram 4.6), [ideogram-4.6-json.md](ideogram-4.6-json.md) (NL→JSON converter prompt), and [wan22-prompting.md](wan22-prompting.md) (Wan 2.2 4-layer & multi-beat video prompts).
 
 ## Option comparison
 
