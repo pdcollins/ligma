@@ -1,0 +1,229 @@
+//! Persistent non-project application configuration (`AppConfig`).
+//! Never stores secrets (such as Hugging Face tokens).
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedProject {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub schema_version: u32,
+    pub dark_mode: bool,
+    pub linked_projects: Vec<LinkedProject>,
+    pub last_project_path: Option<PathBuf>,
+    pub hf_cache_dir: Option<PathBuf>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            dark_mode: true,
+            linked_projects: Vec::new(),
+            last_project_path: None,
+            hf_cache_dir: None,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Adds or promotes `path` to the front of `linked_projects` (deduplicated by path).
+    #[allow(dead_code)]
+    pub fn link_project(&mut self, name: String, path: PathBuf) {
+        self.linked_projects.retain(|p| p.path != path);
+        self.linked_projects.insert(0, LinkedProject { name, path });
+    }
+
+    /// Removes `path` from `linked_projects` and clears `last_project_path` if it matches.
+    #[allow(dead_code)]
+    pub fn unlink_project(&mut self, path: &Path) {
+        self.linked_projects.retain(|p| p.path != path);
+        if self.last_project_path.as_deref() == Some(path) {
+            self.last_project_path = None;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(io::Error),
+    Parse(serde_json::Error),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io(e) => write!(f, "config I/O error: {e}"),
+            ConfigError::Parse(e) => write!(f, "config JSON error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl From<io::Error> for ConfigError {
+    fn from(err: io::Error) -> Self {
+        ConfigError::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for ConfigError {
+    fn from(err: serde_json::Error) -> Self {
+        ConfigError::Parse(err)
+    }
+}
+
+/// Resolves the default OS-appropriate path to `config.json`.
+pub fn default_config_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("ligma")
+                .join("config.json");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("ligma").join("config.json");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("ligma")
+                .join("config.json");
+        }
+    }
+
+    PathBuf::from("ligma-config.json")
+}
+
+/// Loads `AppConfig` from `path`. Missing files return `AppConfig::default()`.
+pub fn load_from(path: &Path) -> Result<AppConfig, ConfigError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AppConfig::default()),
+        Err(e) => return Err(ConfigError::Io(e)),
+    };
+    let mut cfg: AppConfig = serde_json::from_str(&raw)?;
+    if cfg.schema_version == 0 {
+        cfg.schema_version = CONFIG_SCHEMA_VERSION;
+    }
+    Ok(cfg)
+}
+
+/// Atomically writes `cfg` to `path` via a sibling temp file + rename.
+pub fn save_to(path: &Path, cfg: &AppConfig) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(cfg)?;
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+    fs::write(&tmp_path, json)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::Io(err));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ligma-config-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_config_returns_default() {
+        let dir = unique_temp_dir("missing");
+        let cfg = load_from(&dir.join("config.json")).unwrap();
+        assert_eq!(cfg, AppConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = unique_temp_dir("roundtrip");
+        let path = dir.join("nested").join("config.json");
+        let mut cfg = AppConfig {
+            dark_mode: false,
+            last_project_path: Some(PathBuf::from("/tmp/demo")),
+            hf_cache_dir: Some(PathBuf::from("/tmp/hf")),
+            ..AppConfig::default()
+        };
+        cfg.link_project("Demo".to_owned(), PathBuf::from("/tmp/demo"));
+
+        save_to(&path, &cfg).unwrap();
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded, cfg);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_config_returns_parse_error() {
+        let dir = unique_temp_dir("corrupt");
+        let path = dir.join("config.json");
+        fs::write(&path, "{ not valid json").unwrap();
+        assert!(matches!(load_from(&path), Err(ConfigError::Parse(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_project_deduplicates_and_unlink_clears_last() {
+        let mut cfg = AppConfig::default();
+        let p1 = PathBuf::from("/projects/a");
+        let p2 = PathBuf::from("/projects/b");
+
+        cfg.link_project("A".to_owned(), p1.clone());
+        cfg.link_project("B".to_owned(), p2.clone());
+        cfg.link_project("A Renamed".to_owned(), p1.clone());
+        cfg.last_project_path = Some(p1.clone());
+
+        assert_eq!(cfg.linked_projects.len(), 2);
+        assert_eq!(cfg.linked_projects[0].name, "A Renamed");
+        assert_eq!(cfg.linked_projects[0].path, p1);
+
+        cfg.unlink_project(&p1);
+        assert_eq!(cfg.linked_projects.len(), 1);
+        assert_eq!(cfg.linked_projects[0].path, p2);
+        assert_eq!(cfg.last_project_path, None);
+    }
+}

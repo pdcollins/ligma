@@ -6,8 +6,15 @@
 
 #![forbid(unsafe_code)]
 
+mod config;
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+
 use rune::tok::{self, Theme, motion, radius, type_};
-use rune::{AppSpec, Color, Cx, El, Icon, col, el, hairline, icon, row, text};
+use rune::{AppSpec, Color, Cx, El, Icon, Tx, Waker, col, el, hairline, icon, row, text};
+
+use crate::config::AppConfig;
 
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 26.0;
@@ -45,20 +52,34 @@ impl MenuTab {
     }
 }
 
+enum AppEvent {
+    ConfigLoaded(Result<AppConfig, String>),
+    ConfigSaved(Result<(), String>),
+}
+
 struct State {
     project_name: String,
     status_text: String,
     active_menu: Option<MenuTab>,
-    dark_mode: bool,
+    config: AppConfig,
+    config_path: PathBuf,
+    waker: Option<Waker>,
+    event_tx: Sender<AppEvent>,
+    event_rx: Receiver<AppEvent>,
 }
 
 impl Default for State {
     fn default() -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
         Self {
             project_name: "Untitled".to_owned(),
             status_text: "Ready".to_owned(),
             active_menu: None,
-            dark_mode: true,
+            config: AppConfig::default(),
+            config_path: config::default_config_path(),
+            waker: None,
+            event_tx,
+            event_rx,
         }
     }
 }
@@ -75,10 +96,77 @@ impl State {
     fn title_text(&self) -> String {
         format!("ligma - {}", self.project_name)
     }
+
+    fn spawn_load_config(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let path = self.config_path.clone();
+        let tx = self.event_tx.clone();
+        self.status_text = "Loading config...".to_owned();
+        let _ = rune::task::spawn("config-load", move || {
+            let res = config::load_from(&path).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ConfigLoaded(res));
+            waker();
+        });
+    }
+
+    fn spawn_save_config(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let path = self.config_path.clone();
+        let cfg = self.config.clone();
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("config-save", move || {
+            let res = config::save_to(&path, &cfg).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ConfigSaved(res));
+            waker();
+        });
+    }
+
+    fn apply_event(&mut self, event: AppEvent) -> bool {
+        match event {
+            AppEvent::ConfigLoaded(Ok(cfg)) => {
+                self.config = cfg;
+                self.status_text = "Ready".to_owned();
+                true
+            }
+            AppEvent::ConfigLoaded(Err(err)) => {
+                self.status_text = format!("Config load failed: {err}");
+                true
+            }
+            AppEvent::ConfigSaved(Ok(())) => {
+                self.status_text = "Settings saved".to_owned();
+                true
+            }
+            AppEvent::ConfigSaved(Err(err)) => {
+                self.status_text = format!("Config save failed: {err}");
+                true
+            }
+        }
+    }
+}
+
+fn setup(s: &mut State, waker: Waker) {
+    s.waker = Some(waker);
+    if !rune::is_headless() {
+        s.spawn_load_config();
+    }
+}
+
+fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
+    let mut changed = false;
+    while let Ok(ev) = s.event_rx.try_recv() {
+        if s.apply_event(ev) {
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let dark = s.dark_mode;
+    let dark = s.config.dark_mode;
     let t = tok::theme(dark);
     let accent = tok::accent(0, dark);
 
@@ -280,6 +368,9 @@ fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
 }
 
 fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let cfg_path_str = s.config_path.display().to_string();
+    let linked_count = format!("{} linked", s.config.linked_projects.len());
+
     col()
         .key("settings-drawer")
         .w_full()
@@ -305,7 +396,7 @@ fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                         .gap(2.0)
                         .child(text("Dark theme").font(type_::LABEL).color(t.text))
                         .child(
-                            text(if s.dark_mode { "Dark" } else { "Light" })
+                            text(if s.config.dark_mode { "Dark" } else { "Light" })
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text_secondary),
                         ),
@@ -314,18 +405,56 @@ fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                     "theme-switch",
                     "theme-knob",
                     "Dark theme",
-                    s.dark_mode,
+                    s.config.dark_mode,
                     t,
                     accent,
                     |s: &mut State| {
-                        s.dark_mode = !s.dark_mode;
-                        s.status_text = if s.dark_mode {
+                        s.config.dark_mode = !s.config.dark_mode;
+                        s.status_text = if s.config.dark_mode {
                             "Theme: Dark".to_owned()
                         } else {
                             "Theme: Light".to_owned()
                         };
+                        s.spawn_save_config();
                     },
                 )),
+        )
+        .child(
+            text("APPLICATION CONFIG")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(
+            col()
+                .key("settings-config-info")
+                .w_full()
+                .padding(10.0)
+                .gap(6.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(text("Config file").font(type_::LABEL).color(t.text))
+                .child(
+                    text(cfg_path_str)
+                        .key("settings-config-path")
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(hairline(t.separator))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(text("Projects").font(type_::LABEL).color(t.text))
+                        .child(
+                            text(linked_count)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                ),
         )
 }
 
@@ -373,13 +502,15 @@ fn toggle_switch(
 fn main() {
     rune::run(AppSpec::<State> {
         min_size: Some((720.0, 480.0)),
+        setup: Some(setup),
+        poll: Some(poll),
         scenes: &[
             ("default", |_| {}),
             ("settings", |s| {
                 s.active_menu = Some(MenuTab::Settings);
             }),
             ("light", |s| {
-                s.dark_mode = false;
+                s.config.dark_mode = false;
                 s.active_menu = Some(MenuTab::Settings);
             }),
         ],
@@ -439,6 +570,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.active_menu, Some(MenuTab::Settings));
         assert!(rt.find("menu-drawer").is_some());
+        assert!(rt.find("settings-config-info").is_some());
 
         let (x, y) = rt.find("menu-settings").unwrap();
         rt.pointer_down(x, y);
@@ -456,12 +588,30 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
 
-        assert!(rt.state.dark_mode);
+        assert!(rt.state.config.dark_mode);
         let (sx, sy) = rt.find("theme-switch").unwrap();
         rt.pointer_down(sx, sy);
         rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
-        assert!(!rt.state.dark_mode);
+        assert!(!rt.state.config.dark_mode);
         assert_eq!(rt.state.status_text, "Theme: Light");
+    }
+
+    #[test]
+    fn apply_config_events_updates_state_and_status() {
+        let mut s = State::default();
+        let loaded = AppConfig {
+            dark_mode: false,
+            ..AppConfig::default()
+        };
+        assert!(s.apply_event(AppEvent::ConfigLoaded(Ok(loaded))));
+        assert!(!s.config.dark_mode);
+        assert_eq!(s.status_text, "Ready");
+
+        assert!(s.apply_event(AppEvent::ConfigSaved(Ok(()))));
+        assert_eq!(s.status_text, "Settings saved");
+
+        assert!(s.apply_event(AppEvent::ConfigSaved(Err("disk full".to_owned()))));
+        assert!(s.status_text.contains("disk full"));
     }
 }
