@@ -62,6 +62,7 @@ rustup component add clippy rustfmt
 | `rune` | `git = "https://github.com/anomalyco/rune"`, `rev = "477074258972d2fed0321a2c11b7a625d91f47d7"`, `default-features = true` | Required | GPU UI framework, layout, text, headless CLI (`--snap`/`--tree`). No `[patch.crates-io]` needed. |
 | `serde` | `1` (`features = ["derive"]`) | Required | Serialization/deserialization for `AppConfig` and portable `project.json` manifests. |
 | `serde_json` | `1` | Required | JSON reading/writing for `AppConfig`, `Project`, and Hugging Face API payloads. |
+| `ureq` | `3` | Required | Blocking pure-Rust HTTP/TLS client (run off UI thread) for Hugging Face Hub `whoami`, model search, and downloads. |
 
 Verify:
 ```sh
