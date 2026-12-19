@@ -5,7 +5,7 @@
 //! Always invoke `run_queue_blocking` off the Rune UI thread (`rune::task::spawn`).
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -14,12 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::hf::cache::resolve_hf_hub_dir;
-use crate::project::SystemConfig;
+use crate::project::{self, SystemConfig, WorkItem};
 use crate::prompt_expand::{self, ExpansionEvent};
 use crate::queue::{PlannedStep, ResolvedInput};
 use crate::workspace::ExecutionReport;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum QueueRunEvent {
     ItemStarted {
         work_item_id: String,
@@ -42,8 +42,11 @@ pub enum QueueRunEvent {
     ItemDone {
         work_item_id: String,
         output_path: String,
+        size_bytes: u64,
         skipped: bool,
         elapsed_ms: u64,
+        produced_item: Box<WorkItem>,
+        upstream_items: Vec<WorkItem>,
     },
     ItemFailed {
         work_item_id: String,
@@ -340,6 +343,9 @@ pub fn run_queue_blocking<F>(
 
     let python_bin = resolve_python_bin(&system.python_bin);
     let mut worker: Option<ManagedWorker> = None;
+    let mut produced_outputs: HashMap<String, String> = HashMap::new();
+    let mut produced_snapshots: HashMap<String, WorkItem> = HashMap::new();
+    let mut produced_upstreams: HashMap<String, Vec<WorkItem>> = HashMap::new();
 
     for (idx, step) in working_steps.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -380,6 +386,49 @@ pub fn run_queue_blocking<F>(
                 report,
             });
             continue;
+        }
+
+        // Remap resolved inputs to the actual versioned output paths produced by upstream
+        // work items during this run, and allocate a non-colliding output path so prior
+        // outputs are never overwritten.
+        let effective_inputs: Vec<ResolvedInput> = step
+            .resolved_inputs
+            .iter()
+            .map(|inp| {
+                let mut next = inp.clone();
+                if let Some(up_id) = &inp.from_work_item
+                    && let Some(actual) = produced_outputs.get(up_id)
+                {
+                    next.path = actual.clone();
+                }
+                next
+            })
+            .collect();
+
+        let mut effective_item = step.item.clone();
+        if !system.skip_existing_outputs {
+            effective_item.output_path =
+                project::allocate_retained_output_path(project_root, &step.item.output_path);
+        }
+
+        // Collect transitive upstream snapshots (in topological execution order) for OutputRecord restore.
+        let mut upstream_items: Vec<WorkItem> = Vec::new();
+        let mut seen_up: HashSet<String> = HashSet::new();
+        for inp in &effective_inputs {
+            if let Some(up_id) = &inp.from_work_item {
+                if let Some(grandparents) = produced_upstreams.get(up_id) {
+                    for gp in grandparents {
+                        if seen_up.insert(gp.id.clone()) {
+                            upstream_items.push(gp.clone());
+                        }
+                    }
+                }
+                if seen_up.insert(up_id.clone())
+                    && let Some(snap) = produced_snapshots.get(up_id)
+                {
+                    upstream_items.push(snap.clone());
+                }
+            }
         }
 
         // Lazily spawn (or respawn after a crash) the Python worker.
@@ -445,8 +494,8 @@ pub fn run_queue_blocking<F>(
             op: "run_item",
             project_root: project_root.display().to_string(),
             system,
-            item: &step.item,
-            resolved_inputs: &step.resolved_inputs,
+            item: &effective_item,
+            resolved_inputs: &effective_inputs,
         };
         let Ok(line) = serde_json::to_string(&payload) else {
             failed += 1;
@@ -579,7 +628,7 @@ pub fn run_queue_blocking<F>(
                             let output_path = val
                                 .get("output_path")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or(&step.item.output_path)
+                                .unwrap_or(&effective_item.output_path)
                                 .to_owned();
                             let skipped = val
                                 .get("skipped")
@@ -587,12 +636,23 @@ pub fn run_queue_blocking<F>(
                                 .unwrap_or(false);
                             let elapsed_ms =
                                 val.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let size_bytes = std::fs::metadata(project_root.join(&output_path))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            produced_outputs.insert(item_id.clone(), output_path.clone());
+                            let mut snapshot_item = effective_item.clone();
+                            snapshot_item.output_path = output_path.clone();
+                            produced_snapshots.insert(item_id.clone(), snapshot_item.clone());
+                            produced_upstreams.insert(item_id.clone(), upstream_items.clone());
                             completed += 1;
                             on_event(QueueRunEvent::ItemDone {
                                 work_item_id: item_id.clone(),
                                 output_path,
+                                size_bytes,
                                 skipped,
                                 elapsed_ms,
+                                produced_item: Box::new(snapshot_item),
+                                upstream_items: upstream_items.clone(),
                             });
                             break;
                         }

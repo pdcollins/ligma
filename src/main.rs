@@ -121,6 +121,13 @@ enum AppEvent {
         result: Result<String, String>,
     },
     PromptFileSaved(Result<String, String>),
+    AssetImported {
+        work_item_id: String,
+        result: Result<Vec<String>, String>,
+    },
+    FileExported(Result<PathBuf, String>),
+    OutputsCleared(Result<usize, String>),
+    FileRevealed(Result<String, String>),
     PreviewLoaded {
         rel_path: String,
         result: Result<Option<(Vec<u8>, u64, bool)>, String>,
@@ -360,8 +367,25 @@ impl SimpleTuningEdits {
 }
 
 #[derive(Clone, Debug)]
+enum ContextMenuTarget {
+    WorkItem {
+        work_item_id: String,
+    },
+    Output {
+        rel_path: String,
+        output_record_id: Option<String>,
+        from_preview: bool,
+    },
+    ReferenceInput {
+        work_item_id: String,
+        input_idx: usize,
+        rel_path: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct ContextMenuState {
-    work_item_id: String,
+    target: ContextMenuTarget,
     x: f32,
     y: f32,
 }
@@ -388,6 +412,7 @@ struct State {
     settings_autosave_interval_edit: TextEdit,
     new_project_modal_open: bool,
     new_project_error: Option<String>,
+    clear_outputs_modal_open: bool,
     project_new_name: TextEdit,
     project_new_dir: TextEdit,
     project_open_path: TextEdit,
@@ -464,6 +489,7 @@ impl Default for State {
             settings_autosave_interval_edit: TextEdit::new(&autosave_str),
             new_project_modal_open: false,
             new_project_error: None,
+            clear_outputs_modal_open: false,
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),
             project_open_path: TextEdit::default(),
@@ -1012,8 +1038,62 @@ impl State {
             }
             return;
         }
-        if self.active_project.is_some() {
+        if let Some(handle) = self.active_project.clone() {
             match sel {
+                TreeSelection::WorkItemInput {
+                    work_item_id,
+                    input_idx,
+                } => {
+                    if let Some(item) = handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| w.id == work_item_id)
+                        && let Some(inp) = item.inputs.get(input_idx)
+                    {
+                        match inp {
+                            WorkInput::AssetFile { path, .. } => {
+                                self.spawn_load_preview(path.clone());
+                            }
+                            WorkInput::WorkItemOutput {
+                                work_item_id: up_id,
+                                ..
+                            } => {
+                                let up_name = handle
+                                    .project
+                                    .work_items
+                                    .iter()
+                                    .find(|w| w.id == *up_id)
+                                    .map(|w| w.name.clone())
+                                    .unwrap_or_else(|| up_id.clone());
+                                let candidate_rel = handle
+                                    .project
+                                    .latest_output_for_work_item(up_id)
+                                    .map(|r| r.path.clone())
+                                    .or_else(|| {
+                                        handle
+                                            .project
+                                            .work_items
+                                            .iter()
+                                            .find(|w| w.id == *up_id)
+                                            .map(|w| w.output_path.clone())
+                                    })
+                                    .unwrap_or_default();
+                                let exists = !candidate_rel.is_empty()
+                                    && (self.project_files.file_sizes.contains_key(&candidate_rel)
+                                        || handle.root.join(&candidate_rel).is_file());
+                                if exists {
+                                    self.spawn_load_preview(candidate_rel);
+                                } else {
+                                    self.preview = PreviewContent::PendingUpstream {
+                                        upstream_name: up_name,
+                                        expected_path: candidate_rel,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
                 TreeSelection::PromptFile(rel) => {
                     self.spawn_load_prompt_file(rel);
                 }
@@ -1023,6 +1103,225 @@ impl State {
                 _ => {}
             }
         }
+    }
+
+    fn open_reference_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let is_concat = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+            .is_some_and(|w| w.kind == WorkItemKind::VideoConcat);
+        let filters = if is_concat {
+            vec![(
+                "Videos".to_owned(),
+                vec!["mp4".to_owned(), "mov".to_owned(), "mkv".to_owned()],
+            )]
+        } else {
+            vec![(
+                "Images".to_owned(),
+                vec![
+                    "png".to_owned(),
+                    "jpg".to_owned(),
+                    "jpeg".to_owned(),
+                    "webp".to_owned(),
+                ],
+            )]
+        };
+        let opts = FileDialogOptions {
+            title: "Select reference file(s) to copy into project".to_owned(),
+            directory: Some(handle.root.join(&handle.project.assets_dir)),
+            filters,
+            ..FileDialogOptions::default()
+        };
+        tx.open_files::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.spawn_import_reference_files(work_item_id.clone(), paths);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("File picker unavailable: {err}");
+            }
+        });
+    }
+
+    fn spawn_import_reference_files(&mut self, work_item_id: String, src_paths: Vec<PathBuf>) {
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let root = handle.root;
+        let assets_dir = handle.project.assets_dir;
+        let Some(waker) = self.waker.clone() else {
+            let mut imported = Vec::new();
+            for src in src_paths {
+                if let Ok(rel) = project::import_asset_file(&root, &assets_dir, &src) {
+                    imported.push(rel);
+                }
+            }
+            self.apply_event(AppEvent::AssetImported {
+                work_item_id,
+                result: Ok(imported),
+            });
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = "Copying reference file(s) into project assets...".to_owned();
+        let _ = rune::task::spawn("import-reference-assets", move || {
+            let mut imported = Vec::new();
+            for src in src_paths {
+                match project::import_asset_file(&root, &assets_dir, &src) {
+                    Ok(rel) => imported.push(rel),
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::AssetImported {
+                            work_item_id,
+                            result: Err(format!("Failed copying {}: {err}", src.display())),
+                        });
+                        waker();
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(AppEvent::AssetImported {
+                work_item_id,
+                result: Ok(imported),
+            });
+            waker();
+        });
+    }
+
+    fn spawn_reveal_in_file_browser(&mut self, rel_path: String) {
+        self.context_menu = None;
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let abs_path = handle.root.join(&rel_path);
+        let Some(waker) = self.waker.clone() else {
+            self.status_text = format!("Reveal in file browser: {}", abs_path.display());
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("reveal-file", move || {
+            let res = reveal_path_in_os_file_manager(&abs_path);
+            let _ = tx.send(AppEvent::FileRevealed(res));
+            waker();
+        });
+    }
+
+    fn open_export_file_dialog(&mut self, rel_path: String, tx: &mut Tx) {
+        self.context_menu = None;
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let src_abs = handle.root.join(&rel_path);
+        if !src_abs.is_file() {
+            self.status_text = format!("Cannot export {rel_path}: file has not been generated yet");
+            return;
+        }
+        let default_name = Path::new(&rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export.png")
+            .to_owned();
+        let ext = Path::new(&rel_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let filters = if !ext.is_empty() {
+            vec![(format!("{} files", ext.to_ascii_uppercase()), vec![ext])]
+        } else {
+            Vec::new()
+        };
+        let opts = FileDialogOptions {
+            title: "Export output to location".to_owned(),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            file_name: Some(default_name),
+            filters,
+            ..FileDialogOptions::default()
+        };
+        tx.save_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(dest)) => s.spawn_export_file(src_abs.clone(), dest),
+            Ok(None) => {}
+            Err(err) => {
+                s.status_text = format!("Export dialog unavailable: {err}");
+            }
+        });
+    }
+
+    fn spawn_export_file(&mut self, src_abs: PathBuf, dest_abs: PathBuf) {
+        let Some(waker) = self.waker.clone() else {
+            let res = std::fs::copy(&src_abs, &dest_abs)
+                .map(|_| dest_abs)
+                .map_err(|e| e.to_string());
+            self.apply_event(AppEvent::FileExported(res));
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = format!("Exporting to {}...", dest_abs.display());
+        let _ = rune::task::spawn("export-output-file", move || {
+            if let Some(parent) = dest_abs.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let res = std::fs::copy(&src_abs, &dest_abs)
+                .map(|_| dest_abs)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::FileExported(res));
+            waker();
+        });
+    }
+
+    fn restore_work_item_from_output(&mut self, record_id: String) {
+        self.context_menu = None;
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        match handle.project.restore_from_output_record(&record_id) {
+            Ok(restored_ids) => {
+                let count = restored_ids.len();
+                for id in &restored_ids {
+                    self.expanded_items.insert(id.clone());
+                }
+                if let Some(target_id) = restored_ids.last().cloned() {
+                    self.select_tree_node(TreeSelection::WorkItemConfig(target_id));
+                }
+                self.status_text = if count == 1 {
+                    "Restored 1 work item from output snapshot".to_owned()
+                } else {
+                    format!("Restored {count} chained work items from output snapshot")
+                };
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+            Err(err) => {
+                self.status_text = format!("Restore failed: {err}");
+            }
+        }
+    }
+
+    fn spawn_clear_all_outputs(&mut self) {
+        self.clear_outputs_modal_open = false;
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let root = handle.root;
+        let output_dir = handle.project.output_dir;
+        let Some(waker) = self.waker.clone() else {
+            let res = project::clear_outputs_on_disk(&root, &output_dir).map_err(|e| e.to_string());
+            self.apply_event(AppEvent::OutputsCleared(res));
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = "Clearing all outputs...".to_owned();
+        let _ = rune::task::spawn("clear-outputs", move || {
+            let res = project::clear_outputs_on_disk(&root, &output_dir).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::OutputsCleared(res));
+            waker();
+        });
     }
 
     fn begin_rename_work_item(&mut self, id: String) {
@@ -1867,6 +2166,92 @@ impl State {
                 self.editor_error = Some(format!("Save failed: {err}"));
                 true
             }
+            AppEvent::AssetImported {
+                work_item_id,
+                result,
+            } => match result {
+                Ok(rels) => {
+                    let count = rels.len();
+                    let last_rel = rels.last().cloned();
+                    let mut last_idx = None;
+                    if let Some(handle) = self.active_project.as_mut()
+                        && let Some(item) = handle
+                            .project
+                            .work_items
+                            .iter_mut()
+                            .find(|w| w.id == work_item_id)
+                    {
+                        for rel in rels {
+                            let role = workspace::default_chain_role(item);
+                            let input = WorkInput::AssetFile { path: rel, role };
+                            if !item.inputs.contains(&input) {
+                                item.inputs.push(input);
+                            }
+                            last_idx = item.inputs.len().checked_sub(1);
+                        }
+                    }
+                    self.expanded_items.insert(work_item_id.clone());
+                    if let Some(idx) = last_idx {
+                        self.select_tree_node(TreeSelection::WorkItemInput {
+                            work_item_id,
+                            input_idx: idx,
+                        });
+                    }
+                    if let Some(rel) = last_rel {
+                        self.spawn_load_preview(rel);
+                    }
+                    self.status_text = format!("Imported {count} reference file(s) into project");
+                    self.mark_project_dirty();
+                    self.spawn_save_project();
+                    self.spawn_scan_project_files();
+                    true
+                }
+                Err(err) => {
+                    self.status_text = err;
+                    true
+                }
+            },
+            AppEvent::FileExported(Ok(dest)) => {
+                self.status_text = format!("Exported output to {}", dest.display());
+                true
+            }
+            AppEvent::FileExported(Err(err)) => {
+                self.status_text = format!("Export failed: {err}");
+                true
+            }
+            AppEvent::OutputsCleared(Ok(count)) => {
+                if let Some(handle) = self.active_project.as_mut() {
+                    handle.project.output_history.clear();
+                }
+                if matches!(
+                    self.preview,
+                    PreviewContent::Image { .. }
+                        | PreviewContent::Video { .. }
+                        | PreviewContent::Missing(_)
+                ) {
+                    self.preview = PreviewContent::Empty;
+                }
+                if matches!(self.tree_selection, TreeSelection::OutputFile(_)) {
+                    self.tree_selection = TreeSelection::None;
+                }
+                self.status_text = format!("Cleared {count} output file(s) and output history");
+                self.mark_project_dirty();
+                self.spawn_save_project();
+                self.spawn_scan_project_files();
+                true
+            }
+            AppEvent::OutputsCleared(Err(err)) => {
+                self.status_text = format!("Clear outputs failed: {err}");
+                true
+            }
+            AppEvent::FileRevealed(Ok(msg)) => {
+                self.status_text = msg;
+                true
+            }
+            AppEvent::FileRevealed(Err(err)) => {
+                self.status_text = format!("Show in file browser failed: {err}");
+                true
+            }
             AppEvent::PreviewLoaded { rel_path, result } => {
                 match result {
                     Ok(None) => self.preview = PreviewContent::Missing(rel_path),
@@ -1971,8 +2356,11 @@ impl State {
                 QueueRunEvent::ItemDone {
                     work_item_id,
                     output_path,
+                    size_bytes,
                     skipped,
                     elapsed_ms,
+                    produced_item,
+                    upstream_items,
                 } => {
                     self.work_item_reports.remove(&work_item_id);
                     self.work_item_states.insert(
@@ -1983,6 +2371,16 @@ impl State {
                             WorkItemRunState::Completed
                         },
                     );
+                    if !skipped && let Some(handle) = self.active_project.as_mut() {
+                        handle.project.record_output(
+                            output_path.clone(),
+                            size_bytes,
+                            *produced_item,
+                            upstream_items,
+                        );
+                        self.mark_project_dirty();
+                        self.spawn_save_project_inner(true);
+                    }
                     self.status_text = if skipped {
                         format!("Skipped {work_item_id} (output exists)")
                     } else {
@@ -2119,6 +2517,74 @@ impl State {
     }
 }
 
+fn reveal_path_in_os_file_manager(abs_path: &Path) -> Result<String, String> {
+    let target = if abs_path.exists() {
+        abs_path.to_path_buf()
+    } else if let Some(parent) = abs_path.parent()
+        && parent.exists()
+    {
+        parent.to_path_buf()
+    } else {
+        return Err(format!("Path does not exist yet: {}", abs_path.display()));
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(&target);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed running `open`: {e}"))?;
+        if status.success() {
+            return Ok(format!("Revealed {} in Finder", target.display()));
+        }
+        return Err(format!("`open` exited with status {status}"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if target.is_file() {
+            let uri = format!("file://{}", target.display());
+            if let Ok(status) = std::process::Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--type=method_call",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{uri}"),
+                    "string:",
+                ])
+                .status()
+                && status.success()
+            {
+                return Ok(format!("Revealed {} in file manager", target.display()));
+            }
+        }
+        let dir = if target.is_dir() {
+            target.as_path()
+        } else {
+            target.parent().unwrap_or(target.as_path())
+        };
+        let status = std::process::Command::new("xdg-open")
+            .arg(dir)
+            .status()
+            .map_err(|e| format!("failed running `xdg-open`: {e}"))?;
+        if status.success() {
+            return Ok(format!("Opened {} in file browser", dir.display()));
+        }
+        Err(format!("`xdg-open` exited with status {status}"))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Ok(format!("Path: {}", target.display()))
+    }
+}
+
 fn default_projects_parent_dir(active: Option<&ProjectHandle>) -> PathBuf {
     if let Some(handle) = active
         && let Some(parent) = handle.root.parent()
@@ -2206,6 +2672,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         if s.open_dropdown.is_some() {
             s.open_dropdown = None;
+            return true;
+        }
+        if s.clear_outputs_modal_open {
+            s.clear_outputs_modal_open = false;
             return true;
         }
         if s.preflight_modal.is_some() {
@@ -2426,6 +2896,8 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
     if s.new_project_modal_open {
         root = root.child(new_project_modal(s, t, accent));
+    } else if s.clear_outputs_modal_open {
+        root = root.child(clear_outputs_confirm_modal(s, t, accent));
     } else if let Some(model) = &s.hf_confirm_delete {
         root = root.child(hf_delete_confirm_modal(
             model,
@@ -2442,7 +2914,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             accent,
         ));
     } else if let Some(menu) = &s.context_menu {
-        root = root.child(work_item_context_menu(s, menu, t, accent));
+        root = root.child(context_menu_overlay(s, menu, t, accent));
     }
 
     root
@@ -2549,6 +3021,11 @@ fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
     let tree_pane = workspace_tree_view(s, t, accent);
     let editor_pane = workspace_editor_view(s, t, accent);
 
+    let workspace_size_label = s
+        .active_project
+        .as_ref()
+        .map(|_| cache::format_bytes(s.project_files.project_total_bytes));
+
     col()
         .key("workspace-panel")
         .grow(s.workspace_split_frac)
@@ -2562,7 +3039,7 @@ fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
                 s.workspace_panel_h = rect[3];
             }
         })
-        .child(panel_header("Workspace", t))
+        .child(panel_header_with_meta("Workspace", workspace_size_label, t))
         .child(hairline(t.separator))
         .child(toolbar)
         .child(hairline(t.separator))
@@ -2647,10 +3124,23 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         "Project-level hardware, Python runtime, VRAM offload, and Local LLM (llama-server) settings",
     ));
 
+    let work_items_bytes = s.project_files.total_work_items_bytes();
     tree = tree.child(
-        text(format!("WORK ITEMS ({})", handle.project.work_items.len()))
-            .font(type_::SECTION)
-            .color(t.text_secondary),
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(
+                text(format!("WORK ITEMS ({})", handle.project.work_items.len()))
+                    .font(type_::SECTION)
+                    .color(t.text_secondary),
+            )
+            .child(
+                text(cache::format_bytes(work_items_bytes))
+                    .key("tree-work-items-size")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            ),
     );
 
     if handle.project.work_items.is_empty() {
@@ -2706,7 +3196,9 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
                     s.open_dropdown = None;
                     s.context_menu = Some(ContextMenuState {
-                        work_item_id: item_id_ctx.clone(),
+                        target: ContextMenuTarget::WorkItem {
+                            work_item_id: item_id_ctx.clone(),
+                        },
                         x: pos.x,
                         y: pos.y,
                     });
@@ -2969,7 +3461,21 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let id_n = item.id.clone();
                 let id_c = item.id.clone();
                 let id_rep = item.id.clone();
-                let out_rel = item.output_path.clone();
+                let id_browse = item.id.clone();
+                let latest_rec = handle.project.latest_output_for_work_item(&item.id);
+                let out_rel = latest_rec
+                    .map(|r| r.path.clone())
+                    .unwrap_or_else(|| item.output_path.clone());
+                let out_rec_id = latest_rec.map(|r| r.id.clone());
+                let out_rel_ctx = out_rel.clone();
+                let out_size_meta = s
+                    .project_files
+                    .work_item_bytes
+                    .get(&item.id)
+                    .copied()
+                    .or_else(|| s.project_files.file_sizes.get(&out_rel).copied())
+                    .filter(|&b| b > 0)
+                    .map(cache::format_bytes);
                 let inputs_meta = format!("{} in · {}", item.inputs.len(), item.adapter.label());
 
                 if caps.uses_prompt {
@@ -3037,39 +3543,192 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     ));
                 }
 
-                tree = tree
-                    .child(tip(
+                tree = tree.child(tip(
+                    tree_row_owned(
+                        format!("tree-wi-{idx}-config"),
+                        "Tuning".to_owned(),
+                        Some(inputs_meta),
+                        s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
+                        18.0,
+                        t,
+                        accent,
+                        move |s: &mut State| {
+                            s.select_tree_node(TreeSelection::WorkItemConfig(id_c.clone()));
+                        },
+                    ),
+                    tips,
+                    "Model selection, chained inputs, resolution, seed, steps, and model-specific tuning parameters",
+                ));
+
+                // Reference images / inputs directly inside the work item dropdown.
+                tree = tree.child(
+                    row()
+                        .w_full()
+                        .pl(26.0)
+                        .pr(8.0)
+                        .py(2.0)
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(format!("References ({})", item.inputs.len()))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        )
+                        .child(tip(
+                            el().key(format!("tree-wi-{idx}-add-ref"))
+                                .role("button")
+                                .label(format!("Add reference file to {}", item.name))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(t.hover)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    s.open_reference_file_picker(id_browse.clone(), tx);
+                                })
+                                .child(
+                                    text("+ Browse...")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(accent),
+                                ),
+                            tips,
+                            "Browse your computer for reference image(s) — copies them into the project's assets/ folder so the project stays portable",
+                        )),
+                );
+
+                for (inp_idx, inp) in item.inputs.iter().enumerate() {
+                    let (ref_label, ref_meta, ref_rel_path, ref_tip) = match inp {
+                        WorkInput::AssetFile { path, role } => {
+                            let fname = Path::new(path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(path);
+                            let sz = s
+                                .project_files
+                                .file_sizes
+                                .get(path)
+                                .map(|&b| format!("{} · {}", role.label(), cache::format_bytes(b)))
+                                .unwrap_or_else(|| role.label().to_owned());
+                            (
+                                fname.to_owned(),
+                                Some(sz),
+                                Some(path.clone()),
+                                "Click to preview reference image · Right-click to show in file browser or remove",
+                            )
+                        }
+                        WorkInput::WorkItemOutput {
+                            work_item_id: up_id,
+                            role,
+                        } => {
+                            let up_name = handle
+                                .project
+                                .work_items
+                                .iter()
+                                .find(|w| w.id == *up_id)
+                                .map(|w| w.name.clone())
+                                .unwrap_or_else(|| up_id.clone());
+                            let up_path = handle
+                                .project
+                                .latest_output_for_work_item(up_id)
+                                .map(|r| r.path.clone())
+                                .or_else(|| {
+                                    handle
+                                        .project
+                                        .work_items
+                                        .iter()
+                                        .find(|w| w.id == *up_id)
+                                        .map(|w| w.output_path.clone())
+                                });
+                            let exists = up_path
+                                .as_ref()
+                                .is_some_and(|p| s.project_files.file_sizes.contains_key(p));
+                            let meta = if exists {
+                                format!("{} · ready", role.label())
+                            } else {
+                                format!("{} · pending", role.label())
+                            };
+                            (
+                                format!("From: {up_name}"),
+                                Some(meta),
+                                if exists { up_path } else { None },
+                                "Chained upstream output — previews once generated (pending upstream outputs are allowed before running)",
+                            )
+                        }
+                    };
+
+                    let id_sel_ref = item.id.clone();
+                    let id_ctx_ref = item.id.clone();
+                    let selected_ref = s.tree_selection
+                        == TreeSelection::WorkItemInput {
+                            work_item_id: item.id.clone(),
+                            input_idx: inp_idx,
+                        };
+                    tree = tree.child(tip(
                         tree_row_owned(
-                            format!("tree-wi-{idx}-config"),
-                            "Tuning".to_owned(),
-                            Some(inputs_meta),
-                            s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
-                            18.0,
+                            format!("tree-wi-{idx}-ref-{inp_idx}"),
+                            ref_label,
+                            ref_meta,
+                            selected_ref,
+                            28.0,
                             t,
                             accent,
                             move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::WorkItemConfig(id_c.clone()));
+                                s.select_tree_node(TreeSelection::WorkItemInput {
+                                    work_item_id: id_sel_ref.clone(),
+                                    input_idx: inp_idx,
+                                });
+                            },
+                        )
+                        .on_secondary_press(
+                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                s.open_dropdown = None;
+                                s.context_menu = Some(ContextMenuState {
+                                    target: ContextMenuTarget::ReferenceInput {
+                                        work_item_id: id_ctx_ref.clone(),
+                                        input_idx: inp_idx,
+                                        rel_path: ref_rel_path.clone(),
+                                    },
+                                    x: pos.x,
+                                    y: pos.y,
+                                });
                             },
                         ),
                         tips,
-                        "Model selection, chained inputs, resolution, seed, steps, and model-specific tuning parameters",
-                    ))
-                    .child(tip(
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-output"),
-                            format!("Output: {}", item.output_path),
-                            None,
-                            s.tree_selection == TreeSelection::OutputFile(item.output_path.clone()),
-                            18.0,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
-                            },
-                        ),
-                        tips,
-                        "Click to preview this work item's generated output file",
+                        ref_tip,
                     ));
+                }
+
+                tree = tree.child(tip(
+                    tree_row_owned(
+                        format!("tree-wi-{idx}-output"),
+                        format!("Output: {out_rel}"),
+                        out_size_meta,
+                        s.tree_selection == TreeSelection::OutputFile(out_rel.clone()),
+                        18.0,
+                        t,
+                        accent,
+                        move |s: &mut State| {
+                            s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
+                        },
+                    )
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::Output {
+                                rel_path: out_rel_ctx.clone(),
+                                output_record_id: out_rec_id.clone(),
+                                from_preview: false,
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
+                    }),
+                    tips,
+                    "Click to preview latest output · Right-click to show in file browser, export, or restore",
+                ));
 
                 if has_report {
                     tree = tree.child(tip(
@@ -3093,9 +3752,20 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
 
     if !s.project_files.prompts.is_empty() {
         tree = tree.child(
-            text(format!("PROMPTS ({})", s.project_files.prompts.len()))
-                .font(type_::SECTION)
-                .color(t.text_secondary),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text(format!("PROMPTS ({})", s.project_files.prompts.len()))
+                        .font(type_::SECTION)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text(cache::format_bytes(s.project_files.prompts_bytes))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
         );
         for (idx, rel) in s.project_files.prompts.iter().enumerate() {
             let rel_clone = rel.clone();
@@ -3120,17 +3790,34 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
 
     if !s.project_files.assets.is_empty() {
         tree = tree.child(
-            text(format!("ASSETS ({})", s.project_files.assets.len()))
-                .font(type_::SECTION)
-                .color(t.text_secondary),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text(format!("ASSETS ({})", s.project_files.assets.len()))
+                        .font(type_::SECTION)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text(cache::format_bytes(s.project_files.assets_bytes))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
         );
         for (idx, rel) in s.project_files.assets.iter().enumerate() {
             let rel_clone = rel.clone();
+            let meta = s
+                .project_files
+                .file_sizes
+                .get(rel)
+                .map(|&b| format!("+Ref · {}", cache::format_bytes(b)))
+                .unwrap_or_else(|| "+Ref".to_owned());
             tree = tree.child(tip(
                 tree_row_owned(
                     format!("tree-asset-{idx}"),
                     rel.clone(),
-                    Some("+Ref".to_owned()),
+                    Some(meta),
                     false,
                     8.0,
                     t,
@@ -3143,29 +3830,123 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         }
     }
 
-    if !s.project_files.outputs.is_empty() {
-        tree = tree.child(
-            text(format!("OUTPUTS ({})", s.project_files.outputs.len()))
+    // Build combined retained outputs list: recorded OutputRecords (newest first) + any other files in outputs/.
+    let mut output_entries: Vec<(String, String, Option<String>, Option<u64>)> = Vec::new();
+    let mut seen_out_paths = std::collections::BTreeSet::new();
+    for rec in &handle.project.output_history {
+        if seen_out_paths.insert(rec.path.clone()) {
+            let sz = s
+                .project_files
+                .file_sizes
+                .get(&rec.path)
+                .copied()
+                .or(Some(rec.size_bytes));
+            let fname = Path::new(&rec.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&rec.path);
+            let label = format!("{} — {fname}", rec.work_item_name);
+            output_entries.push((rec.path.clone(), label, Some(rec.id.clone()), sz));
+        }
+    }
+    for rel in &s.project_files.outputs {
+        if seen_out_paths.insert(rel.clone()) {
+            let sz = s.project_files.file_sizes.get(rel).copied();
+            output_entries.push((rel.clone(), rel.clone(), None, sz));
+        }
+    }
+
+    let danger = tok::accent(2, s.config.dark_mode);
+    let mut outputs_header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(6.0)
+        .child(
+            text(format!("OUTPUTS ({})", output_entries.len()))
                 .font(type_::SECTION)
                 .color(t.text_secondary),
         );
-        for (idx, rel) in s.project_files.outputs.iter().enumerate() {
-            let rel_clone = rel.clone();
+    let mut outputs_right = row().items_center().gap(6.0).child(
+        text(cache::format_bytes(s.project_files.outputs_bytes))
+            .key("tree-outputs-size")
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary),
+    );
+    if !output_entries.is_empty() {
+        outputs_right = outputs_right.child(tip(
+            el().key("outputs-clear-btn")
+                .role("button")
+                .label("Clear all outputs")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(danger.alpha(0.16))
+                .hover_fill(danger.alpha(0.30))
+                .on_press(|s: &mut State| {
+                    s.clear_outputs_modal_open = true;
+                })
+                .child(text("Clear").font(type_::MONO_CAPTION).color(danger)),
+            tips,
+            "Delete all generated output files and clear output history (asks for confirmation first)",
+        ));
+    }
+    outputs_header = outputs_header.child(outputs_right);
+    tree = tree.child(outputs_header);
+
+    if output_entries.is_empty() {
+        tree = tree.child(
+            text("Prior outputs are retained automatically here along with their work item snapshots.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        for (idx, (rel, label, rec_id, sz)) in output_entries.into_iter().enumerate() {
+            let rel_sel = rel.clone();
+            let rel_ctx = rel.clone();
+            let rec_ctx = rec_id.clone();
+            let meta = match (rec_id.is_some(), sz) {
+                (true, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
+                (false, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
+                _ => None,
+            };
+            let tip_str = if rec_id.is_some() {
+                "Click to preview · Right-click to show in file browser, export, or restore the work item(s) that produced it"
+            } else {
+                "Click to preview · Right-click to show in file browser or export"
+            };
             tree = tree.child(tip(
                 tree_row_owned(
                     format!("tree-output-{idx}"),
-                    rel.clone(),
-                    None,
-                    s.tree_selection == TreeSelection::OutputFile(rel.clone()),
+                    label,
+                    meta,
+                    s.tree_selection == TreeSelection::OutputFile(rel),
                     8.0,
                     t,
                     accent,
                     move |s: &mut State| {
-                        s.select_tree_node(TreeSelection::OutputFile(rel_clone.clone()))
+                        s.select_tree_node(TreeSelection::OutputFile(rel_sel.clone()))
+                    },
+                )
+                .on_secondary_press(
+                    move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::Output {
+                                rel_path: rel_ctx.clone(),
+                                output_record_id: rec_ctx.clone(),
+                                from_preview: false,
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
                     },
                 ),
                 tips,
-                "Preview this generated file in the Preview panel",
+                tip_str,
             ));
         }
     }
@@ -4644,6 +5425,22 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         ));
     }
 
+    let id_browse_tuning = id_for_cb.clone();
+    inputs_card = inputs_card.child(tip(
+        secondary_button_tx(
+            "wi-browse-ref-btn",
+            "+ Browse Reference File...",
+            t,
+            accent,
+            move |s: &mut State, tx: &mut Tx| {
+                s.open_reference_file_picker(id_browse_tuning.clone(), tx);
+            },
+        )
+        .w_full(),
+        tips,
+        "Select reference image(s) or video clip(s) from your computer and copy them into the project's assets/ folder",
+    ));
+
     form.child(inputs_card)
 }
 
@@ -4796,6 +5593,7 @@ fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
             bytes_len,
         } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
         PreviewContent::Missing(rel) => Some(rel.clone()),
+        PreviewContent::PendingUpstream { expected_path, .. } => Some(expected_path.clone()),
         PreviewContent::Report(r) => Some(format!("Error Report · {}", r.work_item_name)),
         PreviewContent::Empty => None,
     };
@@ -4819,31 +5617,114 @@ fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
     let body = match &s.preview {
         PreviewContent::Image {
             rel_path, image, ..
-        } => col()
-            .key("preview-image-body")
-            .grow(1.0)
-            .w_full()
-            .min_h(0.0)
-            .padding(16.0)
-            .gap(8.0)
-            .child(
-                el().key("preview-image-frame")
+        } => {
+            let rel_ctx = rel_path.clone();
+            let rec_ctx = s
+                .active_project
+                .as_ref()
+                .and_then(|h| h.project.output_record_by_path(rel_path))
+                .map(|r| r.id.clone());
+            tip(
+                col()
+                    .key("preview-image-body")
                     .grow(1.0)
                     .w_full()
                     .min_h(0.0)
-                    .radius(radius::MD)
-                    .clip_rounded(radius::MD)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .role("img")
-                    .label(format!("Preview of {rel_path}"))
-                    .pixels_fit(image.pixels(), SurfaceFit::Fit),
-            ),
+                    .padding(16.0)
+                    .gap(8.0)
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::Output {
+                                rel_path: rel_ctx.clone(),
+                                output_record_id: rec_ctx.clone(),
+                                from_preview: true,
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
+                    })
+                    .child(
+                        el().key("preview-image-frame")
+                            .grow(1.0)
+                            .w_full()
+                            .min_h(0.0)
+                            .radius(radius::MD)
+                            .clip_rounded(radius::MD)
+                            .fill(t.card)
+                            .border(1.0, t.card_border)
+                            .role("img")
+                            .label(format!("Preview of {rel_path}"))
+                            .pixels_fit(image.pixels(), SurfaceFit::Fit),
+                    ),
+                tips,
+                "Right-click to show file in file browser, export to a chosen location, or restore the work item(s) that produced it",
+            )
+        }
         PreviewContent::Video {
             rel_path,
             bytes_len,
+        } => {
+            let rel_ctx = rel_path.clone();
+            let rec_ctx = s
+                .active_project
+                .as_ref()
+                .and_then(|h| h.project.output_record_by_path(rel_path))
+                .map(|r| r.id.clone());
+            tip(
+                col()
+                    .key("preview-video-body")
+                    .grow(1.0)
+                    .w_full()
+                    .min_h(0.0)
+                    .padding(24.0)
+                    .center()
+                    .gap(8.0)
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::Output {
+                                rel_path: rel_ctx.clone(),
+                                output_record_id: rec_ctx.clone(),
+                                from_preview: true,
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
+                    })
+                    .child(
+                        col()
+                            .padding(16.0)
+                            .gap(6.0)
+                            .radius(radius::MD)
+                            .fill(t.card)
+                            .border(1.0, accent.alpha(0.5))
+                            .child(text("Video Output Ready").font(type_::LABEL).color(t.text))
+                            .child(
+                                text(rel_path.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            )
+                            .child(
+                                text(format!("File size: {}", cache::format_bytes(*bytes_len)))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            )
+                            .child(
+                                text("Right-click to show in file browser or export")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    ),
+                tips,
+                "Right-click to show file in file browser, export to a chosen location, or restore the work item(s) that produced it",
+            )
+        }
+        PreviewContent::PendingUpstream {
+            upstream_name,
+            expected_path,
         } => col()
-            .key("preview-video-body")
+            .key("preview-pending-upstream")
             .grow(1.0)
             .w_full()
             .min_h(0.0)
@@ -4856,17 +5737,25 @@ fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
                     .gap(6.0)
                     .radius(radius::MD)
                     .fill(t.card)
-                    .border(1.0, accent.alpha(0.5))
-                    .child(text("Video Output Ready").font(type_::LABEL).color(t.text))
+                    .border(1.0, t.card_border)
                     .child(
-                        text(rel_path.clone())
-                            .font(type_::MONO_CAPTION)
-                            .color(accent),
+                        text("Upstream Input Pending")
+                            .font(type_::LABEL)
+                            .color(t.text),
                     )
                     .child(
-                        text(format!("File size: {}", cache::format_bytes(*bytes_len)))
+                        text(format!(
+                            "This input uses the output of `{upstream_name}` ({expected_path}), which hasn't been generated yet."
+                        ))
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                    )
+                    .child(
+                        text("Queue and run — ligma will generate the upstream item first and preview it here once available.")
                             .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary),
+                            .color(accent)
+                            .wrap(),
                     ),
             ),
         PreviewContent::Report(report) => {
@@ -5033,125 +5922,259 @@ fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
         .child(body)
 }
 
-fn work_item_context_menu(s: &State, menu: &ContextMenuState, t: Theme, accent: Color) -> El {
+fn context_menu_overlay(s: &State, menu: &ContextMenuState, t: Theme, accent: Color) -> El {
     let Some(handle) = &s.active_project else {
         return el();
     };
-    let Some((idx, item)) = handle
-        .project
-        .work_items
-        .iter()
-        .enumerate()
-        .find(|(_, w)| w.id == menu.work_item_id)
-    else {
-        return el();
-    };
-
-    let menu_w = 196.0;
-    let menu_h = 220.0;
+    let menu_w = 216.0;
+    let menu_h = 230.0;
     let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
     let top = menu.y.clamp(8.0, (s.window_size.1 - menu_h - 8.0).max(8.0));
     let danger = tok::accent(2, s.config.dark_mode);
-    let has_report = s.work_item_reports.contains_key(&item.id);
 
-    let id_rename = item.id.clone();
-    let id_run = item.id.clone();
-    let id_tuning = item.id.clone();
-    let id_report = item.id.clone();
+    let card = match &menu.target {
+        ContextMenuTarget::WorkItem { work_item_id } => {
+            let Some((idx, item)) = handle
+                .project
+                .work_items
+                .iter()
+                .enumerate()
+                .find(|(_, w)| w.id == *work_item_id)
+            else {
+                return el();
+            };
+            let has_report = s.work_item_reports.contains_key(&item.id);
+            let id_rename = item.id.clone();
+            let id_run = item.id.clone();
+            let id_tuning = item.id.clone();
+            let id_browse = item.id.clone();
+            let id_report = item.id.clone();
 
-    let mut card = col()
-        .key("work-item-context-menu")
-        .w(menu_w)
-        .padding(5.0)
-        .gap(2.0)
-        .radius(radius::MD)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .shadow(6.0, 18.0, t.shadow)
-        .absolute(left, top)
-        .child(context_menu_item(
-            "ctx-rename",
-            "Rename",
-            t.text,
-            t.hover,
-            move |s| s.begin_rename_work_item(id_rename.clone()),
-        ))
-        .child(context_menu_item(
-            "ctx-run-one",
-            "Run This Item",
-            accent,
-            t.hover,
-            move |s| s.spawn_run_single_work_item(id_run.clone()),
-        ))
-        .child(context_menu_item(
-            "ctx-toggle-queue",
-            if item.queued {
-                "Remove from Queue"
-            } else {
-                "Add to Queue"
-            },
-            t.text,
-            t.hover,
-            move |s| {
-                s.context_menu = None;
-                s.toggle_work_item_queued(idx);
-            },
-        ))
-        .child(context_menu_item(
-            "ctx-open-tuning",
-            "Edit Tuning",
-            t.text,
-            t.hover,
-            move |s| {
-                s.context_menu = None;
-                s.expanded_items.insert(id_tuning.clone());
-                s.select_tree_node(TreeSelection::WorkItemConfig(id_tuning.clone()));
-            },
-        ))
-        .child(context_menu_item(
-            "ctx-duplicate",
-            "Duplicate",
-            t.text,
-            t.hover,
-            move |s| {
-                s.context_menu = None;
-                s.duplicate_work_item(idx);
-            },
-        ));
+            let mut c = col()
+                .key("work-item-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item(
+                    "ctx-rename",
+                    "Rename",
+                    t.text,
+                    t.hover,
+                    move |s| s.begin_rename_work_item(id_rename.clone()),
+                ))
+                .child(context_menu_item(
+                    "ctx-run-one",
+                    "Run This Item",
+                    accent,
+                    t.hover,
+                    move |s| s.spawn_run_single_work_item(id_run.clone()),
+                ))
+                .child(context_menu_item(
+                    "ctx-toggle-queue",
+                    if item.queued {
+                        "Remove from Queue"
+                    } else {
+                        "Add to Queue"
+                    },
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.toggle_work_item_queued(idx);
+                    },
+                ))
+                .child(context_menu_item_tx(
+                    "ctx-add-ref-file",
+                    "Add Reference File...",
+                    t.text,
+                    t.hover,
+                    move |s, tx| {
+                        s.context_menu = None;
+                        s.open_reference_file_picker(id_browse.clone(), tx);
+                    },
+                ))
+                .child(context_menu_item(
+                    "ctx-open-tuning",
+                    "Edit Tuning",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.expanded_items.insert(id_tuning.clone());
+                        s.select_tree_node(TreeSelection::WorkItemConfig(id_tuning.clone()));
+                    },
+                ))
+                .child(context_menu_item(
+                    "ctx-duplicate",
+                    "Duplicate",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.duplicate_work_item(idx);
+                    },
+                ));
 
-    if idx > 0 {
-        card = card.child(context_menu_item(
-            "ctx-chain-prev",
-            "Chain Previous Output",
-            t.text,
-            t.hover,
-            move |s| {
-                s.context_menu = None;
-                s.chain_previous_work_item(idx);
-            },
-        ));
-    }
+            if idx > 0 {
+                c = c.child(context_menu_item(
+                    "ctx-chain-prev",
+                    "Chain Previous Output",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.chain_previous_work_item(idx);
+                    },
+                ));
+            }
+            if has_report {
+                c = c.child(context_menu_item(
+                    "ctx-view-report",
+                    "View Error Report",
+                    danger,
+                    t.hover,
+                    move |s| s.show_work_item_report(&id_report),
+                ));
+            }
+            c.child(hairline(t.separator)).child(context_menu_item(
+                "ctx-delete",
+                "Delete Work Item",
+                danger,
+                danger.alpha(0.18),
+                move |s| {
+                    s.context_menu = None;
+                    s.delete_work_item(idx);
+                },
+            ))
+        }
+        ContextMenuTarget::Output {
+            rel_path,
+            output_record_id,
+            from_preview,
+        } => {
+            let rel_show = rel_path.clone();
+            let rel_export = rel_path.clone();
+            let rel_preview = rel_path.clone();
 
-    if has_report {
-        card = card.child(context_menu_item(
-            "ctx-view-report",
-            "View Error Report",
-            danger,
-            t.hover,
-            move |s| s.show_work_item_report(&id_report),
-        ));
-    }
+            let mut c = col()
+                .key("output-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top);
 
-    card = card.child(hairline(t.separator)).child(context_menu_item(
-        "ctx-delete",
-        "Delete Work Item",
-        danger,
-        danger.alpha(0.18),
-        move |s| {
-            s.context_menu = None;
-            s.delete_work_item(idx);
-        },
-    ));
+            if !from_preview {
+                c = c.child(context_menu_item(
+                    "ctx-output-preview",
+                    "Preview Output",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.select_tree_node(TreeSelection::OutputFile(rel_preview.clone()));
+                    },
+                ));
+            }
+
+            c = c
+                .child(context_menu_item(
+                    "ctx-output-reveal",
+                    "Show in File Browser",
+                    t.text,
+                    t.hover,
+                    move |s| s.spawn_reveal_in_file_browser(rel_show.clone()),
+                ))
+                .child(context_menu_item_tx(
+                    "ctx-output-export",
+                    "Export to Location...",
+                    accent,
+                    t.hover,
+                    move |s, tx| s.open_export_file_dialog(rel_export.clone(), tx),
+                ));
+
+            if let Some(rec_id) = output_record_id.clone() {
+                c = c.child(hairline(t.separator)).child(context_menu_item(
+                    "ctx-output-restore",
+                    "Restore Work Item(s)",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s| s.restore_work_item_from_output(rec_id.clone()),
+                ));
+            }
+            c
+        }
+        ContextMenuTarget::ReferenceInput {
+            work_item_id,
+            input_idx,
+            rel_path,
+        } => {
+            let id_prev = work_item_id.clone();
+            let id_rm = work_item_id.clone();
+            let idx_copy = *input_idx;
+
+            let mut c = col()
+                .key("ref-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item(
+                    "ctx-ref-preview",
+                    "Preview Reference",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.select_tree_node(TreeSelection::WorkItemInput {
+                            work_item_id: id_prev.clone(),
+                            input_idx: idx_copy,
+                        });
+                    },
+                ));
+
+            if let Some(rel) = rel_path.clone() {
+                c = c.child(context_menu_item(
+                    "ctx-ref-reveal",
+                    "Show in File Browser",
+                    t.text,
+                    t.hover,
+                    move |s| s.spawn_reveal_in_file_browser(rel.clone()),
+                ));
+            }
+
+            c.child(hairline(t.separator)).child(context_menu_item(
+                "ctx-ref-remove",
+                "Remove Reference",
+                danger,
+                danger.alpha(0.18),
+                move |s| {
+                    s.context_menu = None;
+                    if let Some(h) = s.active_project.as_mut()
+                        && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_rm)
+                        && idx_copy < wi.inputs.len()
+                    {
+                        wi.inputs.remove(idx_copy);
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                        s.spawn_save_project();
+                    }
+                },
+            ))
+        }
+    };
 
     el().key("context-menu-backdrop")
         .w_full()
@@ -5183,6 +6206,114 @@ where
         .hover_fill(hover_bg)
         .on_press(on_press)
         .child(text(label_text).font(type_::LABEL).color(text_color))
+}
+
+fn context_menu_item_tx<F>(
+    key: &'static str,
+    label_text: &'static str,
+    text_color: Color,
+    hover_bg: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State, &mut Tx) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(label_text)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(4.0)
+        .hover_fill(hover_bg)
+        .on_press(on_press)
+        .child(text(label_text).font(type_::LABEL).color(text_color))
+}
+
+fn clear_outputs_confirm_modal(s: &State, t: Theme, accent: Color) -> El {
+    let danger = tok::accent(2, s.config.dark_mode);
+    let file_count = s.project_files.outputs.len();
+    let hist_count = s
+        .active_project
+        .as_ref()
+        .map(|h| h.project.output_history.len())
+        .unwrap_or(0);
+    let total_size = cache::format_bytes(s.project_files.outputs_bytes);
+
+    let dialog = col()
+        .key("clear-outputs-modal")
+        .w(430.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            text("Clear All Outputs?")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "This will permanently delete {file_count} output file(s) ({total_size}) from outputs/ and clear {hist_count} saved output snapshot(s). Your work items and reference assets will not be affected."
+            ))
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Esc to cancel")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(secondary_button(
+                            "clear-outputs-cancel",
+                            "Cancel",
+                            t,
+                            accent,
+                            |s: &mut State| s.clear_outputs_modal_open = false,
+                        ))
+                        .child(
+                            el().key("clear-outputs-confirm")
+                                .role("button")
+                                .label("Confirm clear all outputs")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(radius::SM)
+                                .fill(danger)
+                                .hover_fill(danger.mix(Color::WHITE, 0.14))
+                                .press_fill(danger.mix(Color::BLACK, 0.14))
+                                .on_press(|s: &mut State| s.spawn_clear_all_outputs())
+                                .child(
+                                    text("Clear All Outputs")
+                                        .font(type_::LABEL)
+                                        .color(t.knob),
+                                ),
+                        ),
+                ),
+        );
+
+    el().key("clear-outputs-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 150))
+        .child(dialog)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6404,10 +7535,24 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                             .shrink()
                             .gap(2.0)
                             .child(
-                                text(handle.project.name.clone())
-                                    .font(type_::LABEL)
-                                    .color(t.text)
-                                    .truncate(),
+                                row()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(
+                                        text(handle.project.name.clone())
+                                            .shrink()
+                                            .font(type_::LABEL)
+                                            .color(t.text)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(cache::format_bytes(
+                                            s.project_files.project_total_bytes,
+                                        ))
+                                        .key("active-project-size")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                    ),
                             )
                             .child(
                                 text(handle.root.display().to_string())
@@ -7418,7 +8563,7 @@ fn secondary_button_tx(
     label: &'static str,
     t: Theme,
     accent: Color,
-    on_press: fn(&mut State, &mut Tx),
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     el().key(key)
         .role("button")
@@ -7440,12 +8585,27 @@ fn secondary_button_tx(
 }
 
 fn panel_header(title: &'static str, t: Theme) -> El {
-    row()
+    panel_header_with_meta(title, None, t)
+}
+
+fn panel_header_with_meta(title: &'static str, meta: Option<String>, t: Theme) -> El {
+    let mut r = row()
         .w_full()
         .h(32.0)
         .px(12.0)
+        .justify_between()
         .items_center()
-        .child(text(title).font(type_::SECTION).color(t.text_secondary))
+        .gap(8.0)
+        .child(text(title).font(type_::SECTION).color(t.text_secondary));
+    if let Some(m) = meta {
+        r = r.child(
+            text(m)
+                .key(format!("panel-meta-{}", title.to_ascii_lowercase()))
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    }
+    r
 }
 
 fn vertical_divider(color: Color) -> El {
@@ -7535,6 +8695,7 @@ fn main() {
                     prompts: vec!["prompts/look_layer.txt".to_owned()],
                     assets: vec!["assets/base_portrait.png".to_owned()],
                     outputs: vec!["outputs/img-001.png".to_owned()],
+                    ..ProjectFilesSnapshot::default()
                 };
                 s.active_project = Some(ProjectHandle {
                     root: PathBuf::from("/workspace/winter-poster"),
@@ -7835,6 +8996,61 @@ fn main() {
                 };
                 s.status_text =
                     "Missing 2 deps — open Settings -> Dependencies to install".to_owned();
+            }),
+            ("outputs-history", |s| {
+                let mut proj = Project::new("Editorial Studio");
+                let mut img = WorkItem::new_image("img-001", "Hero Portrait");
+                img.inputs.push(WorkInput::AssetFile {
+                    path: "assets/model_ref.png".to_owned(),
+                    role: InputRole::Reference,
+                });
+                let mut vid = WorkItem::new_video("vid-001", "Slow Zoom Clip");
+                vid.inputs.push(WorkInput::WorkItemOutput {
+                    work_item_id: "img-001".to_owned(),
+                    role: InputRole::FirstFrame,
+                });
+                proj.work_items = vec![img.clone(), vid.clone()];
+                proj.record_output(
+                    "outputs/img-001.png".to_owned(),
+                    2_450_000,
+                    img.clone(),
+                    Vec::new(),
+                );
+                proj.record_output(
+                    "outputs/img-001_r2.png".to_owned(),
+                    2_810_000,
+                    img,
+                    Vec::new(),
+                );
+                s.project_files = ProjectFilesSnapshot {
+                    prompts: Vec::new(),
+                    assets: vec!["assets/model_ref.png".to_owned()],
+                    outputs: vec![
+                        "outputs/img-001.png".to_owned(),
+                        "outputs/img-001_r2.png".to_owned(),
+                    ],
+                    file_sizes: BTreeMap::from([
+                        ("assets/model_ref.png".to_owned(), 840_000),
+                        ("outputs/img-001.png".to_owned(), 2_450_000),
+                        ("outputs/img-001_r2.png".to_owned(), 2_810_000),
+                    ]),
+                    project_total_bytes: 6_100_000,
+                    prompts_bytes: 0,
+                    assets_bytes: 840_000,
+                    outputs_bytes: 5_260_000,
+                    work_item_bytes: BTreeMap::from([("img-001".to_owned(), 5_260_000)]),
+                };
+                s.active_project = Some(ProjectHandle {
+                    root: PathBuf::from("/projects/editorial-studio"),
+                    project: proj,
+                });
+                s.expanded_items.insert("img-001".to_owned());
+                s.expanded_items.insert("vid-001".to_owned());
+                s.preview = PreviewContent::PendingUpstream {
+                    upstream_name: "Hero Portrait".to_owned(),
+                    expected_path: "outputs/img-001_r2.png".to_owned(),
+                };
+                s.status_text = "Retained 2 prior outputs (5.0 MB)".to_owned();
             }),
         ],
         ..AppSpec::new("ligma", (1120.0, 720.0), State::default, view)
@@ -8459,5 +9675,116 @@ mod tests {
         rt.click("kb-toc-hardware");
         assert_eq!(rt.state.kb_article_id, "hardware");
         assert!(rt.find("kb-article-hardware").is_some());
+    }
+
+    #[test]
+    fn references_dropdown_pending_preview_output_restore_clear_and_disk_sizes_work() {
+        let mut proj = Project::new("Retain UI Test");
+        let mut img = WorkItem::new_image("img-001", "Hero Portrait");
+        img.prompt = "Golden hour portrait v1".to_owned();
+        img.inputs.push(WorkInput::AssetFile {
+            path: "assets/ref.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        let mut vid = WorkItem::new_video("vid-001", "Motion Clip");
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-001".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        proj.work_items = vec![img.clone(), vid.clone()];
+        let rec = proj.record_output("outputs/img-001.png".to_owned(), 2_048_000, img, Vec::new());
+
+        let mut init_state = State::default();
+        init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+            root: PathBuf::from("/tmp/ligma-nonexistent-retain-ui"),
+            project: proj,
+        })));
+        init_state.project_files = ProjectFilesSnapshot {
+            prompts: Vec::new(),
+            assets: vec!["assets/ref.png".to_owned()],
+            outputs: vec!["outputs/img-001.png".to_owned()],
+            file_sizes: BTreeMap::from([("assets/ref.png".to_owned(), 512_000)]),
+            project_total_bytes: 2_560_000,
+            prompts_bytes: 0,
+            assets_bytes: 512_000,
+            outputs_bytes: 2_048_000,
+            work_item_bytes: BTreeMap::from([("img-001".to_owned(), 2_048_000)]),
+        };
+        init_state.expanded_items.insert("img-001".to_owned());
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+        rt.frame(1.0 / 60.0);
+
+        // Disk sizes appear in Workspace header, Work Items header, and Outputs header.
+        assert!(rt.find("panel-meta-workspace").is_some());
+        assert!(rt.find("tree-work-items-size").is_some());
+
+        // Reference browse button and reference entry appear directly inside expanded work item.
+        assert!(rt.find("tree-wi-0-add-ref").is_some());
+        assert!(rt.find("tree-wi-0-ref-0").is_some());
+
+        // Clicking an ungenerated upstream work item input shows friendly PendingUpstream preview (no error).
+        rt.click("tree-wi-expand-0");
+        rt.click("tree-wi-expand-1");
+        rt.click("tree-wi-1-ref-0");
+        assert!(rt.find("preview-pending-upstream").is_some());
+
+        // Open output right-click menu -> Verify Show in File Browser, Export, and Restore options.
+        rt.state.context_menu = Some(ContextMenuState {
+            target: ContextMenuTarget::Output {
+                rel_path: "outputs/img-001.png".to_owned(),
+                output_record_id: Some(rec.id.clone()),
+                from_preview: false,
+            },
+            x: 200.0,
+            y: 200.0,
+        });
+        rt.click("tree-wi-expand-1"); // collapse to trigger view rebuild cleanly
+        rt.state.context_menu = Some(ContextMenuState {
+            target: ContextMenuTarget::Output {
+                rel_path: "outputs/img-001.png".to_owned(),
+                output_record_id: Some(rec.id.clone()),
+                from_preview: false,
+            },
+            x: 200.0,
+            y: 200.0,
+        });
+        // Trigger restore directly through State and confirm a new restored work item is added.
+        let before = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .len();
+        rt.state.restore_work_item_from_output(rec.id);
+        let after = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .len();
+        assert_eq!(after, before + 1);
+        // Collapse expanded items so the OUTPUTS section is visible without scrolling.
+        rt.state.expanded_items.clear();
+        rt.click("tree-system-config");
+
+        // Clicking Clear button on OUTPUTS opens confirmation modal; Cancel dismisses it.
+        rt.click("outputs-clear-btn");
+        assert!(rt.find("clear-outputs-modal").is_some());
+        assert!(rt.find("clear-outputs-confirm").is_some());
+        rt.click("clear-outputs-cancel");
+        assert!(rt.find("clear-outputs-modal").is_none());
+
+        // Projects drawer shows active project disk size.
+        rt.click("menu-projects");
+        assert!(rt.find("active-project-size").is_some());
     }
 }

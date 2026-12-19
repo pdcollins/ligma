@@ -1,7 +1,7 @@
 //! Workspace selection state, editable work-item config projection, and preview state.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rune::Image;
@@ -27,6 +27,10 @@ pub enum TreeSelection {
     WorkItemExpandedPrompt(String),
     WorkItemNegative(String),
     WorkItemConfig(String),
+    WorkItemInput {
+        work_item_id: String,
+        input_idx: usize,
+    },
     PromptFile(String),
     OutputFile(String),
 }
@@ -37,7 +41,10 @@ impl TreeSelection {
             TreeSelection::WorkItemPrompt(id)
             | TreeSelection::WorkItemExpandedPrompt(id)
             | TreeSelection::WorkItemNegative(id)
-            | TreeSelection::WorkItemConfig(id) => Some(id.as_str()),
+            | TreeSelection::WorkItemConfig(id)
+            | TreeSelection::WorkItemInput {
+                work_item_id: id, ..
+            } => Some(id.as_str()),
             _ => None,
         }
     }
@@ -85,6 +92,13 @@ impl TreeSelection {
                     .unwrap_or(id.as_str());
                 format!("Tuning — {name}")
             }
+            TreeSelection::WorkItemInput { work_item_id, .. } => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *work_item_id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(work_item_id.as_str());
+                format!("Reference — {name}")
+            }
             TreeSelection::PromptFile(rel) => format!("File — {rel}"),
             TreeSelection::OutputFile(rel) => format!("Output — {rel}"),
         }
@@ -96,15 +110,93 @@ pub struct ProjectFilesSnapshot {
     pub prompts: Vec<String>,
     pub assets: Vec<String>,
     pub outputs: Vec<String>,
+    pub file_sizes: BTreeMap<String, u64>,
+    pub project_total_bytes: u64,
+    pub prompts_bytes: u64,
+    pub assets_bytes: u64,
+    pub outputs_bytes: u64,
+    pub work_item_bytes: BTreeMap<String, u64>,
 }
 
 impl ProjectFilesSnapshot {
     pub fn scan(project_root: &Path, project: &Project) -> Self {
-        Self {
-            prompts: crate::project::list_relative_files(project_root, &project.prompts_dir),
-            assets: crate::project::list_relative_files(project_root, &project.assets_dir),
-            outputs: crate::project::list_relative_files(project_root, &project.output_dir),
+        let prompt_entries =
+            crate::project::list_relative_files_with_sizes(project_root, &project.prompts_dir);
+        let asset_entries =
+            crate::project::list_relative_files_with_sizes(project_root, &project.assets_dir);
+        let output_entries =
+            crate::project::list_relative_files_with_sizes(project_root, &project.output_dir);
+
+        let mut file_sizes = BTreeMap::new();
+        let mut prompts_bytes = 0u64;
+        let mut assets_bytes = 0u64;
+        let mut outputs_bytes = 0u64;
+
+        let prompts: Vec<String> = prompt_entries
+            .into_iter()
+            .map(|(p, sz)| {
+                prompts_bytes = prompts_bytes.saturating_add(sz);
+                file_sizes.insert(p.clone(), sz);
+                p
+            })
+            .collect();
+        let assets: Vec<String> = asset_entries
+            .into_iter()
+            .map(|(p, sz)| {
+                assets_bytes = assets_bytes.saturating_add(sz);
+                file_sizes.insert(p.clone(), sz);
+                p
+            })
+            .collect();
+        let outputs: Vec<String> = output_entries
+            .into_iter()
+            .map(|(p, sz)| {
+                outputs_bytes = outputs_bytes.saturating_add(sz);
+                file_sizes.insert(p.clone(), sz);
+                p
+            })
+            .collect();
+
+        // Compute per-work-item disk usage across all retained output files belonging to each item.
+        let mut work_item_bytes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut accounted_paths: BTreeSet<String> = BTreeSet::new();
+        for rec in &project.output_history {
+            if let Some(&sz) = file_sizes.get(&rec.path)
+                && accounted_paths.insert(rec.path.clone())
+            {
+                let entry = work_item_bytes.entry(rec.work_item_id.clone()).or_insert(0);
+                *entry = entry.saturating_add(sz);
+            }
         }
+        for wi in &project.work_items {
+            if let Some(&sz) = file_sizes.get(&wi.output_path)
+                && accounted_paths.insert(wi.output_path.clone())
+            {
+                let entry = work_item_bytes.entry(wi.id.clone()).or_insert(0);
+                *entry = entry.saturating_add(sz);
+            }
+        }
+
+        let project_total_bytes = crate::project::directory_size_bytes(project_root);
+
+        Self {
+            prompts,
+            assets,
+            outputs,
+            file_sizes,
+            project_total_bytes,
+            prompts_bytes,
+            assets_bytes,
+            outputs_bytes,
+            work_item_bytes,
+        }
+    }
+
+    pub fn total_work_items_bytes(&self) -> u64 {
+        self.work_item_bytes
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -141,6 +233,10 @@ pub enum PreviewContent {
     #[default]
     Empty,
     Missing(String),
+    PendingUpstream {
+        upstream_name: String,
+        expected_path: String,
+    },
     Image {
         rel_path: String,
         image: Image,
@@ -225,7 +321,10 @@ pub fn serialize_selection_for_editor(project: &Project, sel: &TreeSelection) ->
             .iter()
             .find(|w| w.id == *id)
             .and_then(|w| serde_json::to_string_pretty(&WorkItemConfigPatch::from_item(w)).ok()),
-        TreeSelection::None | TreeSelection::PromptFile(_) | TreeSelection::OutputFile(_) => None,
+        TreeSelection::None
+        | TreeSelection::WorkItemInput { .. }
+        | TreeSelection::PromptFile(_)
+        | TreeSelection::OutputFile(_) => None,
     }
 }
 
@@ -288,7 +387,10 @@ pub fn apply_editor_text(
             *project = candidate;
             Ok(())
         }
-        TreeSelection::None | TreeSelection::PromptFile(_) | TreeSelection::OutputFile(_) => Ok(()),
+        TreeSelection::None
+        | TreeSelection::WorkItemInput { .. }
+        | TreeSelection::PromptFile(_)
+        | TreeSelection::OutputFile(_) => Ok(()),
     }
 }
 

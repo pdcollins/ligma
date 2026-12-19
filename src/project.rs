@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROJECT_FILE: &str = "project.json";
-pub const PROJECT_SCHEMA_VERSION: u32 = 2;
+pub const PROJECT_SCHEMA_VERSION: u32 = 3;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -231,7 +231,7 @@ impl Default for SystemConfig {
             vae_slicing: true,
             reuse_pipeline_across_items: true,
             precompute_and_unload_text_encoder: true,
-            skip_existing_outputs: true,
+            skip_existing_outputs: false,
             max_reference_dim: 768,
             local_llm: LocalLlmConfig::default(),
         }
@@ -701,6 +701,37 @@ fn sanitize_id_for_path(id: &str) -> String {
     }
 }
 
+/// Immutable record of a generated output file together with a full snapshot of the
+/// work item (and any upstream work items) that produced it, enabling one-click restore
+/// even after the original work item is modified or deleted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputRecord {
+    pub id: String,
+    pub work_item_id: String,
+    pub work_item_name: String,
+    pub path: String,
+    pub created_unix_secs: u64,
+    pub size_bytes: u64,
+    pub work_item_snapshot: WorkItem,
+    pub upstream_snapshots: Vec<WorkItem>,
+}
+
+impl Default for OutputRecord {
+    fn default() -> Self {
+        Self {
+            id: "out-0001".to_owned(),
+            work_item_id: String::new(),
+            work_item_name: String::new(),
+            path: String::new(),
+            created_unix_secs: 0,
+            size_bytes: 0,
+            work_item_snapshot: WorkItem::default(),
+            upstream_snapshots: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Project {
@@ -715,6 +746,7 @@ pub struct Project {
     pub workflows: Vec<WorkflowRef>,
     pub system: SystemConfig,
     pub work_items: Vec<WorkItem>,
+    pub output_history: Vec<OutputRecord>,
 }
 
 impl Default for Project {
@@ -731,6 +763,7 @@ impl Default for Project {
             workflows: Vec::new(),
             system: SystemConfig::default(),
             work_items: Vec::new(),
+            output_history: Vec::new(),
         }
     }
 }
@@ -852,6 +885,118 @@ impl Project {
         format!("{prefix}-extra")
     }
 
+    pub fn next_output_record_id(&self) -> String {
+        let existing: HashSet<&str> = self.output_history.iter().map(|o| o.id.as_str()).collect();
+        for n in 1..100_000 {
+            let candidate = format!("out-{n:04}");
+            if !existing.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
+        "out-extra".to_owned()
+    }
+
+    /// Appends a retained `OutputRecord` capturing the full work item snapshot and any
+    /// upstream dependency snapshots that produced `output_path`.
+    pub fn record_output(
+        &mut self,
+        output_path: String,
+        size_bytes: u64,
+        produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+    ) -> OutputRecord {
+        let created_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let record = OutputRecord {
+            id: self.next_output_record_id(),
+            work_item_id: produced_item.id.clone(),
+            work_item_name: produced_item.name.clone(),
+            path: output_path,
+            created_unix_secs,
+            size_bytes,
+            work_item_snapshot: produced_item,
+            upstream_snapshots: upstream_items,
+        };
+        // Keep newest first in `output_history` so the Outputs list shows latest creations at top.
+        self.output_history.insert(0, record.clone());
+        record
+    }
+
+    pub fn latest_output_for_work_item(&self, work_item_id: &str) -> Option<&OutputRecord> {
+        self.output_history
+            .iter()
+            .find(|r| r.work_item_id == work_item_id)
+    }
+
+    pub fn output_record_by_path(&self, rel_path: &str) -> Option<&OutputRecord> {
+        self.output_history.iter().find(|r| r.path == rel_path)
+    }
+
+    /// Restores the work item (and any upstream work items in its snapshot chain) from a
+    /// recorded `OutputRecord`. Assigns fresh unique IDs if any original ID is already in use,
+    /// remapping internal `WorkItemOutput` references so the restored chain stays wired cleanly.
+    /// Returns the IDs of the newly added work items (target item last).
+    pub fn restore_from_output_record(&mut self, record_id: &str) -> Result<Vec<String>, String> {
+        let record = self
+            .output_history
+            .iter()
+            .find(|r| r.id == record_id)
+            .cloned()
+            .ok_or_else(|| format!("Output record `{record_id}` not found"))?;
+
+        let mut snapshots = record.upstream_snapshots;
+        snapshots.push(record.work_item_snapshot);
+
+        let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
+        let mut restored_ids = Vec::with_capacity(snapshots.len());
+
+        for mut item in snapshots {
+            let old_id = item.id.clone();
+            let id_exists = self.work_items.iter().any(|w| w.id == old_id);
+            let final_id = if id_exists {
+                let prefix = old_id.split('-').next().unwrap_or("wi");
+                let fresh = self.next_work_item_id(prefix);
+                item.name = format!("{} (restored)", item.name);
+                fresh
+            } else {
+                old_id.clone()
+            };
+
+            id_remap.insert(old_id, final_id.clone());
+            item.id = final_id.clone();
+
+            // Remap upstream WorkItemOutput references to the newly restored IDs.
+            for inp in &mut item.inputs {
+                if let WorkInput::WorkItemOutput { work_item_id, .. } = inp
+                    && let Some(mapped) = id_remap.get(work_item_id.as_str())
+                {
+                    *work_item_id = mapped.clone();
+                }
+            }
+
+            // Ensure output_path matches the restored item ID cleanly while keeping its extension.
+            if id_exists {
+                let ext = Path::new(&item.output_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or(if item.kind == WorkItemKind::ImageGenerate {
+                        "png"
+                    } else {
+                        "mp4"
+                    });
+                let slug = sanitize_id_for_path(&final_id);
+                item.output_path = format!("{}/{slug}.{ext}", self.output_dir);
+            }
+
+            self.work_items.push(item);
+            restored_ids.push(final_id);
+        }
+
+        Ok(restored_ids)
+    }
+
     pub fn validate(&self) -> Result<(), ProjectError> {
         if self.name.trim().is_empty() {
             return Err(ProjectError::InvalidName);
@@ -954,6 +1099,14 @@ impl Project {
 
 /// Lists relative file paths inside a project subdirectory (`prompts`, `assets`, `outputs`).
 pub fn list_relative_files(project_root: &Path, sub_dir: &str) -> Vec<String> {
+    list_relative_files_with_sizes(project_root, sub_dir)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// Lists `(relative_path, size_bytes)` pairs inside a project subdirectory.
+pub fn list_relative_files_with_sizes(project_root: &Path, sub_dir: &str) -> Vec<(String, u64)> {
     let base = project_root.join(sub_dir);
     let mut results = Vec::new();
     let mut stack = vec![base];
@@ -969,12 +1122,186 @@ pub fn list_relative_files(project_root: &Path, sub_dir: &str) -> Vec<String> {
                 && let Ok(rel) = path.strip_prefix(project_root)
             {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                results.push(rel_str);
+                let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                results.push((rel_str, size));
             }
         }
     }
-    results.sort();
+    results.sort_by(|a, b| a.0.cmp(&b.0));
     results
+}
+
+/// Sums the disk size in bytes of all regular files recursively under `dir`.
+pub fn directory_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Returns a non-colliding project-relative output path so generating a modified work item
+/// never overwrites or deletes prior outputs (e.g., `outputs/img-001.png` -> `outputs/img-001_r2.png`).
+pub fn allocate_retained_output_path(project_root: &Path, desired_rel: &str) -> String {
+    let candidate = project_root.join(desired_rel);
+    if !candidate.exists() {
+        return desired_rel.to_owned();
+    }
+    let rel_path = Path::new(desired_rel);
+    let parent = rel_path
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let stem = rel_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = rel_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    for rev in 2..100_000 {
+        let name = if ext.is_empty() {
+            format!("{stem}_r{rev}")
+        } else {
+            format!("{stem}_r{rev}.{ext}")
+        };
+        let next_rel = if parent.is_empty() {
+            name
+        } else {
+            format!("{parent}/{name}")
+        };
+        if !project_root.join(&next_rel).exists() {
+            return next_rel;
+        }
+    }
+    desired_rel.to_owned()
+}
+
+/// Copies an external image/video file into `<project_root>/<assets_dir>/` so the project
+/// remains portable and self-contained. If `src_path` is already inside `<project_root>/<assets_dir>/`,
+/// reuses its relative path directly without duplicating it.
+pub fn import_asset_file(
+    project_root: &Path,
+    assets_dir: &str,
+    src_path: &Path,
+) -> Result<String, io::Error> {
+    let assets_root = project_root.join(assets_dir);
+    fs::create_dir_all(&assets_root)?;
+
+    if let (Ok(assets_canon), Ok(src_canon)) =
+        (fs::canonicalize(&assets_root), fs::canonicalize(src_path))
+        && src_canon.starts_with(&assets_canon)
+        && let Ok(project_canon) = fs::canonicalize(project_root)
+        && let Ok(rel) = src_canon.strip_prefix(&project_canon)
+    {
+        return Ok(rel.to_string_lossy().replace('\\', "/"));
+    }
+
+    let raw_name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("reference.png");
+    let stem = Path::new(raw_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("reference");
+    let ext = Path::new(raw_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let clean_stem: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean_stem = if clean_stem.is_empty() {
+        "reference".to_owned()
+    } else {
+        clean_stem
+    };
+
+    let mut dest_name = if ext.is_empty() {
+        clean_stem.clone()
+    } else {
+        format!("{clean_stem}.{ext}")
+    };
+    let mut dest_abs = assets_root.join(&dest_name);
+    if dest_abs.exists() {
+        for n in 2..100_000 {
+            dest_name = if ext.is_empty() {
+                format!("{clean_stem}_{n}")
+            } else {
+                format!("{clean_stem}_{n}.{ext}")
+            };
+            dest_abs = assets_root.join(&dest_name);
+            if !dest_abs.exists() {
+                break;
+            }
+        }
+    }
+
+    fs::copy(src_path, &dest_abs)?;
+    Ok(format!("{assets_dir}/{dest_name}"))
+}
+
+/// Removes all files and subdirectories inside `<project_root>/<output_dir>/` while keeping
+/// the `output_dir` folder itself intact. Returns the number of deleted files.
+pub fn clear_outputs_on_disk(project_root: &Path, output_dir: &str) -> Result<usize, io::Error> {
+    let base = project_root.join(output_dir);
+    if !base.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(&base)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_dir() {
+            removed += count_files_recursive(&p);
+            fs::remove_dir_all(&p)?;
+        } else if p.is_file() || fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            fs::remove_file(&p)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn count_files_recursive(dir: &Path) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 #[cfg(test)]
@@ -1101,6 +1428,79 @@ mod tests {
 
         let still_valid = Project::load(&dir).unwrap();
         assert_eq!(still_valid.project.name, "Safe");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_output_versioning_asset_import_restore_and_clear_work() {
+        let dir = unique_temp_dir("retain-restore");
+        let mut handle = Project::create(&dir, "Retain Demo").unwrap();
+
+        // Versioned output path preserves prior files.
+        let p1 = allocate_retained_output_path(&dir, "outputs/shot.png");
+        assert_eq!(p1, "outputs/shot.png");
+        fs::write(dir.join(&p1), vec![1u8; 256]).unwrap();
+        let p2 = allocate_retained_output_path(&dir, "outputs/shot.png");
+        assert_eq!(p2, "outputs/shot_r2.png");
+        fs::write(dir.join(&p2), vec![2u8; 512]).unwrap();
+
+        // Import external asset copies into assets/ cleanly and deduplicates collisions.
+        let ext_src = dir.join("external_ref.png");
+        fs::write(&ext_src, vec![9u8; 128]).unwrap();
+        let rel1 = import_asset_file(&dir, "assets", &ext_src).unwrap();
+        assert_eq!(rel1, "assets/external_ref.png");
+        assert!(dir.join(&rel1).is_file());
+        // Importing the already-imported project asset reuses it without duplicating.
+        let rel_same = import_asset_file(&dir, "assets", &dir.join(&rel1)).unwrap();
+        assert_eq!(rel_same, "assets/external_ref.png");
+
+        // Record output with an upstream dependency, then restore when original IDs still exist.
+        let mut img = WorkItem::new_image("img-001", "Hero");
+        img.prompt = "Original hero prompt".to_owned();
+        let mut vid = WorkItem::new_video("vid-001", "Clip");
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-001".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        handle.project.work_items = vec![img.clone(), vid.clone()];
+        let rec = handle.project.record_output(
+            "outputs/vid-001.mp4".to_owned(),
+            1024,
+            vid.clone(),
+            vec![img.clone()],
+        );
+
+        // Mutate original work item, then restore from OutputRecord -> gets fresh IDs & remapped chain.
+        handle.project.work_items[0].prompt = "Modified prompt".to_owned();
+        let restored = handle.project.restore_from_output_record(&rec.id).unwrap();
+        assert_eq!(restored.len(), 2);
+        let restored_img = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == restored[0])
+            .unwrap();
+        let restored_vid = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == restored[1])
+            .unwrap();
+        assert_eq!(restored_img.prompt, "Original hero prompt");
+        assert_eq!(
+            restored_vid.inputs[0],
+            WorkInput::WorkItemOutput {
+                work_item_id: restored_img.id.clone(),
+                role: InputRole::FirstFrame,
+            }
+        );
+
+        // Clearing outputs removes files inside outputs/ while keeping assets/ untouched.
+        let deleted = clear_outputs_on_disk(&dir, "outputs").unwrap();
+        assert_eq!(deleted, 2);
+        assert!(dir.join("outputs").is_dir());
+        assert!(dir.join("assets/external_ref.png").is_file());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
