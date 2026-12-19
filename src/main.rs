@@ -178,7 +178,6 @@ pub(crate) struct PreflightPromptState {
 #[derive(Default)]
 pub(crate) struct SimpleSystemEdits {
     pub(crate) python_bin: TextEdit,
-    pub(crate) max_reference_dim: TextEdit,
     pub(crate) llm_server_bin: TextEdit,
     pub(crate) llm_model_id: TextEdit,
     pub(crate) llm_ctx_size: TextEdit,
@@ -191,7 +190,6 @@ impl SimpleSystemEdits {
     pub(crate) fn from_system(sys: &SystemConfig) -> Self {
         Self {
             python_bin: TextEdit::new(&sys.python_bin),
-            max_reference_dim: TextEdit::new(sys.max_reference_dim.to_string()),
             llm_server_bin: TextEdit::new(&sys.local_llm.server_bin),
             llm_model_id: TextEdit::new(&sys.local_llm.model_id),
             llm_ctx_size: TextEdit::new(sys.local_llm.ctx_size.to_string()),
@@ -202,52 +200,18 @@ impl SimpleSystemEdits {
     }
 
     pub(crate) fn apply_to(&self, sys: &mut SystemConfig) -> Result<(), String> {
+        // Only apply fields that are actually edited via TextEdit in Simple System Config.
+        // Dropdown/pill/slider fields (device, dtype, offload, quant, llm_model_id, ctx_size,
+        // max_tokens, temperature, gpu_layers) mutate `project.system` directly and must not be
+        // clobbered by stale TextEdits (#4).
         let py = self.python_bin.text.trim();
         if !py.is_empty() {
             sys.python_bin = py.to_owned();
         }
-        sys.max_reference_dim = self
-            .max_reference_dim
-            .text
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "Max reference dimension must be a positive integer".to_owned())?
-            .clamp(64, 4096);
-
         let srv = self.llm_server_bin.text.trim();
-        sys.local_llm.server_bin = if srv.is_empty() {
-            "llama-server".to_owned()
-        } else {
-            srv.to_owned()
-        };
-        sys.local_llm.model_id = self.llm_model_id.text.trim().to_owned();
-        sys.local_llm.ctx_size = self
-            .llm_ctx_size
-            .text
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "Local LLM context size must be an integer (e.g. 4096)".to_owned())?
-            .clamp(512, 131_072);
-        let ngl = self.llm_gpu_layers.text.trim();
-        sys.local_llm.gpu_layers = if ngl.is_empty() {
-            "all".to_owned()
-        } else {
-            ngl.to_owned()
-        };
-        sys.local_llm.temperature = self
-            .llm_temperature
-            .text
-            .trim()
-            .parse::<f32>()
-            .map_err(|_| "Local LLM temperature must be a number (e.g. 0.4)".to_owned())?
-            .clamp(0.0, 2.0);
-        sys.local_llm.max_tokens = self
-            .llm_max_tokens
-            .text
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "Local LLM max tokens must be an integer (e.g. 1024)".to_owned())?
-            .clamp(64, 16_384);
+        if !srv.is_empty() {
+            sys.local_llm.server_bin = srv.to_owned();
+        }
         Ok(())
     }
 }
@@ -256,15 +220,8 @@ impl SimpleSystemEdits {
 pub(crate) struct SimpleTuningEdits {
     pub(crate) model_id: TextEdit,
     pub(crate) seed: TextEdit,
-    pub(crate) steps: TextEdit,
     pub(crate) width: TextEdit,
     pub(crate) height: TextEdit,
-    pub(crate) guidance_scale: TextEdit,
-    pub(crate) guidance_scale_2: TextEdit,
-    pub(crate) true_cfg_scale: TextEdit,
-    pub(crate) flow_shift: TextEdit,
-    pub(crate) num_frames: TextEdit,
-    pub(crate) fps: TextEdit,
     pub(crate) num_images: TextEdit,
     pub(crate) lora_weights: TextEdit,
     pub(crate) output_path: TextEdit,
@@ -272,20 +229,11 @@ pub(crate) struct SimpleTuningEdits {
 
 impl SimpleTuningEdits {
     pub(crate) fn from_item(item: &WorkItem) -> Self {
-        let opt_f32 = |v: Option<f32>| v.map(|n| format!("{n}")).unwrap_or_default();
-        let opt_u32 = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_default();
         Self {
             model_id: TextEdit::new(&item.model_id),
             seed: TextEdit::new(item.tuning.seed.to_string()),
-            steps: TextEdit::new(item.tuning.steps.to_string()),
             width: TextEdit::new(item.tuning.width.to_string()),
             height: TextEdit::new(item.tuning.height.to_string()),
-            guidance_scale: TextEdit::new(opt_f32(item.tuning.guidance_scale)),
-            guidance_scale_2: TextEdit::new(opt_f32(item.tuning.guidance_scale_2)),
-            true_cfg_scale: TextEdit::new(opt_f32(item.tuning.true_cfg_scale)),
-            flow_shift: TextEdit::new(opt_f32(item.tuning.flow_shift)),
-            num_frames: TextEdit::new(opt_u32(item.tuning.num_frames)),
-            fps: TextEdit::new(opt_u32(item.tuning.fps)),
             num_images: TextEdit::new(item.tuning.num_images_per_prompt.to_string()),
             lora_weights: TextEdit::new(item.tuning.lora_weights.as_deref().unwrap_or("")),
             output_path: TextEdit::new(&item.output_path),
@@ -293,6 +241,10 @@ impl SimpleTuningEdits {
     }
 
     pub(crate) fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
+        // Only apply fields that are actually edited via TextEdit in Simple Tuning.
+        // Slider/radio/pill fields (steps, guidance_scale, guidance_scale_2, true_cfg_scale,
+        // flow_shift, num_frames, fps, max_reference_dim) mutate `item.tuning` directly via
+        // `mutate_work_item_autosave` and must never be overwritten by stale TextEdits (#2, #3, #4).
         let caps = item.adapter.capabilities(&item.model_id);
 
         let mid = self.model_id.text.trim();
@@ -312,13 +264,6 @@ impl SimpleTuningEdits {
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| "Seed must be a non-negative integer".to_owned())?;
-            item.tuning.steps = self
-                .steps
-                .text
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| "Steps must be a positive integer".to_owned())?
-                .max(1);
             item.tuning.width = self
                 .width
                 .text
@@ -335,48 +280,6 @@ impl SimpleTuningEdits {
                 .max(16);
         }
 
-        let parse_opt_f32 = |raw: &str, name: &str| -> Result<Option<f32>, String> {
-            let t = raw.trim();
-            if t.is_empty() {
-                Ok(None)
-            } else {
-                t.parse::<f32>()
-                    .map(Some)
-                    .map_err(|_| format!("{name} must be a valid number"))
-            }
-        };
-        let parse_opt_u32 = |raw: &str, name: &str| -> Result<Option<u32>, String> {
-            let t = raw.trim();
-            if t.is_empty() {
-                Ok(None)
-            } else {
-                t.parse::<u32>()
-                    .map(Some)
-                    .map_err(|_| format!("{name} must be a positive integer"))
-            }
-        };
-
-        if caps.uses_guidance_scale {
-            item.tuning.guidance_scale =
-                parse_opt_f32(&self.guidance_scale.text, "Guidance scale")?;
-        }
-        if caps.uses_guidance_scale_2 {
-            item.tuning.guidance_scale_2 =
-                parse_opt_f32(&self.guidance_scale_2.text, "Guidance scale 2")?;
-        }
-        if caps.uses_true_cfg_scale {
-            item.tuning.true_cfg_scale =
-                parse_opt_f32(&self.true_cfg_scale.text, "True CFG scale")?;
-        }
-        if caps.uses_flow_shift {
-            item.tuning.flow_shift = parse_opt_f32(&self.flow_shift.text, "Flow shift")?;
-        }
-        if caps.uses_video_timing {
-            item.tuning.num_frames = parse_opt_u32(&self.num_frames.text, "Num frames")?;
-            item.tuning.fps = parse_opt_u32(&self.fps.text, "FPS")?;
-        } else if item.adapter == ModelAdapter::VideoConcat {
-            item.tuning.fps = parse_opt_u32(&self.fps.text, "FPS")?;
-        }
         if caps.uses_num_images {
             item.tuning.num_images_per_prompt = self
                 .num_images
@@ -1449,8 +1352,8 @@ impl State {
     }
 
     pub(crate) fn spawn_save_project_inner(&mut self, autosave: bool) {
-        // Flush any valid simple-mode form edits before writing to disk.
-        let _ = self.flush_simple_edits_into_project(false);
+        // Flush any in-flight prompt or simple-mode edits before writing to disk (#7, #18).
+        self.flush_active_editor_into_project();
         let Some(handle) = self.active_project.clone() else {
             if !autosave {
                 self.status_text = "No active project to save".to_owned();
@@ -1613,8 +1516,14 @@ impl State {
     }
 
     pub(crate) fn select_tree_node(&mut self, sel: TreeSelection) {
-        // Persist in-flight simple form edits silently before switching selection.
-        let _ = self.flush_simple_edits_into_project(false);
+        // Persist in-flight prompt, prompt-file, or simple form edits before switching selection (#7, #18).
+        let prev_sel = self.tree_selection.clone();
+        self.flush_active_editor_into_project();
+        if matches!(prev_sel, TreeSelection::PromptFile(_)) && self.project_dirty {
+            self.save_active_prompt_file();
+        } else if self.project_dirty {
+            self.spawn_save_project_inner(true);
+        }
         self.editor_error = None;
         self.open_dropdown = None;
         self.context_menu = None;
@@ -2885,13 +2794,99 @@ impl State {
             sel,
             TreeSelection::WorkItemPrompt(_)
                 | TreeSelection::WorkItemNegative(_)
-                | TreeSelection::WorkItemExpandedPrompt(_)
                 | TreeSelection::SystemConfig
                 | TreeSelection::WorkItemConfig(_)
-        ) && workspace::apply_editor_text(&mut handle.project, &sel, &self.editor_text.text)
-            .is_ok()
+        ) {
+            let before = workspace::serialize_selection_for_editor(&handle.project, &sel);
+            if before.as_deref() != Some(self.editor_text.text.as_str())
+                && workspace::apply_editor_text(&mut handle.project, &sel, &self.editor_text.text)
+                    .is_ok()
+            {
+                self.project_dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn save_active_prompt_file(&mut self) {
+        let TreeSelection::PromptFile(rel) = self.tree_selection.clone() else {
+            return;
+        };
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let root = handle.root.clone();
+        let content = self.editor_text.text.clone();
+        self.project_dirty = false;
+        let Some(waker) = self.waker.clone() else {
+            let _ = std::fs::write(root.join(&rel), content);
+            self.status_text = format!("Saved {rel}");
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("prompt-file-save", move || {
+            let target = root.join(&rel);
+            let res = std::fs::write(&target, content)
+                .map(|()| rel)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::PromptFileSaved(res));
+            waker();
+        });
+    }
+
+    /// Global Ctrl+S / Cmd+S handler: flushes and immediately saves whatever the user is editing (#17).
+    pub(crate) fn save_current_work(&mut self) {
+        if self.active_project.is_none() {
+            return;
+        }
+        if matches!(self.tree_selection, TreeSelection::PromptFile(_)) {
+            self.save_active_prompt_file();
+            return;
+        }
+        if self.tree_selection.supports_simple_mode()
+            && self.editor_config_mode == ConfigEditMode::Advanced
         {
-            self.project_dirty = true;
+            self.apply_workspace_editor();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        self.spawn_save_project();
+    }
+
+    /// Keeps prompt edits autosaved while typing and enforces read-only Expanded Prompt fields (#6, #7, #18).
+    pub(crate) fn sync_live_editor_state(&mut self) -> bool {
+        let Some(handle) = self.active_project.as_mut() else {
+            return false;
+        };
+        match &self.tree_selection {
+            TreeSelection::WorkItemExpandedPrompt(_)
+            | TreeSelection::WorkItemExpandedNegativePrompt(_) => {
+                // Revert any accidental edits to read-only expanded prompts while preserving selection/copy (#6).
+                if let Some(expected) =
+                    workspace::serialize_selection_for_editor(&handle.project, &self.tree_selection)
+                    && self.editor_text.text != expected
+                {
+                    self.editor_text = TextEdit::new(&expected);
+                    return true;
+                }
+                false
+            }
+            TreeSelection::WorkItemPrompt(_) | TreeSelection::WorkItemNegative(_) => {
+                let sel = self.tree_selection.clone();
+                let current = workspace::serialize_selection_for_editor(&handle.project, &sel);
+                if current.as_deref() != Some(self.editor_text.text.as_str())
+                    && workspace::apply_editor_text(
+                        &mut handle.project,
+                        &sel,
+                        &self.editor_text.text,
+                    )
+                    .is_ok()
+                {
+                    self.mark_project_dirty();
+                    return true;
+                }
+                false
+            }
+            _ => false,
         }
     }
 
@@ -3072,7 +3067,7 @@ impl State {
         self.execute_planned_queue(target_ids);
     }
 
-    /// Mutates a work item in-place and immediately syncs & autosaves `project.json` (#34).
+    /// Mutates a work item in-place and immediately syncs & autosaves `project.json` (#2, #3, #4, #34).
     pub(crate) fn mutate_work_item_autosave(
         &mut self,
         item_id: &str,
@@ -3082,6 +3077,7 @@ impl State {
             && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == item_id)
         {
             f(wi);
+            self.sync_simple_edits_from_selection();
             self.sync_json_editor_from_selection();
             self.mark_project_dirty();
             self.spawn_save_project();
@@ -3214,10 +3210,22 @@ impl State {
         self.coordinator_queue = self.job_coordinator.snapshot_queue();
     }
 
+    pub(crate) fn reset_active_work_item_states(&mut self) {
+        for state in self.work_item_states.values_mut() {
+            if matches!(
+                state,
+                WorkItemRunState::Running { .. } | WorkItemRunState::Queued
+            ) {
+                *state = WorkItemRunState::Idle;
+            }
+        }
+    }
+
     pub(crate) fn cancel_queue_run(&mut self) {
         if let Some(job_id) = self.active_local_job_id.clone() {
             self.job_coordinator.cancel_job(&job_id);
         }
+        self.reset_active_work_item_states();
         if let Some(flag) = &self.queue_cancel {
             flag.store(true, Ordering::Relaxed);
             self.status_text = "Cancelling work queue...".to_owned();
@@ -3875,6 +3883,7 @@ impl State {
                     self.queue_running = false;
                     self.queue_cancel = None;
                     self.active_local_job_id = None;
+                    self.reset_active_work_item_states();
                     self.status_text = format!("Queue finished: {completed} done, {failed} failed");
                     true
                 }
@@ -3882,6 +3891,7 @@ impl State {
                     self.queue_running = false;
                     self.queue_cancel = None;
                     self.active_local_job_id = None;
+                    self.reset_active_work_item_states();
                     self.status_text = "Queue cancelled".to_owned();
                     true
                 }
@@ -4183,6 +4193,9 @@ fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    if s.sync_live_editor_state() {
+        changed = true;
+    }
     if s.active_menu == Some(MenuTab::HuggingFace) && s.sync_hf_search() {
         changed = true;
     }
@@ -4205,6 +4218,12 @@ fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if (ev.mods.cmd || ev.mods.ctrl)
+        && matches!(&ev.key, Key::Text(ch) if ch.eq_ignore_ascii_case("s"))
+    {
+        s.save_current_work();
+        return true;
+    }
     if ev.key == Key::Enter {
         if s.renaming_work_item_id.is_some() {
             s.commit_rename_work_item();
@@ -4664,17 +4683,27 @@ mod tests {
             rt.presented("workspace-tree"),
         );
         rt.state.editor_text = TextEdit::new("Custom studio lighting prompt");
-        let (ax, ay) = rt.find("editor-apply-btn").unwrap();
-        rt.pointer_down(ax, ay);
-        rt.pointer_up(ax, ay);
-        rt.frame(1.0 / 60.0);
+        // Clicking away to Tuning autosaves the edited prompt automatically (#7, #18).
+        rt.click("tree-wi-0-config");
         assert_eq!(
             rt.state.active_project.as_ref().unwrap().project.work_items[0].prompt,
             "Custom studio lighting prompt",
-            "editor_error={:?}, apply=({ax},{ay}), apply_rect={:?}",
-            rt.state.editor_error,
-            rt.presented("editor-apply-btn"),
         );
+
+        // Verify Simple Tuning controls actually update and persist values (#2, #3, #4).
+        rt.click("wi-aspect-16x9");
+        let wi0 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert_eq!((wi0.tuning.width, wi0.tuning.height), (1280, 720));
+        assert_eq!(rt.state.simple_tuning.width.text, "1280");
+        assert_eq!(rt.state.simple_tuning.height.text, "720");
+
+        let seed_before = wi0.tuning.seed;
+        rt.click("wi-seed-refresh");
+        let seed_after = rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .seed;
+        assert_ne!(seed_after, seed_before);
+        assert_eq!(rt.state.simple_tuning.seed.text, seed_after.to_string());
     }
 
     #[test]

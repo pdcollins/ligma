@@ -364,21 +364,13 @@ pub fn apply_editor_text(
             if item.prompt != text {
                 item.prompt = text.to_owned();
                 item.expanded_prompt = None;
+                item.expanded_negative_prompt = None;
             }
             Ok(())
         }
-        TreeSelection::WorkItemExpandedPrompt(id) => {
-            let item = project
-                .work_items
-                .iter_mut()
-                .find(|w| w.id == *id)
-                .ok_or_else(|| format!("Work item `{id}` not found"))?;
-            let trimmed = text.trim();
-            item.expanded_prompt = if trimmed.is_empty() {
-                None
-            } else {
-                Some(text.to_owned())
-            };
+        TreeSelection::WorkItemExpandedPrompt(_)
+        | TreeSelection::WorkItemExpandedNegativePrompt(_) => {
+            // Expanded prompts are read-only LLM outputs (#6).
             Ok(())
         }
         TreeSelection::WorkItemNegative(id) => {
@@ -391,20 +383,6 @@ pub fn apply_editor_text(
                 item.negative_prompt = text.to_owned();
                 item.expanded_negative_prompt = None;
             }
-            Ok(())
-        }
-        TreeSelection::WorkItemExpandedNegativePrompt(id) => {
-            let item = project
-                .work_items
-                .iter_mut()
-                .find(|w| w.id == *id)
-                .ok_or_else(|| format!("Work item `{id}` not found"))?;
-            let trimmed = text.trim();
-            item.expanded_negative_prompt = if trimmed.is_empty() {
-                None
-            } else {
-                Some(text.to_owned())
-            };
             Ok(())
         }
         TreeSelection::WorkItemConfig(id) => {
