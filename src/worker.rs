@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::hf::cache::resolve_hf_hub_dir;
 use crate::project::{self, SystemConfig, WorkItem};
-use crate::prompt_expand::{self, ExpansionEvent};
+use crate::prompt_expand::{self, ExpansionEvent, VisionDescribeEvent};
 use crate::queue::{PlannedStep, ResolvedInput};
 use crate::workspace::ExecutionReport;
 
@@ -27,6 +27,11 @@ pub enum QueueRunEvent {
     ItemStatus {
         work_item_id: String,
         message: String,
+    },
+    ItemReferenceDescribed {
+        work_item_id: String,
+        input_idx: usize,
+        description: String,
     },
     ItemPromptExpanded {
         work_item_id: String,
@@ -274,8 +279,68 @@ pub fn run_queue_blocking<F>(
     let mut failed = 0usize;
     let mut cancelled = false;
 
-    // --- Phase 1: Local LLM Prompt Expansion (runs & shuts down before diffusion loads) ---
+    // --- Phase 0: Vision LLM (Image-to-Text) Reference Descriptions ---
     let hub_dir = resolve_hf_hub_dir(hf_home);
+    let vision_failed = prompt_expand::describe_batch_references(
+        &system.vision_llm,
+        &hub_dir,
+        hf_token,
+        project_root,
+        &mut working_steps,
+        cancel,
+        |ev| match ev {
+            VisionDescribeEvent::Status {
+                work_item_id,
+                message,
+            } => on_event(QueueRunEvent::ItemStatus {
+                work_item_id,
+                message,
+            }),
+            VisionDescribeEvent::Described {
+                work_item_id,
+                input_idx,
+                description,
+            } => on_event(QueueRunEvent::ItemReferenceDescribed {
+                work_item_id,
+                input_idx,
+                description,
+            }),
+            VisionDescribeEvent::Failed {
+                work_item_id,
+                failure,
+            } => {
+                let item_name = steps
+                    .iter()
+                    .find(|s| s.item.id == work_item_id)
+                    .map(|s| s.item.name.clone())
+                    .unwrap_or_else(|| work_item_id.clone());
+                let report = ExecutionReport {
+                    work_item_id: work_item_id.clone(),
+                    work_item_name: item_name,
+                    stage: "Reference Vision LLM (llama-server)".to_owned(),
+                    summary: failure.summary.clone(),
+                    details: failure.details,
+                    exit_code: failure.exit_code,
+                };
+                failed += 1;
+                on_event(QueueRunEvent::ItemFailed {
+                    work_item_id,
+                    message: failure.summary,
+                    report,
+                });
+            }
+        },
+    );
+    for id in vision_failed {
+        failed_ids.insert(id);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        on_event(QueueRunEvent::QueueCancelled);
+        return;
+    }
+
+    // --- Phase 1: Local LLM Prompt Expansion (runs & shuts down before diffusion loads) ---
     let llm_failed = prompt_expand::expand_batch_prompts(
         &system.local_llm,
         &hub_dir,

@@ -1168,6 +1168,18 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
             tips,
             "Stop the currently running batch queue and free GPU memory",
         )
+    } else if s.on_demand_gpu_task.is_some() {
+        tip(
+            secondary_button(
+                "queue-cancel-ondemand-btn",
+                "Cancel GPU Task",
+                t,
+                accent,
+                |s: &mut State| s.cancel_on_demand_gpu_task(),
+            ),
+            tips,
+            "Cancel the currently running Vision LLM / Prompt Expansion GPU task",
+        )
     } else {
         let label = if queued_count > 0 {
             format!("Run Queue ({queued_count})")
@@ -1191,7 +1203,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 .on_press(|s: &mut State| s.spawn_run_queue())
                 .child(text(label).font(type_::MONO_CAPTION).color(t.knob)),
             tips,
-            "Run all queued work items in dependency order (expands prompts via Local LLM first if enabled)",
+            "Run all queued work items in dependency order (Vision I2T -> Local LLM expansion -> diffusion)",
         )
     };
 

@@ -893,6 +893,16 @@ impl JobCoordinator {
                                     item_names.get(work_item_id).cloned();
                                 rec.summary.active_message = message.clone();
                             }
+                            QueueRunEvent::ItemReferenceDescribed {
+                                work_item_id,
+                                input_idx,
+                                ..
+                            } => {
+                                rec.summary.active_item_name =
+                                    item_names.get(work_item_id).cloned();
+                                rec.summary.active_message =
+                                    format!("Described reference #{}", input_idx + 1);
+                            }
                             QueueRunEvent::ItemPromptExpanded {
                                 work_item_id,
                                 expanded_prompt,

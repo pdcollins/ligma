@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::hf::cache::resolve_cached_gguf_path;
-use crate::project::{LocalLlmConfig, ModelAdapter, PromptFormat, WorkItem};
+use crate::project::{LocalLlmConfig, ModelAdapter, PromptFormat, VisionLlmConfig, WorkItem};
 use crate::queue::PlannedStep;
 
 /// Embedded prompt-engineering guides packaged directly into the `ligma` binary so
@@ -368,6 +368,7 @@ fn spawn_llama_server(
     hf_hub_dir: &Path,
     hf_token: Option<&str>,
     port: u16,
+    mmproj: Option<&Path>,
 ) -> Result<ManagedServer, ExpansionFailure> {
     let server_bin = if cfg.server_bin.trim().is_empty() {
         "llama-server"
@@ -417,6 +418,10 @@ fn spawn_llama_server(
             cfg.gpu_layers.trim().to_owned()
         },
     ]);
+    if let Some(mmproj_path) = mmproj {
+        llama_args.push("--mmproj".to_owned());
+        llama_args.push(mmproj_path.display().to_string());
+    }
     for extra in &cfg.extra_args {
         if !extra.trim().is_empty() {
             llama_args.push(extra.trim().to_owned());
@@ -770,7 +775,7 @@ where
         });
     }
 
-    let mut server = match spawn_llama_server(cfg, hf_hub_dir, hf_token, port) {
+    let mut server = match spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None) {
         Ok(s) => s,
         Err(failure) => {
             for idx in target_indices {
@@ -833,6 +838,521 @@ where
 
     // Explicitly shut down llama-server before returning so 100% of VRAM is released
     // prior to starting the diffusion worker.
+    server.shutdown();
+    failed_ids
+}
+
+/// Runs Local LLM prompt expansion on a single work item on-demand (outside of a queue run)
+/// so the user can review the expanded prompt before queuing. Always run off the UI thread.
+pub fn expand_single_work_item_prompt(
+    cfg: &LocalLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    item: &WorkItem,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ExpandedPromptResult, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Local LLM is not enabled or no GGUF model is selected".to_owned(),
+            details: "Open System Config -> Local LLM, enable it, and select an installed GGUF model.".to_owned(),
+            exit_code: None,
+        });
+    }
+    if item.composite_prompt().trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Prompt is empty".to_owned(),
+            details: "Enter a base prompt or reference description before expanding.".to_owned(),
+            exit_code: None,
+        });
+    }
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None)?;
+    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        server.shutdown();
+        return Err(ExpansionFailure {
+            summary: "Prompt expansion cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let res = request_chat_expansion(port, cfg, item, &server);
+    server.shutdown();
+    res
+}
+
+/// Locates a multimodal projector (`*mmproj*.gguf`) for a Vision GGUF model.
+/// Checks an explicit path first, then scans the model's Hugging Face cache snapshots.
+pub fn resolve_cached_mmproj_path(
+    hf_hub_dir: &Path,
+    model_id: &str,
+    explicit: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // If model_id is a direct local file, check sibling directory for *mmproj*.gguf
+    let direct = Path::new(trimmed);
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if direct.is_file() {
+        if let Some(parent) = direct.parent() {
+            search_dirs.push(parent.to_path_buf());
+        }
+    } else if direct.is_dir() {
+        search_dirs.push(direct.to_path_buf());
+    } else {
+        let folder = format!("models--{}", trimmed.replace('/', "--"));
+        let snapshots = hf_hub_dir.join(folder).join("snapshots");
+        if let Ok(entries) = std::fs::read_dir(&snapshots) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    search_dirs.push(entry.path());
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in search_dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    let lower = name.to_ascii_lowercase();
+                    if lower.contains("mmproj") && lower.ends_with(".gguf") {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|p| {
+        let lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower.contains("bf16") {
+            0
+        } else if lower.contains("f16") {
+            1
+        } else if lower.contains("q8") {
+            2
+        } else {
+            3
+        }
+    });
+    candidates.into_iter().next()
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn image_file_to_data_uri(path: &Path) -> Result<String, ExpansionFailure> {
+    let bytes = std::fs::read(path).map_err(|e| ExpansionFailure {
+        summary: format!("Failed to read reference image `{}`: {e}", path.display()),
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    };
+    Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+}
+
+/// Builds distilled, target-model-specific system + user instructions for the Vision I2T
+/// model so the generated reference description integrates optimally with the target model.
+pub fn build_vision_describe_messages(
+    adapter: ModelAdapter,
+    ref_idx: usize,
+    role_label: &str,
+) -> (String, String) {
+    let model_guidance = match adapter {
+        ModelAdapter::Flux2KleinKv => {
+            "Target model: FLUX.2-klein (natural-language photographic/artistic prose). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
+        }
+        ModelAdapter::Ideogram46 => {
+            "Target model: Ideogram 4.6 (high-precision layout, styling, and typography). Describe exact subject identity, color palette, surface materials, spatial framing, and transcribe any visible text or logos verbatim in quotes. Keep to 1–3 clear sentences."
+        }
+        ModelAdapter::QwenImageEdit => {
+            "Target model: Qwen-Image-Edit (instruction-driven image editing). Clearly identify the primary subject(s), distinct clothing/colors/attributes, background elements, and spatial layout so downstream edit instructions can anchor to specific objects unambiguously. Keep to 1–3 concise sentences."
+        }
+        ModelAdapter::Wan22 => {
+            "Target model: Wan 2.2 video synthesis (4-layer scene/subject/lighting/camera formula). Describe the subject, attire/appearance, environment, lighting mood, and initial camera framing/angle concisely so the video prompt can animate naturally from this frame. Keep to 1–3 focused sentences."
+        }
+        ModelAdapter::VideoConcat | ModelAdapter::Mock => {
+            "Describe the main subject, appearance, colors, lighting, and setting in 1–3 clear, concrete sentences."
+        }
+    };
+
+    let system = format!(
+        "You are a precision visual reference captioner for a local AI image/video studio.\n\
+Your job is to inspect a reference image and write a compact reference description prompt that will be prepended ahead of the user's main generation prompt.\n\
+{model_guidance}\n\
+Rules:\n\
+- Output ONLY the plain description text (no headings, no bullet lists, no markdown fences, no preamble like 'This image shows').\n\
+- Start directly by labeling the reference (e.g., 'Reference {}: ...' or direct concrete subject description) so the user's main prompt can refer to it naturally.\n\
+- Be faithful strictly to what is visible in the image; do not invent unseen details.",
+        ref_idx + 1
+    );
+    let user = format!(
+        "Analyze this {role_label} image (Reference #{}) and generate the optimal reference description prompt.",
+        ref_idx + 1
+    );
+    (system, user)
+}
+
+fn request_vision_description(
+    port: u16,
+    cfg: &VisionLlmConfig,
+    image_path: &Path,
+    adapter: ModelAdapter,
+    ref_idx: usize,
+    role_label: &str,
+    server: &ManagedServer,
+) -> Result<String, ExpansionFailure> {
+    let data_uri = image_file_to_data_uri(image_path)?;
+    let (system_msg, user_msg) = build_vision_describe_messages(adapter, ref_idx, role_label);
+    let body = serde_json::json!({
+        "model": if cfg.model_id.trim().is_empty() { "local-vision-llm" } else { cfg.model_id.trim() },
+        "temperature": cfg.temperature,
+        "max_tokens": cfg.max_tokens.max(64),
+        "messages": [
+            { "role": "system", "content": system_msg },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": user_msg },
+                    { "type": "image_url", "image_url": { "url": data_uri } }
+                ]
+            }
+        ]
+    });
+
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(cfg.request_timeout_secs.max(30))))
+        .build()
+        .new_agent();
+    let req_json = serde_json::to_string(&body).map_err(|e| ExpansionFailure {
+        summary: format!("Failed serializing Vision LLM request: {e}"),
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let mut resp = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(req_json)
+        .map_err(|e| ExpansionFailure {
+            summary: format!("Vision LLM request failed: {e}"),
+            details: format!(
+                "URL: {url}\nImage: {}\nError: {e}\n\nllama-server stderr:\n{}",
+                image_path.display(),
+                server.stderr_tail()
+            ),
+            exit_code: None,
+        })?;
+
+    let resp_text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| ExpansionFailure {
+            summary: format!("Failed reading Vision llama-server response: {e}"),
+            details: server.stderr_tail(),
+            exit_code: None,
+        })?;
+    let parsed: ChatResponse = serde_json::from_str(&resp_text).map_err(|e| ExpansionFailure {
+        summary: format!("Invalid JSON response from Vision llama-server: {e}"),
+        details: server.stderr_tail(),
+        exit_code: None,
+    })?;
+
+    let msg = parsed.choices.into_iter().next().map(|c| c.message);
+    let raw_content = msg
+        .as_ref()
+        .and_then(|m| m.content.as_deref())
+        .unwrap_or("")
+        .trim();
+    let cleaned = clean_llm_output(raw_content);
+    let final_text = if !cleaned.is_empty() {
+        cleaned
+    } else if let Some(rc) = msg.as_ref().and_then(|m| m.reasoning_content.as_deref()) {
+        clean_llm_output(rc)
+    } else {
+        String::new()
+    };
+
+    if final_text.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Vision LLM returned an empty description".to_owned(),
+            details: format!(
+                "Make sure your selected model is a vision-capable GGUF with a matching mmproj file.\n\nllama-server stderr:\n{}",
+                server.stderr_tail()
+            ),
+            exit_code: None,
+        });
+    }
+    Ok(final_text.trim().to_owned())
+}
+
+/// Runs Vision I2T `llama-server` on a single reference image on-demand and shuts it down
+/// immediately to free 100% of VRAM. Always run off the UI thread.
+#[allow(clippy::too_many_arguments)]
+pub fn describe_single_reference_image(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    image_path: &Path,
+    adapter: ModelAdapter,
+    ref_idx: usize,
+    role_label: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Vision LLM (Image-to-Text) is not enabled or no model is selected".to_owned(),
+            details: "Open System Config -> Vision LLM (Image-to-Text), enable it, and select a vision-capable GGUF model.".to_owned(),
+            exit_code: None,
+        });
+    }
+    let mmproj = resolve_cached_mmproj_path(hf_hub_dir, &cfg.model_id, cfg.mmproj_file.as_deref());
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let llm_cfg = cfg.as_local_llm_config();
+    let mut server = spawn_llama_server(&llm_cfg, hf_hub_dir, hf_token, port, mmproj.as_deref())?;
+    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        server.shutdown();
+        return Err(ExpansionFailure {
+            summary: "Reference image description cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let res = request_vision_description(
+        port, cfg, image_path, adapter, ref_idx, role_label, &server,
+    );
+    server.shutdown();
+    res
+}
+
+#[derive(Clone, Debug)]
+pub enum VisionDescribeEvent {
+    Status {
+        work_item_id: String,
+        message: String,
+    },
+    Described {
+        work_item_id: String,
+        input_idx: usize,
+        description: String,
+    },
+    Failed {
+        work_item_id: String,
+        failure: ExpansionFailure,
+    },
+}
+
+/// Phase 0 of queue execution: if Vision LLM is enabled with `auto_generate_on_queue`,
+/// boots Vision `llama-server` once, generates descriptions for any queued item's image
+/// references whose description is currently empty, and shuts `llama-server` down before
+/// Phase 1 (prompt expansion) and Phase 2 (diffusion) begin.
+#[allow(clippy::too_many_arguments)]
+pub fn describe_batch_references<F>(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    project_root: &Path,
+    steps: &mut [PlannedStep],
+    cancel: &Arc<AtomicBool>,
+    mut on_event: F,
+) -> Vec<String>
+where
+    F: FnMut(VisionDescribeEvent),
+{
+    if !cfg.enabled || !cfg.auto_generate_on_queue {
+        return Vec::new();
+    }
+
+    // Collect (step_idx, input_idx, abs_image_path, role_label) for empty image references.
+    let mut targets: Vec<(usize, usize, PathBuf, String)> = Vec::new();
+    for (s_idx, step) in steps.iter().enumerate() {
+        if step.skip_unchanged_output.is_some() {
+            continue;
+        }
+        for (i_idx, inp) in step.item.inputs.iter().enumerate() {
+            if !step.item.input_description(i_idx).trim().is_empty() {
+                continue;
+            }
+            let rel_path = step
+                .resolved_inputs
+                .get(i_idx)
+                .map(|r| r.path.as_str())
+                .or(match inp {
+                    crate::project::WorkInput::AssetFile { path, .. } => Some(path.as_str()),
+                    _ => None,
+                });
+            let Some(rel) = rel_path else {
+                continue;
+            };
+            let lower = rel.to_ascii_lowercase();
+            let is_image = lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp");
+            if !is_image {
+                continue;
+            }
+            let abs = project_root.join(rel);
+            if abs.is_file() {
+                targets.push((s_idx, i_idx, abs, inp.role().label().to_owned()));
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let mut failed_ids = Vec::new();
+    let port = match pick_free_loopback_port() {
+        Ok(p) => p,
+        Err(msg) => {
+            let failure = ExpansionFailure {
+                summary: msg,
+                details: String::new(),
+                exit_code: None,
+            };
+            for (s_idx, _, _, _) in targets {
+                let id = steps[s_idx].item.id.clone();
+                if !failed_ids.contains(&id) {
+                    failed_ids.push(id.clone());
+                    on_event(VisionDescribeEvent::Failed {
+                        work_item_id: id,
+                        failure: failure.clone(),
+                    });
+                }
+            }
+            return failed_ids;
+        }
+    };
+
+    let mmproj = resolve_cached_mmproj_path(hf_hub_dir, &cfg.model_id, cfg.mmproj_file.as_deref());
+    let llm_cfg = cfg.as_local_llm_config();
+    let mut server =
+        match spawn_llama_server(&llm_cfg, hf_hub_dir, hf_token, port, mmproj.as_deref()) {
+            Ok(s) => s,
+            Err(failure) => {
+                for (s_idx, _, _, _) in targets {
+                    let id = steps[s_idx].item.id.clone();
+                    if !failed_ids.contains(&id) {
+                        failed_ids.push(id.clone());
+                        on_event(VisionDescribeEvent::Failed {
+                            work_item_id: id,
+                            failure: failure.clone(),
+                        });
+                    }
+                }
+                return failed_ids;
+            }
+        };
+
+    if let Err(failure) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
+        for (s_idx, _, _, _) in targets {
+            let id = steps[s_idx].item.id.clone();
+            if !failed_ids.contains(&id) {
+                failed_ids.push(id.clone());
+                on_event(VisionDescribeEvent::Failed {
+                    work_item_id: id,
+                    failure: failure.clone(),
+                });
+            }
+        }
+        return failed_ids;
+    }
+
+    for (s_idx, i_idx, abs_path, role_label) in targets {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let item_id = steps[s_idx].item.id.clone();
+        let adapter = steps[s_idx].item.adapter;
+        on_event(VisionDescribeEvent::Status {
+            work_item_id: item_id.clone(),
+            message: format!("Describing reference #{} with Vision LLM...", i_idx + 1),
+        });
+        match request_vision_description(
+            port,
+            cfg,
+            &abs_path,
+            adapter,
+            i_idx,
+            &role_label,
+            &server,
+        ) {
+            Ok(desc) => {
+                steps[s_idx].item.set_input_description(i_idx, desc.clone());
+                on_event(VisionDescribeEvent::Described {
+                    work_item_id: item_id,
+                    input_idx: i_idx,
+                    description: desc,
+                });
+            }
+            Err(failure) => {
+                if !failed_ids.contains(&item_id) {
+                    failed_ids.push(item_id.clone());
+                    on_event(VisionDescribeEvent::Failed {
+                        work_item_id: item_id,
+                        failure,
+                    });
+                }
+            }
+        }
+    }
+
     server.shutdown();
     failed_ids
 }
@@ -941,5 +1461,27 @@ mod tests {
         }"#;
         let err = parse_chat_completion_body(&wan, truncated_body).unwrap_err();
         assert!(err.contains("max_tokens"));
+    }
+
+    #[test]
+    fn vision_describe_messages_base64_and_unchanged_expansion_skip_work() {
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(encode_base64(b"hi"), "aGk=");
+        let (sys_flux, usr_flux) = build_vision_describe_messages(ModelAdapter::Flux2KleinKv, 0, "Reference");
+        assert!(sys_flux.contains("FLUX.2-klein"));
+        assert!(usr_flux.contains("Reference #1"));
+        let (sys_wan, _) = build_vision_describe_messages(ModelAdapter::Wan22, 1, "First Frame");
+        assert!(sys_wan.contains("Wan 2.2"));
+
+        let mut wi = WorkItem::new_image("wi-skip", "Skip Test");
+        wi.expand_prompt = true;
+        assert!(wi.needs_prompt_expansion("llm-a"));
+        wi.expanded_prompt = Some("Expanded text".to_owned());
+        wi.expanded_source_hash = Some(wi.expansion_fingerprint("llm-a"));
+        assert!(!wi.needs_prompt_expansion("llm-a"));
+        // Changing LLM model or base prompt forces re-expansion.
+        assert!(wi.needs_prompt_expansion("llm-b"));
+        wi.prompt = "Updated prompt".to_owned();
+        assert!(wi.needs_prompt_expansion("llm-a"));
     }
 }

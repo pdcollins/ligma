@@ -219,6 +219,64 @@ impl Default for LocalLlmConfig {
     }
 }
 
+/// Project-level vision (image-to-text) local LLM configuration (`llama-server` + `--mmproj`)
+/// used to analyze reference images and generate model-tailored reference description prompts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisionLlmConfig {
+    pub enabled: bool,
+    pub auto_generate_on_queue: bool,
+    pub server_bin: String,
+    pub model_id: String,
+    pub gguf_file: Option<String>,
+    pub mmproj_file: Option<String>,
+    pub ctx_size: u32,
+    pub gpu_layers: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub startup_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for VisionLlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_generate_on_queue: false,
+            server_bin: "llama-server".to_owned(),
+            model_id: String::new(),
+            gguf_file: None,
+            mmproj_file: None,
+            ctx_size: 8192,
+            gpu_layers: "all".to_owned(),
+            temperature: 0.3,
+            max_tokens: 512,
+            startup_timeout_secs: 120,
+            request_timeout_secs: 180,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+impl VisionLlmConfig {
+    pub fn as_local_llm_config(&self) -> LocalLlmConfig {
+        LocalLlmConfig {
+            enabled: self.enabled,
+            server_bin: self.server_bin.clone(),
+            model_id: self.model_id.clone(),
+            gguf_file: self.gguf_file.clone(),
+            ctx_size: self.ctx_size,
+            gpu_layers: self.gpu_layers.clone(),
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            startup_timeout_secs: self.startup_timeout_secs,
+            request_timeout_secs: self.request_timeout_secs,
+            extra_args: self.extra_args.clone(),
+        }
+    }
+}
+
 /// Project-level hardware, Python runtime, VRAM offload, remote execution target, and local LLM settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -243,6 +301,8 @@ pub struct SystemConfig {
     pub skip_existing_outputs: bool,
     pub max_reference_dim: u32,
     pub local_llm: LocalLlmConfig,
+    #[serde(default)]
+    pub vision_llm: VisionLlmConfig,
 }
 
 impl Default for SystemConfig {
@@ -267,6 +327,7 @@ impl Default for SystemConfig {
             skip_existing_outputs: false,
             max_reference_dim: 768,
             local_llm: LocalLlmConfig::default(),
+            vision_llm: VisionLlmConfig::default(),
         }
     }
 }

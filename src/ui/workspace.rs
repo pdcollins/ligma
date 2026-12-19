@@ -2452,6 +2452,311 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
             ));
     }
 
+    // --- Vision LLM (Image-to-Text Reference Descriptions) ---
+    let mut vision_model_opts: Vec<(String, String, String)> = s
+        .effective_cached_models()
+        .iter()
+        .filter(|m| m.category == ModelCategory::LocalInference)
+        .map(|m| {
+            let sz = cache::format_bytes(m.size_bytes);
+            (
+                m.repo_id.clone(),
+                format!("{} ({sz})", m.repo_id),
+                format!("Cached local model ({sz}) for llama-server Vision I2T"),
+            )
+        })
+        .collect();
+    if vision_model_opts.is_empty() {
+        vision_model_opts.push((
+            String::new(),
+            "No local vision GGUF models downloaded — install via HF menu".to_owned(),
+            "Download a vision-capable GGUF model (e.g. Qwen2.5-VL / Qwen3-VL / Gemma-3 with mmproj) from the Hugging Face menu".to_owned(),
+        ));
+    }
+    let selected_vision_ggufs: Vec<(String, String, String)> = s
+        .effective_cached_models()
+        .iter()
+        .find(|m| m.repo_id == sys.vision_llm.model_id)
+        .map(|m| {
+            let mut opts = vec![(
+                String::new(),
+                "Auto-select first GGUF".to_owned(),
+                "Automatically pick the first non-mmproj GGUF file in the cached repository"
+                    .to_owned(),
+            )];
+            for f in &m.gguf_files {
+                if !f.to_ascii_lowercase().contains("mmproj") {
+                    opts.push((f.clone(), f.clone(), format!("Use quantization file {f}")));
+                }
+            }
+            opts
+        })
+        .unwrap_or_default();
+
+    form = form
+        .child(hairline(t.separator))
+        .child(section_header_with_help(
+            "VISION LLM (IMAGE-TO-TEXT REFERENCES)",
+            "local-llm",
+            "Open Knowledge Base: Vision I2T Reference Descriptions & Local LLM guide",
+            tips,
+            t,
+            accent,
+        ))
+        .child(simple_toggle_row(
+            "sys-vision-llm-enabled",
+            "sys-vision-llm-enabled-knob",
+            "Enable Vision LLM (I2T)",
+            "Enables local image-to-text analysis via llama-server (--mmproj) to generate model-tailored reference image descriptions",
+            sys.vision_llm.enabled,
+            tips,
+            t,
+            accent,
+            |s| s.toggle_vision_llm_enabled(),
+        ));
+
+    if sys.vision_llm.enabled {
+        let current_vision_label = if sys.vision_llm.model_id.is_empty() {
+            "Select installed vision GGUF model...".to_owned()
+        } else {
+            sys.vision_llm.model_id.clone()
+        };
+        form = form
+            .child(simple_toggle_row(
+                "sys-vision-auto-queue",
+                "sys-vision-auto-queue-knob",
+                "Auto-Generate on Queue",
+                "When running the queue, automatically generate missing reference image descriptions in Phase 0 before prompt expansion and image/video generation",
+                sys.vision_llm.auto_generate_on_queue,
+                tips,
+                t,
+                accent,
+                |s| {
+                    if let Some(h) = s.active_project.as_mut() {
+                        h.project.system.vision_llm.auto_generate_on_queue =
+                            !h.project.system.vision_llm.auto_generate_on_queue;
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                        s.spawn_save_project();
+                    }
+                },
+            ))
+            .child(simple_dropdown(
+                "sys-vision-llm-model",
+                "Vision Model",
+                "Installed vision-capable GGUF model (companion *mmproj*.gguf is auto-detected from the HF cache snapshot)",
+                current_vision_label,
+                vision_model_opts,
+                s.open_dropdown.as_deref() == Some("sys-vision-llm-model"),
+                tips,
+                t,
+                accent,
+                |s, val| {
+                    if let Some(h) = s.active_project.as_mut() {
+                        h.project.system.vision_llm.model_id = val;
+                        h.project.system.vision_llm.gguf_file = None;
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                        s.spawn_save_project();
+                    }
+                },
+            ));
+
+        if selected_vision_ggufs.len() > 1 {
+            let cur_v_gguf = sys
+                .vision_llm
+                .gguf_file
+                .clone()
+                .unwrap_or_else(|| "Auto-select first GGUF".to_owned());
+            form = form.child(simple_dropdown(
+                "sys-vision-llm-gguf",
+                "Vision GGUF",
+                "Specific GGUF quantization file inside the selected vision model repository",
+                cur_v_gguf,
+                selected_vision_ggufs,
+                s.open_dropdown.as_deref() == Some("sys-vision-llm-gguf"),
+                tips,
+                t,
+                accent,
+                |s, val| {
+                    if let Some(h) = s.active_project.as_mut() {
+                        h.project.system.vision_llm.gguf_file =
+                            if val.is_empty() { None } else { Some(val) };
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                        s.spawn_save_project();
+                    }
+                },
+            ));
+        }
+
+        let v_ctx = sys.vision_llm.ctx_size;
+        let mut v_ctx_pills = row().gap(4.0).flex_wrap();
+        for (val, label) in [(4096u32, "4K"), (8192, "8K (rec)"), (16384, "16K")] {
+            let active = v_ctx == val;
+            v_ctx_pills = v_ctx_pills.child(
+                el().key(format!("sys-vision-ctx-{val}"))
+                    .role("radio")
+                    .checked(active)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        if let Some(h) = s.active_project.as_mut() {
+                            h.project.system.vision_llm.ctx_size = val;
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                            s.spawn_save_project();
+                        }
+                    })
+                    .child(text(label).font(type_::MONO_CAPTION).color(if active {
+                        Color::WHITE
+                    } else {
+                        t.text
+                    })),
+            );
+        }
+
+        let v_tok = sys.vision_llm.max_tokens;
+        let mut v_tok_pills = row().gap(4.0).flex_wrap();
+        for (val, label) in [(256u32, "256"), (512, "512 (rec)"), (1024, "1024")] {
+            let active = v_tok == val;
+            v_tok_pills = v_tok_pills.child(
+                el().key(format!("sys-vision-tok-{val}"))
+                    .role("radio")
+                    .checked(active)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        if let Some(h) = s.active_project.as_mut() {
+                            h.project.system.vision_llm.max_tokens = val;
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                            s.spawn_save_project();
+                        }
+                    })
+                    .child(text(label).font(type_::MONO_CAPTION).color(if active {
+                        Color::WHITE
+                    } else {
+                        t.text
+                    })),
+            );
+        }
+
+        let v_ngl = sys.vision_llm.gpu_layers.trim().to_ascii_lowercase();
+        let mut v_ngl_pills = row().gap(4.0).flex_wrap();
+        for (val, label) in [
+            ("all", "All GPU"),
+            ("auto", "Auto"),
+            ("24", "24 Layers"),
+            ("0", "CPU Only"),
+        ] {
+            let active = v_ngl == val;
+            v_ngl_pills = v_ngl_pills.child(
+                el().key(format!("sys-vision-ngl-{val}"))
+                    .role("radio")
+                    .checked(active)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if active { accent } else { t.control_track })
+                    .hover_fill(if active { accent } else { t.hover })
+                    .on_press(move |s: &mut State| {
+                        if let Some(h) = s.active_project.as_mut() {
+                            h.project.system.vision_llm.gpu_layers = val.to_owned();
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                            s.spawn_save_project();
+                        }
+                    })
+                    .child(text(label).font(type_::MONO_CAPTION).color(if active {
+                        Color::WHITE
+                    } else {
+                        t.text
+                    })),
+            );
+        }
+
+        let v_temp = sys.vision_llm.temperature;
+        form = form
+            .child(tip(
+                row()
+                    .key("sys-vision-ctx-row")
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("Context Size").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(v_ctx_pills),
+                tips,
+                "Context window (-c) for Vision llama-server. 8192 leaves room for image patches + instructions + description.",
+            ))
+            .child(tip(
+                row()
+                    .key("sys-vision-tok-row")
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("Max Tokens").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(v_tok_pills),
+                tips,
+                "Maximum tokens generated per reference description (512 is ideal for concise 1–3 sentence descriptions).",
+            ))
+            .child(simple_slider_row(
+                "sys-vision-temp-slider",
+                "Temperature",
+                "Sampling temperature for reference descriptions (0.2–0.4 keeps descriptions faithful to the image)",
+                v_temp,
+                0.0,
+                1.0,
+                0.1,
+                false,
+                false,
+                !(0.0..=1.0).contains(&v_temp),
+                "0.3".to_owned(),
+                tips,
+                t,
+                accent,
+                |s: &mut State, v: f32| {
+                    let snapped = workspace::round_tenth(v);
+                    if let Some(h) = s.active_project.as_mut() {
+                        h.project.system.vision_llm.temperature = snapped;
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                        s.spawn_save_project();
+                    }
+                },
+                Option::<fn(&mut State)>::None,
+            ))
+            .child(tip(
+                row()
+                    .key("sys-vision-ngl-row")
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text("GPU Layers").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(v_ngl_pills),
+                tips,
+                "Number of Vision LLM layers offloaded to GPU (-ngl).",
+            ));
+    }
+
     form
 }
 
@@ -3753,6 +4058,109 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
         s.tree_selection,
         TreeSelection::WorkItemExpandedPrompt(_) | TreeSelection::WorkItemExpandedNegativePrompt(_)
     );
+    let gpu_busy = s.is_gpu_busy();
+    let vision_ready = s
+        .active_project
+        .as_ref()
+        .is_some_and(|h| {
+            h.project.system.vision_llm.enabled
+                && !h.project.system.vision_llm.model_id.trim().is_empty()
+        });
+    let text_llm_ready = s
+        .active_project
+        .as_ref()
+        .is_some_and(|h| {
+            h.project.system.local_llm.enabled
+                && !h.project.system.local_llm.model_id.trim().is_empty()
+        });
+
+    if let TreeSelection::WorkItemInput {
+        work_item_id,
+        input_idx,
+    } = &s.tree_selection
+    {
+        let wi_gen = work_item_id.clone();
+        let idx_gen = *input_idx;
+        let can_gen = vision_ready && !gpu_busy;
+        let gen_tip = if gpu_busy {
+            "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
+        } else if !vision_ready {
+            "Configure and enable Vision LLM (Image-to-Text) in System Config to generate reference descriptions."
+        } else {
+            "Analyze this reference image with the Vision LLM and populate the reference description (replaces existing text)"
+        };
+        let mut gen_btn = el()
+            .key("editor-vision-generate-btn")
+            .role("button")
+            .label("Generate reference description")
+            .focusable(can_gen)
+            .cursor(if can_gen {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .px(8.0)
+            .py(3.0)
+            .radius(4.0)
+            .fill(if can_gen { accent } else { t.control_track })
+            .opacity(if can_gen { 1.0 } else { 0.45 })
+            .child(
+                text("Generate")
+                    .font(type_::MONO_CAPTION)
+                    .color(if can_gen { t.knob } else { t.text_secondary }),
+            );
+        if can_gen {
+            gen_btn = gen_btn
+                .hover_fill(accent.mix(Color::WHITE, 0.14))
+                .on_press(move |s: &mut State| {
+                    s.spawn_describe_reference(wi_gen.clone(), idx_gen);
+                });
+        }
+        header = header.child(tip(gen_btn, tips, gen_tip));
+    } else if let TreeSelection::WorkItemPrompt(wi_id)
+        | TreeSelection::WorkItemNegative(wi_id)
+        | TreeSelection::WorkItemExpandedPrompt(wi_id)
+        | TreeSelection::WorkItemExpandedNegativePrompt(wi_id) = &s.tree_selection
+    {
+        let wi_exp = wi_id.clone();
+        let can_exp = text_llm_ready && !gpu_busy;
+        let exp_tip = if gpu_busy {
+            "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
+        } else if !text_llm_ready {
+            "Configure and enable Local LLM in System Config to expand prompts on demand."
+        } else {
+            "Run Local LLM prompt expansion now so you can review the Expanded Prompt before queuing"
+        };
+        let mut exp_btn = el()
+            .key("editor-llm-expand-btn")
+            .role("button")
+            .label("Expand prompt now")
+            .focusable(can_exp)
+            .cursor(if can_exp {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .px(8.0)
+            .py(3.0)
+            .radius(4.0)
+            .fill(if can_exp { accent } else { t.control_track })
+            .opacity(if can_exp { 1.0 } else { 0.45 })
+            .child(
+                text("Expand Now")
+                    .font(type_::MONO_CAPTION)
+                    .color(if can_exp { t.knob } else { t.text_secondary }),
+            );
+        if can_exp {
+            exp_btn = exp_btn
+                .hover_fill(accent.mix(Color::WHITE, 0.14))
+                .on_press(move |s: &mut State| {
+                    s.spawn_expand_single_prompt(wi_exp.clone());
+                });
+        }
+        header = header.child(tip(exp_btn, tips, exp_tip));
+    }
+
     if is_advanced_json {
         header = header.child(tip(
             primary_button(

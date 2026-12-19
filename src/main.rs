@@ -152,6 +152,18 @@ pub(crate) enum AppEvent {
         rel_path: String,
     },
     QueueEvent(QueueRunEvent),
+    OnDemandReferenceDescribed {
+        work_item_id: String,
+        input_idx: usize,
+        result: Result<String, crate::prompt_expand::ExpansionFailure>,
+    },
+    OnDemandPromptExpanded {
+        work_item_id: String,
+        result: Result<
+            crate::prompt_expand::ExpandedPromptResult,
+            crate::prompt_expand::ExpansionFailure,
+        >,
+    },
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
     HfCacheScanned(Result<Vec<CachedModel>, String>),
@@ -481,6 +493,8 @@ pub(crate) struct State {
     pub(crate) kb_search: TextEdit,
     pub(crate) queue_running: bool,
     pub(crate) queue_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) on_demand_gpu_task: Option<String>,
+    pub(crate) on_demand_gpu_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_local_job_id: Option<String>,
     pub(crate) node_snapshot: Arc<RwLock<LocalNodeSnapshot>>,
     pub(crate) job_coordinator: Arc<JobCoordinator>,
@@ -614,6 +628,8 @@ impl Default for State {
             kb_search: TextEdit::default(),
             queue_running: false,
             queue_cancel: None,
+            on_demand_gpu_task: None,
+            on_demand_gpu_cancel: None,
             active_local_job_id: None,
             node_snapshot,
             job_coordinator,
@@ -3397,7 +3413,195 @@ sys.exit(0 if saved > 0 else 1)
         }
     }
 
+    pub(crate) fn is_gpu_busy(&self) -> bool {
+        self.queue_running || self.on_demand_gpu_task.is_some()
+    }
+
+    pub(crate) fn cancel_on_demand_gpu_task(&mut self) {
+        if let Some(flag) = self.on_demand_gpu_cancel.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+            self.status_text = "Cancelling GPU task...".to_owned();
+        }
+    }
+
+    pub(crate) fn toggle_vision_llm_enabled(&mut self) {
+        let first_llm_id = self
+            .hf_cached_models
+            .iter()
+            .find(|m| m.category == crate::hf::cache::ModelCategory::LocalInference)
+            .map(|m| m.repo_id.clone());
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let next = !handle.project.system.vision_llm.enabled;
+        handle.project.system.vision_llm.enabled = next;
+        if next
+            && handle.project.system.vision_llm.model_id.trim().is_empty()
+            && let Some(id) = first_llm_id
+        {
+            handle.project.system.vision_llm.model_id = id;
+        }
+        self.sync_simple_edits_from_selection();
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.status_text = if next {
+            "Vision LLM (Image-to-Text) enabled".to_owned()
+        } else {
+            "Vision LLM (Image-to-Text) disabled".to_owned()
+        };
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn spawn_describe_reference(&mut self, work_item_id: String, input_idx: usize) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is already running — wait for it to finish or cancel it."
+                    .to_owned();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let vision_cfg = handle.project.system.vision_llm.clone();
+        if !vision_cfg.enabled || vision_cfg.model_id.trim().is_empty() {
+            self.status_text =
+                "Enable Vision LLM (Image-to-Text) and select a model in System Config first."
+                    .to_owned();
+            return;
+        }
+        let Some(wi) = handle.project.work_items.iter().find(|w| w.id == work_item_id) else {
+            return;
+        };
+        let Some(inp) = wi.inputs.get(input_idx) else {
+            return;
+        };
+        let rel_path = match inp {
+            crate::project::WorkInput::AssetFile { path, .. } => Some(path.clone()),
+            crate::project::WorkInput::OutputRef { output_id, .. } => handle
+                .project
+                .output_record_by_id(output_id)
+                .map(|r| r.path.clone()),
+            crate::project::WorkInput::WorkItemOutput { work_item_id: up_id, .. } => handle
+                .project
+                .work_items
+                .iter()
+                .find(|w| &w.id == up_id)
+                .map(|w| w.output_path.clone()),
+        };
+        let Some(rel) = rel_path else {
+            self.status_text = "Selected reference has no image file yet.".to_owned();
+            return;
+        };
+        let abs_path = handle.root.join(&rel);
+        if !abs_path.is_file() {
+            self.status_text = format!("Reference file not found on disk: {rel}");
+            return;
+        }
+        let adapter = if wi.adapter == crate::project::ModelAdapter::Mock {
+            wi.adapter
+        } else {
+            crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id)
+        };
+        let role_label = inp.role().label().to_owned();
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.on_demand_gpu_task = Some(format!("Generating reference #{} description...", input_idx + 1));
+        self.on_demand_gpu_cancel = Some(cancel.clone());
+        self.status_text = format!("Analyzing reference #{} with Vision LLM...", input_idx + 1);
+        let hf_home = self.config.hf_cache_dir.clone();
+
+        let _ = rune::task::spawn("vision-describe-ref", move || {
+            let store = rune::credentials::Credentials::system();
+            let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+            let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+            let result = crate::prompt_expand::describe_single_reference_image(
+                &vision_cfg,
+                &hub_dir,
+                hf_token.as_deref(),
+                &abs_path,
+                adapter,
+                input_idx,
+                &role_label,
+                &cancel,
+            );
+            let _ = tx.send(AppEvent::OnDemandReferenceDescribed {
+                work_item_id,
+                input_idx,
+                result,
+            });
+            waker();
+        });
+    }
+
+    pub(crate) fn spawn_expand_single_prompt(&mut self, work_item_id: String) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is already running — wait for it to finish or cancel it."
+                    .to_owned();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let llm_cfg = handle.project.system.local_llm.clone();
+        if !llm_cfg.enabled || llm_cfg.model_id.trim().is_empty() {
+            self.status_text =
+                "Enable Local LLM and select a GGUF model in System Config first.".to_owned();
+            return;
+        }
+        let Some(mut wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+            .cloned()
+        else {
+            return;
+        };
+        if wi.adapter != crate::project::ModelAdapter::Mock {
+            wi.adapter = crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id);
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.on_demand_gpu_task = Some(format!("Expanding prompt for {}...", wi.name));
+        self.on_demand_gpu_cancel = Some(cancel.clone());
+        self.status_text = format!("Expanding prompt for {} with Local LLM...", wi.name);
+        let hf_home = self.config.hf_cache_dir.clone();
+
+        let _ = rune::task::spawn("llm-expand-single", move || {
+            let store = rune::credentials::Credentials::system();
+            let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+            let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+            let result = crate::prompt_expand::expand_single_work_item_prompt(
+                &llm_cfg,
+                &hub_dir,
+                hf_token.as_deref(),
+                &wi,
+                &cancel,
+            );
+            let _ = tx.send(AppEvent::OnDemandPromptExpanded {
+                work_item_id,
+                result,
+            });
+            waker();
+        });
+    }
+
     pub(crate) fn spawn_run_queue(&mut self) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is currently running — wait for it to finish or cancel it first."
+                    .to_owned();
+            return;
+        }
         self.flush_active_editor_into_project();
         let Some(handle) = self.active_project.as_ref() else {
             self.status_text = "Open a project with work items first".to_owned();
@@ -4355,6 +4559,36 @@ sys.exit(0 if saved > 0 else 1)
                     self.status_text = message;
                     true
                 }
+                QueueRunEvent::ItemReferenceDescribed {
+                    work_item_id,
+                    input_idx,
+                    description,
+                } => {
+                    if let Some(handle) = self.active_project.as_mut()
+                        && let Some(item) = handle
+                            .project
+                            .work_items
+                            .iter_mut()
+                            .find(|w| w.id == work_item_id)
+                    {
+                        item.set_input_description(input_idx, description);
+                        if self.tree_selection
+                            == (TreeSelection::WorkItemInput {
+                                work_item_id: work_item_id.clone(),
+                                input_idx,
+                            })
+                        {
+                            self.sync_json_editor_from_selection();
+                        }
+                        self.mark_project_dirty();
+                        self.spawn_save_project_inner(true);
+                    }
+                    self.status_text = format!(
+                        "Reference #{} description generated for {work_item_id}",
+                        input_idx + 1
+                    );
+                    true
+                }
                 QueueRunEvent::ItemPromptExpanded {
                     work_item_id,
                     expanded_prompt,
@@ -4486,6 +4720,94 @@ sys.exit(0 if saved > 0 else 1)
                     true
                 }
             },
+            AppEvent::OnDemandReferenceDescribed {
+                work_item_id,
+                input_idx,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                match result {
+                    Ok(desc) => {
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                        {
+                            item.set_input_description(input_idx, desc);
+                            if self.tree_selection
+                                == (TreeSelection::WorkItemInput {
+                                    work_item_id: work_item_id.clone(),
+                                    input_idx,
+                                })
+                            {
+                                self.sync_json_editor_from_selection();
+                            }
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                        }
+                        self.status_text =
+                            format!("Generated reference #{} description", input_idx + 1);
+                    }
+                    Err(failure) => {
+                        self.status_text = format!("Vision LLM failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Vision LLM Reference Description Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
+            AppEvent::OnDemandPromptExpanded {
+                work_item_id,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                match result {
+                    Ok(exp) => {
+                        if let Some(handle) = self.active_project.as_mut() {
+                            let llm_model = handle.project.system.local_llm.model_id.clone();
+                            if let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                            {
+                                item.expanded_prompt = Some(exp.prompt);
+                                if let Some(neg) = exp.negative_prompt {
+                                    item.expanded_negative_prompt = Some(neg);
+                                }
+                                item.expanded_source_hash =
+                                    Some(item.expansion_fingerprint(&llm_model));
+                                if self.tree_selection
+                                    == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
+                                    || self.tree_selection
+                                        == TreeSelection::WorkItemExpandedNegativePrompt(
+                                            work_item_id.clone(),
+                                        )
+                                {
+                                    self.sync_json_editor_from_selection();
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
+                            }
+                        }
+                        self.status_text = format!("Expanded prompt ready for {work_item_id}");
+                    }
+                    Err(failure) => {
+                        self.status_text = format!("Prompt expansion failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Prompt Expansion Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
             AppEvent::HfAuthUpdated(next) => {
                 match &next {
                     HfAuthState::SignedIn { username, .. } => {
