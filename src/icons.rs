@@ -82,6 +82,30 @@ pub const ICON_REFRESH: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><polyline fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="21 3 21 8 16 8"/>"#,
 };
 
+pub const ICON_ZOOM_IN: Icon = Icon {
+    name: "zoom-in",
+    view: 24.0,
+    body: r#"<circle cx="11" cy="11" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="11" y1="8" x2="11" y2="14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="11" x2="14" y2="11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+};
+
+pub const ICON_ZOOM_OUT: Icon = Icon {
+    name: "zoom-out",
+    view: 24.0,
+    body: r#"<circle cx="11" cy="11" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="11" x2="14" y2="11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+};
+
+pub const ICON_PLAY: Icon = Icon {
+    name: "play",
+    view: 24.0,
+    body: r#"<polygon points="7 5 19 12 7 19 7 5" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#,
+};
+
+pub const ICON_PAUSE: Icon = Icon {
+    name: "pause",
+    view: 24.0,
+    body: r#"<rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/>"#,
+};
+
 /// Rasterizes [`APP_ICON_SVG`] to a 256×256 PNG and registers it as the OS window/app icon.
 pub fn install_app_icon() {
     if let Ok((w, h, rgba)) =

@@ -6,12 +6,14 @@ use std::path::Path;
 
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
-    Color, Cursor, Drag, El, Phase, PointerPress, ScrollSpec, SurfaceFit, Tx, col, el, hairline,
-    icon, row, text, text_input,
+    Color, Cursor, Drag, El, Phase, PointerPress, ScrollSpec, SurfaceFit, Tx, WheelEvent, col, el,
+    hairline, icon, row, text, text_input,
 };
 
 use crate::hf::cache;
-use crate::icons::{ICON_EYE, ICON_EYE_OFF};
+use crate::icons::{
+    ICON_EYE, ICON_EYE_OFF, ICON_PAUSE, ICON_PLAY, ICON_REFRESH, ICON_ZOOM_IN, ICON_ZOOM_OUT,
+};
 use crate::network::JobPhase;
 use crate::ui::widgets::{secondary_button, tip};
 use crate::workspace::PreviewContent;
@@ -255,25 +257,84 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                     );
                 }
 
+                let zoom = s.preview_zoom;
+                let (pan_x, pan_y) = s.preview_pan;
+                let zoomed_in = zoom > 1.01;
+                let mut img_surface = el()
+                    .key("preview-image-surface")
+                    .w_full()
+                    .h_full()
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit);
+                if zoomed_in {
+                    img_surface = img_surface
+                        .transform_matrix([zoom, 0.0, 0.0, zoom, pan_x, pan_y]);
+                }
+
+                let mut frame = el()
+                    .key("preview-image-frame")
+                    .grow(1.0)
+                    .w_full()
+                    .min_h(0.0)
+                    .radius(radius::MD)
+                    .clip_rounded(radius::MD)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .cursor(if zoomed_in {
+                        Cursor::Move
+                    } else {
+                        Cursor::Grab
+                    })
+                    .role("img")
+                    .label(format!("Preview of {rel_path}"))
+                    .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                        tx.live_only();
+                        if rect[2] > 1.0 && rect[3] > 1.0 {
+                            s.preview_viewport_size = (rect[2], rect[3]);
+                        }
+                    })
+                    .on_wheel(|s: &mut State, ev: WheelEvent, _tx: &mut Tx| {
+                        let step = if ev.dy < 0.0 {
+                            0.25
+                        } else if ev.dy > 0.0 {
+                            -0.25
+                        } else {
+                            0.0
+                        };
+                        if step != 0.0 {
+                            s.adjust_preview_zoom(step);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .child(img_surface);
+
+                if zoomed_in {
+                    frame = frame.on_drag(|s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+                        match drag.phase {
+                            Phase::Down => s.preview_pan_start = s.preview_pan,
+                            Phase::Move | Phase::Up => {
+                                s.set_preview_pan(
+                                    s.preview_pan_start.0 + drag.dx,
+                                    s.preview_pan_start.1 + drag.dy,
+                                );
+                            }
+                        }
+                    });
+                } else {
+                    frame = frame
+                        .drag_payload(drag_payload)
+                        .drag_preview_label(format!("Image: {fname}"));
+                }
+
                 tip(
-                    body_col.child(
-                        el().key("preview-image-frame")
-                            .grow(1.0)
-                            .w_full()
-                            .min_h(0.0)
-                            .radius(radius::MD)
-                            .clip_rounded(radius::MD)
-                            .fill(t.card)
-                            .border(1.0, t.card_border)
-                            .cursor(Cursor::Grab)
-                            .role("img")
-                            .label(format!("Preview of {rel_path}"))
-                            .drag_payload(drag_payload)
-                            .drag_preview_label(format!("Image: {fname}"))
-                            .pixels_fit(image.pixels(), SurfaceFit::Fit),
-                    ),
+                    body_col.child(frame),
                     tips,
-                    "Drag image onto any work item to use as an input · Right-click to rename, show in file browser, export, restore, or disable previews",
+                    if zoomed_in {
+                        "Drag to pan zoomed preview · Mouse wheel to zoom · Click Reset to return to 100% fit"
+                    } else {
+                        "Mouse wheel to zoom · Drag image onto any work item to use as an input · Right-click for actions"
+                    },
                 )
             }
             PreviewContent::Video {
@@ -301,28 +362,228 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         rel_path: rel_path.clone(),
                     }
                 };
-                tip(
-                    col()
-                        .key("preview-video-body")
+                let is_this_video = s.video_preview_path.as_deref() == Some(rel_path.as_str());
+                let active_frame = if is_this_video && !s.video_preview_frames.is_empty() {
+                    let idx = s
+                        .video_preview_frame_idx
+                        .min(s.video_preview_frames.len() - 1);
+                    Some((idx, s.video_preview_frames.len(), &s.video_preview_frames[idx]))
+                } else {
+                    None
+                };
+
+                let mut body_col = col()
+                    .key("preview-video-body")
+                    .grow(1.0)
+                    .w_full()
+                    .min_h(0.0)
+                    .padding(14.0)
+                    .gap(8.0)
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::Output {
+                                rel_path: rel_ctx.clone(),
+                                output_record_id: rec_ctx.clone(),
+                                from_preview: true,
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
+                    });
+
+                if let Some((frame_idx, total_frames, frame_img)) = active_frame {
+                    let zoom = s.preview_zoom;
+                    let (pan_x, pan_y) = s.preview_pan;
+                    let zoomed_in = zoom > 1.01;
+                    let mut vid_surface = el()
+                        .key("preview-video-surface")
+                        .w_full()
+                        .h_full()
+                        .pixels_fit(frame_img.pixels(), SurfaceFit::Fit);
+                    if zoomed_in {
+                        vid_surface = vid_surface
+                            .transform_matrix([zoom, 0.0, 0.0, zoom, pan_x, pan_y]);
+                    }
+
+                    let mut frame_el = el()
+                        .key("preview-video-frame")
                         .grow(1.0)
                         .w_full()
                         .min_h(0.0)
-                        .padding(20.0)
-                        .center()
-                        .gap(8.0)
-                        .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                            s.open_dropdown = None;
-                            s.context_menu = Some(ContextMenuState {
-                                target: ContextMenuTarget::Output {
-                                    rel_path: rel_ctx.clone(),
-                                    output_record_id: rec_ctx.clone(),
-                                    from_preview: true,
-                                },
-                                x: pos.x,
-                                y: pos.y,
-                            });
+                        .radius(radius::MD)
+                        .clip_rounded(radius::MD)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .cursor(if zoomed_in {
+                            Cursor::Move
+                        } else {
+                            Cursor::Grab
+                        })
+                        .role("img")
+                        .label(format!("Video preview of {rel_path}"))
+                        .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                            tx.live_only();
+                            if rect[2] > 1.0 && rect[3] > 1.0 {
+                                s.preview_viewport_size = (rect[2], rect[3]);
+                            }
+                        })
+                        .on_wheel(|s: &mut State, ev: WheelEvent, _tx: &mut Tx| {
+                            let step = if ev.dy < 0.0 {
+                                0.25
+                            } else if ev.dy > 0.0 {
+                                -0.25
+                            } else {
+                                0.0
+                            };
+                            if step != 0.0 {
+                                s.adjust_preview_zoom(step);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .child(vid_surface);
+
+                    if zoomed_in {
+                        frame_el = frame_el.on_drag(|s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+                            match drag.phase {
+                                Phase::Down => s.preview_pan_start = s.preview_pan,
+                                Phase::Move | Phase::Up => {
+                                    s.set_preview_pan(
+                                        s.preview_pan_start.0 + drag.dx,
+                                        s.preview_pan_start.1 + drag.dy,
+                                    );
+                                }
+                            }
+                        });
+                    } else {
+                        frame_el = frame_el
+                            .drag_payload(drag_payload)
+                            .drag_preview_label(format!("Video: {fname}"));
+                    }
+
+                    let playing = s.video_preview_playing;
+                    let fps = s.video_preview_fps.max(1.0);
+                    let cur_sec = frame_idx as f32 / fps;
+                    let total_sec = (total_frames.saturating_sub(1)) as f32 / fps;
+                    let denom = (total_frames.saturating_sub(1)).max(1) as f32;
+                    let frac = (frame_idx as f32 / denom).clamp(0.0, 1.0);
+                    let scrub_w = 180.0_f32;
+
+                    let scrub_track = el()
+                        .key("preview-video-scrub")
+                        .w(scrub_w)
+                        .h(18.0)
+                        .cursor(Cursor::Pointer)
+                        .on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase
+                        {
+                            Phase::Down => drag.data = frac,
+                            Phase::Move | Phase::Up => {
+                                let next_frac = (drag.data + drag.dx / scrub_w).clamp(0.0, 1.0);
+                                let next_idx = (next_frac * denom).round() as usize;
+                                s.seek_video_frame(next_idx);
+                            }
                         })
                         .child(
+                            el().w(scrub_w)
+                                .h(4.0)
+                                .absolute(0.0, 7.0)
+                                .radius(2.0)
+                                .fill(t.control_track)
+                                .child(
+                                    el().w((scrub_w * frac).max(0.0))
+                                        .h(4.0)
+                                        .radius(2.0)
+                                        .fill(accent),
+                                ),
+                        )
+                        .child(
+                            el().size(12.0, 12.0)
+                                .radius(6.0)
+                                .fill(t.knob)
+                                .border(1.5, accent)
+                                .absolute(
+                                    (frac * (scrub_w - 12.0)).clamp(0.0, scrub_w - 12.0),
+                                    3.0,
+                                ),
+                        );
+
+                    let playback_bar = row()
+                        .key("preview-video-controls")
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .child(tip(
+                                    el().key("preview-video-play-btn")
+                                        .role("button")
+                                        .label(if playing {
+                                            "Pause video preview"
+                                        } else {
+                                            "Play video preview"
+                                        })
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .size(24.0, 24.0)
+                                        .radius(4.0)
+                                        .center()
+                                        .fill(accent.alpha(0.18))
+                                        .hover_fill(accent.alpha(0.28))
+                                        .on_press(|s: &mut State| s.toggle_video_playback())
+                                        .child(
+                                            icon(
+                                                if playing { &ICON_PAUSE } else { &ICON_PLAY },
+                                                13.0,
+                                            )
+                                            .color(accent),
+                                        ),
+                                    tips,
+                                    "Play or pause the video preview loop",
+                                ))
+                                .child(scrub_track),
+                        )
+                        .child(
+                            text(format!(
+                                "{cur_sec:.1}s / {total_sec:.1}s · F{}/{}",
+                                frame_idx + 1,
+                                total_frames
+                            ))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                        );
+
+                    body_col = body_col.child(frame_el).child(playback_bar);
+                    tip(
+                        body_col,
+                        tips,
+                        if zoomed_in {
+                            "Drag to pan zoomed video · Mouse wheel to zoom · Click Reset to return to 100% fit"
+                        } else {
+                            "Mouse wheel to zoom · Drag video onto a work item to chain · Right-click for actions"
+                        },
+                    )
+                } else {
+                    let status_msg = if is_this_video && s.video_preview_loading {
+                        "Decoding video preview frames...".to_owned()
+                    } else if is_this_video {
+                        s.video_preview_error.clone().unwrap_or_else(|| {
+                            "Drag onto a Concat/Video work item · Right-click to export or show in file browser".to_owned()
+                        })
+                    } else {
+                        "Preparing video preview...".to_owned()
+                    };
+                    tip(
+                        body_col.center().child(
                             col()
                                 .padding(16.0)
                                 .gap(6.0)
@@ -348,15 +609,16 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                         .color(t.text_secondary),
                                 )
                                 .child(
-                                    text("Drag onto a Concat/Video work item · Right-click to export or show in file browser")
+                                    text(status_msg)
                                         .font(type_::MONO_CAPTION)
                                         .color(t.text_secondary)
                                         .wrap(),
                                 ),
                         ),
-                    tips,
-                    "Drag video onto a work item to chain as clip · Right-click to show in file browser, export, or restore",
-                )
+                        tips,
+                        "Drag video onto a work item to chain as clip · Right-click to show in file browser, export, or restore",
+                    )
+                }
             }
             PreviewContent::PendingUpstream {
                 upstream_name,
@@ -616,80 +878,244 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
         }
     };
 
+    let zoom_enabled = s.config.preview_enabled
+        && matches!(
+            &s.preview,
+            PreviewContent::Image { .. } | PreviewContent::Video { .. }
+        );
+    let zoom_frac = ((s.preview_zoom - 1.0) / 5.0).clamp(0.0, 1.0);
+    let zoom_track_w = 76.0_f32;
+    let mut zoom_slider = el()
+        .key("preview-zoom-slider")
+        .w(zoom_track_w)
+        .h(18.0)
+        .cursor(if zoom_enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .opacity(if zoom_enabled { 1.0 } else { 0.4 })
+        .child(
+            el().w(zoom_track_w)
+                .h(4.0)
+                .absolute(0.0, 7.0)
+                .radius(2.0)
+                .fill(t.control_track)
+                .child(
+                    el().w((zoom_track_w * zoom_frac).max(0.0))
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(accent),
+                ),
+        )
+        .child(
+            el().size(11.0, 11.0)
+                .radius(5.5)
+                .fill(t.knob)
+                .border(1.5, accent)
+                .absolute(
+                    (zoom_frac * (zoom_track_w - 11.0)).clamp(0.0, zoom_track_w - 11.0),
+                    3.5,
+                ),
+        );
+    if zoom_enabled {
+        zoom_slider =
+            zoom_slider.on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
+                Phase::Down => drag.data = zoom_frac,
+                Phase::Move | Phase::Up => {
+                    let next_frac = (drag.data + drag.dx / zoom_track_w).clamp(0.0, 1.0);
+                    s.set_preview_zoom(1.0 + next_frac * 5.0);
+                }
+            });
+    }
+
+    let mut zoom_out_btn = el()
+        .key("preview-zoom-out-btn")
+        .role("button")
+        .label("Zoom out preview")
+        .focusable(zoom_enabled)
+        .cursor(if zoom_enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .opacity(if zoom_enabled && s.preview_zoom > 1.01 {
+            1.0
+        } else {
+            0.4
+        })
+        .child(icon(&ICON_ZOOM_OUT, 13.0).color(t.text));
+    if zoom_enabled {
+        zoom_out_btn = zoom_out_btn
+            .hover_fill(t.hover)
+            .on_press(|s: &mut State| s.adjust_preview_zoom(-0.25));
+    }
+
+    let mut zoom_in_btn = el()
+        .key("preview-zoom-in-btn")
+        .role("button")
+        .label("Zoom in preview")
+        .focusable(zoom_enabled)
+        .cursor(if zoom_enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .opacity(if zoom_enabled && s.preview_zoom < 5.99 {
+            1.0
+        } else {
+            0.4
+        })
+        .child(icon(&ICON_ZOOM_IN, 13.0).color(t.text));
+    if zoom_enabled {
+        zoom_in_btn = zoom_in_btn
+            .hover_fill(t.hover)
+            .on_press(|s: &mut State| s.adjust_preview_zoom(0.25));
+    }
+
+    let zoom_modified = s.preview_zoom > 1.01
+        || s.preview_pan.0.abs() > 0.5
+        || s.preview_pan.1.abs() > 0.5;
+    let mut zoom_reset_btn = el()
+        .key("preview-zoom-reset-btn")
+        .role("button")
+        .label("Reset preview zoom and pan")
+        .focusable(zoom_enabled)
+        .cursor(if zoom_enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .center()
+        .opacity(if zoom_enabled && zoom_modified {
+            1.0
+        } else {
+            0.45
+        })
+        .child(icon(&ICON_REFRESH, 12.0).color(t.text));
+    if zoom_enabled {
+        zoom_reset_btn = zoom_reset_btn
+            .hover_fill(t.hover)
+            .on_press(|s: &mut State| s.reset_preview_view());
+    }
+
+    let vdiv = || el().w(1.0).h(14.0).fill(t.separator);
+
     let preview_footer = row()
         .key("preview-footer-bar")
         .w_full()
-        .h(28.0)
+        .h(30.0)
         .px(10.0)
         .justify_between()
         .items_center()
+        .gap(8.0)
         .fill(t.card.alpha(0.5))
         .child(
-            text(if s.config.preview_enabled {
-                "Media previews active"
+            text(if !s.config.preview_enabled {
+                "Media previews paused".to_owned()
+            } else if s.preview_zoom > 1.01 {
+                format!("Pan mode · {}%", (s.preview_zoom * 100.0).round() as u32)
             } else {
-                "Media previews paused"
+                "Fit · Drag to work item".to_owned()
             })
+            .shrink()
             .font(type_::MONO_CAPTION)
-            .color(t.text_secondary),
+            .color(t.text_secondary)
+            .truncate(),
         )
-        .child(tip(
-            el().key("preview-toggle-btn")
-                .role("switch")
-                .checked(s.config.preview_enabled)
-                .label(if s.config.preview_enabled {
-                    "Disable Previews"
-                } else {
-                    "Enable Previews"
-                })
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(if s.config.preview_enabled {
-                    accent.alpha(0.16)
-                } else {
-                    t.control_track
-                })
-                .hover_fill(t.hover)
-                .on_press(|s: &mut State| s.toggle_preview_enabled())
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(tip(
+                    zoom_out_btn,
+                    tips,
+                    "Zoom out preview (caps at 100% fit-to-frame)",
+                ))
+                .child(tip(
+                    zoom_slider,
+                    tips,
+                    "Drag to zoom preview between 100% and 600% (or scroll mouse wheel on preview)",
+                ))
+                .child(tip(zoom_in_btn, tips, "Zoom in preview by 25%"))
                 .child(
-                    row()
-                        .items_center()
-                        .gap(5.0)
+                    text(format!("{}%", (s.preview_zoom * 100.0).round() as u32))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                )
+                .child(vdiv())
+                .child(tip(
+                    zoom_reset_btn,
+                    tips,
+                    "Reset preview zoom and pan back to default 100% fit view",
+                ))
+                .child(vdiv())
+                .child(tip(
+                    el().key("preview-toggle-btn")
+                        .role("switch")
+                        .checked(s.config.preview_enabled)
+                        .label(if s.config.preview_enabled {
+                            "Disable Previews"
+                        } else {
+                            "Enable Previews"
+                        })
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(8.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if s.config.preview_enabled {
+                            accent.alpha(0.16)
+                        } else {
+                            t.control_track
+                        })
+                        .hover_fill(t.hover)
+                        .on_press(|s: &mut State| s.toggle_preview_enabled())
                         .child(
-                            icon(
-                                if s.config.preview_enabled {
-                                    &ICON_EYE
-                                } else {
-                                    &ICON_EYE_OFF
-                                },
-                                13.0,
-                            )
-                            .color(if s.config.preview_enabled {
-                                accent
-                            } else {
-                                t.text_secondary
-                            }),
-                        )
-                        .child(
-                            text(if s.config.preview_enabled {
-                                "Preview: On"
-                            } else {
-                                "Preview: Off"
-                            })
-                            .font(type_::MONO_CAPTION)
-                            .color(if s.config.preview_enabled {
-                                accent
-                            } else {
-                                t.text_secondary
-                            }),
+                            row()
+                                .items_center()
+                                .gap(5.0)
+                                .child(
+                                    icon(
+                                        if s.config.preview_enabled {
+                                            &ICON_EYE
+                                        } else {
+                                            &ICON_EYE_OFF
+                                        },
+                                        13.0,
+                                    )
+                                    .color(if s.config.preview_enabled {
+                                        accent
+                                    } else {
+                                        t.text_secondary
+                                    }),
+                                )
+                                .child(
+                                    text(if s.config.preview_enabled {
+                                        "Preview: On"
+                                    } else {
+                                        "Preview: Off"
+                                    })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if s.config.preview_enabled {
+                                        accent
+                                    } else {
+                                        t.text_secondary
+                                    }),
+                                ),
                         ),
-                ),
-            tips,
-            "Toggle output and asset media previews on or off (persisted in application settings)",
-        ));
+                    tips,
+                    "Toggle output and asset media previews on or off (persisted in application settings)",
+                )),
+        );
 
     col()
         .key("preview-top-pane")

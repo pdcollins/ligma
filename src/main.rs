@@ -143,6 +143,16 @@ pub(crate) enum AppEvent {
         abs_path: PathBuf,
         result: Result<Option<(u64, u128, bool)>, String>,
     },
+    VideoFramesLoaded {
+        rel_path: String,
+        fps: f32,
+        frame_paths: Vec<PathBuf>,
+        temp_dir: Option<PathBuf>,
+        error: Option<String>,
+    },
+    VideoPlaybackTick {
+        rel_path: String,
+    },
     QueueEvent(QueueRunEvent),
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
@@ -490,6 +500,19 @@ pub(crate) struct State {
     pub(crate) image_cache: Option<ImageCache>,
     pub(crate) preview_image_lru: VecDeque<PreviewCacheEntry>,
     pub(crate) preview: PreviewContent,
+    pub(crate) preview_zoom: f32,
+    pub(crate) preview_pan: (f32, f32),
+    pub(crate) preview_pan_start: (f32, f32),
+    pub(crate) preview_viewport_size: (f32, f32),
+    pub(crate) video_preview_path: Option<String>,
+    pub(crate) video_preview_frames: Vec<Image>,
+    pub(crate) video_preview_fps: f32,
+    pub(crate) video_preview_frame_idx: usize,
+    pub(crate) video_preview_playing: bool,
+    pub(crate) video_preview_loading: bool,
+    pub(crate) video_preview_error: Option<String>,
+    pub(crate) video_preview_temp_dir: Option<PathBuf>,
+    pub(crate) video_playback_cancel: Option<Arc<AtomicBool>>,
     pub(crate) hf_auth: HfAuthState,
     pub(crate) hf_token_input: SecretInput,
     pub(crate) hf_cached_models: Vec<CachedModel>,
@@ -608,6 +631,19 @@ impl Default for State {
             image_cache: None,
             preview_image_lru: VecDeque::new(),
             preview: PreviewContent::Empty,
+            preview_zoom: 1.0,
+            preview_pan: (0.0, 0.0),
+            preview_pan_start: (0.0, 0.0),
+            preview_viewport_size: (480.0, 360.0),
+            video_preview_path: None,
+            video_preview_frames: Vec::new(),
+            video_preview_fps: 10.0,
+            video_preview_frame_idx: 0,
+            video_preview_playing: false,
+            video_preview_loading: false,
+            video_preview_error: None,
+            video_preview_temp_dir: None,
+            video_playback_cancel: None,
             hf_auth: HfAuthState::SignedOut,
             hf_token_input: SecretInput::empty().single_line(),
             hf_cached_models: Vec::new(),
@@ -2454,11 +2490,15 @@ impl State {
     pub(crate) fn toggle_preview_enabled(&mut self) {
         self.context_menu = None;
         self.config.preview_enabled = !self.config.preview_enabled;
-        self.status_text = if self.config.preview_enabled {
-            "Previews enabled".to_owned()
+        if self.config.preview_enabled {
+            self.status_text = "Previews enabled".to_owned();
+            if self.video_preview_playing && self.video_preview_frames.len() > 1 {
+                self.start_video_playback_timer();
+            }
         } else {
-            "Previews disabled".to_owned()
-        };
+            self.status_text = "Previews disabled".to_owned();
+            self.stop_video_playback_timer();
+        }
         self.spawn_save_config();
     }
 
@@ -2677,6 +2717,251 @@ impl State {
                 abs_path: full,
                 result: Ok(Some((bytes_len, mtime_nanos, is_image))),
             });
+            waker();
+        });
+    }
+
+    pub(crate) fn set_preview_zoom(&mut self, zoom: f32) {
+        let clamped = zoom.clamp(1.0, 6.0);
+        let snapped = (clamped * 100.0).round() / 100.0;
+        self.preview_zoom = snapped;
+        if self.preview_zoom <= 1.005 {
+            self.preview_zoom = 1.0;
+            self.preview_pan = (0.0, 0.0);
+        } else {
+            let (px, py) = self.preview_pan;
+            self.set_preview_pan(px, py);
+        }
+    }
+
+    pub(crate) fn adjust_preview_zoom(&mut self, delta: f32) {
+        self.set_preview_zoom(self.preview_zoom + delta);
+    }
+
+    pub(crate) fn set_preview_pan(&mut self, pan_x: f32, pan_y: f32) {
+        let z = self.preview_zoom;
+        if z <= 1.005 {
+            self.preview_pan = (0.0, 0.0);
+            return;
+        }
+        let max_x = ((z - 1.0) * self.preview_viewport_size.0.max(100.0) * 0.5).max(0.0);
+        let max_y = ((z - 1.0) * self.preview_viewport_size.1.max(100.0) * 0.5).max(0.0);
+        self.preview_pan = (pan_x.clamp(-max_x, max_x), pan_y.clamp(-max_y, max_y));
+    }
+
+    pub(crate) fn reset_preview_view(&mut self) {
+        self.preview_zoom = 1.0;
+        self.preview_pan = (0.0, 0.0);
+        self.preview_pan_start = (0.0, 0.0);
+    }
+
+    pub(crate) fn stop_video_playback_timer(&mut self) {
+        if let Some(flag) = self.video_playback_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn start_video_playback_timer(&mut self) {
+        self.stop_video_playback_timer();
+        if rune::is_headless()
+            || !self.config.preview_enabled
+            || !self.video_preview_playing
+            || self.video_preview_frames.len() <= 1
+        {
+            return;
+        }
+        let Some(rel_path) = self.video_preview_path.clone() else {
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.video_playback_cancel = Some(cancel.clone());
+        let tx = self.event_tx.clone();
+        let interval_ms = (1000.0 / self.video_preview_fps.clamp(1.0, 30.0)).round() as u64;
+        let _ = rune::task::spawn("video-preview-ticker", move || {
+            let sleep_dur = std::time::Duration::from_millis(interval_ms.max(33));
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(sleep_dur);
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if tx
+                    .send(AppEvent::VideoPlaybackTick {
+                        rel_path: rel_path.clone(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                waker();
+            }
+        });
+    }
+
+    pub(crate) fn toggle_video_playback(&mut self) {
+        if self.video_preview_frames.len() <= 1 {
+            return;
+        }
+        self.video_preview_playing = !self.video_preview_playing;
+        if self.video_preview_playing {
+            self.start_video_playback_timer();
+        } else {
+            self.stop_video_playback_timer();
+        }
+    }
+
+    pub(crate) fn seek_video_frame(&mut self, idx: usize) {
+        if self.video_preview_frames.is_empty() {
+            return;
+        }
+        self.video_preview_frame_idx = idx.min(self.video_preview_frames.len() - 1);
+    }
+
+    pub(crate) fn clear_video_preview(&mut self) {
+        self.stop_video_playback_timer();
+        self.video_preview_path = None;
+        self.video_preview_frames.clear();
+        self.video_preview_frame_idx = 0;
+        self.video_preview_playing = false;
+        self.video_preview_loading = false;
+        self.video_preview_error = None;
+        if let Some(dir) = self.video_preview_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    pub(crate) fn spawn_decode_video_preview(&mut self, rel_path: String, abs_path: PathBuf) {
+        if self.video_preview_path.as_deref() == Some(rel_path.as_str())
+            && (!self.video_preview_frames.is_empty() || self.video_preview_loading)
+        {
+            return;
+        }
+        self.clear_video_preview();
+        self.video_preview_path = Some(rel_path.clone());
+        self.video_preview_loading = true;
+        self.video_preview_fps = 10.0;
+
+        let Some(waker) = self.waker.clone() else {
+            self.video_preview_loading = false;
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let python_bin = PathBuf::from(if !self.deps.python_bin_used.is_empty() {
+            self.deps.python_bin_used.as_str()
+        } else {
+            ".venv/bin/python"
+        });
+        let _ = rune::task::spawn("video-preview-decode", move || {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "ligma-vid-prev-{}",
+                crate::project::new_uuid_v4()
+            ));
+            if let Err(err) = std::fs::create_dir_all(&tmp_dir) {
+                let _ = tx.send(AppEvent::VideoFramesLoaded {
+                    rel_path,
+                    fps: 10.0,
+                    frame_paths: Vec::new(),
+                    temp_dir: None,
+                    error: Some(format!("Failed to create video preview temp dir: {err}")),
+                });
+                waker();
+                return;
+            }
+
+            let out_pattern = tmp_dir.join("frame_%04d.png");
+            let ffmpeg_ok = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&abs_path)
+                .args([
+                    "-vf",
+                    "fps=10,scale='min(720,iw)':-2",
+                    "-frames:v",
+                    "100",
+                ])
+                .arg(&out_pattern)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+
+            let collect_frames = |dir: &Path| -> Vec<PathBuf> {
+                let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok().map(|entry| entry.path()))
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
+                    .collect();
+                paths.sort();
+                paths
+            };
+
+            let mut frames = if ffmpeg_ok {
+                collect_frames(&tmp_dir)
+            } else {
+                Vec::new()
+            };
+
+            if frames.is_empty() {
+                // Fallback: extract preview frames using Python (imageio/av/cv2) if ffmpeg isn't on PATH.
+                let py_exe = if python_bin.exists() {
+                    python_bin
+                } else {
+                    PathBuf::from("python3")
+                };
+                let script = r#"
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+saved = 0
+try:
+    import imageio.v3 as iio
+    from PIL import Image
+    meta = iio.immeta(src)
+    fps = float(meta.get("fps", 16.0) or 16.0)
+    step = max(1, int(round(fps / 10.0)))
+    for idx, frame in enumerate(iio.imiter(src)):
+        if idx % step != 0:
+            continue
+        im = Image.fromarray(frame)
+        im.thumbnail((720, 720))
+        im.save(os.path.join(dst, f"frame_{saved:04d}.png"))
+        saved += 1
+        if saved >= 100:
+            break
+except Exception:
+    pass
+sys.exit(0 if saved > 0 else 1)
+"#;
+                let _ = std::process::Command::new(py_exe)
+                    .args(["-c", script])
+                    .arg(&abs_path)
+                    .arg(&tmp_dir)
+                    .status();
+                frames = collect_frames(&tmp_dir);
+            }
+
+            if frames.is_empty() {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                let _ = tx.send(AppEvent::VideoFramesLoaded {
+                    rel_path,
+                    fps: 10.0,
+                    frame_paths: Vec::new(),
+                    temp_dir: None,
+                    error: Some(
+                        "Unable to decode video preview (install ffmpeg or imageio in the Python venv)."
+                            .to_owned(),
+                    ),
+                });
+            } else {
+                let _ = tx.send(AppEvent::VideoFramesLoaded {
+                    rel_path,
+                    fps: 10.0,
+                    frame_paths: frames,
+                    temp_dir: Some(tmp_dir),
+                    error: None,
+                });
+            }
             waker();
         });
     }
@@ -3876,9 +4161,21 @@ impl State {
                 abs_path,
                 result,
             } => {
+                let prev_rel = match &self.preview {
+                    PreviewContent::Image { rel_path, .. }
+                    | PreviewContent::Video { rel_path, .. } => Some(rel_path.clone()),
+                    _ => None,
+                };
+                if prev_rel.as_deref() != Some(rel_path.as_str()) {
+                    self.reset_preview_view();
+                }
                 match result {
-                    Ok(None) => self.preview = PreviewContent::Missing(rel_path),
+                    Ok(None) => {
+                        self.clear_video_preview();
+                        self.preview = PreviewContent::Missing(rel_path);
+                    }
                     Ok(Some((bytes_len, mtime_nanos, true))) => {
+                        self.clear_video_preview();
                         if let Some(img) =
                             self.lookup_or_load_preview_image(&abs_path, bytes_len, mtime_nanos)
                         {
@@ -3893,16 +4190,71 @@ impl State {
                     }
                     Ok(Some((bytes_len, _, false))) => {
                         self.preview = PreviewContent::Video {
-                            rel_path,
+                            rel_path: rel_path.clone(),
                             bytes_len,
                         };
+                        self.spawn_decode_video_preview(rel_path, abs_path);
                     }
                     Err(err) => {
+                        self.clear_video_preview();
                         self.status_text = format!("Preview load failed: {err}");
                         self.preview = PreviewContent::Missing(rel_path);
                     }
                 }
                 true
+            }
+            AppEvent::VideoFramesLoaded {
+                rel_path,
+                fps,
+                frame_paths,
+                temp_dir,
+                error,
+            } => {
+                if self.video_preview_path.as_deref() != Some(rel_path.as_str()) {
+                    if let Some(dir) = temp_dir {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    return false;
+                }
+                self.video_preview_loading = false;
+                self.video_preview_fps = fps;
+                self.video_preview_error = error;
+                self.video_preview_temp_dir = temp_dir;
+                self.video_preview_frames.clear();
+                self.video_preview_frame_idx = 0;
+                if let Some(cache) = self.image_cache.as_ref() {
+                    let preview_pt = (self.window_size.0 * (1.0 - self.workspace_split_frac))
+                        .clamp(480.0, 960.0);
+                    for path in frame_paths {
+                        self.video_preview_frames
+                            .push(cache.file_scaled(&path, preview_pt, 1.5));
+                    }
+                }
+                if self.video_preview_frames.len() > 1 {
+                    self.video_preview_playing = true;
+                    self.start_video_playback_timer();
+                } else {
+                    self.video_preview_playing = false;
+                }
+                true
+            }
+            AppEvent::VideoPlaybackTick { rel_path } => {
+                let still_viewing = self.config.preview_enabled
+                    && self.video_preview_playing
+                    && self.video_preview_path.as_deref() == Some(rel_path.as_str())
+                    && self.video_preview_frames.len() > 1
+                    && matches!(
+                        &self.preview,
+                        PreviewContent::Video { rel_path: cur, .. } if cur == &rel_path
+                    );
+                if still_viewing {
+                    self.video_preview_frame_idx =
+                        (self.video_preview_frame_idx + 1) % self.video_preview_frames.len();
+                    true
+                } else {
+                    self.stop_video_playback_timer();
+                    false
+                }
             }
             AppEvent::QueueEvent(ev) => match ev {
                 QueueRunEvent::ItemStarted { work_item_id } => {
