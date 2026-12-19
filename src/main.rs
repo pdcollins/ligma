@@ -8,9 +8,10 @@
 
 mod config;
 mod hf;
+mod icons;
 mod project;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -18,32 +19,28 @@ use std::time::Duration;
 
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
-    AppSpec, Color, Cx, El, Icon, Latest, ScrollSpec, SecretInput, TextEdit, Tx, Waker, col, el,
-    hairline, icon, row, secret_input, text, text_input,
+    Align, AppSpec, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, Key, KeyEvent, Latest,
+    Phase, ScrollSpec, SecretInput, TextEdit, Tx, Waker, col, el, hairline, icon, row,
+    secret_input, text, text_input,
 };
 
 use crate::config::AppConfig;
 use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadEvent, DownloadState, HubModelResult};
+use crate::icons::{ICON_APP_L, ICON_FOLDER, ICON_SETTINGS};
 use crate::project::{Project, ProjectHandle};
 
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 26.0;
 const MENU_RAIL_W: f32 = 48.0;
-const MENU_DRAWER_W: f32 = 280.0;
-
-const ICON_SETTINGS: Icon = Icon {
-    name: "settings",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>"#,
-};
-
-const ICON_FOLDER: Icon = Icon {
-    name: "folder",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>"#,
-};
+const DEFAULT_DRAWER_W: f32 = 304.0;
+const MIN_DRAWER_W: f32 = 256.0;
+const MAX_DRAWER_W: f32 = 580.0;
+const DEFAULT_MODEL_COL_W: f32 = 178.0;
+const MIN_MODEL_COL_W: f32 = 110.0;
+const MAX_MODEL_COL_W: f32 = 460.0;
+const SIZE_COL_W: f32 = 66.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuTab {
@@ -98,8 +95,12 @@ struct State {
     active_project: Option<ProjectHandle>,
     status_text: String,
     active_menu: Option<MenuTab>,
+    drawer_width: f32,
+    hf_model_col_w: f32,
     config: AppConfig,
     config_path: PathBuf,
+    new_project_modal_open: bool,
+    new_project_error: Option<String>,
     project_new_name: TextEdit,
     project_new_dir: TextEdit,
     project_open_path: TextEdit,
@@ -126,8 +127,12 @@ impl Default for State {
             active_project: None,
             status_text: "Ready".to_owned(),
             active_menu: None,
+            drawer_width: DEFAULT_DRAWER_W,
+            hf_model_col_w: DEFAULT_MODEL_COL_W,
             config: AppConfig::default(),
             config_path: config::default_config_path(),
+            new_project_modal_open: false,
+            new_project_error: None,
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),
             project_open_path: TextEdit::default(),
@@ -166,6 +171,55 @@ impl State {
             Some(handle) => format!("ligma - {}", handle.project.name),
             None => "ligma - Untitled".to_owned(),
         }
+    }
+
+    fn open_new_project_modal(&mut self) {
+        self.new_project_modal_open = true;
+        self.new_project_error = None;
+        if self.project_new_dir.text.trim().is_empty() {
+            let default_dir = default_projects_parent_dir(self.active_project.as_ref());
+            self.project_new_dir.text = default_dir.display().to_string();
+        }
+    }
+
+    fn close_new_project_modal(&mut self) {
+        self.new_project_modal_open = false;
+        self.new_project_error = None;
+    }
+
+    fn resolved_new_project_dir(&self) -> Option<PathBuf> {
+        let base = self.project_new_dir.text.trim();
+        if base.is_empty() {
+            return None;
+        }
+        let base_path = PathBuf::from(base);
+        let slug = slugify_folder_name(&self.project_new_name.text);
+        if slug.is_empty() {
+            return Some(base_path);
+        }
+        let already_matches = base_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(&slug));
+        if already_matches {
+            Some(base_path)
+        } else {
+            Some(base_path.join(slug))
+        }
+    }
+
+    fn submit_new_project_modal(&mut self) {
+        let name = self.project_new_name.text.trim().to_owned();
+        if name.is_empty() {
+            self.new_project_error = Some("Enter a project name.".to_owned());
+            return;
+        }
+        let Some(dir) = self.resolved_new_project_dir() else {
+            self.new_project_error = Some("Choose a directory using Browse...".to_owned());
+            return;
+        };
+        self.new_project_error = None;
+        self.spawn_create_project(name, dir);
     }
 
     fn spawn_load_config(&mut self) {
@@ -258,7 +312,7 @@ impl State {
         self.spawn_save_config();
     }
 
-    fn unlink_project(&mut self, path: &std::path::Path) {
+    fn unlink_project(&mut self, path: &Path) {
         self.config.unlink_project(path);
         if self
             .active_project
@@ -341,6 +395,9 @@ impl State {
     }
 
     fn spawn_scan_hf_cache(&mut self) {
+        if self.hf_cache_scanning {
+            return;
+        }
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -487,11 +544,13 @@ impl State {
             }
             AppEvent::ProjectCreated(Ok(handle)) => {
                 self.project_new_name = TextEdit::default();
-                self.project_new_dir = TextEdit::default();
+                self.new_project_modal_open = false;
+                self.new_project_error = None;
                 self.activate_project(handle, "Created");
                 true
             }
             AppEvent::ProjectCreated(Err(err)) => {
+                self.new_project_error = Some(err.clone());
                 self.status_text = format!("Create project failed: {err}");
                 true
             }
@@ -574,10 +633,41 @@ impl State {
     }
 }
 
+fn default_projects_parent_dir(active: Option<&ProjectHandle>) -> PathBuf {
+    if let Some(handle) = active
+        && let Some(parent) = handle.root.parent()
+    {
+        return parent.to_path_buf();
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Projects");
+    }
+    PathBuf::from(".")
+}
+
+fn slugify_folder_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
 fn setup(s: &mut State, waker: Waker) {
     s.hf_search_latest = Some(Latest::new(waker.clone()).debounce(Duration::from_millis(250)));
     s.waker = Some(waker);
     if !rune::is_headless() {
+        icons::install_app_icon();
         s.spawn_load_config();
         s.spawn_check_hf_auth();
     }
@@ -611,6 +701,14 @@ fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
     changed
 }
 
+fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && s.new_project_modal_open {
+        s.close_new_project_modal();
+        return true;
+    }
+    false
+}
+
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let dark = s.config.dark_mode;
     let t = tok::theme(dark);
@@ -621,8 +719,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .h(TITLE_BAR_H)
         .px(12.0)
+        .gap(8.0)
         .center()
         .fill(t.card)
+        .child(icon(&ICON_APP_L, 20.0).key("app-logo-icon"))
         .child(
             text(s.title_text())
                 .key("title-bar-text")
@@ -725,7 +825,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     if let Some(tab) = s.active_menu {
         body = body
             .child(menu_drawer(s, tab, t, accent))
-            .child(vertical_divider(t.separator));
+            .child(drawer_resize_handle(t, accent));
     }
 
     body = body.child(main_split);
@@ -745,7 +845,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .truncate(),
         );
 
-    col()
+    let mut root = col()
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -754,7 +854,34 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(hairline(t.separator))
         .child(body)
         .child(hairline(t.separator))
-        .child(status_bar)
+        .child(status_bar);
+
+    if s.new_project_modal_open {
+        root = root.child(new_project_modal(s, t, accent));
+    }
+
+    root
+}
+
+fn drawer_resize_handle(t: Theme, accent: Color) -> El {
+    el().key("drawer-resize-handle")
+        .label("Resize sidebar")
+        .w(5.0)
+        .h_full()
+        .center()
+        .cursor(Cursor::ResizeColumn)
+        .fill(t.bg.alpha(0.0))
+        .hover_fill(accent.alpha(0.28))
+        .press_fill(accent.alpha(0.45))
+        .on_drag(
+            |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
+                Phase::Down => drag.data = s.drawer_width,
+                Phase::Move | Phase::Up => {
+                    s.drawer_width = (drag.data + drag.dx).clamp(MIN_DRAWER_W, MAX_DRAWER_W);
+                }
+            },
+        )
+        .child(el().w(1.0).h_full().fill(t.separator))
 }
 
 fn menu_rail_button(tab: MenuTab, active: bool, t: Theme, accent: Color) -> El {
@@ -769,11 +896,13 @@ fn menu_rail_button(tab: MenuTab, active: bool, t: Theme, accent: Color) -> El {
         .label(tab.label())
         .a11y_selected(active)
         .focusable(true)
+        .cursor(Cursor::Pointer)
         .size(34.0, 34.0)
         .radius(radius::SM)
         .center()
         .fill(if active { t.hover } else { t.card.alpha(0.0) })
         .hover_fill(t.hover)
+        .press_fill(t.press)
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut State| s.toggle_menu(tab))
         .child(glyph);
@@ -800,7 +929,7 @@ fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
 
     col()
         .key("menu-drawer")
-        .w(MENU_DRAWER_W)
+        .w(s.drawer_width)
         .h_full()
         .min_h(0.0)
         .fill(t.card)
@@ -910,6 +1039,46 @@ fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
 }
 
 fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let quick_actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(
+            primary_button(
+                "project-new-modal-btn",
+                "New Project...",
+                accent,
+                t.knob,
+                |s| {
+                    s.open_new_project_modal();
+                },
+            )
+            .grow(1.0),
+        )
+        .child(
+            secondary_button_tx(
+                "project-open-browse-btn",
+                "Open Folder...",
+                t,
+                accent,
+                |s, tx| {
+                    let start_dir = default_projects_parent_dir(s.active_project.as_ref());
+                    let opts = FileDialogOptions {
+                        title: "Open ligma project folder".to_owned(),
+                        directory: Some(start_dir),
+                        ..FileDialogOptions::default()
+                    };
+                    tx.open_folder::<State>(opts, |s, result, _tx| match result {
+                        Ok(Some(path)) => s.spawn_open_project(path),
+                        Ok(None) => {}
+                        Err(err) => {
+                            s.status_text = format!("Folder browser unavailable: {err}");
+                        }
+                    });
+                },
+            )
+            .grow(1.0),
+        );
+
     let active_card = match &s.active_project {
         Some(handle) => col()
             .key("active-project-card")
@@ -943,7 +1112,7 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                                     .truncate(),
                             ),
                     )
-                    .child(action_button(
+                    .child(primary_button(
                         "project-save-btn",
                         "Save",
                         accent,
@@ -988,13 +1157,17 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                     .padding(8.0)
                     .radius(radius::SM)
                     .fill(if is_active { t.hover } else { t.bg })
+                    .hover_fill(t.hover)
+                    .press_fill(t.press)
                     .border(1.0, if is_active { accent } else { t.card_border })
+                    .hover_border(accent.alpha(0.6))
                     .child(
                         col()
                             .key(format!("project-open-linked-{idx}"))
                             .role("button")
                             .label(format!("Open {}", item.name))
                             .focusable(true)
+                            .cursor(Cursor::Pointer)
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(2.0)
@@ -1020,43 +1193,18 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                             .role("button")
                             .label(format!("Unlink {}", item.name))
                             .focusable(true)
+                            .cursor(Cursor::Pointer)
                             .size(22.0, 22.0)
                             .radius(radius::SM)
                             .center()
-                            .hover_fill(t.hover)
+                            .hover_fill(t.control_track)
+                            .press_fill(t.press)
                             .on_press(move |s: &mut State| s.unlink_project(&unlink_path))
                             .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
                     ),
             );
         }
     }
-
-    let create_form = col()
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .child(
-            field_input("project-new-name", &s.project_new_name, "Project name", t)
-                .on_edit(|s: &mut State| &mut s.project_new_name),
-        )
-        .child(
-            field_input("project-new-dir", &s.project_new_dir, "Directory path", t)
-                .on_edit(|s: &mut State| &mut s.project_new_dir),
-        )
-        .child(action_button(
-            "project-create-btn",
-            "Create project",
-            accent,
-            t.knob,
-            |s: &mut State| {
-                let name = s.project_new_name.text.clone();
-                let dir = PathBuf::from(s.project_new_dir.text.trim());
-                s.spawn_create_project(name, dir);
-            },
-        ));
 
     let open_form = col()
         .w_full()
@@ -1069,7 +1217,7 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
             field_input(
                 "project-open-path",
                 &s.project_open_path,
-                "Folder or project.json path",
+                "Paste folder or project.json",
                 t,
             )
             .on_edit(|s: &mut State| &mut s.project_open_path),
@@ -1082,15 +1230,16 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                 .gap(8.0)
                 .child(
                     text("Or drop folder here")
+                        .shrink()
                         .font(type_::MONO_CAPTION)
                         .color(t.text_secondary)
                         .truncate(),
                 )
-                .child(action_button(
+                .child(secondary_button(
                     "project-open-btn",
                     "Open",
-                    t.control_track,
-                    t.text,
+                    t,
+                    accent,
                     |s: &mut State| {
                         let raw = s.project_open_path.text.trim();
                         if raw.is_empty() {
@@ -1111,6 +1260,7 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                 s.spawn_open_project(first.clone());
             }
         })
+        .child(quick_actions)
         .child(
             text("ACTIVE PROJECT")
                 .font(type_::SECTION)
@@ -1124,17 +1274,180 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         )
         .child(linked_list)
         .child(
-            text("NEW PROJECT")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
-        .child(create_form)
-        .child(
-            text("OPEN FROM DISK")
+            text("OPEN BY PATH")
                 .font(type_::SECTION)
                 .color(t.text_secondary),
         )
         .child(open_form)
+}
+
+fn new_project_modal(s: &State, t: Theme, accent: Color) -> El {
+    let preview_path = s
+        .resolved_new_project_dir()
+        .map(|p| p.join(project::PROJECT_FILE).display().to_string())
+        .unwrap_or_else(|| "Select a directory...".to_owned());
+
+    let mut dialog = col()
+        .key("new-project-modal")
+        .w(460.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(icon(&ICON_FOLDER, 16.0).color(accent))
+                        .child(text("New Project").font(type_::TITLE).color(t.text)),
+                )
+                .child(
+                    el().key("new-project-modal-close")
+                        .role("button")
+                        .label("Close New Project dialog")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(26.0, 26.0)
+                        .radius(radius::SM)
+                        .center()
+                        .hover_fill(t.hover)
+                        .press_fill(t.press)
+                        .on_press(|s: &mut State| s.close_new_project_modal())
+                        .child(text("x").font(type_::LABEL).color(t.text_secondary)),
+                ),
+        )
+        .child(hairline(t.separator))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("Project name").font(type_::LABEL).color(t.text))
+                .child(
+                    field_input(
+                        "modal-project-name",
+                        &s.project_new_name,
+                        "e.g. Winter Poster",
+                        t,
+                    )
+                    .on_edit(|s: &mut State| &mut s.project_new_name)
+                    .on_submit(|s: &mut State, _tx| s.submit_new_project_modal()),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("Location").font(type_::LABEL).color(t.text))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            field_input(
+                                "modal-project-dir",
+                                &s.project_new_dir,
+                                "Choose parent folder...",
+                                t,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_edit(|s: &mut State| &mut s.project_new_dir),
+                        )
+                        .child(secondary_button_tx(
+                            "modal-project-browse",
+                            "Browse...",
+                            t,
+                            accent,
+                            |s, tx| {
+                                let current = s.project_new_dir.text.trim();
+                                let start_dir = if !current.is_empty() {
+                                    Some(PathBuf::from(current))
+                                } else {
+                                    Some(default_projects_parent_dir(s.active_project.as_ref()))
+                                };
+                                let opts = FileDialogOptions {
+                                    title: "Choose parent directory for new project".to_owned(),
+                                    directory: start_dir,
+                                    ..FileDialogOptions::default()
+                                };
+                                tx.open_folder::<State>(opts, |s, result, _tx| match result {
+                                    Ok(Some(path)) => {
+                                        s.project_new_dir.text = path.display().to_string();
+                                        s.new_project_error = None;
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        s.new_project_error =
+                                            Some(format!("Folder browser error: {err}"));
+                                    }
+                                });
+                            },
+                        )),
+                )
+                .child(
+                    text(format!("Will create: {preview_path}"))
+                        .key("modal-project-preview")
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                ),
+        );
+
+    if let Some(err) = &s.new_project_error {
+        dialog = dialog.child(
+            text(err.clone())
+                .key("modal-project-error")
+                .font(type_::MONO_CAPTION)
+                .color(tok::accent(2, s.config.dark_mode))
+                .wrap(),
+        );
+    }
+
+    dialog = dialog.child(hairline(t.separator)).child(
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(
+                text("Esc to cancel")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(secondary_button(
+                        "modal-project-cancel",
+                        "Cancel",
+                        t,
+                        accent,
+                        |s: &mut State| s.close_new_project_modal(),
+                    ))
+                    .child(primary_button(
+                        "modal-project-create",
+                        "Create Project",
+                        accent,
+                        t.knob,
+                        |s: &mut State| s.submit_new_project_modal(),
+                    )),
+            ),
+    );
+
+    el().key("new-project-modal-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 145))
+        .child(dialog)
 }
 
 fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
@@ -1170,11 +1483,11 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                                     .color(t.text_secondary),
                             ),
                     )
-                    .child(action_button(
+                    .child(secondary_button(
                         "hf-logout-btn",
                         "Sign Out",
-                        t.control_track,
-                        t.text,
+                        t,
+                        accent,
                         |s: &mut State| s.spawn_hf_logout(),
                     )),
             ),
@@ -1228,7 +1541,7 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                     .color(t.text)
                     .on_secret_edit(|s: &mut State| &mut s.hf_token_input),
             )
-            .child(action_button(
+            .child(primary_button(
                 "hf-login-btn",
                 "Sign In",
                 accent,
@@ -1238,31 +1551,55 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         }
     };
 
+    let refresh_btn = if s.hf_cache_scanning {
+        el().key("hf-cache-refresh")
+            .role("button")
+            .label("Scanning Hugging Face cache")
+            .aria_disabled(true)
+            .w(84.0)
+            .h(26.0)
+            .radius(radius::SM)
+            .center()
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .opacity(0.7)
+            .child(
+                text("Syncing...")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+    } else {
+        secondary_button("hf-cache-refresh", "Refresh", t, accent, |s: &mut State| {
+            s.spawn_scan_hf_cache()
+        })
+        .w(84.0)
+        .h(26.0)
+    };
+
     let mut cache_section = col().key("hf-cache-section").w_full().gap(8.0).child(
         row()
             .w_full()
             .justify_between()
             .items_center()
+            .gap(8.0)
             .child(
                 text("DOWNLOADED MODELS")
+                    .shrink()
                     .font(type_::SECTION)
-                    .color(t.text_secondary),
+                    .color(t.text_secondary)
+                    .truncate(),
             )
-            .child(action_button(
-                "hf-cache-refresh",
-                if s.hf_cache_scanning {
-                    "Scanning..."
-                } else {
-                    "Refresh"
-                },
-                t.control_track,
-                t.text,
-                |s: &mut State| s.spawn_scan_hf_cache(),
-            )),
+            .child(refresh_btn),
     );
 
     for category in ModelCategory::PRIMARY {
-        cache_section = cache_section.child(hf_category_group(category, &s.hf_cached_models, t));
+        cache_section = cache_section.child(hf_category_group(
+            category,
+            &s.hf_cached_models,
+            s.hf_model_col_w,
+            t,
+            accent,
+        ));
     }
     if s.hf_cached_models
         .iter()
@@ -1271,7 +1608,9 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         cache_section = cache_section.child(hf_category_group(
             ModelCategory::Other,
             &s.hf_cached_models,
+            s.hf_model_col_w,
             t,
+            accent,
         ));
     }
 
@@ -1372,11 +1711,11 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                         .color(t.text)
                         .truncate(),
                 )
-                .child(action_button(
+                .child(secondary_button(
                     "hf-download-cancel",
                     "Cancel",
-                    t.control_track,
-                    t.text,
+                    t,
+                    accent,
                     |s: &mut State| s.cancel_hf_download(),
                 )),
         );
@@ -1415,11 +1754,15 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                     .role("button")
                     .label(format!("Download {}", item.repo_id))
                     .focusable(true)
-                    .px(8.0)
+                    .cursor(Cursor::Pointer)
+                    .px(10.0)
                     .py(4.0)
                     .radius(radius::SM)
                     .center()
                     .fill(accent)
+                    .hover_fill(accent.mix(Color::WHITE, 0.14))
+                    .press_fill(accent.mix(Color::BLACK, 0.14))
+                    .motion(motion::SNAPPY)
                     .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
                     .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
             };
@@ -1474,11 +1817,24 @@ fn hf_filter_pill(
         .label(label)
         .a11y_selected(selected)
         .focusable(true)
+        .cursor(Cursor::Pointer)
         .px(8.0)
         .py(4.0)
         .radius(radius::SM)
         .fill(if selected { accent } else { t.bg })
+        .hover_fill(if selected {
+            accent.mix(Color::WHITE, 0.14)
+        } else {
+            t.hover
+        })
+        .press_fill(if selected {
+            accent.mix(Color::BLACK, 0.14)
+        } else {
+            t.press
+        })
         .border(1.0, if selected { accent } else { t.card_border })
+        .hover_border(accent.alpha(0.65))
+        .motion(motion::SNAPPY)
         .on_press(move |s: &mut State| s.hf_search_filter = filter)
         .child(text(label).font(type_::MONO_CAPTION).color(if selected {
             t.knob
@@ -1487,7 +1843,13 @@ fn hf_filter_pill(
         }))
 }
 
-fn hf_category_group(category: ModelCategory, models: &[CachedModel], t: Theme) -> El {
+fn hf_category_group(
+    category: ModelCategory,
+    models: &[CachedModel],
+    model_col_w: f32,
+    t: Theme,
+    accent: Color,
+) -> El {
     let items: Vec<&CachedModel> = models.iter().filter(|m| m.category == category).collect();
     let group_key = match category {
         ModelCategory::LocalInference => "hf-cat-local",
@@ -1524,27 +1886,82 @@ fn hf_category_group(category: ModelCategory, models: &[CachedModel], t: Theme) 
                 .color(t.text_secondary),
         );
     } else {
+        let col_splitter = el()
+            .key(format!("hf-col-resize-{group_key}"))
+            .label("Resize model name column")
+            .w(8.0)
+            .h(18.0)
+            .center()
+            .cursor(Cursor::ResizeColumn)
+            .hover_fill(accent.alpha(0.25))
+            .press_fill(accent.alpha(0.45))
+            .on_drag(
+                |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
+                    Phase::Down => drag.data = s.hf_model_col_w,
+                    Phase::Move | Phase::Up => {
+                        s.hf_model_col_w =
+                            (drag.data + drag.dx).clamp(MIN_MODEL_COL_W, MAX_MODEL_COL_W);
+                    }
+                },
+            )
+            .child(el().w(1.0).h_full().fill(t.separator));
+
+        let header_row = row()
+            .items_center()
+            .pb(4.0)
+            .child(
+                text("Model")
+                    .w(model_col_w)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+            .child(col_splitter)
+            .child(
+                text("Size")
+                    .w(SIZE_COL_W)
+                    .align(Align::End)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            );
+
+        let table_w = model_col_w + 8.0 + SIZE_COL_W;
+        let mut table = col()
+            .w(table_w)
+            .gap(4.0)
+            .child(header_row)
+            .child(hairline(t.separator));
+
         for model in items {
-            card = card.child(
+            table = table.child(
                 row()
-                    .w_full()
-                    .justify_between()
+                    .w(table_w)
                     .items_center()
-                    .gap(6.0)
+                    .py(2.0)
                     .child(
                         text(model.repo_id.clone())
-                            .shrink()
+                            .w(model_col_w)
+                            .pr(4.0)
                             .font(type_::MONO_CAPTION)
                             .color(t.text)
                             .truncate(),
                     )
                     .child(
+                        el().w(8.0)
+                            .h(16.0)
+                            .center()
+                            .child(el().w(1.0).h_full().fill(t.separator.alpha(0.5))),
+                    )
+                    .child(
                         text(cache::format_bytes(model.size_bytes))
+                            .w(SIZE_COL_W)
+                            .align(Align::End)
                             .font(type_::MONO_CAPTION)
                             .color(t.text_secondary),
                     ),
             );
         }
+
+        card = card.child(row().w_full().min_w(0.0).scroll_x().child(table));
     }
 
     card
@@ -1565,10 +1982,10 @@ fn field_input(key: &'static str, edit: &TextEdit, placeholder: &'static str, t:
         .color(t.text)
 }
 
-fn action_button(
+fn primary_button(
     key: &'static str,
     label: &'static str,
-    fill: Color,
+    accent: Color,
     fg: Color,
     on_press: fn(&mut State),
 ) -> El {
@@ -1576,13 +1993,69 @@ fn action_button(
         .role("button")
         .label(label)
         .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(12.0)
+        .py(6.0)
+        .radius(radius::SM)
+        .center()
+        .fill(accent)
+        .hover_fill(accent.mix(Color::WHITE, 0.14))
+        .press_fill(accent.mix(Color::BLACK, 0.14))
+        .motion(motion::SNAPPY)
+        .on_press(on_press)
+        .child(text(label).font(type_::LABEL).color(fg))
+}
+
+fn secondary_button(
+    key: &'static str,
+    label: &'static str,
+    t: Theme,
+    accent: Color,
+    on_press: fn(&mut State),
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
         .px(10.0)
         .py(6.0)
         .radius(radius::SM)
         .center()
-        .fill(fill)
+        .fill(t.control_track)
+        .hover_fill(t.control_track.mix(t.text, 0.12))
+        .press_fill(t.press)
+        .border(1.0, t.card_border)
+        .hover_border(accent.alpha(0.6))
+        .motion(motion::SNAPPY)
         .on_press(on_press)
-        .child(text(label).font(type_::LABEL).color(fg))
+        .child(text(label).font(type_::LABEL).color(t.text))
+}
+
+fn secondary_button_tx(
+    key: &'static str,
+    label: &'static str,
+    t: Theme,
+    accent: Color,
+    on_press: fn(&mut State, &mut Tx),
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(10.0)
+        .py(6.0)
+        .radius(radius::SM)
+        .center()
+        .fill(t.control_track)
+        .hover_fill(t.control_track.mix(t.text, 0.12))
+        .press_fill(t.press)
+        .border(1.0, t.card_border)
+        .hover_border(accent.alpha(0.6))
+        .motion(motion::SNAPPY)
+        .on_press(on_press)
+        .child(text(label).font(type_::LABEL).color(t.text))
 }
 
 fn panel_header(title: &'static str, t: Theme) -> El {
@@ -1618,19 +2091,27 @@ fn toggle_switch(
         .label(label)
         .checked(on)
         .focusable(true)
+        .cursor(Cursor::Pointer)
         .size(38.0, 22.0)
         .radius(11.0)
         .fill(if on { accent } else { t.control_off })
+        .hover_fill(if on {
+            accent.mix(Color::WHITE, 0.12)
+        } else {
+            t.control_off.mix(t.text, 0.12)
+        })
         .motion(motion::SNAPPY)
         .on_press(on_press)
         .child(knob)
 }
 
 fn main() {
+    rune::set_app_id("dev.ligma.app");
     rune::run(AppSpec::<State> {
         min_size: Some((720.0, 480.0)),
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         scenes: &[
             ("default", |_| {}),
             ("settings", |s| {
@@ -1648,6 +2129,12 @@ fn main() {
                 });
                 s.active_menu = Some(MenuTab::Projects);
                 s.status_text = "Opened project: Winter Poster".to_owned();
+            }),
+            ("new-project", |s| {
+                s.active_menu = Some(MenuTab::Projects);
+                s.new_project_modal_open = true;
+                s.project_new_name.text = "Winter Poster".to_owned();
+                s.project_new_dir.text = "/home/patrick/Projects".to_owned();
             }),
             ("hf", |s| {
                 s.active_menu = Some(MenuTab::HuggingFace);
@@ -1700,6 +2187,20 @@ fn main() {
                 ];
                 s.status_text = "HF cache: 3 models found".to_owned();
             }),
+            ("hf-scanning", |s| {
+                s.active_menu = Some(MenuTab::HuggingFace);
+                s.hf_cache_scanning = true;
+                s.drawer_width = 400.0;
+                s.hf_model_col_w = 270.0;
+                s.hf_cached_models = vec![CachedModel {
+                    repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                    category: ModelCategory::ImageGeneration,
+                    size_bytes: 29_527_900_160,
+                    snapshot_count: 1,
+                    path: PathBuf::from("/cache/flux2"),
+                }];
+                s.status_text = "Scanning Hugging Face cache...".to_owned();
+            }),
             ("light", |s| {
                 s.config.dark_mode = false;
                 s.active_menu = Some(MenuTab::Settings);
@@ -1730,6 +2231,7 @@ mod tests {
 
         assert_eq!(rt.state.title_text(), "ligma - Untitled");
         assert_eq!(rt.state.status_text, "Ready");
+        assert!(rt.find("app-logo-icon").is_some());
         assert!(rt.find("menu-drawer").is_none());
 
         let (title_r, _) = rt.presented("title-bar").unwrap();
@@ -1765,6 +2267,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.active_menu, Some(MenuTab::Projects));
         assert!(rt.find("projects-drawer").is_some());
+        assert!(rt.find("drawer-resize-handle").is_some());
 
         let (sx, sy) = rt.find("menu-settings").unwrap();
         rt.pointer_down(sx, sy);
@@ -1779,6 +2282,53 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.active_menu, None);
         assert!(rt.find("menu-drawer").is_none());
+    }
+
+    #[test]
+    fn new_project_modal_opens_validates_and_closes() {
+        let mut rt = new_runtime();
+        let (px, py) = rt.find("menu-projects").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+
+        let (nx, ny) = rt.find("project-new-modal-btn").unwrap();
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.new_project_modal_open);
+        assert!(rt.find("new-project-modal").is_some());
+        assert!(rt.find("modal-project-browse").is_some());
+
+        // Submitting with empty name surfaces inline validation error.
+        let (cx, cy) = rt.find("modal-project-create").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.new_project_error.is_some());
+
+        // Cancel closes modal.
+        let (kx, ky) = rt.find("modal-project-cancel").unwrap();
+        rt.pointer_down(kx, ky);
+        rt.pointer_up(kx, ky);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.new_project_modal_open);
+        assert!(rt.find("new-project-modal").is_none());
+    }
+
+    #[test]
+    fn slugify_and_resolved_project_dir_behave_predictably() {
+        assert_eq!(
+            slugify_folder_name("Winter Poster 2026!"),
+            "winter-poster-2026"
+        );
+        let mut s = State::default();
+        s.project_new_name.text = "Winter Poster".to_owned();
+        s.project_new_dir.text = "/home/user/Projects".to_owned();
+        assert_eq!(
+            s.resolved_new_project_dir(),
+            Some(PathBuf::from("/home/user/Projects/winter-poster"))
+        );
     }
 
     #[test]
@@ -1879,6 +2429,15 @@ mod tests {
                     path: PathBuf::from("/tmp/flux"),
                 }])))
         );
+        let (hx, hy) = rt.find("menu-hf").unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        let (hx, hy) = rt.find("menu-hf").unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("hf-col-resize-hf-cat-image").is_some());
         assert_eq!(rt.state.hf_cached_models.len(), 1);
         assert_eq!(rt.state.status_text, "HF cache: 1 models found");
     }

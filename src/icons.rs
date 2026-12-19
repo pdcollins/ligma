@@ -1,0 +1,66 @@
+//! Vector SVG icons and OS application icon registration for ligma.
+
+use rune::{Icon, SvgRasterOptions, encode_png_rgba8, set_app_icon, svg_rgba_with_options};
+
+/// Full standalone SVG for the ligma "L" monogram app icon (used both in-UI and rasterized
+/// to PNG for the OS window/dock/taskbar icon).
+pub const APP_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="ligma-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="55%" stop-color="#312E81"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="ligma-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="55%" stop-color="#A5B4FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="ligma-border" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#ligma-bg)" stroke="url(#ligma-border)" stroke-width="2.5"/>
+  <path d="M18 14h10.5c1.1 0 1.8.8 1.5 1.9L25.5 41h19.5c1.1 0 1.8.9 1.5 2l-2 6.2c-.2.8-1 1.3-1.8 1.3H15.8c-1.1 0-1.9-.9-1.7-2l5.8-32.7c.2-1 .9-1.8 2-1.8Z" fill="url(#ligma-l)"/>
+  <path d="M46 13l1.9 5.1L53 20l-5.1 1.9L46 27l-1.9-5.1L39 20l5.1-1.9L46 13Z" fill="#38BDF8"/>
+</svg>"##;
+
+pub const ICON_APP_L: Icon = Icon::svg("ligma-app", APP_ICON_SVG);
+
+pub const ICON_SETTINGS: Icon = Icon {
+    name: "settings",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>"#,
+};
+
+pub const ICON_FOLDER: Icon = Icon {
+    name: "folder",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>"#,
+};
+
+/// Rasterizes [`APP_ICON_SVG`] to a 256×256 PNG and registers it as the OS window/app icon.
+pub fn install_app_icon() {
+    if let Ok((w, h, rgba)) =
+        svg_rgba_with_options(APP_ICON_SVG.as_bytes(), &SvgRasterOptions::new(256))
+        && let Ok(png) = encode_png_rgba8(w, h, &rgba)
+    {
+        let _ = set_app_icon(png);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_icon_svg_rasterizes_and_encodes_png() {
+        let (w, h, rgba) =
+            svg_rgba_with_options(APP_ICON_SVG.as_bytes(), &SvgRasterOptions::new(128)).unwrap();
+        assert_eq!((w, h), (128, 128));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        let png = encode_png_rgba8(w, h, &rgba).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}
