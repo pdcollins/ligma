@@ -1,10 +1,9 @@
 # ligma docs
 
-- [architecture.md](architecture.md) — Minimal outline of the UI, IPC boundary, Python worker, and planned milestones.
+- [architecture.md](architecture.md) — Architecture overview of the Rune UI, JSONL Python worker, local LLM prompt expansion, and LAN client/server mode.
 - [design/work-items-and-worker.md](design/work-items-and-worker.md) — Design for project work items, DAG chaining, horizontal split tree/editor workspace, and generalized Python worker.
-- [dependencies.md](dependencies.md) — All required/planned dependencies and step-by-step install guide (macOS & Arch Linux).
-- [context/](context/README.md) — Distilled, short-context Markdown references for local LLMs (e.g., Qwen4).
-- [tasks/](tasks/README.md) — Minimal Git-native task queue (`INBOX.md`, `ready/`, `done/`) and worker loop protocol.
+- [dependencies.md](dependencies.md) — All required and optional dependencies with install guides (macOS & Arch Linux).
+- [context/](context/README.md) — Distilled, short-context Markdown references for coding agents and local LLMs.
 
 ## Conventions
 

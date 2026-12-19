@@ -10364,12 +10364,12 @@ fn main() {
                 s.active_menu = Some(MenuTab::Projects);
                 s.new_project_modal_open = true;
                 s.project_new_name.text = "Winter Poster".to_owned();
-                s.project_new_dir.text = "/home/patrick/Projects".to_owned();
+                s.project_new_dir.text = "/home/user/Projects".to_owned();
             }),
             ("hf", |s| {
                 s.active_menu = Some(MenuTab::HuggingFace);
                 s.hf_auth = HfAuthState::SignedIn {
-                    username: "patrick".to_owned(),
+                    username: "studio-user".to_owned(),
                     source: TokenSource::CachedFile,
                 };
                 s.hf_cache_loaded = true;
@@ -10444,6 +10444,8 @@ fn main() {
             }),
             ("light", |s| {
                 s.config.dark_mode = false;
+                s.config.server.server_name = "gpu-workstation".to_owned();
+                s.sync_settings_edits();
                 s.active_menu = Some(MenuTab::Settings);
             }),
             ("tuning", |s| {
@@ -10765,7 +10767,7 @@ fn main() {
                     QueuedJobSummary {
                         job_id: "remote-0002".to_owned(),
                         owner: network::JobOwner::Remote {
-                            client_name: "patrick-macbook".to_owned(),
+                            client_name: "studio-laptop".to_owned(),
                             client_addr: "192.168.1.77".to_owned(),
                         },
                         project_name: "Laptop Offload Demo".to_owned(),
@@ -10982,7 +10984,7 @@ mod tests {
         assert!(
             rt.state
                 .apply_event(AppEvent::HfAuthUpdated(HfAuthState::SignedIn {
-                    username: "patrick".to_owned(),
+                    username: "studio-user".to_owned(),
                     source: TokenSource::Keychain,
                 }))
         );
@@ -11643,7 +11645,7 @@ mod tests {
             .apply_event(AppEvent::QueueCoordinatorUpdated(vec![QueuedJobSummary {
                 job_id: "remote-0001".to_owned(),
                 owner: network::JobOwner::Remote {
-                    client_name: "patrick-macbook".to_owned(),
+                    client_name: "studio-laptop".to_owned(),
                     client_addr: "192.168.1.77".to_owned(),
                 },
                 project_name: "Laptop Project".to_owned(),

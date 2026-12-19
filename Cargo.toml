@@ -2,7 +2,12 @@
 name = "ligma"
 version = "0.1.0"
 edition = "2024"
-description = "Local Image Generation and Media Application"
+description = "Local Image Generation and Media Application — native Rust GPU UI for local diffusion, video synthesis, and LAN offloading"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/pdcollins/ligma"
+keywords = ["diffusion", "image-generation", "video-generation", "rust", "gui"]
+categories = ["multimedia::images", "multimedia::video", "gui"]
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "477074258972d2fed0321a2c11b7a625d91f47d7", default-features = true, features = ["native-file-dialog"] }

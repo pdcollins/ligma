@@ -1,6 +1,6 @@
 # AGENTS.md — ligma
 
-Local Image Generation and Media Application. Native Rust UI built with Rune (`github.com/anomalyco/rune`). Future backend invokes PyTorch/diffusers for image generation/editing (`FLUX.2-klein`, `Ideogram-4.6`, `Qwen-Image-Edit`), video (`Wan 2.2`), and local LLM prompt expansion.
+Local Image Generation and Media Application. Native Rust GPU-rendered UI built with Rune (`github.com/anomalyco/rune`) orchestrating PyTorch/diffusers (`FLUX.2-klein`, `Ideogram-4.6`, `Qwen-Image-Edit`, `Wan 2.2`), local LLM prompt expansion (`llama-server`), `.ligma-bundle` archives, and LAN client/server offloading.
 
 ## Start here (short-context LLMs)
 
@@ -25,7 +25,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/ideogram-4.6-json.md`](docs/context/ideogram-4.6-json.md) — Ideogram 4.6 T2I & edit JSON schemas (`bbox` 0–1000 grid), validator, NL→JSON system prompt.
 - [`docs/context/wan22-prompting.md`](docs/context/wan22-prompting.md) — Wan 2.2 TI2V/I2V 4-layer prompt formula, negative prompts, multi-clip continuity.
 
-Overview: [`docs/architecture.md`](docs/architecture.md). Dependencies & install guide: [`docs/dependencies.md`](docs/dependencies.md). Task queue & worker loop: [`docs/tasks/README.md`](docs/tasks/README.md).
+Overview: [`docs/architecture.md`](docs/architecture.md). Dependencies & install guide: [`docs/dependencies.md`](docs/dependencies.md).
 
 ## Commands
 
@@ -52,4 +52,7 @@ Arch Linux runtime packages for windowed runs (loaded via `dlopen`): `sudo pacma
 - After any UI change, verify with `cargo test` and a headless snapshot/tree check (`--snap` + `--tree`) and inspect the rendered PNG.
 - Never commit secrets, local paths, `.venv/`, model weights, or generated `outputs/` media.
 - Whenever adding, removing, or bumping a crate, system package, Python package, env var, or model, update [`docs/dependencies.md`](docs/dependencies.md) in the same change.
+- Keep `README.md` and `docs/media/` screenshots/GIFs up to date whenever adding major features, changing the UI layout, or adding new supported models:
+  - Present the repo as a polished, public open-source project (badges, feature overview, crisp visual gallery, quick start, architecture, and contributing/license links).
+  - Re-render affected headless scenes (`cargo run -- --snap docs/media/<scene>.png --scene <scene>`) and regenerate `docs/media/tour.gif` when flagship UI screens change, ensuring no personal usernames, local paths, or machine hostnames appear in screenshots.
 - Keep `docs/context/*.md` terse and factual when updating library versions or APIs.
