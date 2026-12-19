@@ -2345,7 +2345,7 @@ pub fn run_remote_queue_blocking<F>(
                     on_event(QueueRunEvent::ItemStatus {
                         work_item_id: active_id.to_owned(),
                         message: format!(
-                            "[{server_display_name}] Connection hiccup — reconnecting (attempt {poll_errors})..."
+                            "[{server_display_name}] Connection interrupted — reconnecting (attempt {poll_errors})..."
                         ),
                     });
                 }
