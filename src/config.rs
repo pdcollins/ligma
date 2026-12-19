@@ -2,11 +2,14 @@
 //! Never stores secrets (such as Hugging Face tokens).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::hf::cache::ModelCategory;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
@@ -26,6 +29,7 @@ pub struct AppConfig {
     pub linked_projects: Vec<LinkedProject>,
     pub last_project_path: Option<PathBuf>,
     pub hf_cache_dir: Option<PathBuf>,
+    pub model_categories: BTreeMap<String, ModelCategory>,
 }
 
 impl Default for AppConfig {
@@ -36,6 +40,7 @@ impl Default for AppConfig {
             linked_projects: Vec::new(),
             last_project_path: None,
             hf_cache_dir: None,
+            model_categories: BTreeMap::new(),
         }
     }
 }
