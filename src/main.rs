@@ -861,7 +861,13 @@ impl State {
         let model_id = self
             .hf_cached_models
             .iter()
-            .find(|m| m.category == crate::hf::cache::ModelCategory::ImageGeneration)
+            .find(|m| m.repo_id.eq_ignore_ascii_case("black-forest-labs/FLUX.2-klein-4B"))
+            .or_else(|| {
+                self.hf_cached_models.iter().find(|m| {
+                    m.category == crate::hf::cache::ModelCategory::ImageGeneration
+                        && m.repo_id.to_ascii_lowercase().contains("flux")
+                })
+            })
             .map(|m| m.repo_id.clone())
             .unwrap_or_else(|| "black-forest-labs/FLUX.2-klein-4B".to_owned());
 
@@ -888,6 +894,8 @@ impl State {
                         "Orange Cat by the Fireplace",
                     );
                     wi.model_id = model_id;
+                    wi.adapter =
+                        crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id);
                     wi.expand_prompt = false;
                     wi.queued = true;
                     wi.prompt = "A cozy orange tabby cat curled up peacefully asleep on a soft woven rug in front of a crackling stone fireplace, warm golden firelight reflecting on its fur, shallow depth of field, photorealistic, high detail".to_owned();
@@ -4352,24 +4360,32 @@ sys.exit(0 if saved > 0 else 1)
                     expanded_prompt,
                     expanded_negative_prompt,
                 } => {
-                    if let Some(handle) = self.active_project.as_mut()
-                        && let Some(item) = handle
+                    if let Some(handle) = self.active_project.as_mut() {
+                        let llm_model = handle.project.system.local_llm.model_id.clone();
+                        if let Some(item) = handle
                             .project
                             .work_items
                             .iter_mut()
                             .find(|w| w.id == work_item_id)
-                    {
-                        item.expanded_prompt = Some(expanded_prompt);
-                        if let Some(neg) = expanded_negative_prompt {
-                            item.expanded_negative_prompt = Some(neg);
-                        }
-                        if self.tree_selection
-                            == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
                         {
-                            self.sync_json_editor_from_selection();
+                            item.expanded_prompt = Some(expanded_prompt);
+                            if let Some(neg) = expanded_negative_prompt {
+                                item.expanded_negative_prompt = Some(neg);
+                            }
+                            item.expanded_source_hash =
+                                Some(item.expansion_fingerprint(&llm_model));
+                            if self.tree_selection
+                                == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
+                                || self.tree_selection
+                                    == TreeSelection::WorkItemExpandedNegativePrompt(
+                                        work_item_id.clone(),
+                                    )
+                            {
+                                self.sync_json_editor_from_selection();
+                            }
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
                         }
-                        self.mark_project_dirty();
-                        self.spawn_save_project_inner(true);
                     }
                     self.status_text = format!("Expanded prompt saved for {work_item_id}");
                     true

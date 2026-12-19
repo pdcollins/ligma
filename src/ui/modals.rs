@@ -1668,15 +1668,18 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
     }
 
     let starter_model_id = "black-forest-labs/FLUX.2-klein-4B";
-    let has_cached_image_model = s
-        .hf_cached_models
-        .iter()
-        .any(|m| m.category == ModelCategory::ImageGeneration);
     let cached_starter_name = s
         .hf_cached_models
         .iter()
-        .find(|m| m.category == ModelCategory::ImageGeneration)
+        .find(|m| m.repo_id.eq_ignore_ascii_case(starter_model_id))
+        .or_else(|| {
+            s.hf_cached_models.iter().find(|m| {
+                m.category == ModelCategory::ImageGeneration
+                    && m.repo_id.to_ascii_lowercase().contains("flux")
+            })
+        })
         .map(|m| m.repo_id.clone());
+    let has_cached_image_model = cached_starter_name.is_some();
 
     let step_body = match step {
         0 => {

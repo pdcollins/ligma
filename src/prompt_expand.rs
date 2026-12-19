@@ -713,7 +713,7 @@ where
         .enumerate()
         .filter(|(_, s)| {
             s.skip_unchanged_output.is_none()
-                && s.item.expand_prompt
+                && s.item.needs_prompt_expansion(&cfg.model_id)
                 && s.item.adapter.capabilities(&s.item.model_id).uses_prompt
                 && !s.item.composite_prompt().is_empty()
         })
@@ -814,6 +814,8 @@ where
                 if let Some(neg) = &result.negative_prompt {
                     steps[idx].item.expanded_negative_prompt = Some(neg.clone());
                 }
+                steps[idx].item.expanded_source_hash =
+                    Some(steps[idx].item.expansion_fingerprint(&cfg.model_id));
                 on_event(ExpansionEvent::Expanded {
                     work_item_id: item_id,
                     result,

@@ -610,6 +610,8 @@ pub struct WorkItem {
     pub negative_prompt: String,
     pub expanded_prompt: Option<String>,
     pub expanded_negative_prompt: Option<String>,
+    #[serde(default)]
+    pub expanded_source_hash: Option<String>,
     pub prompt_format: PromptFormat,
     pub prompt_file: Option<String>,
     pub expand_prompt: bool,
@@ -644,6 +646,7 @@ impl WorkItem {
             negative_prompt: String::new(),
             expanded_prompt: None,
             expanded_negative_prompt: None,
+            expanded_source_hash: None,
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
@@ -677,6 +680,7 @@ impl WorkItem {
             negative_prompt: "camera movement, zoom, pan, tilt, morphing outfit, CGI, plastic skin, blurry".to_owned(),
             expanded_prompt: None,
             expanded_negative_prompt: None,
+            expanded_source_hash: None,
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
@@ -715,6 +719,7 @@ impl WorkItem {
             negative_prompt: String::new(),
             expanded_prompt: None,
             expanded_negative_prompt: None,
+            expanded_source_hash: None,
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
@@ -748,6 +753,7 @@ impl WorkItem {
             self.input_descriptions[idx] = desc;
             self.expanded_prompt = None;
             self.expanded_negative_prompt = None;
+            self.expanded_source_hash = None;
         }
     }
 
@@ -759,7 +765,46 @@ impl WorkItem {
             }
             self.expanded_prompt = None;
             self.expanded_negative_prompt = None;
+            self.expanded_source_hash = None;
         }
+    }
+
+    /// Deterministic fingerprint of all inputs to Local LLM prompt expansion.
+    /// Used to auto-skip Phase 1 expansion when the prompt, negative prompt,
+    /// reference descriptions, and target model/LLM have not changed.
+    pub fn expansion_fingerprint(&self, llm_model_id: &str) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, self.composite_prompt().as_bytes());
+        mix(&mut h, self.negative_prompt.as_bytes());
+        mix(&mut h, self.model_id.as_bytes());
+        mix(&mut h, self.adapter.id().as_bytes());
+        mix(&mut h, if self.expand_negative_prompt { b"1" } else { b"0" });
+        mix(&mut h, llm_model_id.as_bytes());
+        format!("{h:016x}")
+    }
+
+    /// Returns true if this work item still needs Local LLM expansion (either never
+    /// expanded or its source prompt/negative prompt/references/model changed).
+    pub fn needs_prompt_expansion(&self, llm_model_id: &str) -> bool {
+        if !self.expand_prompt {
+            return false;
+        }
+        let Some(existing) = self.expanded_prompt.as_deref() else {
+            return true;
+        };
+        if existing.trim().is_empty() {
+            return true;
+        }
+        let fp = self.expansion_fingerprint(llm_model_id);
+        self.expanded_source_hash.as_deref() != Some(fp.as_str())
     }
 
     /// Concatenates all non-empty per-reference descriptions (in reference order `0..N`)

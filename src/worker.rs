@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -103,12 +103,13 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
     Err("could not locate worker/main.py".to_owned())
 }
 
-/// RAII wrapper around the Python worker child process. Guarantees stderr is continuously
-/// drained (never deadlocking on full pipes) and the child is killed and reaped on Drop.
+/// RAII wrapper around the Python worker child process. Guarantees stdout/stderr are continuously
+/// drained (never deadlocking on full pipes or blocking cancellation) and the child is killed
+/// and reaped on Drop.
 struct ManagedWorker {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: std::sync::mpsc::Receiver<String>,
     stderr_log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -167,12 +168,28 @@ impl ManagedWorker {
             });
         }
 
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if stdout_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
         Ok(Self {
             child,
             stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
+            stdout_rx,
             stderr_log,
         })
+    }
+
+    fn kill_now(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     fn stderr_mark(&self) -> usize {
@@ -246,6 +263,12 @@ pub fn run_queue_blocking<F>(
     F: FnMut(QueueRunEvent),
 {
     let mut working_steps: Vec<PlannedStep> = steps.to_vec();
+    for step in &mut working_steps {
+        if step.item.adapter != crate::project::ModelAdapter::Mock {
+            step.item.adapter =
+                crate::project::ModelAdapter::infer_for_model(step.item.kind, &step.item.model_id);
+        }
+    }
     let mut failed_ids: HashSet<String> = HashSet::new();
     let mut completed = 0usize;
     let mut failed = 0usize;
@@ -572,22 +595,38 @@ pub fn run_queue_blocking<F>(
             continue;
         }
 
-        let mut raw = String::new();
-        let mut cancel_sent = false;
+        let mut cancel_sent_at: Option<Instant> = None;
         let mut worker_crashed = false;
 
         loop {
-            if cancel.load(Ordering::Relaxed) && !cancel_sent {
-                cancel_sent = true;
-                if let Some(sin) = w.stdin.as_mut() {
-                    let _ = writeln!(sin, r#"{{"id":{job_id},"op":"cancel"}}"#);
-                    let _ = sin.flush();
+            if cancel.load(Ordering::Relaxed) {
+                if cancel_sent_at.is_none() {
+                    cancel_sent_at = Some(Instant::now());
+                    if let Some(sin) = w.stdin.as_mut() {
+                        let _ = writeln!(sin, r#"{{"id":{job_id},"op":"cancel"}}"#);
+                        let _ = sin.flush();
+                    }
+                } else if let Some(since) = cancel_sent_at
+                    && since.elapsed() >= Duration::from_millis(400)
+                {
+                    // Worker is blocked inside model load / heavy GPU step; terminate
+                    // immediately so cancellation is instant.
+                    w.kill_now();
+                    cancelled = true;
+                    worker_crashed = true;
+                    break;
                 }
             }
 
-            raw.clear();
-            match w.stdout.read_line(&mut raw) {
-                Ok(0) => {
+            let raw = match w.stdout_rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(line) => line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        worker_crashed = true;
+                        break;
+                    }
                     // Brief grace window so stderr reader thread finishes draining crash output.
                     std::thread::sleep(Duration::from_millis(60));
                     let code = w.exit_code();
@@ -615,7 +654,9 @@ pub fn run_queue_blocking<F>(
                     });
                     break;
                 }
-                Ok(_) => {
+            };
+            {
+                {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -717,26 +758,6 @@ pub fn run_queue_blocking<F>(
                         }
                         _ => {}
                     }
-                }
-                Err(err) => {
-                    let details = w.stderr_since(stderr_mark);
-                    worker_crashed = true;
-                    failed += 1;
-                    failed_ids.insert(item_id.clone());
-                    let summary = format!("Failed reading worker output: {err}");
-                    on_event(QueueRunEvent::ItemFailed {
-                        work_item_id: item_id.clone(),
-                        message: summary.clone(),
-                        report: ExecutionReport {
-                            work_item_id: item_id.clone(),
-                            work_item_name: step.item.name.clone(),
-                            stage: stage_label.clone(),
-                            summary,
-                            details,
-                            exit_code: None,
-                        },
-                    });
-                    break;
                 }
             }
         }

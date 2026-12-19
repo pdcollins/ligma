@@ -684,7 +684,30 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         "Primary prompt describing what to generate or edit (always preserved verbatim)",
                     ));
 
-                        // 1b. Per-work-item Expand & Autotune toggle directly beneath Prompt (#1)
+                        // 2. User-authored Negative Prompt (when model supports negative prompts) (#5)
+                        if caps.uses_negative_prompt {
+                            wi_section = wi_section.child(tip(
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-neg"),
+                                    "Negative Prompt".to_owned(),
+                                    None,
+                                    s.tree_selection
+                                        == TreeSelection::WorkItemNegative(item.id.clone()),
+                                    18.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(TreeSelection::WorkItemNegative(
+                                            id_n.clone(),
+                                        ));
+                                    },
+                                ),
+                                tips,
+                                "Negative prompt: artifacts, styles, or motion to discourage during generation (used by Qwen-Image-Edit and Wan 2.2)",
+                            ));
+                        }
+
+                        // 2b. Per-work-item Expand & Autotune toggle directly beneath Prompt / Negative Prompt (#1, #5)
                         let id_exp_toggle = item.id.clone();
                         let adapter_label = item.adapter.label();
                         let toggle_on = llm_on && item.expand_prompt;
@@ -744,29 +767,6 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             tips,
                             exp_toggle_tip,
                         ));
-
-                        // 2. User-authored Negative Prompt (when model supports negative prompts)
-                        if caps.uses_negative_prompt {
-                            wi_section = wi_section.child(tip(
-                            tree_row_owned(
-                                format!("tree-wi-{idx}-neg"),
-                                "Negative Prompt".to_owned(),
-                                None,
-                                s.tree_selection
-                                    == TreeSelection::WorkItemNegative(item.id.clone()),
-                                18.0,
-                                t,
-                                accent,
-                                move |s: &mut State| {
-                                    s.select_tree_node(TreeSelection::WorkItemNegative(
-                                        id_n.clone(),
-                                    ));
-                                },
-                            ),
-                            tips,
-                            "Negative prompt: artifacts, styles, or motion to discourage during generation (used by Qwen-Image-Edit and Wan 2.2)",
-                        ));
-                        }
 
                         // 3. Expanded Prompt (always shown; disabled/greyed when Local LLM is off or expansion disabled) (#26)
                         let exp_active = llm_on && item.expand_prompt;
