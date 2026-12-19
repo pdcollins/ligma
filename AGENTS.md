@@ -11,6 +11,8 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/rust.md`](docs/context/rust.md) — Rust 2024 rules and cross-platform hygiene.
 - [`docs/context/python-worker.md`](docs/context/python-worker.md) — Planned Python venv & JSONL stdio IPC.
 - [`docs/context/flux-wan.md`](docs/context/flux-wan.md) — Planned `FluxPipeline`, `WanPipeline`, and prompt expansion notes.
+- [`docs/context/huggingface.md`](docs/context/huggingface.md) — Planned `huggingface_hub` auth (token + OAuth PKCE), `hf` CLI, and `rune::credentials`.
+- [`docs/context/local-llm.md`](docs/context/local-llm.md) — Planned `llama-server` / `llama-cli` task-by-task prompt expansion & alternatives.
 
 Overview: [`docs/architecture.md`](docs/architecture.md). Dependencies & install guide: [`docs/dependencies.md`](docs/dependencies.md). Task queue & worker loop: [`docs/tasks/README.md`](docs/tasks/README.md).
 

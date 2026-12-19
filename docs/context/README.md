@@ -11,6 +11,8 @@ Distilled, low-token Markdown references for local models with short context win
 | [rust.md](rust.md) | Rust 2024 idioms, ownership, layout, performance, concurrency rules | ~55 lines (~0.5k tok) |
 | [python-worker.md](python-worker.md) | Future Python venv, PyTorch devices (MPS/CUDA/ROCm), JSONL IPC protocol | ~70 lines (~0.45k tok) |
 | [flux-wan.md](flux-wan.md) | Future `FluxPipeline`, `WanPipeline`, offload flags, prompt expansion hook | ~75 lines (~0.4k tok) |
+| [huggingface.md](huggingface.md) | Future `huggingface_hub` auth (token + OAuth PKCE), `hf` CLI, `snapshot_download`, `rune::credentials` | ~65 lines (~0.5k tok) |
+| [local-llm.md](local-llm.md) | Future `llama-server` / `llama-cli` task-by-task prompt expansion & alternatives | ~85 lines (~0.75k tok) |
 
 ## Usage recipe (short context)
 

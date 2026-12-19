@@ -25,6 +25,8 @@ Status legend: **Required** (needed today) · **Planned** (not wired in code yet
 | `libxkbcommon` | Required (windowed) | — | `sudo pacman -S libxkbcommon` | Loaded via `dlopen` by Rune on Linux (not needed for `--snap`) |
 | `wayland` | Required (windowed) | — | `sudo pacman -S wayland` | Loaded via `dlopen` by Rune on Linux (not needed for `--snap`) |
 | `ffmpeg` | Planned (video) | `brew install ffmpeg` | `sudo pacman -S ffmpeg` | Encoding/inspecting WAN MP4 output (or via `imageio-ffmpeg`) |
+| `llama.cpp` (`llama-server` / `llama-cli`) | Planned (prompt expansion) | `brew install llama.cpp` | Build with `-DGGML_CUDA=ON` / `HIP` / `VULKAN`, or AUR `llama.cpp-*` | Local GGUF LLM server/CLI spawned per prompt-expansion task |
+| Ollama *(alternative)* | Optional | `brew install ollama` | `sudo pacman -S ollama` | Alternative local LLM runner (`keep_alive: 0`) |
 
 Verify:
 ```sh
@@ -86,10 +88,12 @@ pip install --upgrade pip
 | Package | Status | Purpose |
 | --- | --- | --- |
 | `torch` | Planned | Tensor & GPU backend (`mps` on macOS Apple Silicon; `cuda` or `rocm` on Arch Linux) |
+| `huggingface_hub[cli]` | Planned | Model downloads (`snapshot_download`, `hf_hub_download`), `hf` CLI, user auth |
 | `diffusers` | Planned | `FluxPipeline` (image) and `WanPipeline` (video) |
 | `transformers` | Planned | Text encoders and optional local prompt expansion |
 | `accelerate` | Planned | Device placement & `enable_model_cpu_offload()` |
 | `imageio` + `imageio-ffmpeg` | Planned (video) | Exporting WAN frames to MP4 via `export_to_video` |
+| `mlx-lm` *(alternative)* | Optional (macOS only) | Apple Silicon-only prompt-expansion alternative |
 
 ### Platform GPU check
 
@@ -125,7 +129,9 @@ Keep weights outside Git (e.g., default `~/.cache/huggingface` or custom `HF_HOM
 | Variable | Status | Purpose |
 | --- | --- | --- |
 | `HF_HOME` | Planned | Override Hugging Face model cache directory |
-| `HF_TOKEN` | Planned (gated models) | Auth token for gated checkpoints (never commit to Git) |
+| `HF_TOKEN` | Planned (gated models) | Auth token for gated checkpoints (prefer `rune::credentials::Credentials::system()` for desktop persistence; never commit) |
+| `HF_CLIENT_ID` | Planned (OAuth PKCE) | Public OAuth app Client ID if browser sign-in is added (no client secret) |
+| `LLAMA_SERVER_BIN` | Optional | Override path to `llama-server` binary if not on `PATH` |
 
 ---
 

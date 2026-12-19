@@ -67,8 +67,7 @@ Notes:
 
 ## Prompt expansion (optional local LLM)
 
-Planned as an opt-in pre-step controlled by the UI `expand_prompt` toggle:
-- Input: raw user prompt + target mode (`image` / `video`).
-- Output: expanded prompt string (keep original prompt editable so expansion is transparent and reversible).
-- Runtime candidates: local HTTP endpoint (e.g., `llama.cpp` / Ollama) or in-worker `transformers` small instruct model.
-- Release model memory before running FLUX/WAN if VRAM is shared.
+See [local-llm.md](local-llm.md) for `llama-server` / `llama-cli` task-by-task startup and alternatives (Ollama, `mlx-lm`, in-worker `transformers`), and [huggingface.md](huggingface.md) for user auth and downloading models.
+
+- Controlled by the UI `expand_prompt` toggle; keep the original prompt editable.
+- Release/kill the prompt-expansion model before loading FLUX/WAN when GPU/unified memory is shared.

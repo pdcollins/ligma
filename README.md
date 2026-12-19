@@ -49,6 +49,8 @@ docs/
     rust.md
     python-worker.md
     flux-wan.md
+    huggingface.md
+    local-llm.md
   tasks/                   # Git-native task queue & single-worker loop (INBOX.md, ready/, done/)
 ```
 
