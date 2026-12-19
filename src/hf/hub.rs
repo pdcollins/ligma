@@ -3,12 +3,12 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hf::auth::default_hf_home;
 use crate::hf::cache::{self, ModelCategory};
@@ -31,6 +31,7 @@ pub enum DownloadState {
     Downloading {
         repo_id: String,
         detail: String,
+        progress: Option<f32>,
         cancel: Arc<AtomicBool>,
     },
 }
@@ -54,12 +55,23 @@ impl DownloadState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DownloadEvent {
-    Progress { repo_id: String, detail: String },
-    Done { repo_id: String },
-    Cancelled { repo_id: String },
-    Error { repo_id: String, message: String },
+    Progress {
+        repo_id: String,
+        detail: String,
+        progress: Option<f32>,
+    },
+    Done {
+        repo_id: String,
+    },
+    Cancelled {
+        repo_id: String,
+    },
+    Error {
+        repo_id: String,
+        message: String,
+    },
 }
 
 #[derive(Debug)]
@@ -252,6 +264,25 @@ pub fn resolve_hf_home(override_dir: Option<&Path>) -> PathBuf {
     default_hf_home()
 }
 
+/// Extracts a `0.0..=1.0` completion fraction from `hf` / `tqdm` progress lines (e.g. `"42%|..."`).
+pub fn parse_cli_progress_percent(line: &str) -> Option<f32> {
+    let pct_idx = line.find('%')?;
+    let prefix = &line[..pct_idx];
+    let digits: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let val: f32 = digits.parse().ok()?;
+    Some((val / 100.0).clamp(0.0, 1.0))
+}
+
 /// Downloads `repo_id` into the local HF cache directory, preferring `hf download` CLI if available
 /// (with `HF_TOKEN` passed via env var only) and falling back to a pure-Rust HF cache downloader.
 pub fn download_model_to_cache<F>(
@@ -262,7 +293,7 @@ pub fn download_model_to_cache<F>(
     mut on_progress: F,
 ) -> Result<(), HubError>
 where
-    F: FnMut(String),
+    F: FnMut(String, Option<f32>) + Send + 'static,
 {
     let hf_home = resolve_hf_home(hf_cache_override);
     if cancel.load(Ordering::Relaxed) {
@@ -270,8 +301,8 @@ where
     }
 
     if let Some(hf_bin) = find_hf_cli() {
-        on_progress(format!("Downloading {repo_id} via hf CLI..."));
-        return download_via_hf_cli(&hf_bin, repo_id, &hf_home, token, cancel);
+        on_progress(format!("Downloading {repo_id} via hf CLI..."), Some(0.0));
+        return download_via_hf_cli(&hf_bin, repo_id, &hf_home, token, cancel, on_progress);
     }
 
     download_via_http(repo_id, &hf_home, token, cancel, on_progress)
@@ -292,13 +323,17 @@ fn find_hf_cli() -> Option<PathBuf> {
     None
 }
 
-fn download_via_hf_cli(
+fn download_via_hf_cli<F>(
     hf_bin: &Path,
     repo_id: &str,
     hf_home: &Path,
     token: Option<&str>,
     cancel: &Arc<AtomicBool>,
-) -> Result<(), HubError> {
+    mut on_progress: F,
+) -> Result<(), HubError>
+where
+    F: FnMut(String, Option<f32>) + Send + 'static,
+{
     let mut cmd = Command::new(hf_bin);
     cmd.arg("download")
         .arg(repo_id)
@@ -312,6 +347,44 @@ fn download_via_hf_cli(
     }
 
     let mut child = cmd.spawn()?;
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        let repo = repo_id.to_owned();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(pipe);
+            let mut last_line = String::new();
+            let mut saw_auth_err = false;
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match reader.read_until(b'\r', &mut raw) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&raw);
+                        for segment in text.split('\n') {
+                            let trimmed = segment.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if trimmed.contains("401")
+                                || trimmed.contains("403")
+                                || trimmed.contains("Gated")
+                            {
+                                saw_auth_err = true;
+                            }
+                            if let Some(frac) = parse_cli_progress_percent(trimmed) {
+                                let pct = (frac * 100.0).round() as u32;
+                                on_progress(format!("Downloading {repo} ({pct}%)"), Some(frac));
+                            }
+                            last_line = trimmed.to_owned();
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            (last_line, saw_auth_err)
+        })
+    });
+
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -319,25 +392,20 @@ fn download_via_hf_cli(
             return Err(HubError::Cancelled);
         }
         if let Some(status) = child.try_wait()? {
+            let (last_line, saw_auth_err) = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
             if status.success() {
                 return Ok(());
             }
-            let mut stderr_msg = String::new();
-            if let Some(mut err_pipe) = child.stderr.take() {
-                let _ = err_pipe.read_to_string(&mut stderr_msg);
-            }
-            if stderr_msg.contains("401")
-                || stderr_msg.contains("403")
-                || stderr_msg.contains("Gated")
-            {
+            if saw_auth_err {
                 return Err(HubError::Unauthorized(repo_id.to_owned()));
             }
-            let summary = stderr_msg
-                .lines()
-                .last()
-                .unwrap_or("hf download failed")
-                .trim()
-                .to_owned();
+            let summary = if last_line.is_empty() {
+                "hf download failed".to_owned()
+            } else {
+                last_line
+            };
             return Err(HubError::Network(summary));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -352,7 +420,7 @@ fn download_via_http<F>(
     mut on_progress: F,
 ) -> Result<(), HubError>
 where
-    F: FnMut(String),
+    F: FnMut(String, Option<f32>),
 {
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
@@ -360,7 +428,7 @@ where
         .build()
         .new_agent();
 
-    on_progress(format!("Fetching manifest for {repo_id}..."));
+    on_progress(format!("Fetching manifest for {repo_id}..."), Some(0.0));
     let meta_url = format!("{HF_API_MODELS}/{repo_id}");
     let mut req = agent.get(&meta_url).header("User-Agent", "ligma/0.1");
     if let Some(tok) = token {
@@ -406,15 +474,16 @@ where
     fs::create_dir_all(&snap_dir)?;
     fs::create_dir_all(&refs_dir)?;
 
-    let total = siblings.len();
+    let total = siblings.len().max(1);
     for (idx, filename) in siblings.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(HubError::Cancelled);
         }
-        on_progress(format!(
-            "Downloading {repo_id} ({}/{total}): {filename}",
-            idx + 1
-        ));
+        let base_frac = idx as f32 / total as f32;
+        on_progress(
+            format!("Downloading {repo_id} ({}/{total}): {filename}", idx + 1),
+            Some(base_frac),
+        );
 
         let target = snap_dir.join(filename);
         if let Some(parent) = target.parent() {
@@ -436,10 +505,20 @@ where
             )));
         }
 
+        let content_len = fresp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0);
+
         let tmp = target.with_extension("part");
         let mut out = fs::File::create(&tmp)?;
         let mut reader = fresp.body_mut().as_reader();
         let mut buf = [0u8; 64 * 1024];
+        let mut written = 0u64;
+        let mut last_report = Instant::now();
+
         loop {
             if cancel.load(Ordering::Relaxed) {
                 drop(out);
@@ -451,6 +530,23 @@ where
                 break;
             }
             out.write_all(&buf[..n])?;
+            written = written.saturating_add(n as u64);
+
+            if last_report.elapsed() >= Duration::from_millis(120) {
+                last_report = Instant::now();
+                let file_frac = content_len
+                    .map(|len| (written as f32 / len as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.5);
+                let overall = ((idx as f32 + file_frac) / total as f32).clamp(0.0, 1.0);
+                let pct = (overall * 100.0).round() as u32;
+                on_progress(
+                    format!(
+                        "Downloading {repo_id} ({}/{total}, {pct}%): {filename}",
+                        idx + 1
+                    ),
+                    Some(overall),
+                );
+            }
         }
         out.flush()?;
         drop(out);
@@ -458,6 +554,7 @@ where
     }
 
     fs::write(refs_dir.join("main"), sha)?;
+    on_progress(format!("Downloaded {repo_id} (100%)"), Some(1.0));
     Ok(())
 }
 
@@ -502,11 +599,25 @@ mod tests {
     }
 
     #[test]
+    fn parse_cli_progress_percent_extracts_fraction() {
+        assert_eq!(
+            parse_cli_progress_percent("Fetching 8 files:  42%|████"),
+            Some(0.42)
+        );
+        assert_eq!(
+            parse_cli_progress_percent("100%|████████| 1.2G/1.2G"),
+            Some(1.0)
+        );
+        assert_eq!(parse_cli_progress_percent("no percent here"), None);
+    }
+
+    #[test]
     fn download_state_cancellation_flag_works() {
         let cancel = Arc::new(AtomicBool::new(false));
         let state = DownloadState::Downloading {
             repo_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
             detail: "Downloading...".to_owned(),
+            progress: Some(0.42),
             cancel: cancel.clone(),
         };
         assert!(state.is_downloading());

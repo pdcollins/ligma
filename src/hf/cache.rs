@@ -210,6 +210,26 @@ pub fn scan_hf_cache(
     Ok(models)
 }
 
+/// Safely removes a cached Hugging Face model directory (`models--*`) that is a direct child
+/// of `hub_dir`. Refuses paths outside `hub_dir` or without the `models--` prefix.
+pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), CacheError> {
+    let hub_canon = fs::canonicalize(hub_dir)?;
+    let model_canon = fs::canonicalize(model_path)?;
+    let is_direct_child = model_canon.parent() == Some(hub_canon.as_path());
+    let has_models_prefix = model_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("models--"));
+    if !is_direct_child || !has_models_prefix {
+        return Err(CacheError(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to delete path outside Hugging Face hub cache",
+        )));
+    }
+    fs::remove_dir_all(&model_canon)?;
+    Ok(())
+}
+
 fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>) {
     let Ok(entries) = fs::read_dir(snapshots_dir) else {
         return (0, Vec::new());
@@ -363,6 +383,29 @@ mod tests {
             .find(|m| m.repo_id == "Qwen/Qwen3-8B-GGUF")
             .unwrap();
         assert_eq!(qwen.category, ModelCategory::Other);
+
+        let _ = fs::remove_dir_all(&hub);
+    }
+
+    #[test]
+    fn delete_cached_model_removes_valid_entry_and_blocks_outside_paths() {
+        let hub = temp_hub("delete");
+        seed_model(&hub, "models--Qwen--Qwen3-8B-GGUF", 1024, "qwen3.gguf");
+        let target = hub.join("models--Qwen--Qwen3-8B-GGUF");
+        assert!(target.is_dir());
+
+        // Must refuse a sibling directory that is not a models-- cache dir.
+        let non_model = hub.join("other-dir");
+        fs::create_dir_all(&non_model).unwrap();
+        assert!(delete_cached_model(&hub, &non_model).is_err());
+        assert!(non_model.is_dir());
+
+        // Must refuse parent/unrelated path.
+        assert!(delete_cached_model(&hub, &hub).is_err());
+
+        // Deletes valid models-- directory cleanly.
+        delete_cached_model(&hub, &target).unwrap();
+        assert!(!target.exists());
 
         let _ = fs::remove_dir_all(&hub);
     }
