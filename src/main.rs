@@ -1,178 +1,345 @@
-//! Minimal Rune shell for ligma (Local Image Generation and Media Application).
-//! Starts from Rune's `examples/hello` pattern: single state struct, declarative view,
-//! spring-animated switch, and headless verification via `--snap` / `--tree`.
+//! ligma — Local Image Generation and Media Application.
+//! Native GPU-rendered Rust UI built with Rune.
 //!
-//! Run:     `cargo run`
-//! Headless:`cargo run -- --snap target/ligma.png --scene video`
+//! Run:      `cargo run`
+//! Headless: `cargo run -- --snap target/ligma.png`
 
 #![forbid(unsafe_code)]
 
 use rune::tok::{self, Theme, motion, radius, type_};
-use rune::{AppSpec, Cx, El, col, el, row, text};
+use rune::{AppSpec, Color, Cx, El, Icon, col, el, hairline, icon, row, text};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Mode {
-    #[default]
-    Image,
-    Video,
+const TITLE_BAR_H: f32 = 36.0;
+const STATUS_BAR_H: f32 = 26.0;
+const MENU_RAIL_W: f32 = 48.0;
+const MENU_DRAWER_W: f32 = 264.0;
+
+const ICON_SETTINGS: Icon = Icon {
+    name: "settings",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>"#,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuTab {
+    Settings,
 }
 
-impl Mode {
-    fn title(self) -> &'static str {
+impl MenuTab {
+    fn key(self) -> &'static str {
         match self {
-            Mode::Image => "Image (FLUX)",
-            Mode::Video => "Video (WAN)",
+            MenuTab::Settings => "menu-settings",
         }
     }
 
-    fn pipeline_note(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Mode::Image => "PyTorch / diffusers · FLUX image pipeline (not wired yet)",
-            Mode::Video => "PyTorch / diffusers · WAN video pipeline (not wired yet)",
+            MenuTab::Settings => "Settings",
+        }
+    }
+
+    fn icon(self) -> &'static Icon {
+        match self {
+            MenuTab::Settings => &ICON_SETTINGS,
         }
     }
 }
 
-#[derive(Default)]
 struct State {
-    mode: Mode,
-    expand_prompt: bool,
-    light: bool,
+    project_name: String,
+    status_text: String,
+    active_menu: Option<MenuTab>,
+    dark_mode: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            project_name: "Untitled".to_owned(),
+            status_text: "Ready".to_owned(),
+            active_menu: None,
+            dark_mode: true,
+        }
+    }
+}
+
+impl State {
+    fn toggle_menu(&mut self, tab: MenuTab) {
+        if self.active_menu == Some(tab) {
+            self.active_menu = None;
+        } else {
+            self.active_menu = Some(tab);
+        }
+    }
+
+    fn title_text(&self) -> String {
+        format!("ligma - {}", self.project_name)
+    }
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    let dark = !s.light;
+    let dark = s.dark_mode;
     let t = tok::theme(dark);
     let accent = tok::accent(0, dark);
 
-    let header = row()
+    let title_bar = row()
+        .key("title-bar")
         .w_full()
-        .justify_between()
-        .items_center()
-        .gap(12.0)
+        .h(TITLE_BAR_H)
+        .px(12.0)
+        .center()
+        .fill(t.card)
         .child(
-            col()
-                .gap(2.0)
-                .shrink()
-                .child(text("ligma").font(type_::TITLE).color(t.text))
-                .child(
-                    text("Local Image Generation and Media Application")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .truncate(),
-                ),
-        )
-        .child(status_pill("Backend: idle", t));
+            text(s.title_text())
+                .key("title-bar-text")
+                .font(type_::TITLE)
+                .color(t.text)
+                .truncate(),
+        );
 
-    let mode_bar = row()
-        .key("mode-bar")
+    let menu_bar = col()
+        .key("menu-bar")
         .role("tablist")
-        .gap(4.0)
-        .padding(4.0)
-        .radius(radius::MD)
-        .fill(t.control_track)
-        .child(mode_tab(
-            "mode-image",
-            Mode::Image,
-            s.mode == Mode::Image,
-            t,
-            accent,
-        ))
-        .child(mode_tab(
-            "mode-video",
-            Mode::Video,
-            s.mode == Mode::Video,
+        .w(MENU_RAIL_W)
+        .h_full()
+        .py(8.0)
+        .gap(6.0)
+        .items_center()
+        .fill(t.card)
+        .child(menu_rail_button(
+            MenuTab::Settings,
+            s.active_menu == Some(MenuTab::Settings),
             t,
             accent,
         ));
 
-    let expand_card = card(t).key("stage-prompt").child(
-        row()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap(12.0)
-            .child(
-                col()
-                    .gap(2.0)
-                    .shrink()
-                    .child(
-                        text("1. Prompt & expansion")
-                            .font(type_::LABEL)
-                            .color(t.text),
-                    )
-                    .child(
-                        text(if s.expand_prompt {
-                            "Local LLM expansion enabled (stub)"
-                        } else {
-                            "Direct prompt input (stub)"
-                        })
+    let workspace_panel = col()
+        .key("workspace-panel")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(t.bg)
+        .child(panel_header("Workspace", t))
+        .child(hairline(t.separator))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .min_h(0.0)
+                .padding(20.0)
+                .gap(6.0)
+                .child(
+                    text("Editing workspace")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text("Prompts, references, and generation controls will appear here.")
                         .font(type_::BODY)
                         .color(t.text_secondary)
                         .wrap(),
-                    ),
-            )
-            .child(toggle_switch(
-                "expand-switch",
-                "expand-knob",
-                "Expand prompt",
-                s.expand_prompt,
-                t,
-                accent,
-                |s: &mut State| s.expand_prompt = !s.expand_prompt,
-            )),
-    );
+                ),
+        );
 
-    let generation_card = stage_card(
-        "stage-generation",
-        "2. Generation worker",
-        s.mode.pipeline_note(),
-        t,
-    );
+    let preview_panel = col()
+        .key("preview-panel")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(t.bg)
+        .child(panel_header("Preview", t))
+        .child(hairline(t.separator))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .min_h(0.0)
+                .padding(20.0)
+                .center()
+                .gap(6.0)
+                .child(
+                    text("Output preview")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text("Generated images and videos will render here.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
 
-    let output_card = stage_card(
-        "stage-output",
-        "3. Output preview",
-        "Generated stills and clips will render here.",
-        t,
-    );
+    let main_split = row()
+        .key("main-split")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(workspace_panel)
+        .child(vertical_divider(t.separator))
+        .child(preview_panel);
+
+    let mut body = row()
+        .key("shell-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(menu_bar)
+        .child(vertical_divider(t.separator));
+
+    if let Some(tab) = s.active_menu {
+        body = body
+            .child(menu_drawer(s, tab, t, accent))
+            .child(vertical_divider(t.separator));
+    }
+
+    body = body.child(main_split);
+
+    let status_bar = row()
+        .key("status-bar")
+        .w_full()
+        .h(STATUS_BAR_H)
+        .px(12.0)
+        .items_center()
+        .fill(t.card)
+        .child(
+            text(s.status_text.clone())
+                .key("status-bar-text")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        );
 
     col()
         .w_full()
         .h_full()
-        .padding(24.0)
-        .gap(16.0)
+        .min_h(0.0)
         .fill(t.bg)
-        .child(header)
-        .child(mode_bar)
-        .child(expand_card)
-        .child(generation_card)
-        .child(output_card)
+        .child(title_bar)
+        .child(hairline(t.separator))
+        .child(body)
+        .child(hairline(t.separator))
+        .child(status_bar)
 }
 
-fn mode_tab(key: &'static str, mode: Mode, selected: bool, t: Theme, accent: rune::Color) -> El {
-    el().key(key)
+fn menu_rail_button(tab: MenuTab, active: bool, t: Theme, accent: Color) -> El {
+    let icon_color = if active { accent } else { t.text_secondary };
+    let mut btn = el()
+        .key(tab.key())
         .role("tab")
-        .label(mode.title())
-        .a11y_selected(selected)
+        .label(tab.label())
+        .a11y_selected(active)
         .focusable(true)
-        .grow(1.0)
-        .h(30.0)
-        .center()
+        .size(34.0, 34.0)
         .radius(radius::SM)
-        .fill(if selected {
-            accent
-        } else {
-            t.control_track.alpha(0.0)
-        })
-        .hover_fill(if selected { accent } else { t.hover })
+        .center()
+        .fill(if active { t.hover } else { t.card.alpha(0.0) })
+        .hover_fill(t.hover)
         .motion(motion::SNAPPY)
-        .on_press(move |s: &mut State| s.mode = mode)
-        .child(text(mode.title()).font(type_::LABEL).color(if selected {
-            t.knob
-        } else {
-            t.text_secondary
-        }))
+        .on_press(move |s: &mut State| s.toggle_menu(tab))
+        .child(icon(tab.icon(), 18.0).color(icon_color));
+
+    if active {
+        btn = btn.child(
+            el().key("menu-active-indicator")
+                .size(2.5, 18.0)
+                .radius(1.25)
+                .fill(accent)
+                .absolute(-7.0, 8.0),
+        );
+    }
+
+    btn
+}
+
+fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
+    let content = match tab {
+        MenuTab::Settings => settings_drawer_content(s, t, accent),
+    };
+
+    col()
+        .key("menu-drawer")
+        .w(MENU_DRAWER_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.card)
+        .child(panel_header(tab.label(), t))
+        .child(hairline(t.separator))
+        .child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .min_h(0.0)
+                .padding(14.0)
+                .gap(12.0)
+                .child(content),
+        )
+}
+
+fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    col()
+        .key("settings-drawer")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("APPEARANCE")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(10.0)
+                .padding(10.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(
+                    col()
+                        .shrink()
+                        .gap(2.0)
+                        .child(text("Dark theme").font(type_::LABEL).color(t.text))
+                        .child(
+                            text(if s.dark_mode { "Dark" } else { "Light" })
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(toggle_switch(
+                    "theme-switch",
+                    "theme-knob",
+                    "Dark theme",
+                    s.dark_mode,
+                    t,
+                    accent,
+                    |s: &mut State| {
+                        s.dark_mode = !s.dark_mode;
+                        s.status_text = if s.dark_mode {
+                            "Theme: Dark".to_owned()
+                        } else {
+                            "Theme: Light".to_owned()
+                        };
+                    },
+                )),
+        )
+}
+
+fn panel_header(title: &'static str, t: Theme) -> El {
+    row()
+        .w_full()
+        .h(32.0)
+        .px(12.0)
+        .items_center()
+        .child(text(title).font(type_::SECTION).color(t.text_secondary))
+}
+
+fn vertical_divider(color: Color) -> El {
+    el().w(1.0).h_full().fill(color)
 }
 
 fn toggle_switch(
@@ -181,7 +348,7 @@ fn toggle_switch(
     label: &'static str,
     on: bool,
     t: Theme,
-    accent: rune::Color,
+    accent: Color,
     on_press: fn(&mut State),
 ) -> El {
     let knob = el()
@@ -203,56 +370,20 @@ fn toggle_switch(
         .child(knob)
 }
 
-fn card(t: Theme) -> El {
-    col()
-        .w_full()
-        .padding(14.0)
-        .gap(4.0)
-        .radius(radius::MD)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-}
-
-fn stage_card(key: &'static str, title: &'static str, detail: &'static str, t: Theme) -> El {
-    card(t)
-        .key(key)
-        .child(text(title).font(type_::LABEL).color(t.text))
-        .child(
-            text(detail)
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .wrap(),
-        )
-}
-
-fn status_pill(label: &'static str, t: Theme) -> El {
-    row()
-        .key("backend-status")
-        .px(10.0)
-        .py(4.0)
-        .radius(999.0)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .center_y()
-        .child(
-            text(label)
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary),
-        )
-}
-
 fn main() {
     rune::run(AppSpec::<State> {
-        min_size: Some((420.0, 340.0)),
+        min_size: Some((720.0, 480.0)),
         scenes: &[
             ("default", |_| {}),
-            ("video", |s| {
-                s.mode = Mode::Video;
-                s.expand_prompt = true;
+            ("settings", |s| {
+                s.active_menu = Some(MenuTab::Settings);
             }),
-            ("light", |s| s.light = true),
+            ("light", |s| {
+                s.dark_mode = false;
+                s.active_menu = Some(MenuTab::Settings);
+            }),
         ],
-        ..AppSpec::new("ligma", (560.0, 360.0), State::default, view)
+        ..AppSpec::new("ligma", (1120.0, 720.0), State::default, view)
     });
 }
 
@@ -261,56 +392,76 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
-    #[test]
-    fn mode_tabs_switch_between_image_and_video() {
+    fn new_runtime() -> Runtime<State> {
         let env = Env {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(State::default(), view, (560.0, 360.0), env);
+        let mut rt = Runtime::new(State::default(), view, (1120.0, 720.0), env);
         rt.frame(0.0);
-        assert_eq!(rt.state.mode, Mode::Image);
-
-        let (x, y) = rt.find("mode-video").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.mode, Mode::Video);
-
-        let (x, y) = rt.find("mode-image").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.mode, Mode::Image);
+        rt
     }
 
     #[test]
-    fn expand_switch_flips_and_springs_across() {
-        let env = Env {
-            system_dark: true,
-            scale: 2.0,
-        };
-        let mut rt = Runtime::new(State::default(), view, (560.0, 360.0), env);
-        rt.frame(0.0);
-        let knob_x = |rt: &Runtime<State>| rt.presented("expand-knob").unwrap().0[0];
-        let off = knob_x(&rt);
+    fn shell_layout_regions_and_spatial_ordering() {
+        let rt = new_runtime();
 
-        let (x, y) = rt.find("expand-switch").unwrap();
+        assert_eq!(rt.state.title_text(), "ligma - Untitled");
+        assert_eq!(rt.state.status_text, "Ready");
+        assert!(rt.find("menu-drawer").is_none());
+
+        let (title_r, _) = rt.presented("title-bar").unwrap();
+        let (body_r, _) = rt.presented("shell-body").unwrap();
+        let (status_r, _) = rt.presented("status-bar").unwrap();
+        assert!(title_r[1] < body_r[1]);
+        assert!(body_r[1] + body_r[3] <= status_r[1] + 2.0);
+        assert!(status_r[1] + status_r[3] <= 720.5);
+        assert!(title_r[2] >= 1119.0);
+
+        let (rail_r, _) = rt.presented("menu-bar").unwrap();
+        let (ws_r, _) = rt.presented("workspace-panel").unwrap();
+        let (pv_r, _) = rt.presented("preview-panel").unwrap();
+        assert!(rail_r[0] < ws_r[0]);
+        assert!(ws_r[0] + ws_r[2] <= pv_r[0] + 2.0);
+        assert!((ws_r[2] - pv_r[2]).abs() <= 2.0);
+        assert!(pv_r[0] + pv_r[2] <= 1120.5);
+    }
+
+    #[test]
+    fn menu_settings_toggles_drawer_open_and_closed() {
+        let mut rt = new_runtime();
+        assert_eq!(rt.state.active_menu, None);
+        assert!(rt.find("menu-drawer").is_none());
+
+        let (x, y) = rt.find("menu-settings").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
-        for _ in 0..6 {
-            rt.frame(1.0 / 60.0);
-        }
-        assert!(rt.state.expand_prompt);
-        let mid = knob_x(&rt);
-        for _ in 0..60 {
-            rt.frame(1.0 / 60.0);
-        }
-        let on = knob_x(&rt);
-        assert!(
-            off < mid && mid < on,
-            "the knob travels: {off} -> {mid} -> {on}"
-        );
-        assert!((on - off - 16.0).abs() < 0.01, "and lands 16 points over");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_menu, Some(MenuTab::Settings));
+        assert!(rt.find("menu-drawer").is_some());
+
+        let (x, y) = rt.find("menu-settings").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_menu, None);
+        assert!(rt.find("menu-drawer").is_none());
+    }
+
+    #[test]
+    fn theme_switch_toggles_dark_mode_and_updates_status() {
+        let mut rt = new_runtime();
+        let (x, y) = rt.find("menu-settings").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.dark_mode);
+        let (sx, sy) = rt.find("theme-switch").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.dark_mode);
+        assert_eq!(rt.state.status_text, "Theme: Light");
     }
 }
