@@ -260,6 +260,19 @@ pub(crate) fn context_menu_overlay(
                     move |s| s.restore_work_item_from_output(rec_id.clone()),
                 ));
             }
+            if *from_preview {
+                c = c.child(hairline(t.separator)).child(context_menu_item(
+                    "ctx-preview-toggle",
+                    if s.config.preview_enabled {
+                        "Disable Previews"
+                    } else {
+                        "Enable Previews"
+                    },
+                    t.text,
+                    t.hover,
+                    |s| s.toggle_preview_enabled(),
+                ));
+            }
             c
         }
         ContextMenuTarget::ReferenceInput {
@@ -323,6 +336,80 @@ pub(crate) fn context_menu_overlay(
                     }
                 },
             ))
+        }
+        ContextMenuTarget::PreviewArea => col()
+            .key("preview-area-context-menu")
+            .w(menu_w)
+            .padding(5.0)
+            .gap(2.0)
+            .radius(radius::MD)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .shadow(6.0, 18.0, t.shadow)
+            .absolute(left, top)
+            .child(context_menu_item(
+                "ctx-preview-toggle",
+                if s.config.preview_enabled {
+                    "Disable Previews"
+                } else {
+                    "Enable Previews"
+                },
+                t.text,
+                t.hover,
+                |s| s.toggle_preview_enabled(),
+            )),
+        ContextMenuTarget::ErrorReport { work_item_id } => {
+            let report_opt = s.work_item_reports.get(work_item_id).cloned().or_else(|| {
+                if let crate::workspace::PreviewContent::Report(r) = &s.preview
+                    && r.work_item_id == *work_item_id
+                {
+                    Some(r.clone())
+                } else {
+                    None
+                }
+            });
+            let Some(report) = report_opt else {
+                return el();
+            };
+            let copy_body = report.formatted_text();
+            let export_rep = report.clone();
+            let view_id = work_item_id.clone();
+
+            col()
+                .key("error-report-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item(
+                    "ctx-report-view",
+                    "View Error Report",
+                    t.text,
+                    t.hover,
+                    move |s| s.show_work_item_report(&view_id),
+                ))
+                .child(context_menu_item_tx(
+                    "ctx-report-copy",
+                    "Copy Error Report",
+                    t.text,
+                    t.hover,
+                    move |s, tx| {
+                        s.context_menu = None;
+                        tx.copy(copy_body.clone());
+                        s.status_text = "Copied error report to clipboard".to_owned();
+                    },
+                ))
+                .child(context_menu_item_tx(
+                    "ctx-report-export",
+                    "Export Error Report...",
+                    accent,
+                    t.hover,
+                    move |s, tx| s.export_error_report(export_rep.clone(), tx),
+                ))
         }
     };
 

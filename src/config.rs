@@ -108,6 +108,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub enable_tooltips: bool,
     #[serde(default = "default_true")]
+    pub preview_enabled: bool,
+    #[serde(default = "default_true")]
     pub autosave_enabled: bool,
     #[serde(default = "default_autosave_interval_secs")]
     pub autosave_interval_secs: u64,
@@ -125,6 +127,7 @@ impl Default for AppConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             dark_mode: true,
             enable_tooltips: true,
+            preview_enabled: true,
             autosave_enabled: true,
             autosave_interval_secs: default_autosave_interval_secs(),
             linked_projects: Vec::new(),

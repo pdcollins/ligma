@@ -408,6 +408,10 @@ pub(crate) enum ContextMenuTarget {
         input_idx: usize,
         rel_path: Option<String>,
     },
+    PreviewArea,
+    ErrorReport {
+        work_item_id: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -455,6 +459,12 @@ pub(crate) struct State {
     pub(crate) main_split_w: f32,
     pub(crate) workspace_editor_split_frac: f32,
     pub(crate) workspace_panel_h: f32,
+    pub(crate) preview_queue_split_frac: f32,
+    pub(crate) right_panel_h: f32,
+    pub(crate) work_items_collapsed: bool,
+    pub(crate) assets_collapsed: bool,
+    pub(crate) outputs_collapsed: bool,
+    pub(crate) report_text_edit: TextEdit,
     pub(crate) hf_size_col_w: f32,
     pub(crate) config: AppConfig,
     pub(crate) config_path: PathBuf,
@@ -560,6 +570,12 @@ impl Default for State {
             main_split_w: 800.0,
             workspace_editor_split_frac: 0.52,
             workspace_panel_h: 620.0,
+            preview_queue_split_frac: 0.72,
+            right_panel_h: 620.0,
+            work_items_collapsed: false,
+            assets_collapsed: false,
+            outputs_collapsed: false,
+            report_text_edit: TextEdit::default(),
             hf_size_col_w: DEFAULT_SIZE_COL_W,
             config,
             config_path: config::default_config_path(),
@@ -2061,9 +2077,128 @@ impl State {
     pub(crate) fn show_work_item_report(&mut self, work_item_id: &str) {
         self.context_menu = None;
         if let Some(report) = self.work_item_reports.get(work_item_id).cloned() {
+            self.report_text_edit = TextEdit::new(report.formatted_text());
             self.preview = PreviewContent::Report(report);
             self.status_text = format!("Viewing failure report for {work_item_id}");
         }
+    }
+
+    pub(crate) fn toggle_preview_enabled(&mut self) {
+        self.context_menu = None;
+        self.config.preview_enabled = !self.config.preview_enabled;
+        self.status_text = if self.config.preview_enabled {
+            "Previews enabled".to_owned()
+        } else {
+            "Previews disabled".to_owned()
+        };
+        self.spawn_save_config();
+    }
+
+    pub(crate) fn toggle_local_llm_enabled(&mut self) {
+        let first_llm_id = self
+            .hf_cached_models
+            .iter()
+            .find(|m| m.category == crate::hf::cache::ModelCategory::LocalInference)
+            .map(|m| m.repo_id.clone());
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let next = !handle.project.system.local_llm.enabled;
+        handle.project.system.local_llm.enabled = next;
+        if next
+            && handle.project.system.local_llm.model_id.is_empty()
+            && let Some(first_llm) = first_llm_id
+        {
+            handle.project.system.local_llm.model_id = first_llm.clone();
+            self.simple_sys.llm_model_id = TextEdit::new(&first_llm);
+        }
+        // Flag previously completed/skipped prompt-using items to re-run since prompt
+        // expansion state changed (#5).
+        for wi in &handle.project.work_items {
+            if wi.adapter.capabilities(&wi.model_id).uses_prompt
+                && matches!(
+                    self.work_item_states.get(&wi.id),
+                    Some(WorkItemRunState::Completed | WorkItemRunState::Skipped)
+                )
+            {
+                self.work_item_states
+                    .insert(wi.id.clone(), WorkItemRunState::Idle);
+            }
+        }
+        self.status_text = if next {
+            "Local LLM prompt expansion enabled — affected items flagged to re-run".to_owned()
+        } else {
+            "Local LLM prompt expansion disabled — affected items flagged to re-run".to_owned()
+        };
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn clear_finished_queue_and_reports(&mut self) {
+        self.job_coordinator.clear_finished();
+        self.coordinator_queue = self.job_coordinator.snapshot_queue();
+        self.work_item_reports.clear();
+        if matches!(self.preview, PreviewContent::Report(_)) {
+            self.preview = PreviewContent::Empty;
+            self.report_text_edit = TextEdit::default();
+        }
+        self.status_text = "Cleared finished queue entries and error reports".to_owned();
+    }
+
+    pub(crate) fn export_error_report(&mut self, report: ExecutionReport, tx: &mut Tx) {
+        self.context_menu = None;
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let slug: String = report
+            .work_item_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let default_name = format!(
+            "{}-error-report.txt",
+            if slug.trim_matches('-').is_empty() {
+                "ligma"
+            } else {
+                slug.trim_matches('-')
+            }
+        );
+        let body = report.formatted_text();
+        let opts = FileDialogOptions {
+            title: "Export Error Report".to_owned(),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            file_name: Some(default_name),
+            filters: vec![("Text files".to_owned(), vec!["txt".to_owned(), "log".to_owned()])],
+            ..FileDialogOptions::default()
+        };
+        tx.save_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(dest)) => {
+                let dest_clone = dest.clone();
+                let text_to_write = body.clone();
+                let tx_clone = event_tx.clone();
+                let waker_clone = waker.clone();
+                s.status_text = format!("Exporting error report to {}...", dest.display());
+                let _ = rune::task::spawn("export-error-report", move || {
+                    let res = std::fs::write(&dest_clone, text_to_write)
+                        .map(|_| dest_clone)
+                        .map_err(|e| e.to_string());
+                    let _ = tx_clone.send(AppEvent::FileExported(res));
+                    (waker_clone)();
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                s.status_text = format!("Export dialog unavailable: {err}");
+            }
+        });
     }
 
     pub(crate) fn spawn_load_prompt_file(&mut self, rel_path: String) {
@@ -4010,12 +4145,21 @@ mod tests {
 
     #[test]
     fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
-        let mut rt = new_runtime();
+        let mut init_state = State::default();
         let handle = ProjectHandle {
             root: PathBuf::from("/tmp/ws-test"),
             project: Project::new("WS Test"),
         };
-        assert!(rt.state.apply_event(AppEvent::ProjectOpened(Ok(handle))));
+        assert!(init_state.apply_event(AppEvent::ProjectOpened(Ok(handle))));
+        let mut rt = Runtime::new(
+            init_state,
+            view,
+            (1120.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 2.0,
+            },
+        );
         rt.frame(1.0 / 60.0);
 
         // Verify horizontal split ordering: tree above horizontal handle above editor.

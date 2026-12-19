@@ -10,7 +10,6 @@ use rune::{
 };
 
 use crate::hf::cache::{self, ModelCategory};
-use crate::network::JobPhase;
 use crate::project::{
     self, DTypeMode, DeviceMode, ModelAdapter, OffloadMode, PromptFormat, QuantizationMode,
     WorkInput, WorkItem, WorkItemKind,
@@ -18,155 +17,16 @@ use crate::project::{
 use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{
     compact_button, mode_segmented_toggle, panel_header_with_meta, primary_button,
-    secondary_button, secondary_button_tx, section_header_with_help, simple_dropdown,
-    simple_field_row, simple_toggle_row, tip, tree_row, tree_row_owned,
+    secondary_button_tx, section_header_with_help, simple_dropdown, simple_field_row,
+    simple_toggle_row, tip, tree_row, tree_row_owned,
 };
-use crate::workspace::{self, ConfigEditMode, PreviewContent, TreeSelection};
+use crate::workspace::{self, ConfigEditMode, TreeSelection};
 use crate::{
     ContextMenuState, ContextMenuTarget, LigmaDragItem, MAX_SPLIT_FRAC, MIN_SPLIT_FRAC,
     RemoteServerState, State,
 };
 
 pub(crate) fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let queued_count = s
-        .active_project
-        .as_ref()
-        .map(|h| h.project.work_items.iter().filter(|w| w.queued).count())
-        .unwrap_or(0);
-
-    let run_or_cancel = if s.queue_running {
-        tip(
-            secondary_button("queue-cancel-btn", "Cancel", t, accent, |s: &mut State| {
-                s.cancel_queue_run()
-            }),
-            tips,
-            "Stop the currently running batch queue and free GPU memory",
-        )
-    } else {
-        let label = if queued_count > 0 {
-            format!("Run Queue ({queued_count})")
-        } else {
-            "Run Queue".to_owned()
-        };
-        tip(
-            el().key("queue-run-btn")
-                .role("button")
-                .label("Run queued work items")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(10.0)
-                .py(4.0)
-                .radius(radius::SM)
-                .center()
-                .fill(accent)
-                .hover_fill(accent.mix(Color::WHITE, 0.14))
-                .press_fill(accent.mix(Color::BLACK, 0.14))
-                .motion(motion::SNAPPY)
-                .on_press(|s: &mut State| s.spawn_run_queue())
-                .child(text(label).font(type_::MONO_CAPTION).color(t.knob)),
-            tips,
-            "Run all queued work items in dependency order (expands prompts via Local LLM first if enabled)",
-        )
-    };
-
-    let toolbar = row()
-        .key("workspace-toolbar")
-        .w_full()
-        .flex_wrap()
-        .px(12.0)
-        .py(6.0)
-        .justify_between()
-        .items_center()
-        .gap(6.0)
-        .child(
-            row()
-                .gap(6.0)
-                .items_center()
-                .child(tip(
-                    compact_button("wi-add-image", "+ Image", t, accent, |s| {
-                        let id = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| h.project.next_work_item_id("img"))
-                            .unwrap_or_else(project::new_uuid_v4);
-                        let (label, out_path) = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| {
-                                h.project.next_unique_work_item_name_and_path(
-                                    Some(&h.root),
-                                    "Image",
-                                    "png",
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                ("Image 1".to_owned(), "outputs/image-1.png".to_owned())
-                            });
-                        let mut item = WorkItem::new_image(id, label);
-                        item.output_path = out_path;
-                        s.add_work_item(item);
-                    }),
-                    tips,
-                    "Add a new image generation or editing work item (FLUX.2, Ideogram 4.6, Qwen-Image-Edit)",
-                ))
-                .child(tip(
-                    compact_button("wi-add-video", "+ Video", t, accent, |s| {
-                        let id = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| h.project.next_work_item_id("vid"))
-                            .unwrap_or_else(project::new_uuid_v4);
-                        let (label, out_path) = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| {
-                                h.project.next_unique_work_item_name_and_path(
-                                    Some(&h.root),
-                                    "Video",
-                                    "mp4",
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                ("Video 1".to_owned(), "outputs/video-1.mp4".to_owned())
-                            });
-                        let mut item = WorkItem::new_video(id, label);
-                        item.output_path = out_path;
-                        s.add_work_item(item);
-                    }),
-                    tips,
-                    "Add a new video generation work item (Wan 2.2 / Wan 2.1)",
-                ))
-                .child(tip(
-                    compact_button("wi-add-concat", "+ Concat", t, accent, |s| {
-                        let id = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| h.project.next_work_item_id("cat"))
-                            .unwrap_or_else(project::new_uuid_v4);
-                        let (label, out_path) = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| {
-                                h.project.next_unique_work_item_name_and_path(
-                                    Some(&h.root),
-                                    "Concat",
-                                    "mp4",
-                                )
-                            })
-                            .unwrap_or_else(|| {
-                                ("Concat 1".to_owned(), "outputs/concat-1.mp4".to_owned())
-                            });
-                        let mut item = WorkItem::new_concat(id, label);
-                        item.output_path = out_path;
-                        s.add_work_item(item);
-                    }),
-                    tips,
-                    "Add an ffmpeg lossless video concatenation step to join prior video clips",
-                )),
-        )
-        .child(run_or_cancel);
-
     let tree_pane = workspace_tree_view(s, t, accent);
     let editor_pane = workspace_editor_view(s, t, accent);
 
@@ -175,7 +35,7 @@ pub(crate) fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
         .as_ref()
         .map(|_| cache::format_bytes(s.project_files.project_total_bytes));
 
-    let mut panel = col()
+    col()
         .key("workspace-panel")
         .grow(s.workspace_split_frac)
         .h_full()
@@ -190,230 +50,16 @@ pub(crate) fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
         })
         .child(panel_header_with_meta("Workspace", workspace_size_label, t))
         .child(hairline(t.separator))
-        .child(toolbar)
-        .child(hairline(t.separator));
-
-    if !s.coordinator_queue.is_empty() || s.lan_server.is_some() {
-        panel = panel
-            .child(working_queue_bar_view(s, t, accent))
-            .child(hairline(t.separator));
-    }
-
-    panel.child(
-        col()
-            .key("workspace-vertical-split")
-            .grow(1.0)
-            .w_full()
-            .min_h(0.0)
-            .child(tree_pane)
-            .child(workspace_horizontal_handle(t, accent))
-            .child(editor_pane),
-    )
-}
-
-fn working_queue_bar_view(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let ok_color = tok::accent(4, s.config.dark_mode);
-    let warn_color = tok::accent(3, s.config.dark_mode);
-    let danger_color = tok::accent(2, s.config.dark_mode);
-
-    let active_count = s
-        .coordinator_queue
-        .iter()
-        .filter(|j| j.phase.is_active())
-        .count();
-    let has_finished = s.coordinator_queue.iter().any(|j| !j.phase.is_active());
-
-    let header_title = if active_count > 0 {
-        format!("WORKING QUEUE ({active_count} active)")
-    } else if let Some(srv) = &s.lan_server {
-        format!("WORKING QUEUE · LAN Server :{}", srv.port)
-    } else {
-        format!("WORKING QUEUE ({})", s.coordinator_queue.len())
-    };
-
-    let mut header = row()
-        .w_full()
-        .justify_between()
-        .items_center()
-        .gap(6.0)
         .child(
-            text(header_title)
-                .font(type_::SECTION)
-                .color(if active_count > 0 {
-                    accent
-                } else {
-                    t.text_secondary
-                }),
-        );
-    if has_finished {
-        header = header.child(tip(
-            el().key("working-queue-clear-btn")
-                .role("button")
-                .label("Clear finished queue entries")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(6.0)
-                .py(1.0)
-                .radius(4.0)
-                .fill(t.control_track)
-                .hover_fill(t.hover)
-                .on_press(|s: &mut State| {
-                    s.job_coordinator.clear_finished();
-                    s.coordinator_queue = s.job_coordinator.snapshot_queue();
-                })
-                .child(
-                    text("Clear Done")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                ),
-            tips,
-            "Clear completed, failed, or cancelled jobs from the queue monitor",
-        ));
-    }
-
-    let mut bar = col()
-        .key("working-queue-bar")
-        .w_full()
-        .max_h(135.0)
-        .scroll(ScrollSpec::default())
-        .px(12.0)
-        .py(6.0)
-        .gap(5.0)
-        .fill(t.card.alpha(0.65))
-        .child(header);
-
-    if s.coordinator_queue.is_empty() {
-        let port = s
-            .lan_server
-            .as_ref()
-            .map(|h| h.port)
-            .unwrap_or(s.config.server.port);
-        bar = bar.child(
-            text(format!(
-                "Listening for LAN clients on :{port} — both local runs and incoming remote jobs appear here."
-            ))
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary)
-            .wrap(),
-        );
-    } else {
-        for (idx, job) in s.coordinator_queue.iter().rev().enumerate() {
-            let owner_color = if job.owner.is_remote() {
-                warn_color
-            } else {
-                accent
-            };
-            let phase_color = match job.phase {
-                JobPhase::Running => accent,
-                JobPhase::Queued => t.text_secondary,
-                JobPhase::Completed => ok_color,
-                JobPhase::Failed => danger_color,
-                JobPhase::Cancelled => warn_color,
-            };
-            let progress_str = if job.phase == JobPhase::Running {
-                let item_part = job
-                    .active_item_name
-                    .as_deref()
-                    .map(|n| format!("{n}: "))
-                    .unwrap_or_default();
-                let step_part = if job.active_total > 0 {
-                    format!(" ({}/{})", job.active_step, job.active_total)
-                } else {
-                    String::new()
-                };
-                format!("{item_part}{}{step_part}", job.active_message)
-            } else {
-                format!(
-                    "{} · {}/{} items",
-                    job.phase.label(),
-                    job.completed_items,
-                    job.total_items
-                )
-            };
-
-            let mut top_row = row()
+            col()
+                .key("workspace-vertical-split")
+                .grow(1.0)
                 .w_full()
-                .items_center()
-                .justify_between()
-                .gap(6.0)
-                .child(
-                    row()
-                        .shrink()
-                        .items_center()
-                        .gap(6.0)
-                        .child(
-                            el().px(5.0)
-                                .py(1.0)
-                                .radius(3.0)
-                                .fill(owner_color.alpha(0.18))
-                                .child(
-                                    text(job.owner.badge())
-                                        .font(type_::MONO_CAPTION)
-                                        .color(owner_color),
-                                ),
-                        )
-                        .child(
-                            text(job.project_name.clone())
-                                .shrink()
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                        ),
-                );
-
-            if job.phase.is_active() {
-                let job_id_cancel = job.job_id.clone();
-                top_row = top_row.child(tip(
-                    el().key(format!("working-queue-cancel-{idx}"))
-                        .role("button")
-                        .label(format!("Cancel job {}", job.job_id))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(6.0)
-                        .py(1.0)
-                        .radius(4.0)
-                        .fill(danger_color.alpha(0.16))
-                        .hover_fill(danger_color.alpha(0.32))
-                        .on_press(move |s: &mut State| {
-                            s.job_coordinator.cancel_job(&job_id_cancel);
-                            s.coordinator_queue = s.job_coordinator.snapshot_queue();
-                        })
-                        .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
-                    tips,
-                    "Cancel this queued or running job",
-                ));
-            }
-
-            let job_card = col()
-                .key(format!("working-queue-job-{idx}"))
-                .w_full()
-                .gap(2.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(radius::SM)
-                .fill(t.bg)
-                .border(
-                    1.0,
-                    if job.phase == JobPhase::Running {
-                        owner_color.alpha(0.55)
-                    } else {
-                        t.card_border
-                    },
-                )
-                .child(top_row)
-                .child(
-                    text(progress_str)
-                        .w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(phase_color)
-                        .truncate(),
-                );
-            bar = bar.child(job_card);
-        }
-    }
-
-    bar
+                .min_h(0.0)
+                .child(tree_pane)
+                .child(workspace_horizontal_handle(t, accent))
+                .child(editor_pane),
+        )
 }
 
 fn workspace_horizontal_handle(t: Theme, accent: Color) -> El {
@@ -470,48 +116,253 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     };
 
     let sys_selected = s.tree_selection == TreeSelection::SystemConfig;
-    tree = tree.child(tip(
-        tree_row(
-            "tree-system-config",
-            "System Config",
-            Some("project.json"),
-            sys_selected,
-            0.0,
-            t,
-            accent,
-            |s: &mut State| s.select_tree_node(TreeSelection::SystemConfig),
-        ),
-        tips,
-        "Project-level hardware, Python runtime, VRAM offload, and Local LLM (llama-server) settings",
-    ));
+    let sys_card = col()
+        .key("section-system-config")
+        .w_full()
+        .padding(8.0)
+        .gap(4.0)
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.45))
+        .border(1.0, t.card_border)
+        .child(tip(
+            tree_row(
+                "tree-system-config",
+                "System Config",
+                Some("project.json"),
+                sys_selected,
+                0.0,
+                t,
+                accent,
+                |s: &mut State| s.select_tree_node(TreeSelection::SystemConfig),
+            ),
+            tips,
+            "Project-level hardware, Python runtime, VRAM offload, and Local LLM (llama-server) settings",
+        ));
+    tree = tree.child(sys_card);
 
     let work_items_bytes = s.project_files.total_work_items_bytes();
-    tree = tree.child(
+    let wi_chevron = if s.work_items_collapsed { "▸" } else { "▾" };
+    let wi_header = row()
+        .w_full()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .gap(6.0)
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(tip(
+                    el().key("toggle-work-items-section")
+                        .role("button")
+                        .label("Toggle Work Items section")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover_fill(t.hover)
+                        .on_press(|s: &mut State| s.work_items_collapsed = !s.work_items_collapsed)
+                        .child(
+                            text(format!(
+                                "{wi_chevron} WORK ITEMS ({})",
+                                handle.project.work_items.len()
+                            ))
+                            .font(type_::SECTION)
+                            .color(t.text_secondary),
+                        ),
+                    tips,
+                    "Expand or collapse the Work Items section",
+                ))
+                .child(
+                    text(cache::format_bytes(work_items_bytes))
+                        .key("tree-work-items-size")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(tip(
+                    compact_button("wi-add-image", "+ Image", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("img"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Image",
+                                    "png",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Image 1".to_owned(), "outputs/image-1.png".to_owned())
+                            });
+                        let mut item = WorkItem::new_image(id, label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                    }),
+                    tips,
+                    "Add a new image generation or editing work item (FLUX.2, Ideogram 4.6, Qwen-Image-Edit)",
+                ))
+                .child(tip(
+                    compact_button("wi-add-video", "+ Video", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("vid"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Video",
+                                    "mp4",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Video 1".to_owned(), "outputs/video-1.mp4".to_owned())
+                            });
+                        let mut item = WorkItem::new_video(id, label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                    }),
+                    tips,
+                    "Add a new video generation work item (Wan 2.2 / Wan 2.1)",
+                ))
+                .child(tip(
+                    compact_button("wi-add-concat", "+ Concat", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("cat"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Concat",
+                                    "mp4",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Concat 1".to_owned(), "outputs/concat-1.mp4".to_owned())
+                            });
+                        let mut item = WorkItem::new_concat(id, label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                    }),
+                    tips,
+                    "Add an ffmpeg lossless video concatenation step to join prior video clips",
+                )),
+        );
+
+    let llm_on = handle.project.system.local_llm.enabled;
+    let llm_model_summary = if handle.project.system.local_llm.model_id.trim().is_empty() {
+        "no model selected".to_owned()
+    } else {
+        handle
+            .project
+            .system
+            .local_llm
+            .model_id
+            .rsplit('/')
+            .next()
+            .unwrap_or(&handle.project.system.local_llm.model_id)
+            .to_owned()
+    };
+    let llm_quick_bar = tip(
         row()
+            .key("editor-local-llm-bar")
             .w_full()
             .justify_between()
             .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .py(4.0)
+            .radius(radius::SM)
+            .fill(if llm_on {
+                accent.alpha(0.12)
+            } else {
+                t.bg.alpha(0.6)
+            })
+            .border(1.0, if llm_on { accent.alpha(0.4) } else { t.card_border })
             .child(
-                text(format!("WORK ITEMS ({})", handle.project.work_items.len()))
-                    .font(type_::SECTION)
-                    .color(t.text_secondary),
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .shrink()
+                    .child(
+                        text("Local LLM Prompt Expansion")
+                            .font(type_::MONO_CAPTION)
+                            .color(if llm_on { t.text } else { t.text_secondary }),
+                    )
+                    .child(
+                        text(format!("({llm_model_summary})"))
+                            .shrink()
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .truncate(),
+                    ),
             )
             .child(
-                text(cache::format_bytes(work_items_bytes))
-                    .key("tree-work-items-size")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
+                el().key("editor-local-llm-toggle")
+                    .role("switch")
+                    .checked(llm_on)
+                    .label("Enable Local LLM")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .size(34.0, 18.0)
+                    .radius(9.0)
+                    .fill(if llm_on { accent } else { t.control_off })
+                    .motion(motion::SNAPPY)
+                    .on_press(|s: &mut State| s.toggle_local_llm_enabled())
+                    .child(
+                        el().key("editor-local-llm-toggle-knob")
+                            .size(14.0, 14.0)
+                            .radius(7.0)
+                            .fill(t.knob)
+                            .absolute(if llm_on { 18.0 } else { 2.0 }, 2.0),
+                    ),
             ),
+        tips,
+        "Toggle Local LLM (llama-server) prompt expansion on or off. Toggling automatically flags previously completed items to re-run with the updated prompt pipeline.",
     );
 
-    if handle.project.work_items.is_empty() {
-        tree = tree.child(
-            text("Use + Image, + Video, or + Concat above to add a work item.")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    } else {
+    let mut wi_section = col()
+        .key("section-work-items")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.45))
+        .border(1.0, t.card_border)
+        .child(wi_header)
+        .child(llm_quick_bar);
+
+    if !s.work_items_collapsed {
+        if handle.project.work_items.is_empty() {
+            wi_section = wi_section.child(
+                text("Use + Image, + Video, or + Concat above to add a work item.")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        } else {
         let danger = tok::accent(2, s.config.dark_mode);
         let ok_color = tok::accent(4, s.config.dark_mode);
 
@@ -858,14 +709,13 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 ));
 
             header_row = header_row.child(left_part).child(actions);
-            tree = tree.child(header_row);
+            wi_section = wi_section.child(header_row);
 
             if expanded {
                 let id_p = item.id.clone();
                 let id_exp = item.id.clone();
                 let id_n = item.id.clone();
                 let id_c = item.id.clone();
-                let id_rep = item.id.clone();
                 let id_browse = item.id.clone();
                 let latest_rec = handle.project.latest_output_for_work_item(&item.id);
                 let out_rel = latest_rec
@@ -884,7 +734,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let inputs_meta = format!("{} in · {}", item.inputs.len(), item.adapter.label());
 
                 if caps.uses_prompt {
-                    tree = tree.child(tip(
+                    wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-prompt"),
                             "Prompt".to_owned(),
@@ -908,7 +758,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     } else {
                         Some("pending".to_owned())
                     };
-                    tree = tree.child(tip(
+                    wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-expanded"),
                             "Expanded Prompt".to_owned(),
@@ -930,7 +780,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 }
 
                 if caps.uses_negative_prompt {
-                    tree = tree.child(tip(
+                    wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-neg"),
                             "Negative Prompt".to_owned(),
@@ -948,7 +798,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     ));
                 }
 
-                tree = tree.child(tip(
+                wi_section = wi_section.child(tip(
                     tree_row_owned(
                         format!("tree-wi-{idx}-config"),
                         "Tuning".to_owned(),
@@ -966,7 +816,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 ));
 
                 // Reference images / inputs directly inside the work item dropdown.
-                tree = tree.child(
+                wi_section = wi_section.child(
                     row()
                         .w_full()
                         .pl(26.0)
@@ -1092,7 +942,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             work_item_id: item.id.clone(),
                             input_idx: inp_idx,
                         };
-                    tree = tree.child(tip(
+                    wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-ref-{inp_idx}"),
                             ref_label,
@@ -1132,7 +982,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     .and_then(|n| n.to_str())
                     .unwrap_or(&out_rel)
                     .to_owned();
-                tree = tree.child(tip(
+                wi_section = wi_section.child(tip(
                     tree_row_owned(
                         format!("tree-wi-{idx}-output"),
                         format!("Output: {out_rel}"),
@@ -1163,28 +1013,13 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         });
                     }),
                     tips,
-                    "Click to preview · Drag onto any work item to use as input · Right-click to rename, show in file browser, export, or restore",
+                    "Click to preview · Double-click to rename · Drag onto any work item to use as input · Right-click to rename, show in file browser, export, or restore",
                 ));
-
-                if has_report {
-                    tree = tree.child(tip(
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-report"),
-                            "Error Report".to_owned(),
-                            Some("failed".to_owned()),
-                            matches!(&s.preview, PreviewContent::Report(r) if r.work_item_id == item.id),
-                            18.0,
-                            t,
-                            danger,
-                            move |s: &mut State| s.show_work_item_report(&id_rep),
-                        ),
-                        tips,
-                        "Open the read-only failure report and captured worker/LLM logs in the Preview panel",
-                    ));
-                }
             }
         }
+        }
     }
+    tree = tree.child(wi_section);
 
     if !s.project_files.prompts.is_empty() {
         tree = tree.child(
@@ -1225,77 +1060,117 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     }
 
     let assets_drop_hovered = s.drag_hover_target.as_deref() == Some("assets-section");
-    tree = tree.child(
-        row()
-            .key("tree-assets-header")
-            .w_full()
-            .justify_between()
-            .items_center()
-            .px(4.0)
-            .py(2.0)
-            .radius(4.0)
-            .fill(if assets_drop_hovered {
-                accent.alpha(0.18)
+    let assets_chevron = if s.assets_collapsed { "▸" } else { "▾" };
+    let mut assets_section = col()
+        .key("section-assets")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(if assets_drop_hovered {
+            accent.alpha(0.14)
+        } else {
+            t.card.alpha(0.45)
+        })
+        .border(
+            1.0,
+            if assets_drop_hovered {
+                accent
             } else {
-                t.bg.alpha(0.0)
-            })
-            .on_drop_hover(|s: &mut State, hovered: bool, _tx: &mut Tx| {
-                if hovered {
-                    s.drag_hover_target = Some("assets-section".to_owned());
-                } else if s.drag_hover_target.as_deref() == Some("assets-section") {
-                    s.drag_hover_target = None;
-                }
-            })
-            .on_drop_files(|s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
+                t.card_border
+            },
+        )
+        .on_drop_hover(|s: &mut State, hovered: bool, _tx: &mut Tx| {
+            if hovered {
+                s.drag_hover_target = Some("assets-section".to_owned());
+            } else if s.drag_hover_target.as_deref() == Some("assets-section") {
                 s.drag_hover_target = None;
-                if !files.is_empty() {
-                    s.spawn_import_assets_to_project(files.to_vec());
-                }
-            })
-            .child(
-                text(format!("ASSETS ({})", s.project_files.assets.len()))
-                    .font(type_::SECTION)
-                    .color(t.text_secondary),
-            )
-            .child(
-                text(cache::format_bytes(s.project_files.assets_bytes))
+            }
+        })
+        .on_drop_files(|s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
+            s.drag_hover_target = None;
+            if !files.is_empty() {
+                s.spawn_import_assets_to_project(files.to_vec());
+            }
+        })
+        .child(
+            row()
+                .key("tree-assets-header")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .child(tip(
+                    el().key("toggle-assets-section")
+                        .role("button")
+                        .label("Toggle Assets section")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover_fill(t.hover)
+                        .on_press(|s: &mut State| s.assets_collapsed = !s.assets_collapsed)
+                        .child(
+                            text(format!(
+                                "{assets_chevron} ASSETS ({})",
+                                s.project_files.assets.len()
+                            ))
+                            .font(type_::SECTION)
+                            .color(t.text_secondary),
+                        ),
+                    tips,
+                    "External reference images/videos copied into this project's assets/ folder. Click to expand or collapse.",
+                ))
+                .child(
+                    text(cache::format_bytes(s.project_files.assets_bytes))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        );
+    if !s.assets_collapsed {
+        if s.project_files.assets.is_empty() {
+            assets_section = assets_section.child(
+                text("Imported external reference files live here. Drop files here or add references to preview and drag onto work items.")
                     .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
-            ),
-    );
-    if !s.project_files.assets.is_empty() {
-        for (idx, rel) in s.project_files.assets.iter().enumerate() {
-            let rel_clone = rel.clone();
-            let rel_drag = rel.clone();
-            let fname = Path::new(rel)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(rel)
-                .to_owned();
-            let meta = s
-                .project_files
-                .file_sizes
-                .get(rel)
-                .map(|&b| format!("+Ref · {}", cache::format_bytes(b)))
-                .unwrap_or_else(|| "+Ref".to_owned());
-            tree = tree.child(tip(
-                tree_row_owned(
-                    format!("tree-asset-{idx}"),
-                    rel.clone(),
-                    Some(meta),
-                    false,
-                    8.0,
-                    t,
-                    accent,
-                    move |s: &mut State| s.add_asset_to_selected_work_item(rel_clone.clone()),
-                )
-                .drag_payload(LigmaDragItem::Asset { rel_path: rel_drag })
-                .drag_preview_label(format!("Asset: {fname}")),
-                tips,
-                "Click to attach to selected work item · Drag onto any work item to use as reference",
-            ));
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        } else {
+            for (idx, rel) in s.project_files.assets.iter().enumerate() {
+                let rel_clone = rel.clone();
+                let rel_drag = rel.clone();
+                let fname = Path::new(rel)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(rel)
+                    .to_owned();
+                let meta = s
+                    .project_files
+                    .file_sizes
+                    .get(rel)
+                    .map(|&b| format!("+Ref · {}", cache::format_bytes(b)))
+                    .unwrap_or_else(|| "+Ref".to_owned());
+                assets_section = assets_section.child(tip(
+                    tree_row_owned(
+                        format!("tree-asset-{idx}"),
+                        rel.clone(),
+                        Some(meta),
+                        false,
+                        8.0,
+                        t,
+                        accent,
+                        move |s: &mut State| s.add_asset_to_selected_work_item(rel_clone.clone()),
+                    )
+                    .drag_payload(LigmaDragItem::Asset { rel_path: rel_drag })
+                    .drag_preview_label(format!("Asset: {fname}")),
+                    tips,
+                    "Click to attach to selected work item · Drag onto any work item to use as reference",
+                ));
+            }
         }
     }
+    tree = tree.child(assets_section);
 
     // Build combined retained outputs list: recorded OutputRecords (newest first) + any other files in outputs/.
     let mut output_entries: Vec<(String, String, Option<String>, Option<u64>)> = Vec::new();
@@ -1324,16 +1199,34 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     }
 
     let danger = tok::accent(2, s.config.dark_mode);
+    let outputs_chevron = if s.outputs_collapsed { "▸" } else { "▾" };
     let mut outputs_header = row()
         .w_full()
         .justify_between()
         .items_center()
         .gap(6.0)
-        .child(
-            text(format!("OUTPUTS ({})", output_entries.len()))
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        );
+        .child(tip(
+            el().key("toggle-outputs-section")
+                .role("button")
+                .label("Toggle Outputs section")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(4.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(t.hover)
+                .on_press(|s: &mut State| s.outputs_collapsed = !s.outputs_collapsed)
+                .child(
+                    text(format!(
+                        "{outputs_chevron} OUTPUTS ({})",
+                        output_entries.len()
+                    ))
+                    .font(type_::SECTION)
+                    .color(t.text_secondary),
+                ),
+            tips,
+            "Expand or collapse the retained Outputs history section",
+        ));
     let mut outputs_right = row().items_center().gap(6.0).child(
         text(cache::format_bytes(s.project_files.outputs_bytes))
             .key("tree-outputs-size")
@@ -1361,134 +1254,149 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         ));
     }
     outputs_header = outputs_header.child(outputs_right);
-    tree = tree.child(outputs_header);
 
-    if output_entries.is_empty() {
-        tree = tree.child(
-            text("Prior outputs are retained automatically here along with their work item snapshots.")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    } else {
-        for (idx, (rel, label, rec_id, sz)) in output_entries.into_iter().enumerate() {
-            let is_renaming_out = s.renaming_output_rel_path.as_deref() == Some(rel.as_str());
-            if is_renaming_out {
-                tree = tree.child(
-                    row()
-                        .key(format!("tree-output-rename-{idx}"))
-                        .w_full()
-                        .items_center()
-                        .gap(4.0)
-                        .pl(12.0)
-                        .pr(4.0)
-                        .py(3.0)
-                        .radius(radius::SM)
-                        .fill(t.card)
-                        .border(1.0, accent)
-                        .child(
-                            text_input(&s.rename_output_edit, type_::MONO_CAPTION)
-                                .key(format!("tree-output-rename-input-{idx}"))
-                                .label("Rename output file")
-                                .autofocus()
-                                .grow(1.0)
-                                .min_w(60.0)
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(t.bg)
-                                .border(1.0, t.card_border)
-                                .color(t.text)
-                                .on_edit(|s: &mut State| &mut s.rename_output_edit),
-                        )
-                        .child(
-                            el().key(format!("tree-output-rename-ok-{idx}"))
-                                .role("button")
-                                .label("Save output filename")
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .px(5.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(accent)
-                                .on_press(|s: &mut State| s.commit_rename_output())
-                                .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
-                        )
-                        .child(
-                            el().key(format!("tree-output-rename-cancel-{idx}"))
-                                .role("button")
-                                .label("Cancel rename")
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .px(5.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(t.control_track)
-                                .on_press(|s: &mut State| s.cancel_rename_output())
-                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                        ),
-                );
-                continue;
+    let mut outputs_section = col()
+        .key("section-outputs")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.45))
+        .border(1.0, t.card_border)
+        .child(outputs_header);
+
+    if !s.outputs_collapsed {
+        if output_entries.is_empty() {
+            outputs_section = outputs_section.child(
+                text("Prior outputs are retained automatically here along with their work item snapshots.")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        } else {
+            for (idx, (rel, label, rec_id, sz)) in output_entries.into_iter().enumerate() {
+                let is_renaming_out = s.renaming_output_rel_path.as_deref() == Some(rel.as_str());
+                if is_renaming_out {
+                    outputs_section = outputs_section.child(
+                        row()
+                            .key(format!("tree-output-rename-{idx}"))
+                            .w_full()
+                            .items_center()
+                            .gap(4.0)
+                            .pl(12.0)
+                            .pr(4.0)
+                            .py(3.0)
+                            .radius(radius::SM)
+                            .fill(t.card)
+                            .border(1.0, accent)
+                            .child(
+                                text_input(&s.rename_output_edit, type_::MONO_CAPTION)
+                                    .key(format!("tree-output-rename-input-{idx}"))
+                                    .label("Rename output file")
+                                    .autofocus()
+                                    .grow(1.0)
+                                    .min_w(60.0)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(t.bg)
+                                    .border(1.0, t.card_border)
+                                    .color(t.text)
+                                    .on_edit(|s: &mut State| &mut s.rename_output_edit)
+                                    .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                        s.commit_rename_output()
+                                    }),
+                            )
+                            .child(
+                                el().key(format!("tree-output-rename-ok-{idx}"))
+                                    .role("button")
+                                    .label("Save output filename")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(5.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(accent)
+                                    .on_press(|s: &mut State| s.commit_rename_output())
+                                    .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                            )
+                            .child(
+                                el().key(format!("tree-output-rename-cancel-{idx}"))
+                                    .role("button")
+                                    .label("Cancel rename")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(5.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(t.control_track)
+                                    .on_press(|s: &mut State| s.cancel_rename_output())
+                                    .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                            ),
+                    );
+                    continue;
+                }
+                let rel_sel = rel.clone();
+                let rel_ctx = rel.clone();
+                let rel_dbl = rel.clone();
+                let rec_ctx = rec_id.clone();
+                let fname = Path::new(&rel)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&rel)
+                    .to_owned();
+                let meta = match (rec_id.is_some(), sz) {
+                    (true, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
+                    (false, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
+                    _ => None,
+                };
+                let tip_str = if rec_id.is_some() {
+                    "Click to preview · Double-click to rename · Drag onto any work item as input · Right-click to export or restore work item(s)"
+                } else {
+                    "Click to preview · Double-click to rename · Drag onto any work item as input · Right-click to export"
+                };
+                outputs_section = outputs_section.child(tip(
+                    tree_row_owned(
+                        format!("tree-output-{idx}"),
+                        label,
+                        meta,
+                        s.tree_selection == TreeSelection::OutputFile(rel),
+                        8.0,
+                        t,
+                        accent,
+                        move |s: &mut State| {
+                            s.select_tree_node(TreeSelection::OutputFile(rel_sel.clone()))
+                        },
+                    )
+                    .on_double_press(move |s: &mut State| {
+                        s.begin_rename_output(rel_dbl.clone());
+                    })
+                    .drag_payload(LigmaDragItem::Output {
+                        output_id: rec_id,
+                        rel_path: rel_ctx.clone(),
+                    })
+                    .drag_preview_label(format!("Output: {fname}"))
+                    .on_secondary_press(
+                        move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                            s.open_dropdown = None;
+                            s.context_menu = Some(ContextMenuState {
+                                target: ContextMenuTarget::Output {
+                                    rel_path: rel_ctx.clone(),
+                                    output_record_id: rec_ctx.clone(),
+                                    from_preview: false,
+                                },
+                                x: pos.x,
+                                y: pos.y,
+                            });
+                        },
+                    ),
+                    tips,
+                    tip_str,
+                ));
             }
-            let rel_sel = rel.clone();
-            let rel_ctx = rel.clone();
-            let rel_dbl = rel.clone();
-            let rec_ctx = rec_id.clone();
-            let fname = Path::new(&rel)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&rel)
-                .to_owned();
-            let meta = match (rec_id.is_some(), sz) {
-                (true, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
-                (false, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
-                _ => None,
-            };
-            let tip_str = if rec_id.is_some() {
-                "Click to preview · Double-click to rename · Drag onto any work item as input · Right-click to export or restore work item(s)"
-            } else {
-                "Click to preview · Double-click to rename · Drag onto any work item as input · Right-click to export"
-            };
-            tree = tree.child(tip(
-                tree_row_owned(
-                    format!("tree-output-{idx}"),
-                    label,
-                    meta,
-                    s.tree_selection == TreeSelection::OutputFile(rel),
-                    8.0,
-                    t,
-                    accent,
-                    move |s: &mut State| {
-                        s.select_tree_node(TreeSelection::OutputFile(rel_sel.clone()))
-                    },
-                )
-                .on_double_press(move |s: &mut State| {
-                    s.begin_rename_output(rel_dbl.clone());
-                })
-                .drag_payload(LigmaDragItem::Output {
-                    output_id: rec_id,
-                    rel_path: rel_ctx.clone(),
-                })
-                .drag_preview_label(format!("Output: {fname}"))
-                .on_secondary_press(
-                    move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                        s.open_dropdown = None;
-                        s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: rel_ctx.clone(),
-                                output_record_id: rec_ctx.clone(),
-                                from_preview: false,
-                            },
-                            x: pos.x,
-                            y: pos.y,
-                        });
-                    },
-                ),
-                tips,
-                tip_str,
-            ));
         }
     }
+    tree = tree.child(outputs_section);
 
     tree
 }
@@ -1915,24 +1823,7 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
             tips,
             t,
             accent,
-            |s| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.local_llm.enabled = !h.project.system.local_llm.enabled;
-                    // Auto-pick first installed local inference model if empty.
-                    if h.project.system.local_llm.enabled
-                        && h.project.system.local_llm.model_id.is_empty()
-                        && let Some(first_llm) = s
-                            .hf_cached_models
-                            .iter()
-                            .find(|m| m.category == ModelCategory::LocalInference)
-                    {
-                        h.project.system.local_llm.model_id = first_llm.repo_id.clone();
-                        s.simple_sys.llm_model_id = TextEdit::new(&first_llm.repo_id);
-                    }
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
+            |s| s.toggle_local_llm_enabled(),
         ));
 
     if sys.local_llm.enabled {
