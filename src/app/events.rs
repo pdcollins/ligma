@@ -1,0 +1,842 @@
+use std::sync::Arc;
+
+use rune::TextEdit;
+
+use crate::config::RememberedServer;
+use crate::deps::DepInstallEvent;
+use crate::hf::auth::HfAuthState;
+use crate::hf::hub::{DownloadEvent, DownloadState};
+use crate::project::WorkInput;
+use crate::queue::WorkItemRunState;
+use crate::worker::QueueRunEvent;
+use crate::workspace::{self, PreviewContent, TreeSelection};
+use crate::{AppEvent, RemoteServerState, State};
+
+impl State {
+    pub(crate) fn apply_event(&mut self, event: AppEvent) -> bool {
+        match event {
+            AppEvent::ConfigLoaded(Ok(cfg)) => {
+                let last_path = cfg.last_project_path.clone();
+                let start_server = cfg.server.enabled;
+                self.config = cfg;
+                self.sync_settings_edits();
+                self.sync_node_snapshot();
+                self.status_text = "Ready".to_owned();
+                if !rune::is_headless() {
+                    if !self.config.has_completed_tour {
+                        self.tour_open = true;
+                        self.tour_step = 0;
+                    }
+                    if start_server {
+                        self.start_lan_server();
+                    }
+                    if !self.config.remembered_servers.is_empty() {
+                        self.spawn_probe_all_remembered_servers();
+                    }
+                    if let Some(path) = last_path {
+                        self.spawn_open_project(path);
+                    }
+                    if !self.hf_cache_loaded && !self.hf_cache_scanning {
+                        self.spawn_scan_hf_cache();
+                    }
+                }
+                true
+            }
+            AppEvent::ConfigLoaded(Err(err)) => {
+                self.status_text = format!("Config load failed: {err}");
+                true
+            }
+            AppEvent::ConfigSaved(Ok(())) => {
+                if self.status_text == "Theme: Dark" || self.status_text == "Theme: Light" {
+                    self.status_text = "Settings saved".to_owned();
+                }
+                true
+            }
+            AppEvent::ConfigSaved(Err(err)) => {
+                self.status_text = format!("Config save failed: {err}");
+                true
+            }
+            AppEvent::SystemUsageUpdated(usage) => {
+                self.system_usage = usage;
+                true
+            }
+            AppEvent::HardwareDetected(hw) => {
+                self.hardware = Some(hw);
+                self.sync_node_snapshot();
+                true
+            }
+            AppEvent::DepsChecked(report) => {
+                if let Some((short, _)) = report.title_bar_warning()
+                    && self.status_text == "Ready"
+                    && self.connected_remote_info().is_none()
+                {
+                    self.status_text = format!(
+                        "{short} — open Settings -> Dependencies to install required packages"
+                    );
+                }
+                self.deps = report;
+                self.sync_node_snapshot();
+                true
+            }
+            AppEvent::DepInstall(ev) => match ev {
+                DepInstallEvent::Progress {
+                    step,
+                    total,
+                    message,
+                } => {
+                    self.dep_install_status = format!("[{step}/{total}] {message}");
+                    self.status_text = self.dep_install_status.clone();
+                    true
+                }
+                DepInstallEvent::LogLine(line) => {
+                    self.dep_install_logs.push(line);
+                    if self.dep_install_logs.len() > 80 {
+                        let drain = self.dep_install_logs.len() - 80;
+                        self.dep_install_logs.drain(0..drain);
+                    }
+                    true
+                }
+                DepInstallEvent::Finished {
+                    report,
+                    ok,
+                    summary,
+                } => {
+                    self.dep_installing = false;
+                    self.dep_install_cancel = None;
+                    self.deps = report;
+                    self.dep_install_status = summary.clone();
+                    self.status_text = if ok {
+                        "Dependencies installed and verified".to_owned()
+                    } else {
+                        summary
+                    };
+                    true
+                }
+            },
+            AppEvent::ProjectOpened(Ok(handle)) => {
+                self.project_open_path = TextEdit::default();
+                self.activate_project(handle, "Opened");
+                true
+            }
+            AppEvent::ProjectOpened(Err(err)) => {
+                self.status_text = format!("Open project failed: {err}");
+                true
+            }
+            AppEvent::ProjectCreated(Ok(handle)) => {
+                self.project_new_name = TextEdit::default();
+                self.new_project_modal_open = false;
+                self.new_project_error = None;
+                self.activate_project(handle, "Created");
+                true
+            }
+            AppEvent::ProjectCreated(Err(err)) => {
+                self.new_project_error = Some(err.clone());
+                self.status_text = format!("Create project failed: {err}");
+                true
+            }
+            AppEvent::ProjectSaved { autosave, result } => {
+                if autosave {
+                    self.autosave_in_flight = false;
+                }
+                match result {
+                    Ok(name) => {
+                        self.status_text = if autosave {
+                            format!("Autosaved project: {name}")
+                        } else {
+                            format!("Saved project: {name}")
+                        };
+                        if self.project_dirty {
+                            self.schedule_autosave();
+                        }
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Save project failed: {err}");
+                    }
+                }
+                true
+            }
+            AppEvent::AutosaveTick(epoch) => {
+                if epoch == self.autosave_gen
+                    && self.project_dirty
+                    && !self.autosave_in_flight
+                    && self.config.autosave_enabled
+                {
+                    self.spawn_save_project_inner(true);
+                    true
+                } else {
+                    false
+                }
+            }
+            AppEvent::ProjectFilesScanned(snap) => {
+                self.project_files = snap;
+                true
+            }
+            AppEvent::PromptFileLoaded { rel_path, result } => {
+                match result {
+                    Ok(content) => {
+                        self.editor_text = TextEdit::new(&content);
+                        self.editor_error = None;
+                    }
+                    Err(err) => {
+                        self.editor_error = Some(format!("Read {rel_path} failed: {err}"));
+                    }
+                }
+                true
+            }
+            AppEvent::PromptFileSaved(Ok(rel)) => {
+                self.status_text = format!("Saved {rel}");
+                true
+            }
+            AppEvent::PromptFileSaved(Err(err)) => {
+                self.editor_error = Some(format!("Save failed: {err}"));
+                true
+            }
+            AppEvent::AssetImported {
+                work_item_id,
+                result,
+            } => match result {
+                Ok(rels) => {
+                    let count = rels.len();
+                    let last_rel = rels.last().cloned();
+                    if let Some(wi_id) = work_item_id {
+                        let mut last_idx = None;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(item) =
+                                handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
+                        {
+                            for rel in rels {
+                                let role = workspace::default_chain_role(item);
+                                let input = WorkInput::AssetFile { path: rel, role };
+                                if !item.inputs.contains(&input) {
+                                    item.inputs.push(input);
+                                }
+                                last_idx = item.inputs.len().checked_sub(1);
+                            }
+                        }
+                        self.expanded_items.insert(wi_id.clone());
+                        if let Some(idx) = last_idx {
+                            self.select_tree_node(TreeSelection::WorkItemInput {
+                                work_item_id: wi_id,
+                                input_idx: idx,
+                            });
+                        }
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                    }
+                    if let Some(rel) = last_rel {
+                        self.spawn_load_preview(rel);
+                    }
+                    self.status_text = format!("Imported {count} reference file(s) into project");
+                    self.spawn_scan_project_files();
+                    true
+                }
+                Err(err) => {
+                    self.status_text = err;
+                    true
+                }
+            },
+            AppEvent::FileExported(Ok(dest)) => {
+                self.status_text = format!("Exported output to {}", dest.display());
+                true
+            }
+            AppEvent::FileExported(Err(err)) => {
+                self.status_text = format!("Export failed: {err}");
+                true
+            }
+            AppEvent::OutputsCleared(Ok(count)) => {
+                if let Some(handle) = self.active_project.as_mut() {
+                    handle.project.output_history.clear();
+                }
+                self.preview_image_lru.clear();
+                if matches!(
+                    self.preview,
+                    PreviewContent::Image { .. }
+                        | PreviewContent::Video { .. }
+                        | PreviewContent::Missing(_)
+                ) {
+                    self.preview = PreviewContent::Empty;
+                }
+                if matches!(self.tree_selection, TreeSelection::OutputFile(_)) {
+                    self.tree_selection = TreeSelection::None;
+                }
+                self.status_text = format!("Cleared {count} output file(s) and output history");
+                self.mark_project_dirty();
+                self.spawn_save_project();
+                self.spawn_scan_project_files();
+                true
+            }
+            AppEvent::OutputsCleared(Err(err)) => {
+                self.status_text = format!("Clear outputs failed: {err}");
+                true
+            }
+            AppEvent::FileRevealed(Ok(msg)) => {
+                self.status_text = msg;
+                true
+            }
+            AppEvent::FileRevealed(Err(err)) => {
+                self.status_text = format!("Show in file browser failed: {err}");
+                true
+            }
+            AppEvent::PreviewLoaded {
+                rel_path,
+                abs_path,
+                result,
+            } => {
+                let prev_rel = match &self.preview {
+                    PreviewContent::Image { rel_path, .. }
+                    | PreviewContent::Video { rel_path, .. } => Some(rel_path.clone()),
+                    _ => None,
+                };
+                if prev_rel.as_deref() != Some(rel_path.as_str()) {
+                    self.reset_preview_view();
+                }
+                match result {
+                    Ok(None) => {
+                        self.clear_video_preview();
+                        self.preview = PreviewContent::Missing(rel_path);
+                    }
+                    Ok(Some((bytes_len, mtime_nanos, true))) => {
+                        self.clear_video_preview();
+                        if let Some(img) =
+                            self.lookup_or_load_preview_image(&abs_path, bytes_len, mtime_nanos)
+                        {
+                            self.preview = PreviewContent::Image {
+                                rel_path,
+                                image: img,
+                                bytes_len,
+                            };
+                        } else {
+                            self.preview = PreviewContent::Missing(rel_path);
+                        }
+                    }
+                    Ok(Some((bytes_len, _, false))) => {
+                        self.preview = PreviewContent::Video {
+                            rel_path: rel_path.clone(),
+                            bytes_len,
+                        };
+                        self.spawn_decode_video_preview(rel_path, abs_path);
+                    }
+                    Err(err) => {
+                        self.clear_video_preview();
+                        self.status_text = format!("Preview load failed: {err}");
+                        self.preview = PreviewContent::Missing(rel_path);
+                    }
+                }
+                true
+            }
+            AppEvent::VideoFramesLoaded {
+                rel_path,
+                width,
+                height,
+                fps,
+                frames,
+                error,
+            } => {
+                if self.video_preview_path.as_deref() != Some(rel_path.as_str()) {
+                    return false;
+                }
+                self.video_preview_loading = false;
+                self.video_preview_fps = fps;
+                self.video_preview_error = error;
+                self.video_preview_dims = (width, height);
+                self.video_preview_frames = frames;
+                self.video_preview_frame_idx = 0;
+                if let Some(first) = self.video_preview_frames.first()
+                    && width > 0
+                    && height > 0
+                {
+                    self.video_preview_surface
+                        .set_shared(width, height, Arc::clone(first));
+                }
+                if self.video_preview_frames.len() > 1 {
+                    self.video_preview_playing = true;
+                    self.start_video_playback_timer();
+                } else {
+                    self.video_preview_playing = false;
+                }
+                true
+            }
+            AppEvent::VideoPlaybackTick { rel_path } => {
+                let still_viewing = self.config.preview_enabled
+                    && self.video_preview_playing
+                    && self.video_preview_path.as_deref() == Some(rel_path.as_str())
+                    && self.video_preview_frames.len() > 1
+                    && matches!(
+                        &self.preview,
+                        PreviewContent::Video { rel_path: cur, .. } if cur == &rel_path
+                    );
+                if still_viewing {
+                    let next = (self.video_preview_frame_idx + 1) % self.video_preview_frames.len();
+                    self.video_preview_frame_idx = next;
+                    let (w, h) = self.video_preview_dims;
+                    if w > 0 && h > 0 {
+                        self.video_preview_surface.set_shared(
+                            w,
+                            h,
+                            Arc::clone(&self.video_preview_frames[next]),
+                        );
+                    }
+                    true
+                } else {
+                    self.stop_video_playback_timer();
+                    false
+                }
+            }
+            AppEvent::QueueEvent(ev) => match ev {
+                QueueRunEvent::ItemStarted { work_item_id } => {
+                    self.work_item_reports.remove(&work_item_id);
+                    self.work_item_states.insert(
+                        work_item_id.clone(),
+                        WorkItemRunState::Running {
+                            step: 0,
+                            total: 0,
+                            message: "Starting...".to_owned(),
+                        },
+                    );
+                    self.status_text = format!("Running {work_item_id}...");
+                    true
+                }
+                QueueRunEvent::ItemStatus {
+                    work_item_id,
+                    message,
+                } => {
+                    self.work_item_states.insert(
+                        work_item_id,
+                        WorkItemRunState::Running {
+                            step: 0,
+                            total: 0,
+                            message: message.clone(),
+                        },
+                    );
+                    self.status_text = message;
+                    true
+                }
+                QueueRunEvent::ItemReferenceDescribed {
+                    work_item_id,
+                    input_idx,
+                    description,
+                    source_hash,
+                } => {
+                    if let Some(handle) = self.active_project.as_mut()
+                        && let Some(item) = handle
+                            .project
+                            .work_items
+                            .iter_mut()
+                            .find(|w| w.id == work_item_id)
+                    {
+                        if let Some(hash) = source_hash {
+                            item.set_input_description_with_hash(input_idx, description, hash);
+                        } else {
+                            item.set_input_description(input_idx, description);
+                        }
+                        if self.tree_selection
+                            == (TreeSelection::WorkItemInput {
+                                work_item_id: work_item_id.clone(),
+                                input_idx,
+                            })
+                        {
+                            self.sync_json_editor_from_selection();
+                        }
+                        self.mark_project_dirty();
+                        self.spawn_save_project_inner(true);
+                    }
+                    self.status_text = format!(
+                        "Reference #{} description generated for {work_item_id}",
+                        input_idx + 1
+                    );
+                    true
+                }
+                QueueRunEvent::ItemPromptExpanded {
+                    work_item_id,
+                    expanded_prompt,
+                    expanded_negative_prompt,
+                } => {
+                    if let Some(handle) = self.active_project.as_mut() {
+                        let llm_model = handle.project.system.local_llm.model_id.clone();
+                        if let Some(item) = handle
+                            .project
+                            .work_items
+                            .iter_mut()
+                            .find(|w| w.id == work_item_id)
+                        {
+                            item.expanded_prompt = Some(expanded_prompt);
+                            if let Some(neg) = expanded_negative_prompt {
+                                item.expanded_negative_prompt = Some(neg);
+                            }
+                            item.expanded_source_hash =
+                                Some(item.expansion_fingerprint(&llm_model));
+                            if self.tree_selection
+                                == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
+                                || self.tree_selection
+                                    == TreeSelection::WorkItemExpandedNegativePrompt(
+                                        work_item_id.clone(),
+                                    )
+                            {
+                                self.sync_json_editor_from_selection();
+                            }
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                        }
+                    }
+                    self.status_text = format!("Expanded prompt saved for {work_item_id}");
+                    true
+                }
+                QueueRunEvent::ItemProgress {
+                    work_item_id,
+                    step,
+                    total,
+                    message,
+                } => {
+                    self.work_item_states.insert(
+                        work_item_id,
+                        WorkItemRunState::Running {
+                            step,
+                            total,
+                            message: message.clone(),
+                        },
+                    );
+                    self.status_text = message;
+                    true
+                }
+                QueueRunEvent::ItemDone {
+                    work_item_id,
+                    output_path,
+                    size_bytes,
+                    skipped,
+                    elapsed_ms,
+                    produced_item,
+                    upstream_items,
+                } => {
+                    self.work_item_reports.remove(&work_item_id);
+                    self.work_item_states.insert(
+                        work_item_id.clone(),
+                        if skipped {
+                            WorkItemRunState::Skipped
+                        } else {
+                            WorkItemRunState::Completed
+                        },
+                    );
+                    if !skipped && let Some(handle) = self.active_project.as_mut() {
+                        handle.project.record_output(
+                            output_path.clone(),
+                            size_bytes,
+                            *produced_item,
+                            upstream_items,
+                        );
+                        self.mark_project_dirty();
+                        self.spawn_save_project_inner(true);
+                    }
+                    self.status_text = if skipped {
+                        format!("Skipped {work_item_id} (output exists)")
+                    } else {
+                        format!(
+                            "Completed {work_item_id} -> {output_path} ({:.1}s)",
+                            elapsed_ms as f64 / 1000.0
+                        )
+                    };
+                    self.spawn_scan_project_files();
+                    self.spawn_load_preview(output_path);
+                    true
+                }
+                QueueRunEvent::ItemFailed {
+                    work_item_id,
+                    message,
+                    report,
+                } => {
+                    self.work_item_states.insert(
+                        work_item_id.clone(),
+                        WorkItemRunState::Failed(message.clone()),
+                    );
+                    self.work_item_reports
+                        .insert(work_item_id.clone(), report.clone());
+                    if self.tree_selection.work_item_id() == Some(work_item_id.as_str())
+                        || matches!(
+                            self.preview,
+                            PreviewContent::Empty | PreviewContent::Missing(_)
+                        )
+                    {
+                        self.preview = PreviewContent::Report(report);
+                    }
+                    self.status_text = format!("Work item `{work_item_id}` failed: {message}");
+                    true
+                }
+                QueueRunEvent::QueueFinished { completed, failed } => {
+                    self.queue_running = false;
+                    self.queue_cancel = None;
+                    self.active_local_job_id = None;
+                    self.reset_active_work_item_states();
+                    self.status_text = format!("Queue finished: {completed} done, {failed} failed");
+                    true
+                }
+                QueueRunEvent::QueueCancelled => {
+                    self.queue_running = false;
+                    self.queue_cancel = None;
+                    self.active_local_job_id = None;
+                    self.reset_active_work_item_states();
+                    self.status_text = "Queue cancelled".to_owned();
+                    true
+                }
+            },
+            AppEvent::OnDemandReferenceDescribed {
+                work_item_id,
+                input_idx,
+                source_hash,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                match result {
+                    Ok(desc) => {
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                        {
+                            if let Some(hash) = source_hash {
+                                item.set_input_description_with_hash(input_idx, desc, hash);
+                            } else {
+                                item.set_input_description(input_idx, desc);
+                            }
+                            if self.tree_selection
+                                == (TreeSelection::WorkItemInput {
+                                    work_item_id: work_item_id.clone(),
+                                    input_idx,
+                                })
+                            {
+                                self.sync_json_editor_from_selection();
+                            }
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                        }
+                        self.status_text =
+                            format!("Generated reference #{} description", input_idx + 1);
+                    }
+                    Err(failure) => {
+                        self.status_text = format!("Vision LLM failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Vision LLM Reference Description Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
+            AppEvent::OnDemandPromptExpanded {
+                work_item_id,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                match result {
+                    Ok(exp) => {
+                        if let Some(handle) = self.active_project.as_mut() {
+                            let llm_model = handle.project.system.local_llm.model_id.clone();
+                            if let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                            {
+                                item.expanded_prompt = Some(exp.prompt);
+                                if let Some(neg) = exp.negative_prompt {
+                                    item.expanded_negative_prompt = Some(neg);
+                                }
+                                item.expanded_source_hash =
+                                    Some(item.expansion_fingerprint(&llm_model));
+                                if self.tree_selection
+                                    == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
+                                    || self.tree_selection
+                                        == TreeSelection::WorkItemExpandedNegativePrompt(
+                                            work_item_id.clone(),
+                                        )
+                                {
+                                    self.sync_json_editor_from_selection();
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
+                            }
+                        }
+                        self.status_text = format!("Expanded prompt ready for {work_item_id}");
+                    }
+                    Err(failure) => {
+                        self.status_text = format!("Prompt expansion failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Prompt Expansion Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
+            AppEvent::HfAuthUpdated(next) => {
+                match &next {
+                    HfAuthState::SignedIn { username, .. } => {
+                        self.status_text = format!("Hugging Face: signed in as {username}");
+                        self.spawn_sync_node_hf_token();
+                    }
+                    HfAuthState::Error(err) => {
+                        self.status_text = format!("Hugging Face auth error: {err}");
+                    }
+                    HfAuthState::SignedOut | HfAuthState::Verifying => {}
+                }
+                self.hf_auth = next;
+                true
+            }
+            AppEvent::HfSignedOut(Ok(())) => {
+                self.hf_auth = HfAuthState::SignedOut;
+                if let Ok(mut snap) = self.node_snapshot.write() {
+                    snap.hf_token = None;
+                }
+                self.status_text = "Signed out of Hugging Face".to_owned();
+                true
+            }
+            AppEvent::HfSignedOut(Err(err)) => {
+                self.hf_auth = HfAuthState::Error(err.clone());
+                self.status_text = format!("Hugging Face sign-out failed: {err}");
+                true
+            }
+            AppEvent::HfCacheScanned(Ok(models)) => {
+                let count = models.len();
+                self.hf_cached_models = models;
+                self.hf_cache_loaded = true;
+                self.hf_cache_scanning = false;
+                self.sync_node_snapshot();
+                self.status_text = format!("HF cache: {count} models found");
+                true
+            }
+            AppEvent::HfCacheScanned(Err(err)) => {
+                self.hf_cache_scanning = false;
+                self.status_text = format!("HF cache scan failed: {err}");
+                true
+            }
+            AppEvent::HfModelDeleted(Ok(repo_id)) => {
+                self.hf_cached_models.retain(|m| m.repo_id != repo_id);
+                self.status_text = format!("Deleted cached model: {repo_id}");
+                self.spawn_scan_hf_cache();
+                true
+            }
+            AppEvent::HfModelDeleted(Err(err)) => {
+                self.status_text = format!("Delete model failed: {err}");
+                true
+            }
+            AppEvent::HfDownload(ev) => match ev {
+                DownloadEvent::Progress {
+                    repo_id,
+                    detail,
+                    progress,
+                } => {
+                    if let DownloadState::Downloading {
+                        repo_id: active,
+                        detail: cur,
+                        progress: cur_prog,
+                        ..
+                    } = &mut self.hf_download
+                        && active == &repo_id
+                    {
+                        *cur = detail.clone();
+                        if progress.is_some() {
+                            *cur_prog = progress;
+                        }
+                    }
+                    self.status_text = detail;
+                    true
+                }
+                DownloadEvent::Done { repo_id } => {
+                    self.hf_download = DownloadState::Idle;
+                    self.status_text = format!("Downloaded {repo_id}");
+                    self.spawn_scan_hf_cache();
+                    true
+                }
+                DownloadEvent::Cancelled { repo_id } => {
+                    self.hf_download = DownloadState::Idle;
+                    self.status_text = format!("Cancelled download: {repo_id}");
+                    true
+                }
+                DownloadEvent::Error { repo_id, message } => {
+                    self.hf_download = DownloadState::Idle;
+                    self.status_text = format!("Download failed ({repo_id}): {message}");
+                    true
+                }
+            },
+            AppEvent::LanSetupChecked(report) => {
+                self.lan_initializing = false;
+                self.status_text = report.summary.clone();
+                self.lan_setup = report;
+                true
+            }
+            AppEvent::LanDiscoveryFinished(found) => {
+                self.lan_scanning = false;
+                let count = found.len();
+                self.discovered_servers = found;
+                self.status_text = if count == 0 {
+                    "No LAN ligma servers discovered (ensure Server Mode is enabled or add host:port manually)".to_owned()
+                } else {
+                    format!("Discovered {count} LAN ligma server(s)")
+                };
+                true
+            }
+            AppEvent::RemoteServerProbed {
+                remembered_id,
+                host,
+                port,
+                save_remembered,
+                result,
+            } => match result {
+                Ok(info) => {
+                    let srv_id = info.server_id.clone();
+                    let remembered = RememberedServer {
+                        id: srv_id.clone(),
+                        name: info.server_name.clone(),
+                        host,
+                        port: info.port,
+                        last_gpu_summary: info.hardware.summary(),
+                    };
+                    if save_remembered {
+                        self.config.upsert_remembered_server(remembered.clone());
+                        self.sync_settings_edits();
+                        self.spawn_save_config();
+                    }
+                    self.remote_server_states
+                        .insert(srv_id, RemoteServerState::Connected(Box::new(info)));
+                    self.client_manual_addr_edit = TextEdit::default();
+                    self.status_text =
+                        format!("Connected to LAN server: {}", remembered.display_name());
+                    true
+                }
+                Err(err) => {
+                    if let Some(id) = remembered_id {
+                        self.remote_server_states
+                            .insert(id, RemoteServerState::Offline(err.clone()));
+                    }
+                    self.status_text = format!("Server {host}:{port} unreachable: {err}");
+                    true
+                }
+            },
+            AppEvent::QueueCoordinatorUpdated(snapshot) => {
+                self.coordinator_queue = snapshot;
+                true
+            }
+            AppEvent::BundleExported(Ok((dest, file_count))) => {
+                self.status_text = format!(
+                    "Exported project bundle ({file_count} asset/file(s)) to {}",
+                    dest.display()
+                );
+                true
+            }
+            AppEvent::BundleExported(Err(err)) => {
+                self.status_text = format!("Export bundle failed: {err}");
+                true
+            }
+            AppEvent::BundleImported(Ok(handle)) => {
+                self.activate_project(handle, "Imported bundle");
+                true
+            }
+            AppEvent::BundleImported(Err(err)) => {
+                self.status_text = format!("Import bundle failed: {err}");
+                true
+            }
+        }
+    }
+}

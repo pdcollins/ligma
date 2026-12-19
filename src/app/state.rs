@@ -1,0 +1,643 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
+
+use rune::{Icon, Image, ImageCache, Latest, Pixels, SecretInput, TextEdit, Waker};
+
+use crate::config::{self, AppConfig};
+use crate::deps::{DepInstallEvent, DependencyReport};
+use crate::hardware::{HardwareProfile, PreflightWarning, SystemUsageSnapshot};
+use crate::hf::auth::HfAuthState;
+use crate::hf::cache::{CachedModel, ModelCategory};
+use crate::hf::hub::{DownloadEvent, DownloadState, HubModelResult};
+use crate::icons::{ICON_FOLDER, ICON_HELP, ICON_SETTINGS};
+use crate::network::{
+    DiscoveredServer, JobCoordinator, LanServerHandle, LanSetupReport, LocalNodeSnapshot,
+    QueuedJobSummary, ServerInfo,
+};
+use crate::project::{ProjectHandle, SystemConfig, WorkItem};
+use crate::queue::WorkItemRunState;
+use crate::worker::QueueRunEvent;
+use crate::workspace::{
+    ConfigEditMode, ExecutionReport, ExpandedWorkItems, PreviewContent, ProjectFilesSnapshot,
+    TreeSelection,
+};
+use crate::{DEFAULT_DRAWER_W, DEFAULT_SIZE_COL_W};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuTab {
+    Settings,
+    Projects,
+    HuggingFace,
+    Help,
+}
+
+impl MenuTab {
+    pub(crate) const TOP: [MenuTab; 3] =
+        [MenuTab::Settings, MenuTab::Projects, MenuTab::HuggingFace];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            MenuTab::Settings => "menu-settings",
+            MenuTab::Projects => "menu-projects",
+            MenuTab::HuggingFace => "menu-hf",
+            MenuTab::Help => "menu-help",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            MenuTab::Settings => "Settings",
+            MenuTab::Projects => "Projects",
+            MenuTab::HuggingFace => "Hugging Face",
+            MenuTab::Help => "Knowledge Base",
+        }
+    }
+
+    pub(crate) fn icon(self) -> Option<&'static Icon> {
+        match self {
+            MenuTab::Settings => Some(&ICON_SETTINGS),
+            MenuTab::Projects => Some(&ICON_FOLDER),
+            MenuTab::HuggingFace => None,
+            MenuTab::Help => Some(&ICON_HELP),
+        }
+    }
+}
+
+pub(crate) enum AppEvent {
+    ConfigLoaded(Result<AppConfig, String>),
+    ConfigSaved(Result<(), String>),
+    HardwareDetected(HardwareProfile),
+    SystemUsageUpdated(SystemUsageSnapshot),
+    DepsChecked(DependencyReport),
+    DepInstall(DepInstallEvent),
+    ProjectOpened(Result<ProjectHandle, String>),
+    ProjectCreated(Result<ProjectHandle, String>),
+    ProjectSaved {
+        autosave: bool,
+        result: Result<String, String>,
+    },
+    AutosaveTick(u64),
+    ProjectFilesScanned(ProjectFilesSnapshot),
+    PromptFileLoaded {
+        rel_path: String,
+        result: Result<String, String>,
+    },
+    PromptFileSaved(Result<String, String>),
+    AssetImported {
+        work_item_id: Option<String>,
+        result: Result<Vec<String>, String>,
+    },
+    FileExported(Result<PathBuf, String>),
+    OutputsCleared(Result<usize, String>),
+    FileRevealed(Result<String, String>),
+    PreviewLoaded {
+        rel_path: String,
+        abs_path: PathBuf,
+        result: Result<Option<(u64, u128, bool)>, String>,
+    },
+    VideoFramesLoaded {
+        rel_path: String,
+        width: u32,
+        height: u32,
+        fps: f32,
+        frames: Vec<Arc<[u8]>>,
+        error: Option<String>,
+    },
+    VideoPlaybackTick {
+        rel_path: String,
+    },
+    QueueEvent(QueueRunEvent),
+    OnDemandReferenceDescribed {
+        work_item_id: String,
+        input_idx: usize,
+        source_hash: Option<String>,
+        result: Result<String, crate::prompt_expand::ExpansionFailure>,
+    },
+    OnDemandPromptExpanded {
+        work_item_id: String,
+        result: Result<
+            crate::prompt_expand::ExpandedPromptResult,
+            crate::prompt_expand::ExpansionFailure,
+        >,
+    },
+    HfAuthUpdated(HfAuthState),
+    HfSignedOut(Result<(), String>),
+    HfCacheScanned(Result<Vec<CachedModel>, String>),
+    HfModelDeleted(Result<String, String>),
+    HfDownload(DownloadEvent),
+    LanSetupChecked(LanSetupReport),
+    LanDiscoveryFinished(Vec<DiscoveredServer>),
+    RemoteServerProbed {
+        remembered_id: Option<String>,
+        host: String,
+        port: u16,
+        save_remembered: bool,
+        result: Result<ServerInfo, String>,
+    },
+    QueueCoordinatorUpdated(Vec<QueuedJobSummary>),
+    BundleExported(Result<(PathBuf, usize), String>),
+    BundleImported(Result<ProjectHandle, String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RemoteServerState {
+    Connecting,
+    Connected(Box<ServerInfo>),
+    Offline(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreflightPromptState {
+    pub(crate) target_ids: Vec<String>,
+    pub(crate) warnings: Vec<PreflightWarning>,
+    pub(crate) missing_deps: bool,
+    pub(crate) auto_adjust_preview: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct SimpleSystemEdits {
+    pub(crate) python_bin: TextEdit,
+    pub(crate) llm_server_bin: TextEdit,
+    pub(crate) llm_model_id: TextEdit,
+    pub(crate) llm_ctx_size: TextEdit,
+    pub(crate) llm_gpu_layers: TextEdit,
+    pub(crate) llm_temperature: TextEdit,
+    pub(crate) llm_max_tokens: TextEdit,
+}
+
+impl SimpleSystemEdits {
+    pub(crate) fn from_system(sys: &SystemConfig) -> Self {
+        Self {
+            python_bin: TextEdit::new(&sys.python_bin),
+            llm_server_bin: TextEdit::new(&sys.local_llm.server_bin),
+            llm_model_id: TextEdit::new(&sys.local_llm.model_id),
+            llm_ctx_size: TextEdit::new(sys.local_llm.ctx_size.to_string()),
+            llm_gpu_layers: TextEdit::new(&sys.local_llm.gpu_layers),
+            llm_temperature: TextEdit::new(format!("{:.2}", sys.local_llm.temperature)),
+            llm_max_tokens: TextEdit::new(sys.local_llm.max_tokens.to_string()),
+        }
+    }
+
+    pub(crate) fn apply_to(&self, sys: &mut SystemConfig) -> Result<(), String> {
+        // Only apply fields that are actually edited via TextEdit in Simple System Config.
+        // Dropdown/pill/slider fields (device, dtype, offload, quant, llm_model_id, ctx_size,
+        // max_tokens, temperature, gpu_layers) mutate `project.system` directly and must not be
+        // clobbered by stale TextEdits (#4).
+        let py = self.python_bin.text.trim();
+        if !py.is_empty() {
+            sys.python_bin = py.to_owned();
+        }
+        let srv = self.llm_server_bin.text.trim();
+        if !srv.is_empty() {
+            sys.local_llm.server_bin = srv.to_owned();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SimpleTuningEdits {
+    pub(crate) model_id: TextEdit,
+    pub(crate) seed: TextEdit,
+    pub(crate) width: TextEdit,
+    pub(crate) height: TextEdit,
+    pub(crate) num_images: TextEdit,
+    pub(crate) lora_weights: TextEdit,
+    pub(crate) output_path: TextEdit,
+}
+
+impl SimpleTuningEdits {
+    pub(crate) fn from_item(item: &WorkItem) -> Self {
+        Self {
+            model_id: TextEdit::new(&item.model_id),
+            seed: TextEdit::new(item.tuning.seed.to_string()),
+            width: TextEdit::new(item.tuning.width.to_string()),
+            height: TextEdit::new(item.tuning.height.to_string()),
+            num_images: TextEdit::new(item.tuning.num_images_per_prompt.to_string()),
+            lora_weights: TextEdit::new(item.tuning.lora_weights.as_deref().unwrap_or("")),
+            output_path: TextEdit::new(&item.output_path),
+        }
+    }
+
+    pub(crate) fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
+        // Only apply fields that are actually edited via TextEdit in Simple Tuning.
+        // Slider/radio/pill fields (steps, guidance_scale, guidance_scale_2, true_cfg_scale,
+        // flow_shift, num_frames, fps, max_reference_dim) mutate `item.tuning` directly via
+        // `mutate_work_item_autosave` and must never be overwritten by stale TextEdits (#2, #3, #4).
+        let caps = item.adapter.capabilities(&item.model_id);
+
+        let mid = self.model_id.text.trim();
+        if !mid.is_empty() {
+            item.model_id = mid.to_owned();
+        }
+        let out = self.output_path.text.trim();
+        if out.is_empty() {
+            return Err("Output path cannot be empty".to_owned());
+        }
+        item.output_path = out.to_owned();
+
+        if caps.uses_seed_steps_size {
+            item.tuning.seed = self
+                .seed
+                .text
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "Seed must be a non-negative integer".to_owned())?;
+            item.tuning.width = self
+                .width
+                .text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Width must be a positive integer".to_owned())?
+                .max(16);
+            item.tuning.height = self
+                .height
+                .text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Height must be a positive integer".to_owned())?
+                .max(16);
+        }
+
+        if caps.uses_num_images {
+            item.tuning.num_images_per_prompt = self
+                .num_images
+                .text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Num images must be a positive integer".to_owned())?
+                .clamp(1, 16);
+        }
+        if caps.uses_lora_weights {
+            let lw = self.lora_weights.text.trim();
+            item.tuning.lora_weights = (!lw.is_empty()).then(|| lw.to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ContextMenuTarget {
+    WorkItem {
+        work_item_id: String,
+    },
+    Output {
+        rel_path: String,
+        output_record_id: Option<String>,
+        from_preview: bool,
+    },
+    ReferenceInput {
+        work_item_id: String,
+        input_idx: usize,
+        rel_path: Option<String>,
+    },
+    PreviewArea,
+    Asset {
+        rel_path: String,
+    },
+    HfModel {
+        repo_id: String,
+        cached_model: Option<CachedModel>,
+    },
+    ErrorReport {
+        work_item_id: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteProjectConfirmState {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteWorkItemConfirmState {
+    pub(crate) work_item_id: String,
+    pub(crate) work_item_name: String,
+    pub(crate) dependent_ids: Vec<String>,
+    pub(crate) dependent_names: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RenameOutputSource {
+    WorkItemRow(String),
+    OutputsList,
+    PreviewBar,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteOutputConfirmState {
+    pub(crate) rel_path: String,
+    pub(crate) output_record_id: Option<String>,
+    pub(crate) dont_ask_again: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteAssetConfirmState {
+    pub(crate) rel_path: String,
+    pub(crate) dont_ask_again: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RestoreOutputModalState {
+    pub(crate) record_id: String,
+    pub(crate) output_name: String,
+    pub(crate) make_default: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ContextMenuState {
+    pub(crate) target: ContextMenuTarget,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+/// Typed in-app drag payload for dragging previews, outputs, assets, and work items
+/// onto any work item or input list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LigmaDragItem {
+    Output {
+        output_id: Option<String>,
+        rel_path: String,
+    },
+    Asset {
+        rel_path: String,
+    },
+    WorkItem {
+        work_item_id: String,
+    },
+}
+
+pub(crate) const PREVIEW_LRU_CAP: usize = 24;
+
+#[derive(Clone)]
+pub(crate) struct PreviewCacheEntry {
+    pub(crate) abs_path: PathBuf,
+    pub(crate) bytes_len: u64,
+    pub(crate) mtime_nanos: u128,
+    pub(crate) image: Image,
+}
+
+type SearchReply = Result<(String, Vec<HubModelResult>), String>;
+
+pub(crate) struct State {
+    pub(crate) active_project: Option<ProjectHandle>,
+    pub(crate) status_text: String,
+    pub(crate) active_menu: Option<MenuTab>,
+    pub(crate) window_size: (f32, f32),
+    pub(crate) drawer_width: f32,
+    pub(crate) workspace_split_frac: f32,
+    pub(crate) main_split_w: f32,
+    pub(crate) workspace_editor_split_frac: f32,
+    pub(crate) workspace_panel_h: f32,
+    pub(crate) preview_queue_split_frac: f32,
+    pub(crate) right_panel_h: f32,
+    pub(crate) work_items_collapsed: bool,
+    pub(crate) assets_collapsed: bool,
+    pub(crate) outputs_collapsed: bool,
+    pub(crate) report_text_edit: TextEdit,
+    pub(crate) hf_size_col_w: f32,
+    pub(crate) config: AppConfig,
+    pub(crate) config_path: PathBuf,
+    pub(crate) settings_edit_mode: ConfigEditMode,
+    pub(crate) settings_json_edit: TextEdit,
+    pub(crate) settings_json_error: Option<String>,
+    pub(crate) settings_hf_cache_edit: TextEdit,
+    pub(crate) settings_autosave_interval_edit: TextEdit,
+    pub(crate) new_project_modal_open: bool,
+    pub(crate) new_project_error: Option<String>,
+    pub(crate) clear_outputs_modal_open: bool,
+    pub(crate) notice_modal: Option<(String, String)>,
+    pub(crate) delete_work_item_confirm: Option<DeleteWorkItemConfirmState>,
+    pub(crate) delete_asset_confirm: Option<DeleteAssetConfirmState>,
+    pub(crate) delete_output_confirm: Option<DeleteOutputConfirmState>,
+    pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
+    pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
+    pub(crate) project_new_name: TextEdit,
+    pub(crate) project_new_dir: TextEdit,
+    pub(crate) project_open_path: TextEdit,
+    pub(crate) project_files: ProjectFilesSnapshot,
+    pub(crate) project_dirty: bool,
+    pub(crate) autosave_gen: u64,
+    pub(crate) autosave_in_flight: bool,
+    pub(crate) tree_selection: TreeSelection,
+    pub(crate) expanded_items: ExpandedWorkItems,
+    pub(crate) editor_config_mode: ConfigEditMode,
+    pub(crate) open_dropdown: Option<String>,
+    pub(crate) editor_text: TextEdit,
+    pub(crate) editor_error: Option<String>,
+    pub(crate) simple_sys: SimpleSystemEdits,
+    pub(crate) simple_tuning: SimpleTuningEdits,
+    pub(crate) renaming_work_item_id: Option<String>,
+    pub(crate) rename_edit: TextEdit,
+    pub(crate) renaming_output_rel_path: Option<String>,
+    pub(crate) renaming_output_source: Option<RenameOutputSource>,
+    pub(crate) rename_output_edit: TextEdit,
+    pub(crate) drag_hover_target: Option<String>,
+    pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) work_item_states: BTreeMap<String, WorkItemRunState>,
+    pub(crate) work_item_reports: BTreeMap<String, ExecutionReport>,
+    pub(crate) hardware: Option<HardwareProfile>,
+    pub(crate) system_usage: SystemUsageSnapshot,
+    pub(crate) deps: DependencyReport,
+    pub(crate) dep_installing: bool,
+    pub(crate) dep_install_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) dep_install_status: String,
+    pub(crate) dep_install_logs: Vec<String>,
+    pub(crate) preflight_modal: Option<PreflightPromptState>,
+    pub(crate) kb_article_id: String,
+    pub(crate) kb_search: TextEdit,
+    pub(crate) queue_running: bool,
+    pub(crate) queue_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) on_demand_gpu_task: Option<String>,
+    pub(crate) on_demand_gpu_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) active_local_job_id: Option<String>,
+    pub(crate) node_snapshot: Arc<RwLock<LocalNodeSnapshot>>,
+    pub(crate) job_coordinator: Arc<JobCoordinator>,
+    pub(crate) coordinator_queue: Vec<QueuedJobSummary>,
+    pub(crate) lan_server: Option<LanServerHandle>,
+    pub(crate) lan_server_error: Option<String>,
+    pub(crate) lan_setup: LanSetupReport,
+    pub(crate) lan_initializing: bool,
+    pub(crate) settings_server_port_edit: TextEdit,
+    pub(crate) settings_server_name_edit: TextEdit,
+    pub(crate) client_manual_addr_edit: TextEdit,
+    pub(crate) lan_scanning: bool,
+    pub(crate) discovered_servers: Vec<DiscoveredServer>,
+    pub(crate) remote_server_states: BTreeMap<String, RemoteServerState>,
+    pub(crate) image_cache: Option<ImageCache>,
+    pub(crate) preview_image_lru: VecDeque<PreviewCacheEntry>,
+    pub(crate) preview: PreviewContent,
+    pub(crate) preview_zoom: f32,
+    pub(crate) preview_pan: (f32, f32),
+    pub(crate) preview_pan_start: (f32, f32),
+    pub(crate) preview_viewport_size: (f32, f32),
+    pub(crate) video_preview_path: Option<String>,
+    pub(crate) video_preview_surface: Pixels,
+    pub(crate) video_preview_frames: Vec<Arc<[u8]>>,
+    pub(crate) video_preview_dims: (u32, u32),
+    pub(crate) video_preview_fps: f32,
+    pub(crate) video_preview_frame_idx: usize,
+    pub(crate) video_preview_playing: bool,
+    pub(crate) video_preview_loading: bool,
+    pub(crate) video_preview_error: Option<String>,
+    pub(crate) video_playback_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) hf_auth: HfAuthState,
+    pub(crate) hf_token_input: SecretInput,
+    pub(crate) hf_cached_models: Vec<CachedModel>,
+    pub(crate) hf_cache_loaded: bool,
+    pub(crate) hf_cache_scanning: bool,
+    pub(crate) hf_confirm_delete: Option<CachedModel>,
+    pub(crate) hf_search_input: TextEdit,
+    pub(crate) hf_search_filter: Option<ModelCategory>,
+    pub(crate) hf_search_results: Vec<HubModelResult>,
+    pub(crate) hf_search_error: Option<String>,
+    pub(crate) hf_search_latest: Option<Latest<SearchReply>>,
+    pub(crate) hf_download: DownloadState,
+    pub(crate) tour_open: bool,
+    pub(crate) tour_step: usize,
+    pub(crate) waker: Option<Waker>,
+    pub(crate) event_tx: Sender<AppEvent>,
+    pub(crate) event_rx: Receiver<AppEvent>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let (event_tx, event_rx) = mpsc::channel();
+        let config = AppConfig::default();
+        let settings_json = serde_json::to_string_pretty(&config).unwrap_or_default();
+        let autosave_str = config.autosave_interval_secs.to_string();
+        let server_port_str = config.server.port.to_string();
+        let default_snap = LocalNodeSnapshot::default();
+        let server_name_str = if config.server.server_name.is_empty() {
+            default_snap.hostname.clone()
+        } else {
+            config.server.server_name.clone()
+        };
+        let node_snapshot = Arc::new(RwLock::new(default_snap));
+        let job_coordinator = JobCoordinator::new(Arc::clone(&node_snapshot));
+        Self {
+            active_project: None,
+            status_text: "Ready".to_owned(),
+            active_menu: None,
+            window_size: (1120.0, 720.0),
+            drawer_width: DEFAULT_DRAWER_W,
+            workspace_split_frac: 0.5,
+            main_split_w: 800.0,
+            workspace_editor_split_frac: 0.52,
+            workspace_panel_h: 620.0,
+            preview_queue_split_frac: 0.72,
+            right_panel_h: 620.0,
+            work_items_collapsed: false,
+            assets_collapsed: false,
+            outputs_collapsed: false,
+            report_text_edit: TextEdit::default(),
+            hf_size_col_w: DEFAULT_SIZE_COL_W,
+            config,
+            config_path: config::default_config_path(),
+            settings_edit_mode: ConfigEditMode::Simple,
+            settings_json_edit: TextEdit::new(&settings_json),
+            settings_json_error: None,
+            settings_hf_cache_edit: TextEdit::default(),
+            settings_autosave_interval_edit: TextEdit::new(&autosave_str),
+            new_project_modal_open: false,
+            new_project_error: None,
+            clear_outputs_modal_open: false,
+            notice_modal: None,
+            delete_work_item_confirm: None,
+            delete_asset_confirm: None,
+            delete_output_confirm: None,
+            delete_project_confirm: None,
+            restore_output_modal: None,
+            project_new_name: TextEdit::default(),
+            project_new_dir: TextEdit::default(),
+            project_open_path: TextEdit::default(),
+            project_files: ProjectFilesSnapshot::default(),
+            project_dirty: false,
+            autosave_gen: 0,
+            autosave_in_flight: false,
+            tree_selection: TreeSelection::None,
+            expanded_items: ExpandedWorkItems::new(),
+            editor_config_mode: ConfigEditMode::Simple,
+            open_dropdown: None,
+            editor_text: TextEdit::default(),
+            editor_error: None,
+            simple_sys: SimpleSystemEdits::from_system(&SystemConfig::default()),
+            simple_tuning: SimpleTuningEdits::default(),
+            renaming_work_item_id: None,
+            rename_edit: TextEdit::default(),
+            renaming_output_rel_path: None,
+            renaming_output_source: None,
+            rename_output_edit: TextEdit::default(),
+            drag_hover_target: None,
+            context_menu: None,
+            work_item_states: BTreeMap::new(),
+            work_item_reports: BTreeMap::new(),
+            hardware: None,
+            system_usage: SystemUsageSnapshot::default(),
+            deps: DependencyReport::default(),
+            dep_installing: false,
+            dep_install_cancel: None,
+            dep_install_status: String::new(),
+            dep_install_logs: Vec::new(),
+            preflight_modal: None,
+            kb_article_id: "overview".to_owned(),
+            kb_search: TextEdit::default(),
+            queue_running: false,
+            queue_cancel: None,
+            on_demand_gpu_task: None,
+            on_demand_gpu_cancel: None,
+            active_local_job_id: None,
+            node_snapshot,
+            job_coordinator,
+            coordinator_queue: Vec::new(),
+            lan_server: None,
+            lan_server_error: None,
+            lan_setup: LanSetupReport::default(),
+            lan_initializing: false,
+            settings_server_port_edit: TextEdit::new(&server_port_str),
+            settings_server_name_edit: TextEdit::new(&server_name_str),
+            client_manual_addr_edit: TextEdit::default(),
+            lan_scanning: false,
+            discovered_servers: Vec::new(),
+            remote_server_states: BTreeMap::new(),
+            image_cache: None,
+            preview_image_lru: VecDeque::new(),
+            preview: PreviewContent::Empty,
+            preview_zoom: 1.0,
+            preview_pan: (0.0, 0.0),
+            preview_pan_start: (0.0, 0.0),
+            preview_viewport_size: (480.0, 360.0),
+            video_preview_path: None,
+            video_preview_surface: Pixels::new(),
+            video_preview_frames: Vec::new(),
+            video_preview_dims: (0, 0),
+            video_preview_fps: 10.0,
+            video_preview_frame_idx: 0,
+            video_preview_playing: false,
+            video_preview_loading: false,
+            video_preview_error: None,
+            video_playback_cancel: None,
+            hf_auth: HfAuthState::SignedOut,
+            hf_token_input: SecretInput::empty().single_line(),
+            hf_cached_models: Vec::new(),
+            hf_cache_loaded: false,
+            hf_cache_scanning: false,
+            hf_confirm_delete: None,
+            hf_search_input: TextEdit::default(),
+            hf_search_filter: None,
+            hf_search_results: Vec::new(),
+            hf_search_error: None,
+            hf_search_latest: None,
+            hf_download: DownloadState::Idle,
+            tour_open: false,
+            tour_step: 0,
+            waker: None,
+            event_tx,
+            event_rx,
+        }
+    }
+}

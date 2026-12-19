@@ -185,8 +185,8 @@ mod tests {
     #[test]
     fn parse_whoami_valid_and_invalid_payloads() {
         assert_eq!(
-            parse_whoami_username(r#"{"name":"patrick","type":"user"}"#).unwrap(),
-            "patrick"
+            parse_whoami_username(r#"{"name":"studio-user","type":"user"}"#).unwrap(),
+            "studio-user"
         );
         assert!(matches!(
             parse_whoami_username(r#"{"name":"   "}"#),

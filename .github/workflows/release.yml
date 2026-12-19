@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Package (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: ligma-linux-x86_64
+            ext: tar.gz
+          - os: macos-latest
+            artifact: ligma-macos-arm64
+            ext: dmg
+          - os: windows-latest
+            artifact: ligma-windows-x86_64
+            ext: zip
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-release-cargo-
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Linux tarball
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          STAGE="dist/${{ matrix.artifact }}"
+          mkdir -p "$STAGE"
+          cp target/release/ligma "$STAGE/ligma"
+          cp -r worker "$STAGE/worker"
+          find "$STAGE/worker" -type d -name '__pycache__' -exec rm -rf {} +
+          cp README.md LICENSE CHANGELOG.md "$STAGE/"
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
+
+      - name: Package macOS .app and .dmg
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.1.0"; fi
+          APP_DIR="dist/dmg-root/Ligma.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp target/release/ligma "$APP_DIR/Contents/MacOS/ligma"
+          chmod +x "$APP_DIR/Contents/MacOS/ligma"
+          cp -r worker "$APP_DIR/Contents/Resources/worker"
+          find "$APP_DIR/Contents/Resources/worker" -type d -name '__pycache__' -exec rm -rf {} +
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>ligma</string>
+            <key>CFBundleIdentifier</key><string>dev.pdcollins.ligma</string>
+            <key>CFBundleName</key><string>ligma</string>
+            <key>CFBundleDisplayName</key><string>ligma</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create -volname "ligma" -srcfolder dist/dmg-root -ov -format UDZO "dist/${{ matrix.artifact }}.dmg"
+
+      - name: Package Windows zip
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $stage = "dist/${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/ligma.exe" "$stage/ligma.exe"
+          Copy-Item -Recurse "worker" "$stage/worker"
+          Get-ChildItem -Path "$stage/worker" -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+          Copy-Item "README.md", "LICENSE", "CHANGELOG.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.${{ matrix.ext }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          draft: false

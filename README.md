@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-orange.svg?logo=rust)](Cargo.toml)
 [![Unsafe Forbidden](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](src/main.rs)
-[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux-lightgrey.svg)](docs/dependencies.md)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](docs/dependencies.md)
 [![CI](https://github.com/pdcollins/ligma/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 
 <br />
@@ -27,12 +27,12 @@
 
 Most local AI tools are browser-hosted wrappers that lose your prompt history, require manual Python environment wrangling, and tie your workflow to a single machine. **ligma** is a native 60 FPS desktop studio built in Rust with [Rune](https://github.com/anomalyco/rune) that orchestrates PyTorch & Hugging Face `diffusers` behind an isolated, orphan-safe Python worker:
 
-- **Composable Work Item DAGs & Bounded Workspace** — Chain image generation, image editing, Wan 2.2 video generation, and lossless FFmpeg clip concatenation inside portable, self-contained projects (`project.json` + `assets/` + `prompts/` + `outputs/`). Collapsible, visually bounded sections (`System Config`, `Work Items`, `Assets`, `Outputs`) support drag-and-drop preview/output/asset linking, per-reference text descriptions composited into prompts, inline `x` removal & output delete confirmation, consistent UUID output filenames, `Enter`-to-rename with naming-conflict protection, and `Ctrl+S` / `Cmd+S` instant save.
+- **Composable Work Item DAGs & Bounded Workspace** — Chain image generation, image editing, Wan 2.2 video generation, and lossless FFmpeg clip concatenation inside portable, self-contained projects (`project.json` + `assets/` + `prompts/` + `outputs/`). Collapsible, visually bounded sections (`System Config`, `Work Items`, `Assets`, `Outputs`) support drag-and-drop preview/output/asset linking, per-reference text descriptions composited into prompts, inline removal & delete confirmation, consistent UUID output filenames, `Enter`-to-rename with naming-conflict protection, and `Ctrl+S` / `Cmd+S` instant save.
 - **Interactive Preview Zoom/Pan & Video Playback** — Scroll the mouse wheel or use the Preview bar's `−` / slider / `+` / `Reset` controls (`100%`–`600%`), left-click drag to pan when zoomed in (or drag-and-drop into work items at `100%` fit), toggle previews On/Off persistently, and play/scrub generated video clips directly inside the Preview pane.
 - **Guided Simple & Advanced Editing Everywhere** — Model-aware Simple Tuning and Simple System Config autosave immediately on edit with iconized Aspect Ratio (`16:9`, `9:16`, `1:1`) & Size (`Small`/`Medium`/`Large`) presets for every supported model, Seed randomizer, snapped Steps/Guidance/Flow-Shift/True-CFG sliders with `Use Default` and Advanced-override detection, per-work-item `Max Ref Dim`, and hover tooltips throughout; flip to Advanced JSON at any time.
 - **Retained Output History, Live Resource Monitor & Flexible Restore** — Re-running a modified work item never overwrites prior outputs. Every output stores an immutable UUID provenance bundle so you can choose **Restore Entire Chain** or **Restore Single Work Item**, while the bottom-right **Working Queue** anchors a live **GPU / VRAM / RAM / CPU utilization monitor** and selectable, exportable Error Reports.
-- **LAN Client / Server Offloading** — Turn a GPU desktop into a local network execution server and work seamlessly from a laptop (even one with no GPU). Projects stream checksummed `.ligma-bundle` job payloads over LAN, reflect the **server's** hardware/dependencies/models in the client UI, and display a shared `[LOCAL]` + `[REMOTE]` Visual Working Queue.
-- **Local LLM Prompt Expansion & Vision Image-to-Text (I2T)** — Configure both a **Prompt Expansion LLM** and a **Vision I2T LLM** (`llama-server` with automatic `*mmproj*.gguf` detection) in System Config. Click **Generate** on any Reference image to produce a target-model-tailored description, click **Expand Now** to preview/review expanded prompts before queuing, or let the 3-phase pipeline run automatically (`Phase 0 Vision I2T` → `Phase 1 Prompt Expansion` skipping unchanged prompts → `Phase 2 Diffusion`) with strict single-task GPU mutual exclusion so VRAM is never shared.
+- **LAN Client / Server Offloading** — Turn a GPU desktop into a local network execution server and work seamlessly from a laptop (even one with no GPU). Projects stream checksummed `.ligma-bundle` job payloads over LAN with reconnect resilience for long video renders, sync remote-generated prompts and reference descriptions back into your client project, reflect the **server's** hardware/dependencies/models in the client UI, and display a shared `[LOCAL]` + `[REMOTE]` Visual Working Queue.
+- **Local LLM Prompt Expansion & Vision Image-to-Text (I2T)** — Configure both a **Prompt Expansion LLM** and a **Vision I2T LLM** (`llama-server` with automatic `*mmproj*.gguf` detection) in System Config. Click **Generate** on any Reference image to produce a target-model-tailored description, click **Expand Now** to preview/review expanded prompts before queuing, or let the 3-phase pipeline run automatically (`Phase 0 Vision I2T` → `Phase 1 Prompt & Negative Prompt Expansion` → `Phase 2 Diffusion`) with content-hashed implicit skipping so unchanged sources never regenerate and strict single-task GPU mutual exclusion so VRAM is never shared.
 - **Interactive Welcome Tour, Guided HF Login & One-Click Dependencies** — First-time launch opens a 5-step **Welcome Tour** (relaunchable anytime from Settings) walking through hardware detection, one-click `.venv` dependency installation, browser-assisted **Hugging Face Sign In / Account Creation**, downloading a lightweight open starter model (`FLUX.2-klein-4B`), and scaffolding an **"Orange Cat by the Fireplace"** test project.
 
 ---
@@ -78,35 +78,45 @@ Most local AI tools are browser-hosted wrappers that lose your prompt history, r
 
 | Model Family | Task | Key Features Supported |
 | --- | --- | --- |
-| **FLUX.2-klein** (`FLUX.2-klein-9b-kv`) | Image Generation & Multi-Ref Edit | 4–8 step KV-cache pipeline, multi-reference inputs, CPU/group offload |
+| **FLUX.2-klein** (`4B` starter, `9b-kv`) | Image Generation & Multi-Ref Edit | 4–8 step KV-cache pipeline, multi-reference inputs, CPU/group offload |
 | **Ideogram 4.6** (`Ideogram-4.6-dev`) | Image Generation, Typography & Edit | Natural language & structured `0–1000` bbox JSON layout prompts, nested reference images, leaf-level group offload / 4-bit NF4, TurboTime LoRA |
 | **Qwen-Image-Edit** (`Qwen-Image-Edit-2511-GGUF`) | Instruction Image Editing | GGUF transformer quantization (`Q4_K_M`–`Q8_0`), `true_cfg_scale`, negative prompts |
 | **Wan 2.2 / 2.1** (`TI2V-5B`, `I2V-A14B`) | Text/Image/First-Last-Frame Video | `4n+1` frames, FP32 `AutoencoderKLWan`, UniPC / FlowMatch schedulers, dual CFG (`A14B`), `drop_first_frame` continuation |
 | **FFmpeg Concat** | Video Assembly | Lossless concatenation of upstream video clips (`-c copy`) |
-| **Local GGUF LLMs** (`llama-server`) | Prompt Expansion | Phase 1 expansion with embedded model guides, `<think>` stripping, automatic teardown before diffusion |
+| **Local GGUF LLMs** (`llama-server`) | Prompt Expansion (Phase 1) | Embedded per-model guides, negative prompt expansion, `<think>` stripping, implicit skip caching, automatic teardown before diffusion |
+| **Vision I2T GGUF LLMs** (`llama-server` + `*mmproj*`) | Reference Descriptions (Phase 0) | Automatic multimodal projector discovery, target-model-aware reference descriptions, content-hashed implicit skip caching |
 
 ---
 
 ## Quick Start
 
-### 1. System Prerequisites
+### Option A — Prebuilt Releases
+
+Download the latest archive for your platform from the [GitHub Releases](https://github.com/pdcollins/ligma/releases) page (macOS `.dmg`, Linux `.tar.gz`, Windows `.zip`), extract or mount it, and launch **ligma**.
+
+### Option B — Build from Source
+
+#### 1. System Prerequisites
 
 | Platform | Required Packages |
 | --- | --- |
 | **macOS** (Apple Silicon) | Xcode Command Line Tools (`xcode-select --install`), Rust toolchain |
 | **Arch Linux** | `sudo pacman -S base-devel git libxkbcommon wayland`, Rust toolchain |
+| **Ubuntu / Debian** | `sudo apt install build-essential git libxkbcommon0 libwayland-client0`, Rust toolchain |
+| **Fedora** | `sudo dnf install gcc git libxkbcommon wayland-devel`, Rust toolchain |
+| **Windows** (x86_64) | Visual Studio Build Tools (MSVC), Git for Windows, Rust toolchain |
 
-Full dependency details (including optional `llama.cpp`, `ffmpeg`, and GPU drivers) live in [`docs/dependencies.md`](docs/dependencies.md).
+Full dependency details (including `ffmpeg`, `llama.cpp`, and CUDA/ROCm/MPS drivers) live in [`docs/dependencies.md`](docs/dependencies.md).
 
-### 2. Build & Launch
+#### 2. Build & Launch
 
 ```sh
 git clone https://github.com/pdcollins/ligma.git
 cd ligma
-cargo run
+cargo run --release
 ```
 
-### 3. Install Python ML Dependencies (One Click)
+#### 3. Install Python ML Dependencies (One Click)
 
 Open **Settings (gear icon) → Runtime Dependencies → Install Required Dependencies**.
 ligma creates an isolated `.venv/`, detects CUDA / ROCm / Apple Silicon MPS, and installs PyTorch, `diffusers`, `transformers`, `accelerate`, Pillow, `gguf`, OpenCV, `imageio-ffmpeg`, and `ftfy` automatically.
@@ -121,7 +131,22 @@ Run heavy models on your GPU desktop while editing projects from a laptop:
 2. **On your Laptop:** Open **Settings → Client / Server Networking**, click **Scan Local Network** (or enter `<desktop-ip>:47820`), and click **Save**.
 3. **In your Project's `System Config`:** Set **Execution Target → Run On** to your saved desktop server.
 
-Title-bar hardware/dependency status, preflight checks, and installed model dropdowns automatically reflect the connected server, and queued batches stream `.ligma-bundle` payloads back and forth while showing live `[LOCAL]` and `[REMOTE]` jobs in the desktop's **Working Queue**.
+Title-bar hardware/dependency status, preflight checks, and installed model dropdowns automatically reflect the connected server. Queued batches stream `.ligma-bundle` payloads back and forth with automatic reconnection across network interruptions, sync generated reference descriptions and expanded prompts back into your local project, and show live `[LOCAL]` and `[REMOTE]` jobs in the desktop's **Working Queue**.
+
+---
+
+## Troubleshooting & FAQ
+
+<details>
+<summary><strong>Common Questions (Gated Models, VRAM Offload, Linux Display, LAN Firewalls)</strong></summary>
+<br />
+
+- **Gated Hugging Face models (e.g. Ideogram 4.6, FLUX.2):** Accept the model license on huggingface.co, then sign in via the **HF** sidebar drawer using a Fine-Grained Read token (stored securely in your OS keychain).
+- **Running on 12–16 GB VRAM GPUs:** Keep **Offload Mode** set to *Sequential CPU Offload* or *Group Leaf Offload* in `System Config`, and enable *4-bit NF4* quantization for Ideogram 4.6. The Queue Preflight modal flags unsafe combinations automatically before launch.
+- **Linux windowed startup error (`libxkbcommon` / `wayland`):** Install the runtime libraries (`libxkbcommon` and `wayland`); headless `--snap` and `--tree` runs require no display server.
+- **LAN server not discovered automatically:** Verify both machines are on the same subnet and that TCP `47820` + UDP `47821` are open, or add `<server-ip>:47820` manually in Settings → Client / Server Networking.
+
+</details>
 
 ---
 
@@ -148,13 +173,21 @@ cargo run -- --snap target/networking.png --scene networking
 cargo run -- --tree target/tree.json --settle
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the full module map and data flow.
+See [`docs/architecture.md`](docs/architecture.md) for the full module map and data flow, and [`CHANGELOG.md`](CHANGELOG.md) for recent changes.
+
+---
+
+## Roadmap
+
+- Additional image & video diffusion adapters (LoRA stacking, ControlNet/IP-Adapter workflows)
+- Multi-worker / multi-GPU scheduling on LAN server nodes
+- Signed & notarized macOS/Windows installers via GitHub Releases
 
 ---
 
 ## Contributing
 
-Contributions, bug reports, and feature ideas are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before opening a pull request.
+Contributions, bug reports, and feature ideas are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) before opening a pull request. Security issues can be reported privately following [`SECURITY.md`](SECURITY.md).
 
 ## License
 

@@ -1,8 +1,10 @@
 # ligma docs
 
-- [architecture.md](architecture.md) — Architecture overview of the Rune UI, JSONL Python worker, local LLM prompt expansion, and LAN client/server mode.
+- [architecture.md](architecture.md) — Architecture overview of the Rune UI, JSONL Python worker, local Vision/LLM prompt expansion, and LAN client/server mode.
 - [design/work-items-and-worker.md](design/work-items-and-worker.md) — Design for project work items, DAG chaining, horizontal split tree/editor workspace, and generalized Python worker.
-- [dependencies.md](dependencies.md) — All required and optional dependencies with install guides (macOS & Arch Linux).
+- [dependencies.md](dependencies.md) — All required and optional dependencies with install guides (macOS, Linux & Windows).
+- [context/adding-models.md](context/adding-models.md) — Complete touch-point playbook for adding support for new models/adapters.
+- [context/repo-polish-checklist.md](context/repo-polish-checklist.md) — Feature-change & repo-polish checklist (README, media, CHANGELOG, KB, CI).
 - [context/](context/README.md) — Distilled, short-context Markdown references for coding agents and local LLMs.
 
 ## Conventions

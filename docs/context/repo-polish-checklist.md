@@ -1,0 +1,77 @@
+# Repo Polish & Feature-Change Touch-Point Checklist
+
+Load this file whenever adding features, changing UI layout/behavior, adding dependencies/settings/endpoints, or preparing a release. Keep the repository presented as a polished, public open-source project on every change.
+
+---
+
+## Quick Touch-Point Matrix
+
+| If your change touches... | Also update in the same change |
+| --- | --- |
+| **Any user-facing feature or fix** | [`CHANGELOG.md`](../../CHANGELOG.md) (`[Unreleased]` section) |
+| **New model / adapter** | Follow [`docs/context/adding-models.md`](adding-models.md) end-to-end |
+| **UI layout, new pane/modal, or flagship workflow** | [`src/scenes.rs`](../../src/scenes.rs) → re-snap affected `docs/media/*.png` → visually inspect PNGs → regenerate `docs/media/tour.gif` → update [`README.md`](../../README.md) |
+| **New concept, setting, shortcut, or workflow** | In-app Knowledge Base in [`src/docs_kb.rs`](../../src/docs_kb.rs) + hover tooltips in `src/ui/` |
+| **Crate, OS package, Python package, env var, port, or model** | [`docs/dependencies.md`](../dependencies.md) (and [`src/deps.rs`](../../src/deps.rs) if auto-checked/installed) |
+| **Module structure, worker protocol, or LAN API** | [`docs/architecture.md`](../architecture.md) (and `docs/context/*.md` if a pinned API changed) |
+| **OS-specific code or bundled paths** | Gate with `#[cfg(target_os = "...")]` for **macOS, Linux, and Windows**; verify no unused warnings on non-host OSes; keep `worker/` lookup compatible with packaged `.app`/`.tar.gz`/`.zip` layouts |
+| **CI, build prerequisites, or release packaging** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml), [`.github/workflows/release.yml`](../../.github/workflows/release.yml), [`CONTRIBUTING.md`](../../CONTRIBUTING.md), [`README.md`](../../README.md) |
+
+---
+
+## Refreshing Screenshots & `docs/media/tour.gif`
+
+Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use the `"Orange Cat by the Fireplace"` demo project + [`docs/media/demo-orange-cat.jpg`](../media/demo-orange-cat.jpg) so screenshots stay cohesive, visually populated, and free of personal paths, usernames, or hostnames.
+
+1. Build and re-render affected scenes headlessly (no display server required):
+   ```sh
+   cargo build
+   ./target/debug/ligma --snap docs/media/workspace-tuning.png --scene tuning
+   ./target/debug/ligma --snap docs/media/networking.png --scene networking
+   ./target/debug/ligma --snap docs/media/outputs-history.png --scene outputs-history
+   ./target/debug/ligma --snap docs/media/huggingface.png --scene hf
+   ./target/debug/ligma --snap docs/media/knowledge-base.png --scene help
+   ./target/debug/ligma --snap docs/media/preflight-warnings.png --scene preflight
+   ./target/debug/ligma --snap docs/media/light-theme.png --scene light
+   ```
+2. **Inspect every re-rendered PNG** to check for clipped text, overlapping controls, empty preview panes, or personal info leakage.
+3. Regenerate `docs/media/tour.gif` when flagship UI screens change (using `.venv/bin/python` with Pillow):
+   ```sh
+   .venv/bin/python -c "
+   from PIL import Image
+   frames = [
+       'docs/media/workspace-tuning.png',
+       'docs/media/outputs-history.png',
+       'docs/media/networking.png',
+       'docs/media/huggingface.png',
+       'docs/media/knowledge-base.png',
+       'docs/media/light-theme.png',
+   ]
+   imgs = [Image.open(f).convert('RGB').resize((960, 600), Image.Resampling.LANCZOS).quantize(colors=256, method=Image.Quantize.MEDIANCUT) for f in frames]
+   imgs[0].save('docs/media/tour.gif', save_all=True, append_images=imgs[1:], duration=2200, loop=0, optimize=True)
+   "
+   ```
+
+---
+
+## Privacy & Open-Source Hygiene Checks
+
+Before committing or cutting a release:
+- Never commit secrets, API tokens, `.venv/`, model weights, `outputs/`, personal usernames, `/Users/<name>` or `/home/<name>` paths, or real machine hostnames (use synthetic names like `studio-user`, `Desktop RTX`, `studio-laptop`, `/projects/orange-cat-fireplace`).
+- Never leave stale `"Planned"` / `"Future"` markers in docs for already-shipped features.
+- Keep `#![forbid(unsafe_code)]` enforced and `rune` pinned to a single commit rev in `Cargo.toml`.
+
+---
+
+## Standard Verification Suite
+
+Run all checks before finishing any task:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo run -- --tree target/tree.json --settle
+python3 -m compileall -q worker
+python3 -m unittest discover -s worker/tests -v
+```

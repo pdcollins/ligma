@@ -4,6 +4,13 @@ Distilled, low-token Markdown references for local models with short context win
 
 ## Files
 
+### Playbooks & Touch-Point Checklists
+
+| File | Load when working on | Size |
+| --- | --- | --- |
+| [adding-models.md](adding-models.md) | Adding support for one or more new image, video, or LLM models (full end-to-end touch points) | ~100 lines (~1.0k tok) |
+| [repo-polish-checklist.md](repo-polish-checklist.md) | Keeping docs, CHANGELOG, KB, README, screenshots, `tour.gif`, and CI polished on any feature/UI change | ~75 lines (~0.7k tok) |
+
 ### Core UI, Rust & Worker
 
 | File | Load when working on | Size |
@@ -11,9 +18,9 @@ Distilled, low-token Markdown references for local models with short context win
 | [rune.md](rune.md) | Views, layout, motion, handlers, key routing, headless checks, Arch/macOS deps | ~120 lines (~0.9k tok) |
 | [rune-api.md](rune-api.md) | Exact method names and signatures for `rune` rev `477074258972d2fed0321a2c11b7a625d91f47d7` | ~80 lines (~0.7k tok) |
 | [rust.md](rust.md) | Rust 2024 idioms, ownership, layout, performance, concurrency rules | ~55 lines (~0.5k tok) |
-| [python-worker.md](python-worker.md) | Future Python venv, PyTorch devices (MPS/CUDA/ROCm), JSONL IPC protocol | ~70 lines (~0.45k tok) |
-| [huggingface.md](huggingface.md) | Future `huggingface_hub` auth (token + OAuth PKCE), `hf` CLI, `snapshot_download`, `rune::credentials` | ~65 lines (~0.5k tok) |
-| [local-llm.md](local-llm.md) | Future `llama-server` / `llama-cli` task-by-task prompt expansion & alternatives | ~90 lines (~0.75k tok) |
+| [python-worker.md](python-worker.md) | Python venv, PyTorch devices (MPS/CUDA/ROCm), JSONL IPC protocol | ~70 lines (~0.45k tok) |
+| [huggingface.md](huggingface.md) | `huggingface_hub` auth (token + keychain), `hf` CLI, `snapshot_download`, `rune::credentials` | ~65 lines (~0.5k tok) |
+| [local-llm.md](local-llm.md) | `llama-server` task-by-task prompt expansion & Vision I2T (`--mmproj`) | ~90 lines (~0.75k tok) |
 
 ### Model Inference (`diffusers` + PyTorch)
 

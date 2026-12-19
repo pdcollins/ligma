@@ -1150,6 +1150,11 @@ pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnaps
         }
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = prev_cpu;
+    }
+
     // Try NVIDIA GPU usage first.
     if let Ok(out) = Command::new("nvidia-smi")
         .args([

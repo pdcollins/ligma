@@ -7,7 +7,9 @@ use std::sync::atomic::AtomicBool;
 
 use crate::config::RememberedServer;
 use crate::deps::{self, DependencyReport};
-use crate::hardware::{self, HardwareProfile, PreflightWarning, WarningSeverity};
+use crate::hardware::{
+    self, HardwareProfile, PreflightWarning, SystemUsageSnapshot, WarningSeverity,
+};
 use crate::hf::auth::{HfAuthState, TokenSource};
 use crate::hf::cache::{CachedModel, ModelCategory};
 use crate::hf::hub::{DownloadState, HubModelResult};
@@ -18,6 +20,65 @@ use crate::workspace::{ExecutionReport, PreviewContent, ProjectFilesSnapshot, Tr
 use crate::{MenuTab, PreflightPromptState, RemoteServerState, State};
 
 pub(crate) type SceneEntry = (&'static str, fn(&mut State));
+
+const DEMO_CAT_PROMPT: &str = "A cozy orange tabby cat curled up peacefully asleep on a soft woven rug in front of a crackling stone fireplace, warm golden firelight reflecting on its fur, shallow depth of field, photorealistic, high detail";
+
+fn demo_cat_preview(s: &mut State, rel_path: &str) {
+    let path = PathBuf::from("docs/media/demo-orange-cat.jpg");
+    if !path.is_file() {
+        return;
+    }
+    let bytes_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let cache = s
+        .image_cache
+        .get_or_insert_with(|| rune::ImageCache::new(Arc::new(|| {})));
+    let img = cache.file_scaled(&path, 960.0, 2.0);
+    let _ = img.wait();
+    s.preview = PreviewContent::Image {
+        rel_path: rel_path.to_owned(),
+        image: img,
+        bytes_len,
+    };
+}
+
+fn demo_usage(
+    cpu_pct: f32,
+    ram_used_mb: u64,
+    ram_total_mb: u64,
+    gpu: Option<(f32, u64, u64)>,
+) -> SystemUsageSnapshot {
+    SystemUsageSnapshot {
+        sampled: true,
+        cpu_pct,
+        ram_used_mb,
+        ram_total_mb,
+        gpu_util_pct: gpu.map(|g| g.0),
+        vram_used_mb: gpu.map(|g| g.1),
+        vram_total_mb: gpu.map(|g| g.2),
+    }
+}
+
+fn demo_orange_cat_project() -> Project {
+    let mut proj = Project::new("Orange Cat by the Fireplace");
+    let mut img = WorkItem::new_image("img-001", "Sleeping Orange Cat");
+    img.prompt = DEMO_CAT_PROMPT.to_owned();
+    img.expand_prompt = true;
+    img.expanded_prompt = Some(
+        "Intimate editorial photograph of a ginger tabby cat fast asleep on a hand-woven cream and terracotta wool rug beside a rustic stone hearth, embers glowing softly behind dark iron grating, warm golden firelight highlighting soft whiskers and striped fur, 50mm lens f/2.0 shallow depth of field.".to_owned(),
+    );
+    img.output_path = "outputs/orange-cat.png".to_owned();
+    let mut vid = WorkItem::new_video("vid-001", "Warm Firelight Clip");
+    vid.prompt = "Gentle breathing motion of the sleeping orange tabby cat as fireplace embers flicker softly in the background. Locked-off static camera, warm natural lighting.".to_owned();
+    vid.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-001".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+    vid.output_path = "outputs/warm-firelight-clip.mp4".to_owned();
+    proj.work_items = vec![img, vid];
+    proj.system.local_llm.enabled = true;
+    proj.system.local_llm.model_id = "unsloth/Qwen4-35B-A3B-GGUF".to_owned();
+    proj
+}
 
 pub(crate) const SCENES: &[SceneEntry] = &[
     ("default", |_| {}),
@@ -94,7 +155,17 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.project_new_dir.text = "/home/user/Projects".to_owned();
     }),
     ("hf", |s| {
+        let proj = demo_orange_cat_project();
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("img-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(16.0, 15_360, 65_536, Some((18.0, 4_096, 12_288)));
         s.active_menu = Some(MenuTab::HuggingFace);
+        s.drawer_width = 360.0;
         s.hf_auth = HfAuthState::SignedIn {
             username: "studio-user".to_owned(),
             source: TokenSource::CachedFile,
@@ -173,20 +244,20 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.config.dark_mode = false;
         s.config.server.server_name = "gpu-workstation".to_owned();
         s.sync_settings_edits();
+        let proj = demo_orange_cat_project();
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("img-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(19.0, 14_336, 65_536, Some((28.0, 6_144, 12_288)));
         s.active_menu = Some(MenuTab::Settings);
+        s.status_text = "Light theme enabled".to_owned();
     }),
     ("tuning", |s| {
-        let mut proj = Project::new("Editorial Studio");
-        let mut img = WorkItem::new_image("img-001", "Hero Portrait");
-        img.expand_prompt = true;
-        let mut vid = WorkItem::new_video("vid-001", "Slow Zoom Clip");
-        vid.inputs.push(WorkInput::WorkItemOutput {
-            work_item_id: "img-001".to_owned(),
-            role: InputRole::FirstFrame,
-        });
-        proj.work_items = vec![img, vid];
-        proj.system.local_llm.enabled = true;
-        proj.system.local_llm.model_id = "unsloth/Qwen4-35B-A3B-GGUF".to_owned();
+        let proj = demo_orange_cat_project();
         s.hf_cached_models = vec![
             CachedModel {
                 repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
@@ -216,12 +287,16 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             },
         ];
         s.active_project = Some(ProjectHandle {
-            root: PathBuf::from("/projects/editorial-studio"),
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
             project: proj,
         });
+        s.work_item_states
+            .insert("img-001".to_owned(), WorkItemRunState::Completed);
         s.expanded_items.insert("img-001".to_owned());
         s.expanded_items.insert("vid-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemConfig("vid-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(24.0, 18_432, 65_536, Some((42.0, 9_216, 12_288)));
         s.status_text = "Editing Tuning (Simple mode)".to_owned();
     }),
     ("system-config", |s| {
@@ -271,6 +346,15 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.status_text = "Work item `vid-001` failed: CUDA out of memory".to_owned();
     }),
     ("help", |s| {
+        let proj = demo_orange_cat_project();
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("img-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(14.0, 14_800, 65_536, Some((15.0, 3_600, 12_288)));
         s.active_menu = Some(MenuTab::Help);
         s.drawer_width = 430.0;
         s.kb_article_id = "models".to_owned();
@@ -279,13 +363,13 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.status_text = "Knowledge Base".to_owned();
     }),
     ("preflight", |s| {
-        let mut proj = Project::new("Editorial Studio");
+        let mut proj = demo_orange_cat_project();
         proj.system.offload_mode = OffloadMode::None;
-        proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
         s.active_project = Some(ProjectHandle {
-            root: PathBuf::from("/projects/editorial-studio"),
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
             project: proj,
         });
+        demo_cat_preview(s, "outputs/orange-cat.png");
         s.hardware = Some(HardwareProfile::default());
         s.deps = DependencyReport {
             checked: true,
@@ -363,41 +447,42 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.status_text = "Missing 2 deps — open Settings -> Dependencies to install".to_owned();
     }),
     ("outputs-history", |s| {
-        let mut proj = Project::new("Editorial Studio");
-        let mut img = WorkItem::new_image("img-001", "Hero Portrait");
-        img.inputs.push(WorkInput::AssetFile {
-            path: "assets/model_ref.png".to_owned(),
-            role: InputRole::Reference,
-        });
-        let mut vid = WorkItem::new_video("vid-001", "Slow Zoom Clip");
-        vid.inputs.push(WorkInput::WorkItemOutput {
-            work_item_id: "img-001".to_owned(),
-            role: InputRole::FirstFrame,
-        });
-        proj.work_items = vec![img.clone(), vid.clone()];
+        let mut proj = demo_orange_cat_project();
+        if let Some(img) = proj.work_items.first_mut() {
+            img.inputs.push(WorkInput::AssetFile {
+                path: "assets/hearth_ref.png".to_owned(),
+                role: InputRole::Reference,
+            });
+            img.set_input_description(
+                0,
+                "Reference 1: warm stone fireplace with glowing logs and woven cream rug"
+                    .to_owned(),
+            );
+        }
+        let img_snap = proj.work_items[0].clone();
         proj.record_output(
-            "outputs/img-001.png".to_owned(),
+            "outputs/orange-cat-v1.png".to_owned(),
             2_450_000,
-            img.clone(),
+            img_snap.clone(),
             Vec::new(),
         );
         proj.record_output(
-            "outputs/img-001_r2.png".to_owned(),
+            "outputs/orange-cat-v2.png".to_owned(),
             2_810_000,
-            img,
+            img_snap,
             Vec::new(),
         );
         s.project_files = ProjectFilesSnapshot {
             prompts: Vec::new(),
-            assets: vec!["assets/model_ref.png".to_owned()],
+            assets: vec!["assets/hearth_ref.png".to_owned()],
             outputs: vec![
-                "outputs/img-001.png".to_owned(),
-                "outputs/img-001_r2.png".to_owned(),
+                "outputs/orange-cat-v1.png".to_owned(),
+                "outputs/orange-cat-v2.png".to_owned(),
             ],
             file_sizes: BTreeMap::from([
-                ("assets/model_ref.png".to_owned(), 840_000),
-                ("outputs/img-001.png".to_owned(), 2_450_000),
-                ("outputs/img-001_r2.png".to_owned(), 2_810_000),
+                ("assets/hearth_ref.png".to_owned(), 840_000),
+                ("outputs/orange-cat-v1.png".to_owned(), 2_450_000),
+                ("outputs/orange-cat-v2.png".to_owned(), 2_810_000),
             ]),
             project_total_bytes: 6_100_000,
             prompts_bytes: 0,
@@ -406,15 +491,16 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             work_item_bytes: BTreeMap::from([("img-001".to_owned(), 5_260_000)]),
         };
         s.active_project = Some(ProjectHandle {
-            root: PathBuf::from("/projects/editorial-studio"),
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
             project: proj,
         });
-        s.expanded_items.insert("img-001".to_owned());
-        s.expanded_items.insert("vid-001".to_owned());
-        s.preview = PreviewContent::PendingUpstream {
-            upstream_name: "Hero Portrait".to_owned(),
-            expected_path: "outputs/img-001_r2.png".to_owned(),
-        };
+        // Collapse Work Items so Assets & Outputs history with Restore buttons are front and center.
+        s.work_items_collapsed = true;
+        s.assets_collapsed = false;
+        s.outputs_collapsed = false;
+        s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat-v2.png");
+        s.system_usage = demo_usage(14.0, 16_384, 65_536, Some((12.0, 3_072, 12_288)));
         s.status_text = "Retained 2 prior outputs (5.0 MB)".to_owned();
     }),
     ("networking", |s| {
@@ -464,14 +550,15 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         );
         // Simulate laptop with no local GPU targeting the healthy Desktop RTX server.
         s.hardware = Some(HardwareProfile::default());
-        let mut proj = Project::new("Laptop Offload Demo");
+        let mut proj = demo_orange_cat_project();
         proj.system.execution_server_id = Some(srv.id);
-        proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
         s.active_project = Some(ProjectHandle {
-            root: PathBuf::from("/projects/laptop-offload"),
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
             project: proj,
         });
         s.select_tree_node(TreeSelection::SystemConfig);
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(18.0, 14_336, 32_768, Some((84.0, 10_854, 12_288)));
         s.coordinator_queue = vec![
             QueuedJobSummary {
                 job_id: "local-0001".to_owned(),
@@ -492,15 +579,15 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                     client_name: "studio-laptop".to_owned(),
                     client_addr: "192.168.1.77".to_owned(),
                 },
-                project_name: "Laptop Offload Demo".to_owned(),
+                project_name: "Orange Cat by the Fireplace".to_owned(),
                 phase: JobPhase::Running,
-                total_items: 3,
+                total_items: 2,
                 completed_items: 1,
                 failed_items: 0,
-                active_item_name: Some("Hero Portrait".to_owned()),
+                active_item_name: Some("Warm Firelight Clip".to_owned()),
                 active_message: "Denoising".to_owned(),
-                active_step: 4,
-                active_total: 8,
+                active_step: 14,
+                active_total: 30,
             },
         ];
         s.active_menu = Some(MenuTab::Settings);

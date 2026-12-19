@@ -1,0 +1,637 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::hardware::{self, PreflightWarning, WarningSeverity};
+use crate::hf::{self, auth};
+use crate::network;
+use crate::project::{ModelAdapter, WorkItem};
+use crate::queue::{self, WorkItemRunState};
+use crate::workspace::TreeSelection;
+use crate::{AppEvent, PreflightPromptState, State};
+
+impl State {
+    pub(crate) fn is_gpu_busy(&self) -> bool {
+        self.queue_running || self.on_demand_gpu_task.is_some()
+    }
+
+    pub(crate) fn cancel_on_demand_gpu_task(&mut self) {
+        if let Some(flag) = self.on_demand_gpu_cancel.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+            self.status_text = "Cancelling GPU task...".to_owned();
+        }
+    }
+
+    pub(crate) fn toggle_vision_llm_enabled(&mut self) {
+        let first_llm_id = self
+            .hf_cached_models
+            .iter()
+            .find(|m| m.category == crate::hf::cache::ModelCategory::LocalInference)
+            .map(|m| m.repo_id.clone());
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let next = !handle.project.system.vision_llm.enabled;
+        handle.project.system.vision_llm.enabled = next;
+        if next
+            && handle.project.system.vision_llm.model_id.trim().is_empty()
+            && let Some(id) = first_llm_id
+        {
+            handle.project.system.vision_llm.model_id = id;
+        }
+        self.sync_simple_edits_from_selection();
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.status_text = if next {
+            "Vision LLM (Image-to-Text) enabled".to_owned()
+        } else {
+            "Vision LLM (Image-to-Text) disabled".to_owned()
+        };
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn spawn_describe_reference(&mut self, work_item_id: String, input_idx: usize) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is already running — wait for it to finish or cancel it."
+                    .to_owned();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let vision_cfg = handle.project.system.vision_llm.clone();
+        if !vision_cfg.enabled || vision_cfg.model_id.trim().is_empty() {
+            self.status_text =
+                "Enable Vision LLM (Image-to-Text) and select a model in System Config first."
+                    .to_owned();
+            return;
+        }
+        let Some(wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+        else {
+            return;
+        };
+        let Some(inp) = wi.inputs.get(input_idx) else {
+            return;
+        };
+        let rel_path = match inp {
+            crate::project::WorkInput::AssetFile { path, .. } => Some(path.clone()),
+            crate::project::WorkInput::OutputRef { output_id, .. } => handle
+                .project
+                .output_record_by_id(output_id)
+                .map(|r| r.path.clone()),
+            crate::project::WorkInput::WorkItemOutput {
+                work_item_id: up_id,
+                ..
+            } => handle
+                .project
+                .work_items
+                .iter()
+                .find(|w| &w.id == up_id)
+                .map(|w| w.output_path.clone()),
+        };
+        let Some(rel) = rel_path else {
+            self.status_text = "Selected reference has no image file yet.".to_owned();
+            return;
+        };
+        let abs_path = handle.root.join(&rel);
+        if !abs_path.is_file() {
+            self.status_text = format!("Reference file not found on disk: {rel}");
+            return;
+        }
+        let adapter = if wi.adapter == crate::project::ModelAdapter::Mock {
+            wi.adapter
+        } else {
+            crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id)
+        };
+        let role_label = inp.role().label().to_owned();
+        let remote_target = handle
+            .project
+            .system
+            .execution_server_id
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .remembered_servers
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+            });
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let target_label = remote_target
+            .as_ref()
+            .map(|(_, _, n)| format!(" on {n}"))
+            .unwrap_or_default();
+        self.on_demand_gpu_task = Some(format!(
+            "Generating reference #{} description{target_label}...",
+            input_idx + 1
+        ));
+        self.on_demand_gpu_cancel = Some(cancel.clone());
+        self.status_text = format!(
+            "Analyzing reference #{} with Vision LLM{target_label}...",
+            input_idx + 1
+        );
+        let hf_home = self.config.hf_cache_dir.clone();
+
+        let _ = rune::task::spawn("vision-describe-ref", move || {
+            let source_hash = std::fs::read(&abs_path).ok().map(|bytes| {
+                WorkItem::reference_description_fingerprint(
+                    &bytes,
+                    &role_label,
+                    adapter,
+                    &vision_cfg.model_id,
+                )
+            });
+            let result = if let Some((host, port, _)) = remote_target {
+                network::remote_describe_reference(
+                    &host,
+                    port,
+                    &vision_cfg,
+                    &abs_path,
+                    adapter,
+                    input_idx,
+                    &role_label,
+                )
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+                let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::prompt_expand::describe_single_reference_image(
+                    &vision_cfg,
+                    &hub_dir,
+                    hf_token.as_deref(),
+                    &abs_path,
+                    adapter,
+                    input_idx,
+                    &role_label,
+                    &cancel,
+                )
+            };
+            let _ = tx.send(AppEvent::OnDemandReferenceDescribed {
+                work_item_id,
+                input_idx,
+                source_hash,
+                result,
+            });
+            waker();
+        });
+    }
+
+    pub(crate) fn spawn_expand_single_prompt(&mut self, work_item_id: String) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is already running — wait for it to finish or cancel it."
+                    .to_owned();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let llm_cfg = handle.project.system.local_llm.clone();
+        if !llm_cfg.enabled || llm_cfg.model_id.trim().is_empty() {
+            self.status_text =
+                "Enable Local LLM and select a GGUF model in System Config first.".to_owned();
+            return;
+        }
+        let Some(mut wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+            .cloned()
+        else {
+            return;
+        };
+        if wi.adapter != crate::project::ModelAdapter::Mock {
+            wi.adapter = crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id);
+        }
+        let remote_target = handle
+            .project
+            .system
+            .execution_server_id
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .remembered_servers
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+            });
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let target_label = remote_target
+            .as_ref()
+            .map(|(_, _, n)| format!(" on {n}"))
+            .unwrap_or_default();
+        self.on_demand_gpu_task =
+            Some(format!("Expanding prompt for {}{target_label}...", wi.name));
+        self.on_demand_gpu_cancel = Some(cancel.clone());
+        self.status_text = format!(
+            "Expanding prompt for {} with Local LLM{target_label}...",
+            wi.name
+        );
+        let hf_home = self.config.hf_cache_dir.clone();
+
+        let _ = rune::task::spawn("llm-expand-single", move || {
+            let result = if let Some((host, port, _)) = remote_target {
+                network::remote_expand_prompt(&host, port, &llm_cfg, &wi)
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+                let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::prompt_expand::expand_single_work_item_prompt(
+                    &llm_cfg,
+                    &hub_dir,
+                    hf_token.as_deref(),
+                    &wi,
+                    &cancel,
+                )
+            };
+            let _ = tx.send(AppEvent::OnDemandPromptExpanded {
+                work_item_id,
+                result,
+            });
+            waker();
+        });
+    }
+
+    pub(crate) fn spawn_run_queue(&mut self) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is currently running — wait for it to finish or cancel it first."
+                    .to_owned();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.as_ref() else {
+            self.status_text = "Open a project with work items first".to_owned();
+            return;
+        };
+        let queued_ids: Vec<String> = handle
+            .project
+            .work_items
+            .iter()
+            .filter(|w| w.queued)
+            .map(|w| w.id.clone())
+            .collect();
+        self.spawn_run_work_items(queued_ids);
+    }
+
+    pub(crate) fn spawn_run_single_work_item(&mut self, work_item_id: String) {
+        self.flush_active_editor_into_project();
+        self.context_menu = None;
+        self.spawn_run_work_items(vec![work_item_id]);
+    }
+
+    pub(crate) fn spawn_run_work_items(&mut self, target_ids: Vec<String>) {
+        if self.queue_running {
+            self.status_text = "Queue is already running".to_owned();
+            return;
+        }
+        let Some(handle) = self.active_project.as_ref() else {
+            self.status_text = "Open a project with work items first".to_owned();
+            return;
+        };
+
+        let mut steps = match queue::plan_execution_with_history(
+            &handle.project.work_items,
+            &handle.project.output_history,
+            &target_ids,
+            true,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                self.status_text = format!("Queue error: {err}");
+                return;
+            }
+        };
+        queue::annotate_unchanged_steps(
+            &handle.root,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps,
+        );
+
+        let mut warnings = Vec::new();
+        let mut missing_deps = false;
+        let has_real_gpu_work = steps.iter().any(|s| {
+            !matches!(
+                s.item.adapter,
+                ModelAdapter::Mock | ModelAdapter::VideoConcat
+            )
+        });
+        let has_video_work = steps.iter().any(|s| {
+            matches!(
+                s.item.adapter,
+                ModelAdapter::Wan22 | ModelAdapter::VideoConcat
+            )
+        });
+
+        let targeting_remote = handle.project.system.execution_server_id.is_some();
+        let remote_connected = self.connected_remote_info().is_some();
+
+        if targeting_remote && !remote_connected {
+            let srv_label = self
+                .selected_remote_server()
+                .map(|(s, _)| s.display_name())
+                .unwrap_or_else(|| "selected LAN server".to_owned());
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Critical,
+                scope: "Remote Server".to_owned(),
+                title: format!("Server `{srv_label}` is currently offline or unreachable"),
+                suggestion: "Open Settings -> Client / Server Networking to refresh or reconnect the server, or switch Execution Target back to Local Machine in System Config.".to_owned(),
+            });
+        } else {
+            let eff_deps = self.effective_deps();
+            let target_noun = if let Some((srv, _)) = self.connected_remote_info() {
+                format!("remote server `{}`", srv.display_name())
+            } else {
+                ".venv".to_owned()
+            };
+
+            if eff_deps.checked && has_real_gpu_work && !eff_deps.is_installed("torch") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("PyTorch (torch) is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install PyTorch/diffusers on the remote server machine (Settings -> Dependencies on the server).".to_owned()
+                    } else {
+                        "Click 'Install Deps' below (or Settings -> Dependencies -> Install Required Dependencies) to create .venv with PyTorch and diffusers.".to_owned()
+                    },
+                });
+            } else if eff_deps.checked && has_real_gpu_work && !eff_deps.is_installed("diffusers") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("Hugging Face diffusers is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install diffusers on the remote server machine (Settings -> Dependencies on the server).".to_owned()
+                    } else {
+                        "Click 'Install Deps' below to install diffusers, transformers, and accelerate.".to_owned()
+                    },
+                });
+            }
+            if eff_deps.checked && has_video_work && !eff_deps.is_installed("ffmpeg") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("FFmpeg / imageio-ffmpeg is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install ffmpeg or imageio-ffmpeg on the remote server machine.".to_owned()
+                    } else {
+                        "Video export and concatenation need ffmpeg or imageio-ffmpeg. Click 'Install Deps' to install it.".to_owned()
+                    },
+                });
+            }
+
+            if let Some(hw) = self.effective_hardware() {
+                warnings.extend(hardware::evaluate_queue_compatibility(
+                    hw,
+                    &handle.project.system,
+                    &steps,
+                ));
+            }
+        }
+
+        if !warnings.is_empty() {
+            let auto_adjust_preview = self
+                .active_project
+                .as_ref()
+                .zip(self.hardware.as_ref())
+                .map(|(h, hw)| {
+                    let mut preview_proj = h.project.clone();
+                    hardware::auto_adjust_project_for_preflight(hw, &mut preview_proj, &target_ids)
+                })
+                .unwrap_or_default();
+            self.preflight_modal = Some(PreflightPromptState {
+                target_ids,
+                warnings,
+                missing_deps,
+                auto_adjust_preview,
+            });
+            self.status_text = "Review hardware & dependency warnings before running".to_owned();
+            return;
+        }
+
+        self.execute_planned_queue(target_ids);
+    }
+
+    pub(crate) fn auto_adjust_and_run_queue(&mut self) {
+        let Some(pf) = self.preflight_modal.take() else {
+            return;
+        };
+        let target_ids = pf.target_ids;
+        if let (Some(hw), Some(handle)) = (self.hardware.clone(), self.active_project.as_mut()) {
+            let changes =
+                hardware::auto_adjust_project_for_preflight(&hw, &mut handle.project, &target_ids);
+            if !changes.is_empty() {
+                self.status_text = format!("Auto-adjusted: {}", changes.join("; "));
+                self.sync_json_editor_from_selection();
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+        }
+        self.execute_planned_queue(target_ids);
+    }
+
+    /// Mutates a work item in-place and immediately syncs & autosaves `project.json` (#2, #3, #4, #34).
+    pub(crate) fn mutate_work_item_autosave(
+        &mut self,
+        item_id: &str,
+        f: impl FnOnce(&mut WorkItem),
+    ) {
+        if let Some(h) = self.active_project.as_mut()
+            && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == item_id)
+        {
+            f(wi);
+            self.sync_simple_edits_from_selection();
+            self.sync_json_editor_from_selection();
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
+    }
+
+    /// Attempts to apply the currently edited Simple Tuning text fields immediately on edit (#34).
+    pub(crate) fn autosave_simple_tuning_from_edits(&mut self) {
+        let TreeSelection::WorkItemConfig(id) = self.tree_selection.clone() else {
+            return;
+        };
+        if let Some(h) = self.active_project.as_mut()
+            && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id)
+        {
+            match self.simple_tuning.apply_to(wi) {
+                Ok(()) => {
+                    self.editor_error = None;
+                    self.mark_project_dirty();
+                    self.spawn_save_project();
+                }
+                Err(err) => {
+                    self.editor_error = Some(err);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn execute_planned_queue(&mut self, target_ids: Vec<String>) {
+        self.preflight_modal = None;
+        if self.queue_running {
+            self.status_text = "Queue is already running".to_owned();
+            return;
+        }
+        if self.project_dirty {
+            self.spawn_save_project_inner(true);
+        }
+        let Some(handle) = self.active_project.clone() else {
+            self.status_text = "Open a project with work items first".to_owned();
+            return;
+        };
+
+        let mut steps = match queue::plan_execution_with_history(
+            &handle.project.work_items,
+            &handle.project.output_history,
+            &target_ids,
+            true,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                self.status_text = format!("Queue error: {err}");
+                return;
+            }
+        };
+        queue::annotate_unchanged_steps(
+            &handle.root,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps,
+        );
+
+        for step in &steps {
+            self.work_item_states
+                .insert(step.item.id.clone(), WorkItemRunState::Queued);
+            self.work_item_reports.remove(&step.item.id);
+        }
+
+        let remote_target = self.selected_remote_server().map(|(srv, _)| srv.clone());
+
+        if let Some(srv) = remote_target {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.queue_running = true;
+            self.queue_cancel = Some(cancel.clone());
+            self.active_local_job_id = None;
+            let srv_name = srv.display_name();
+            self.status_text = format!(
+                "Offloading {} work item(s) to server {}...",
+                steps.len(),
+                srv_name
+            );
+
+            let Some(waker) = self.waker.clone() else {
+                return;
+            };
+            let tx = self.event_tx.clone();
+            let _ = rune::task::spawn("remote-queue-runner", move || {
+                network::run_remote_queue_blocking(
+                    &network::RemoteQueueRequest {
+                        host: &srv.host,
+                        port: srv.port,
+                        server_display_name: &srv_name,
+                        project_root: &handle.root,
+                        project_name: &handle.project.name,
+                        system: &handle.project.system,
+                        steps: &steps,
+                    },
+                    &cancel,
+                    |ev| {
+                        let _ = tx.send(AppEvent::QueueEvent(ev));
+                        waker();
+                    },
+                );
+            });
+            return;
+        }
+
+        // Local execution goes through the shared `JobCoordinator` so local and incoming
+        // remote LAN client jobs never contend on the GPU and both appear in the Visual Queue.
+        self.sync_node_snapshot();
+        self.queue_running = true;
+        self.status_text = format!("Queued {} local work item(s)...", steps.len());
+
+        let Some(waker) = self.waker.clone() else {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.queue_cancel = Some(cancel);
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let (job_id, cancel) = self.job_coordinator.enqueue_local(
+            handle.root,
+            handle.project.name,
+            handle.project.system,
+            steps,
+            move |ev| {
+                let _ = tx.send(AppEvent::QueueEvent(ev));
+                waker();
+            },
+        );
+        self.queue_cancel = Some(cancel);
+        self.active_local_job_id = Some(job_id);
+        self.coordinator_queue = self.job_coordinator.snapshot_queue();
+    }
+
+    pub(crate) fn reset_active_work_item_states(&mut self) {
+        for state in self.work_item_states.values_mut() {
+            if matches!(
+                state,
+                WorkItemRunState::Running { .. } | WorkItemRunState::Queued
+            ) {
+                *state = WorkItemRunState::Idle;
+            }
+        }
+    }
+
+    pub(crate) fn cancel_queue_run(&mut self) {
+        if let Some(job_id) = self.active_local_job_id.clone() {
+            self.job_coordinator.cancel_job(&job_id);
+        }
+        self.reset_active_work_item_states();
+        if let Some(flag) = &self.queue_cancel {
+            flag.store(true, Ordering::Relaxed);
+            self.status_text = "Cancelling work queue...".to_owned();
+            if self.waker.is_none() {
+                self.queue_running = false;
+                self.queue_cancel = None;
+                self.active_local_job_id = None;
+                self.status_text = "Queue cancelled".to_owned();
+            }
+        }
+    }
+
+    pub(crate) fn unlink_project(&mut self, path: &Path) {
+        self.config.unlink_project(path);
+        if self
+            .active_project
+            .as_ref()
+            .is_some_and(|h| h.root.as_path() == path)
+        {
+            self.active_project = None;
+        }
+        self.status_text = format!("Unlinked project: {}", path.display());
+        self.spawn_save_config();
+    }
+}

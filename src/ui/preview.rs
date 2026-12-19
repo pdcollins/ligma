@@ -1013,28 +1013,36 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
 
     let vdiv = || el().w(1.0).h(14.0).fill(t.separator);
 
-    let preview_footer = row()
+    let compact_footer =
+        s.active_menu.is_some() || s.window_size.0 * (1.0 - s.workspace_split_frac) < 420.0;
+    let footer_hint = if !s.config.preview_enabled {
+        "Media previews paused".to_owned()
+    } else if s.preview_zoom > 1.01 {
+        format!("Pan mode · {}%", (s.preview_zoom * 100.0).round() as u32)
+    } else {
+        "Fit · Drag to work item".to_owned()
+    };
+
+    let mut preview_footer = row()
         .key("preview-footer-bar")
         .w_full()
         .h(30.0)
         .px(10.0)
-        .justify_between()
         .items_center()
         .gap(8.0)
-        .fill(t.card.alpha(0.5))
-        .child(
-            text(if !s.config.preview_enabled {
-                "Media previews paused".to_owned()
-            } else if s.preview_zoom > 1.01 {
-                format!("Pan mode · {}%", (s.preview_zoom * 100.0).round() as u32)
-            } else {
-                "Fit · Drag to work item".to_owned()
-            })
-            .shrink()
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary)
-            .truncate(),
-        )
+        .fill(t.card.alpha(0.5));
+    if compact_footer {
+        preview_footer = preview_footer.justify_center();
+    } else {
+        preview_footer = preview_footer.justify_between().child(
+            text(footer_hint)
+                .shrink()
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        );
+    }
+    let preview_footer = preview_footer
         .child(
             row()
                 .items_center()

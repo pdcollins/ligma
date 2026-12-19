@@ -14,14 +14,14 @@ Thank you for considering contributing to **ligma**! We welcome bug reports, doc
 ## Coding Standards
 
 - **No `unsafe` Rust:** `#![forbid(unsafe_code)]` is enforced crate-wide.
-- **Cross-platform hygiene:** Keep code working on both macOS (Apple Silicon) and Linux. Gate OS-specific code behind `#[cfg(target_os = "...")]`.
+- **Cross-platform hygiene:** Keep code working on macOS, Linux, and Windows. Gate OS-specific code behind `#[cfg(target_os = "...")]`.
 - **Never block the UI thread:** Subprocess execution, HTTP calls, model downloads, and disk I/O must run off the Rune UI thread (`rune::task::spawn`, `rune::Latest` + `Waker`).
 - **Keep `poll` idle-quiet:** Return `true` only when visible UI state changed.
 - **Pinned `rune` dependency:** Do not add `[patch.crates-io]`; keep `rune` pinned to a single commit revision in `Cargo.toml`.
 - **Never commit secrets or weights:** Never commit tokens, `.venv/`, model weights, local paths, or generated `outputs/` media.
-- **Update docs & README media:**
-  - If you add/remove/bump a dependency, crate, package, port, or model, update [`docs/dependencies.md`](docs/dependencies.md).
-  - If you add major features or change flagship UI screens, refresh [`README.md`](README.md) and regenerate affected `docs/media/` screenshots (`cargo run -- --snap docs/media/<scene>.png --scene <scene>`), keeping synthetic names free of personal paths or hostnames.
+- **Follow the touch-point checklists:**
+  - **Adding a new model or adapter?** Follow [`docs/context/adding-models.md`](docs/context/adding-models.md) so context docs, Rust `ModelAdapter`/presets/preflight/HF cache, `prompt_expand.rs`, the Python adapter, UI/KB, and public docs all stay in sync.
+  - **Adding features, UI changes, or dependencies?** Follow [`docs/context/repo-polish-checklist.md`](docs/context/repo-polish-checklist.md) (`CHANGELOG.md`, `docs/dependencies.md`, `src/docs_kb.rs`, `README.md`, and refreshed `docs/media/` screenshots/`tour.gif` with no personal paths or hostnames).
 
 ## Verification Checklist (Before Opening a PR)
 

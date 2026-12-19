@@ -348,6 +348,13 @@ fn resolve_supervisor_script() -> Option<PathBuf> {
             if candidate.is_file() {
                 return Some(candidate);
             }
+            let resources = ancestor
+                .join("Resources")
+                .join("worker")
+                .join("supervise.py");
+            if resources.is_file() {
+                return Some(resources);
+            }
         }
     }
     None
@@ -431,7 +438,8 @@ fn spawn_llama_server(
     // Wrap via `worker/supervise.py` when present so llama-server is guaranteed to exit
     // if `ligma` itself is killed (including SIGKILL).
     let mut cmd = if let Some(sup) = resolve_supervisor_script() {
-        let mut c = Command::new("python3");
+        let py = crate::worker::resolve_python_bin("");
+        let mut c = Command::new(py);
         c.arg("-u").arg(sup).arg("--").arg(server_bin);
         c.args(&llama_args);
         c

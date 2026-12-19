@@ -262,6 +262,23 @@ pub fn default_config_path() -> PathBuf {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("ligma").join("config.json");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile)
+                .join(".config")
+                .join("ligma")
+                .join("config.json");
+        }
+    }
+
     PathBuf::from("ligma-config.json")
 }
 

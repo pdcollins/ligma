@@ -1,0 +1,1058 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use rune::{Env, Runtime, TextEdit};
+
+use crate::config::AppConfig;
+use crate::deps::{self, DependencyReport};
+use crate::hardware::{self, HardwareProfile};
+use crate::hf::auth::{HfAuthState, TokenSource};
+use crate::hf::cache::{CachedModel, ModelCategory};
+use crate::hf::hub::HubModelResult;
+use crate::network::{self, JobPhase, QueuedJobSummary, ServerInfo};
+use crate::project::{
+    self, InputRole, ModelAdapter, OffloadMode, Project, ProjectHandle, WorkInput, WorkItem,
+};
+use crate::queue;
+use crate::ui::view;
+use crate::worker::QueueRunEvent;
+use crate::workspace::{ConfigEditMode, ExecutionReport, ProjectFilesSnapshot, TreeSelection};
+use crate::{
+    AppEvent, ContextMenuState, ContextMenuTarget, LigmaDragItem, MenuTab, State,
+    slugify_folder_name,
+};
+
+fn new_runtime() -> Runtime<State> {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(State::default(), view, (1120.0, 720.0), env);
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn shell_layout_regions_and_spatial_ordering() {
+    let rt = new_runtime();
+
+    assert_eq!(rt.state.title_text(), "ligma - Untitled");
+    assert_eq!(rt.state.status_text, "Ready");
+    assert!(rt.find("app-logo-icon").is_some());
+    assert!(rt.find("menu-drawer").is_none());
+
+    let (title_r, _) = rt.presented("title-bar").unwrap();
+    let (body_r, _) = rt.presented("shell-body").unwrap();
+    let (status_r, _) = rt.presented("status-bar").unwrap();
+    assert!(title_r[1] < body_r[1]);
+    assert!(body_r[1] + body_r[3] <= status_r[1] + 2.0);
+    assert!(status_r[1] + status_r[3] <= 720.5);
+    assert!(title_r[2] >= 1119.0);
+
+    let (rail_r, _) = rt.presented("menu-bar").unwrap();
+    let (ws_r, _) = rt.presented("workspace-panel").unwrap();
+    let (pv_r, _) = rt.presented("preview-panel").unwrap();
+    assert!(rt.find("workspace-split-handle").is_some());
+    assert!(rail_r[0] < ws_r[0]);
+    assert!(ws_r[0] + ws_r[2] <= pv_r[0] + 2.0);
+    assert!((ws_r[2] - pv_r[2]).abs() <= 2.0);
+    assert!(pv_r[0] + pv_r[2] <= 1120.5);
+}
+
+#[test]
+fn menu_rail_pins_settings_above_projects_and_switches_tabs() {
+    let mut rt = new_runtime();
+    let (set_r, _) = rt.presented("menu-settings").unwrap();
+    let (proj_r, _) = rt.presented("menu-projects").unwrap();
+    assert!(
+        set_r[1] < proj_r[1],
+        "Settings gear must stay above Projects"
+    );
+
+    let (px, py) = rt.find("menu-projects").unwrap();
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_menu, Some(MenuTab::Projects));
+    assert!(rt.find("projects-drawer").is_some());
+    assert!(rt.find("drawer-resize-handle").is_some());
+
+    let (sx, sy) = rt.find("menu-settings").unwrap();
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_menu, Some(MenuTab::Settings));
+    assert!(rt.find("settings-drawer").is_some());
+
+    let (sx, sy) = rt.find("menu-settings").unwrap();
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_menu, None);
+    assert!(rt.find("menu-drawer").is_none());
+}
+
+#[test]
+fn new_project_modal_opens_validates_and_closes() {
+    let mut rt = new_runtime();
+    let (px, py) = rt.find("menu-projects").unwrap();
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let (nx, ny) = rt.find("project-new-modal-btn").unwrap();
+    rt.pointer_down(nx, ny);
+    rt.pointer_up(nx, ny);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.new_project_modal_open);
+    assert!(rt.find("new-project-modal").is_some());
+    assert!(rt.find("modal-project-browse").is_some());
+
+    // Submitting with empty name surfaces inline validation error.
+    let (cx, cy) = rt.find("modal-project-create").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.new_project_error.is_some());
+
+    // Cancel closes modal.
+    let (kx, ky) = rt.find("modal-project-cancel").unwrap();
+    rt.pointer_down(kx, ky);
+    rt.pointer_up(kx, ky);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.new_project_modal_open);
+    assert!(rt.find("new-project-modal").is_none());
+}
+
+#[test]
+fn slugify_and_resolved_project_dir_behave_predictably() {
+    assert_eq!(
+        slugify_folder_name("Winter Poster 2026!"),
+        "winter-poster-2026"
+    );
+    let mut s = State::default();
+    s.project_new_name.text = "Winter Poster".to_owned();
+    s.project_new_dir.text = "/home/user/Projects".to_owned();
+    assert_eq!(
+        s.resolved_new_project_dir(),
+        Some(PathBuf::from("/home/user/Projects/winter-poster"))
+    );
+}
+
+#[test]
+fn project_events_update_title_linked_list_and_unlink() {
+    let mut rt = new_runtime();
+    let handle = ProjectHandle {
+        root: PathBuf::from("/tmp/demo-project"),
+        project: Project::new("Demo Project"),
+    };
+    assert!(rt.state.apply_event(AppEvent::ProjectOpened(Ok(handle))));
+    let (px, py) = rt.find("menu-projects").unwrap();
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.title_text(), "ligma - Demo Project");
+    assert_eq!(rt.state.config.linked_projects.len(), 1);
+    assert!(rt.find("linked-project-0").is_some());
+    assert!(rt.find("project-save-btn").is_some());
+
+    let (ux, uy) = rt.find("project-unlink-0").unwrap();
+    rt.pointer_down(ux, uy);
+    rt.pointer_up(ux, uy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.config.linked_projects.is_empty());
+    assert_eq!(rt.state.title_text(), "ligma - Untitled");
+}
+
+#[test]
+fn theme_switch_toggles_dark_mode_and_updates_status() {
+    let mut rt = new_runtime();
+    let (x, y) = rt.find("menu-settings").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.state.config.dark_mode);
+    let (sx, sy) = rt.find("theme-switch").unwrap();
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.config.dark_mode);
+    assert_eq!(rt.state.status_text, "Theme: Light");
+}
+
+#[test]
+fn hf_menu_toggles_and_clears_token_on_submit() {
+    let mut rt = new_runtime();
+    let (proj_r, _) = rt.presented("menu-projects").unwrap();
+    let (hf_r, _) = rt.presented("menu-hf").unwrap();
+    assert!(proj_r[1] < hf_r[1], "HF menu sits below Projects");
+
+    let (hx, hy) = rt.find("menu-hf").unwrap();
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_menu, Some(MenuTab::HuggingFace));
+    assert!(rt.find("hf-drawer").is_some());
+    assert!(rt.find("hf-token-input").is_some());
+    assert!(rt.find("hf-login-btn").is_some());
+
+    rt.state.hf_token_input.replace_str("hf_secret_123");
+    let (lx, ly) = rt.find("hf-login-btn").unwrap();
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hf_token_input.is_empty());
+    assert_eq!(rt.state.hf_auth, HfAuthState::Verifying);
+
+    assert!(
+        rt.state
+            .apply_event(AppEvent::HfAuthUpdated(HfAuthState::SignedIn {
+                username: "studio-user".to_owned(),
+                source: TokenSource::Keychain,
+            }))
+    );
+    let (hx, hy) = rt.find("menu-hf").unwrap();
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    let (hx, hy) = rt.find("menu-hf").unwrap();
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("hf-logout-btn").is_some());
+    assert!(rt.find("hf-cat-local").is_some());
+    assert!(rt.find("hf-cat-image").is_some());
+    assert!(rt.find("hf-cat-video").is_some());
+    assert!(rt.find("hf-cache-refresh").is_some());
+
+    assert!(
+        rt.state
+            .apply_event(AppEvent::HfCacheScanned(Ok(vec![CachedModel {
+                repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 1024,
+                snapshot_count: 1,
+                path: PathBuf::from("/tmp/flux"),
+                gguf_files: Vec::new(),
+            }])))
+    );
+    let (hx, hy) = rt.find("menu-hf").unwrap();
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    let (hx, hy) = rt.find("menu-hf").unwrap();
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("hf-col-resize-hf-cat-image").is_some());
+    assert!(rt.find("hf-delete-hf-cat-image-0").is_some());
+    assert_eq!(rt.state.hf_cached_models.len(), 1);
+    assert_eq!(rt.state.status_text, "HF cache: 1 models found");
+
+    // Clicking delete opens confirmation modal; confirming removes the entry.
+    let (dx, dy) = rt.find("hf-delete-hf-cat-image-0").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("hf-delete-modal").is_some());
+    let (cx, cy) = rt.find("hf-delete-confirm").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("hf-delete-modal").is_none());
+    assert!(rt.state.hf_cached_models.is_empty());
+}
+
+#[test]
+fn hf_search_filters_and_download_lifecycle_work() {
+    let mut rt = new_runtime();
+    rt.state.hf_search_results = vec![
+        HubModelResult {
+            repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
+            pipeline_tag: Some("text-to-image".to_owned()),
+            category: ModelCategory::ImageGeneration,
+            downloads: 40000,
+            likes: 900,
+            gated: true,
+        },
+        HubModelResult {
+            repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+            pipeline_tag: Some("image-to-video".to_owned()),
+            category: ModelCategory::VideoGeneration,
+            downloads: 20000,
+            likes: 500,
+            gated: false,
+        },
+    ];
+
+    let (hx, hy) = rt.find("menu-hf").unwrap();
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.find("hf-search-input").is_some());
+    assert!(rt.find("hf-result-0").is_some());
+    assert!(rt.find("hf-result-1").is_some());
+
+    let (vx, vy) = rt.find("hf-filter-video").unwrap();
+    rt.pointer_down(vx, vy);
+    rt.pointer_up(vx, vy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.hf_search_filter,
+        Some(ModelCategory::VideoGeneration)
+    );
+    assert!(rt.find("hf-result-0").is_some());
+    assert!(rt.find("hf-result-1").is_none());
+
+    let (dx, dy) = rt.find("hf-download-0").unwrap();
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.hf_download.is_downloading());
+    assert!(rt.find("hf-download-cancel").is_some());
+
+    let (cx, cy) = rt.find("hf-download-cancel").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.hf_download.is_downloading());
+    assert!(rt.state.status_text.contains("Cancelled"));
+}
+
+#[test]
+fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
+    let mut init_state = State::default();
+    let handle = ProjectHandle {
+        root: PathBuf::from("/tmp/ws-test"),
+        project: Project::new("WS Test"),
+    };
+    assert!(init_state.apply_event(AppEvent::ProjectOpened(Ok(handle))));
+    let mut rt = Runtime::new(
+        init_state,
+        view,
+        (1120.0, 920.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(1.0 / 60.0);
+
+    // Verify horizontal split ordering: tree above horizontal handle above editor.
+    let (tree_r, _) = rt.presented("workspace-tree").unwrap();
+    let (handle_r, _) = rt.presented("workspace-horizontal-handle").unwrap();
+    let (editor_r, _) = rt.presented("workspace-editor").unwrap();
+    assert!(tree_r[1] < handle_r[1]);
+    assert!(handle_r[1] < editor_r[1]);
+
+    // Add an Image item and a Video item, then chain Image output into Video.
+    let (ix, iy) = rt.find("wi-add-image").unwrap();
+    rt.pointer_down(ix, iy);
+    rt.pointer_up(ix, iy);
+    rt.frame(1.0 / 60.0);
+
+    let (vx, vy) = rt.find("wi-add-video").unwrap();
+    rt.pointer_down(vx, vy);
+    rt.pointer_up(vx, vy);
+    rt.frame(1.0 / 60.0);
+
+    let proj = &rt.state.active_project.as_ref().unwrap().project;
+    assert_eq!(proj.work_items.len(), 2);
+    let first_id = proj.work_items[0].id.clone();
+    assert_eq!(first_id.len(), 36); // RFC 4122 UUID v4
+
+    let (cx, cy) = rt.find("wi-chain-prev-1").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+
+    let proj = &rt.state.active_project.as_ref().unwrap().project;
+    assert_eq!(proj.work_items[1].inputs.len(), 1);
+    assert_eq!(
+        proj.work_items[1].inputs[0],
+        WorkInput::WorkItemOutput {
+            work_item_id: first_id.clone(),
+            role: InputRole::FirstFrame,
+        }
+    );
+
+    // Edit prompt in bottom editor and apply.
+    let (px, py) = rt.find("tree-wi-0-prompt").unwrap();
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemPrompt(first_id),
+        "clicking tree-wi-0-prompt at ({px},{py}) should select first work item prompt, presented={:?}, tree={:?}",
+        rt.presented("tree-wi-0-prompt"),
+        rt.presented("workspace-tree"),
+    );
+    rt.state.editor_text = TextEdit::new("Custom studio lighting prompt");
+    // Clicking away to Tuning autosaves the edited prompt automatically (#7, #18).
+    rt.click("tree-wi-0-config");
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].prompt,
+        "Custom studio lighting prompt",
+    );
+
+    // Verify Simple Tuning controls actually update and persist values (#2, #3, #4).
+    rt.click("wi-aspect-16x9");
+    let wi0 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!((wi0.tuning.width, wi0.tuning.height), (1280, 720));
+    assert_eq!(rt.state.simple_tuning.width.text, "1280");
+    assert_eq!(rt.state.simple_tuning.height.text, "720");
+
+    let seed_before = wi0.tuning.seed;
+    rt.click("wi-seed-refresh");
+    let seed_after = rt.state.active_project.as_ref().unwrap().project.work_items[0]
+        .tuning
+        .seed;
+    assert_ne!(seed_after, seed_before);
+    assert_eq!(rt.state.simple_tuning.seed.text, seed_after.to_string());
+}
+
+#[test]
+fn apply_config_events_updates_state_and_status() {
+    let mut s = State::default();
+    let loaded = AppConfig {
+        dark_mode: false,
+        ..AppConfig::default()
+    };
+    assert!(s.apply_event(AppEvent::ConfigLoaded(Ok(loaded))));
+    assert!(!s.config.dark_mode);
+    assert_eq!(s.status_text, "Ready");
+
+    s.status_text = "Theme: Light".to_owned();
+    assert!(s.apply_event(AppEvent::ConfigSaved(Ok(()))));
+    assert_eq!(s.status_text, "Settings saved");
+
+    assert!(s.apply_event(AppEvent::ConfigSaved(Err("disk full".to_owned()))));
+    assert!(s.status_text.contains("disk full"));
+}
+
+#[test]
+fn simple_advanced_modes_model_specific_fields_tooltips_rename_and_reports_work() {
+    let mut proj = Project::new("Studio");
+    let flux_item = WorkItem::new_image("img-001", "Flux Shot");
+    let wan_item = WorkItem::new_video("vid-001", "Wan Clip");
+    let mut qwen_item = WorkItem::new_image("img-002", "Qwen Edit");
+    qwen_item.adapter = ModelAdapter::QwenImageEdit;
+    qwen_item.model_id = "unsloth/Qwen-Image-Edit-2511-GGUF".to_owned();
+    proj.work_items = vec![flux_item, wan_item, qwen_item];
+
+    let mut init_state = State::default();
+    assert!(
+        init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+            root: PathBuf::from("/tmp/studio"),
+            project: proj,
+        })))
+    );
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(init_state, view, (1120.0, 920.0), env);
+    // FLUX.2-klein must NOT show Negative Prompt in the tree; Wan 2.2 and Qwen-Image-Edit MUST.
+    // img-001 starts expanded from ProjectOpened.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-wi-0-neg").is_none());
+
+    // Collapse img-001 and expand vid-001 via UI expand buttons.
+    let (e0x, e0y) = rt.find("tree-wi-expand-0").unwrap();
+    rt.pointer_down(e0x, e0y);
+    rt.pointer_up(e0x, e0y);
+    rt.frame(1.0 / 60.0);
+
+    let (e1x, e1y) = rt.find("tree-wi-expand-1").unwrap();
+    rt.pointer_down(e1x, e1y);
+    rt.pointer_up(e1x, e1y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tree-wi-1-neg").is_some());
+
+    // Verify model-specific capability matrix directly.
+    let flux_caps = ModelAdapter::Flux2KleinKv.capabilities("black-forest-labs/FLUX.2-klein-9b-kv");
+    assert!(!flux_caps.uses_negative_prompt);
+    assert!(!flux_caps.uses_video_timing);
+    let wan_caps = ModelAdapter::Wan22.capabilities("Wan-AI/Wan2.2-I2V-A14B-Diffusers");
+    assert!(wan_caps.uses_negative_prompt);
+    assert!(wan_caps.uses_video_timing);
+    assert!(wan_caps.uses_guidance_scale_2);
+    let qwen_caps = ModelAdapter::QwenImageEdit.capabilities("unsloth/Qwen-Image-Edit-2511-GGUF");
+    assert!(qwen_caps.uses_negative_prompt);
+    assert!(qwen_caps.uses_true_cfg_scale);
+    assert!(qwen_caps.uses_gguf_file);
+
+    // Open Tuning for vid-001 via tree click -> defaults to Simple mode.
+    rt.click("tree-wi-1-config");
+    assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Simple);
+    assert!(rt.find("simple-tuning-config").is_some());
+    assert!(rt.find("dd-wi-model").is_some());
+    assert!(rt.find("wi-true-cfg").is_none());
+
+    // Toggle Advanced mode -> raw JSON editor appears; toggle back -> Simple form appears.
+    rt.click("editor-mode-advanced");
+    assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Advanced);
+    assert!(rt.find("workspace-text-editor").is_some());
+
+    rt.click("editor-mode-simple");
+    assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Simple);
+    assert!(rt.find("simple-tuning-config").is_some());
+
+    // Collapse vid-001 and expand img-002 (Qwen-Image-Edit) -> Negative Prompt shown.
+    rt.click("tree-wi-expand-1");
+    rt.click("tree-wi-expand-2");
+    assert!(rt.find("tree-wi-2-neg").is_some());
+
+    // Rename work item cleanly.
+    rt.state.begin_rename_work_item("img-001".to_owned());
+    rt.state.rename_edit = TextEdit::new("Hero Portrait");
+    rt.state.commit_rename_work_item();
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
+        "Hero Portrait"
+    );
+
+    // Reference description + prompt expansion events sync into the client project
+    // with matching source hashes so subsequent runs implicitly skip.
+    {
+        let wi0_mut = &mut rt.state.active_project.as_mut().unwrap().project.work_items[0];
+        wi0_mut.expand_prompt = true;
+        wi0_mut.inputs.push(project::WorkInput::AssetFile {
+            path: "assets/ref.png".to_owned(),
+            role: project::InputRole::Reference,
+        });
+    }
+    let orig_prompt = rt.state.active_project.as_ref().unwrap().project.work_items[0]
+        .prompt
+        .clone();
+    assert!(rt.state.apply_event(AppEvent::QueueEvent(
+        QueueRunEvent::ItemReferenceDescribed {
+            work_item_id: "img-001".to_owned(),
+            input_idx: 0,
+            description: "Reference 1: studio subject".to_owned(),
+            source_hash: Some("deadbeef12345678".to_owned()),
+        }
+    )));
+    assert!(
+        rt.state
+            .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemPromptExpanded {
+                work_item_id: "img-001".to_owned(),
+                expanded_prompt: "Expanded rich studio lighting portrait".to_owned(),
+                expanded_negative_prompt: None,
+            }))
+    );
+    let llm_model = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .system
+        .local_llm
+        .model_id
+        .clone();
+    let wi0 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(wi0.prompt, orig_prompt);
+    assert_eq!(wi0.input_description(0), "Reference 1: studio subject");
+    assert!(!wi0.needs_reference_description(0, "deadbeef12345678"));
+    assert_eq!(
+        wi0.expanded_prompt.as_deref(),
+        Some("Expanded rich studio lighting portrait")
+    );
+    assert!(!wi0.needs_prompt_expansion(&llm_model));
+
+    // Failure event populates read-only ExecutionReport in Preview panel.
+    let rep = ExecutionReport {
+        work_item_id: "vid-001".to_owned(),
+        work_item_name: "Wan Clip".to_owned(),
+        stage: "Python Worker (wan22)".to_owned(),
+        summary: "CUDA OOM".to_owned(),
+        details: "Traceback: OOM".to_owned(),
+        exit_code: Some(1),
+    };
+    assert!(
+        rt.state
+            .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemFailed {
+                work_item_id: "vid-001".to_owned(),
+                message: "CUDA OOM".to_owned(),
+                report: rep,
+            }))
+    );
+    // Trigger UI click on the failed badge to open the read-only report in Preview.
+    let (e2x, e2y) = rt.find("tree-wi-expand-2").unwrap();
+    rt.pointer_down(e2x, e2y);
+    rt.pointer_up(e2x, e2y);
+    rt.frame(1.0 / 60.0);
+    let (fx, fy) = rt.find("wi-failed-badge-1").unwrap();
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("preview-report-body").is_some());
+    assert!(rt.find("preview-report-copy").is_some());
+
+    // Settings drawer supports Simple <-> Advanced JSON toggle and Enable Tooltips toggle.
+    let (mx, my) = rt.find("menu-settings").unwrap();
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.config.enable_tooltips);
+    assert!(rt.find("tooltips-switch").is_some());
+    let (tx, ty) = rt.find("tooltips-switch").unwrap();
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.config.enable_tooltips);
+
+    let (sax, say) = rt.find("settings-mode-advanced").unwrap();
+    rt.pointer_down(sax, say);
+    rt.pointer_up(sax, say);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-json-editor").is_some());
+}
+
+#[test]
+fn title_warnings_preflight_modal_adapter_hidden_and_knowledge_base_work() {
+    let mut proj = Project::new("Preflight Demo");
+    proj.system.offload_mode = OffloadMode::None;
+    proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
+
+    let mut init_state = State::default();
+    init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+        root: PathBuf::from("/tmp/preflight"),
+        project: proj,
+    })));
+    // Simulate CPU-only hardware + missing torch dependency.
+    init_state.apply_event(AppEvent::HardwareDetected(HardwareProfile::default()));
+    init_state.apply_event(AppEvent::DepsChecked(DependencyReport {
+        checked: true,
+        venv_exists: false,
+        python_bin_used: "python3".to_owned(),
+        items: vec![deps::DependencyItem {
+            id: std::borrow::Cow::Borrowed("torch"),
+            name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
+            required: true,
+            installed: false,
+            detail: "not installed".to_owned(),
+            tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+        }],
+    }));
+    init_state.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+    rt.frame(1.0 / 60.0);
+
+    // Title bar displays both hardware warning and missing-dependency warning pills.
+    assert!(rt.find("title-hw-warning").is_some());
+    assert!(rt.find("title-deps-warning").is_some());
+
+    // Simple Tuning view must NOT show a manual Adapter dropdown (auto-selected from Model).
+    assert!(rt.find("dd-wi-model").is_some());
+    assert!(rt.find("dd-wi-adapter").is_none());
+
+    // Knowledge Base icon is pinned at the bottom of the left menu rail below HF.
+    let (_, hf_y) = rt.find("menu-hf").unwrap();
+    let (_, help_y) = rt.find("menu-help").unwrap();
+    assert!(help_y > hf_y + 100.0);
+
+    // Clicking Run Queue triggers the Queue Preflight Warnings modal instead of blindly running.
+    rt.click("queue-run-btn");
+    assert!(rt.find("preflight-modal").is_some());
+    assert!(rt.find("preflight-install-deps").is_some());
+    assert!(rt.find("preflight-run-anyway").is_some());
+
+    // Dismiss preflight modal cleanly.
+    rt.click("preflight-cancel");
+    assert!(rt.find("preflight-modal").is_none());
+
+    // Open Knowledge Base via bottom ? icon and follow a cross-article link.
+    rt.click("menu-help");
+    assert!(rt.find("help-drawer").is_some());
+    assert!(rt.find("kb-search-input").is_some());
+    assert!(rt.find("kb-toc-hardware").is_some());
+    rt.click("kb-toc-hardware");
+    assert_eq!(rt.state.kb_article_id, "hardware");
+    assert!(rt.find("kb-article-hardware").is_some());
+}
+
+#[test]
+fn references_dropdown_pending_preview_output_restore_clear_and_disk_sizes_work() {
+    let mut proj = Project::new("Retain UI Test");
+    let mut img = WorkItem::new_image("img-001", "Hero Portrait");
+    img.prompt = "Golden hour portrait v1".to_owned();
+    img.inputs.push(WorkInput::AssetFile {
+        path: "assets/ref.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    let mut vid = WorkItem::new_video("vid-001", "Motion Clip");
+    vid.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-001".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+    proj.work_items = vec![img.clone(), vid.clone()];
+    let rec = proj.record_output("outputs/img-001.png".to_owned(), 2_048_000, img, Vec::new());
+
+    let mut init_state = State::default();
+    init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+        root: PathBuf::from("/tmp/ligma-nonexistent-retain-ui"),
+        project: proj,
+    })));
+    init_state.project_files = ProjectFilesSnapshot {
+        prompts: Vec::new(),
+        assets: vec!["assets/ref.png".to_owned()],
+        outputs: vec!["outputs/img-001.png".to_owned()],
+        file_sizes: BTreeMap::from([("assets/ref.png".to_owned(), 512_000)]),
+        project_total_bytes: 2_560_000,
+        prompts_bytes: 0,
+        assets_bytes: 512_000,
+        outputs_bytes: 2_048_000,
+        work_item_bytes: BTreeMap::from([("img-001".to_owned(), 2_048_000)]),
+    };
+    init_state.expanded_items.insert("img-001".to_owned());
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(init_state, view, (1120.0, 920.0), env);
+    rt.frame(1.0 / 60.0);
+
+    // Disk sizes appear in Workspace header, Work Items header, and Outputs header.
+    assert!(rt.find("panel-meta-workspace").is_some());
+    assert!(rt.find("tree-work-items-size").is_some());
+
+    // Reference browse button and reference entry appear directly inside expanded work item.
+    assert!(rt.find("tree-wi-0-add-ref").is_some());
+    assert!(rt.find("tree-wi-0-ref-0").is_some());
+
+    // Clicking an ungenerated upstream work item input shows friendly PendingUpstream preview (no error).
+    rt.click("tree-wi-expand-0");
+    rt.click("tree-wi-expand-1");
+    rt.click("tree-wi-1-ref-0");
+    assert!(rt.find("preview-pending-upstream").is_some());
+
+    // Open output right-click menu -> Verify Show in File Browser, Export, and Restore options.
+    rt.state.context_menu = Some(ContextMenuState {
+        target: ContextMenuTarget::Output {
+            rel_path: "outputs/img-001.png".to_owned(),
+            output_record_id: Some(rec.id.clone()),
+            from_preview: false,
+        },
+        x: 200.0,
+        y: 200.0,
+    });
+    rt.click("tree-wi-expand-1"); // collapse to trigger view rebuild cleanly
+    rt.state.context_menu = Some(ContextMenuState {
+        target: ContextMenuTarget::Output {
+            rel_path: "outputs/img-001.png".to_owned(),
+            output_record_id: Some(rec.id.clone()),
+            from_preview: false,
+        },
+        x: 200.0,
+        y: 200.0,
+    });
+    // Trigger restore directly through State and confirm a new restored work item is added.
+    let before = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .len();
+    // With default RestoreBehavior::Ask, restoring opens the restore mode dialog.
+    rt.state.restore_work_item_from_output(rec.id.clone());
+    assert!(rt.state.restore_output_modal.is_some());
+    rt.state.execute_restore_from_output(rec.id, false, false);
+    let after = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .len();
+    assert_eq!(after, before + 1);
+    // Collapse expanded items so the OUTPUTS section is visible without scrolling.
+    rt.state.expanded_items.clear();
+    rt.state.work_items_collapsed = true;
+    rt.click("tree-system-config");
+
+    // Clicking Clear button on OUTPUTS opens confirmation modal; Cancel dismisses it.
+    rt.click("outputs-clear-btn");
+    assert!(rt.find("clear-outputs-modal").is_some());
+    assert!(rt.find("clear-outputs-confirm").is_some());
+    rt.click("clear-outputs-cancel");
+    assert!(rt.find("clear-outputs-modal").is_none());
+
+    // Projects drawer shows active project disk size and bundle export/import buttons.
+    rt.click("menu-projects");
+    assert!(rt.find("active-project-size").is_some());
+    assert!(rt.find("project-export-bundle-btn").is_some());
+    assert!(rt.find("project-import-bundle-btn").is_some());
+}
+
+#[test]
+fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue() {
+    let mut proj = Project::new("Laptop Project");
+    proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
+
+    let mut init_state = State::default();
+    init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+        root: PathBuf::from("/tmp/ligma-laptop-ui"),
+        project: proj,
+    })));
+    // Simulate laptop with NO GPU and missing local PyTorch.
+    init_state.apply_event(AppEvent::HardwareDetected(HardwareProfile::default()));
+    init_state.apply_event(AppEvent::DepsChecked(DependencyReport {
+        checked: true,
+        venv_exists: false,
+        python_bin_used: "python3".to_owned(),
+        items: vec![deps::DependencyItem {
+            id: std::borrow::Cow::Borrowed("torch"),
+            name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
+            required: true,
+            installed: false,
+            detail: "not installed".to_owned(),
+            tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+        }],
+    }));
+
+    // Register a connected desktop GPU server with RTX 3080 Ti and installed deps/models.
+    let desktop_hw =
+        hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536).unwrap();
+    let desktop_info = ServerInfo {
+        server_id: "srv-desktop".to_owned(),
+        server_name: "Desktop RTX".to_owned(),
+        hostname: "arch-desktop".to_owned(),
+        app_version: "0.1.0".to_owned(),
+        port: 47820,
+        hardware: desktop_hw.clone(),
+        deps: DependencyReport {
+            checked: true,
+            venv_exists: true,
+            python_bin_used: ".venv/bin/python".to_owned(),
+            items: vec![
+                deps::DependencyItem {
+                    id: std::borrow::Cow::Borrowed("torch"),
+                    name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
+                    required: true,
+                    installed: true,
+                    detail: "2.6.0 (cuda)".to_owned(),
+                    tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+                },
+                deps::DependencyItem {
+                    id: std::borrow::Cow::Borrowed("diffusers"),
+                    name: std::borrow::Cow::Borrowed("Diffusers"),
+                    required: true,
+                    installed: true,
+                    detail: "0.33.0".to_owned(),
+                    tooltip: std::borrow::Cow::Borrowed("Diffusers"),
+                },
+            ],
+        },
+        cached_models: vec![CachedModel {
+            repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+            category: ModelCategory::ImageGeneration,
+            size_bytes: 18_000_000_000,
+            snapshot_count: 1,
+            path: PathBuf::new(),
+            gguf_files: Vec::new(),
+        }],
+        queue: Vec::new(),
+    };
+    init_state.apply_event(AppEvent::RemoteServerProbed {
+        remembered_id: None,
+        host: "192.168.1.42".to_owned(),
+        port: 47820,
+        save_remembered: true,
+        result: Ok(desktop_info),
+    });
+    init_state.select_tree_node(TreeSelection::SystemConfig);
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+    rt.frame(1.0 / 60.0);
+
+    // Targeting Local Machine: laptop shows both local No GPU & Missing PyTorch warnings.
+    assert!(rt.find("title-hw-warning").is_some());
+    assert!(rt.find("title-deps-warning").is_some());
+    assert!(rt.find("title-remote-target-badge").is_none());
+
+    // Switch Execution Target in System Config dropdown to "Desktop RTX (Online)".
+    rt.click("dd-sys-exec-target");
+    rt.click("dd-opt-sys-exec-target-1");
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .system
+            .execution_server_id
+            .as_deref(),
+        Some("srv-desktop")
+    );
+
+    // Local laptop warnings disappear, replaced by Server: Desktop RTX badge,
+    // and effective cached models now reflect the desktop server's FLUX.2 model!
+    assert!(rt.find("title-hw-warning").is_none());
+    assert!(rt.find("title-deps-warning").is_none());
+    assert!(rt.find("title-remote-target-badge").is_some());
+    assert_eq!(rt.state.effective_cached_models().len(), 1);
+    assert_eq!(
+        rt.state.effective_cached_models()[0].repo_id,
+        "black-forest-labs/FLUX.2-klein-9b-kv"
+    );
+
+    // Verify visual Working Queue displays both local and remote jobs clearly.
+    rt.state
+        .apply_event(AppEvent::QueueCoordinatorUpdated(vec![QueuedJobSummary {
+            job_id: "remote-0001".to_owned(),
+            owner: network::JobOwner::Remote {
+                client_name: "studio-laptop".to_owned(),
+                client_addr: "192.168.1.77".to_owned(),
+            },
+            project_name: "Laptop Project".to_owned(),
+            phase: JobPhase::Running,
+            total_items: 1,
+            completed_items: 0,
+            failed_items: 0,
+            active_item_name: Some("Hero Portrait".to_owned()),
+            active_message: "Denoising".to_owned(),
+            active_step: 2,
+            active_total: 8,
+        }]));
+    rt.click("menu-settings");
+    assert!(rt.find("working-queue-bar").is_some());
+    assert!(rt.find("working-queue-job-0").is_some());
+    assert!(rt.find("working-queue-cancel-0").is_some());
+
+    // Settings drawer shows Client / Server Networking controls & remembered server.
+    assert!(rt.find("settings-server-card").is_some());
+    assert!(rt.find("server-mode-switch").is_some());
+    assert!(rt.find("server-init-lan-btn").is_some());
+    assert!(rt.find("lan-scan-btn").is_some());
+    assert!(rt.find("remembered-server-0").is_some());
+}
+
+#[test]
+fn uuid_provenance_output_rename_drag_drop_and_preview_lru_work() {
+    let dir = std::env::temp_dir().join(format!("ligma-plan-features-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "Studio Provenance".to_owned()).unwrap();
+
+    let id1 = handle.project.next_work_item_id("img");
+    let id2 = handle.project.next_work_item_id("vid");
+    assert_ne!(id1, id2);
+    assert_eq!(id1.len(), 36);
+
+    let mut wi1 = WorkItem::new_image(id1.clone(), "Hero Portrait");
+    assert_eq!(wi1.output_path, "outputs/hero-portrait.png");
+    wi1.prompt = "Golden hour editorial portrait".to_owned();
+
+    let wi2 = WorkItem::new_video(id2.clone(), "Slow Zoom");
+    assert_eq!(wi2.output_path, "outputs/slow-zoom.mp4");
+
+    std::fs::write(dir.join(&wi1.output_path), b"PNG-MOCK-BYTES").unwrap();
+    let rec = handle
+        .project
+        .record_output(wi1.output_path.clone(), 14, wi1.clone(), Vec::new());
+    assert_eq!(rec.id.len(), 36);
+    assert!(rec.system_snapshot.is_some());
+    handle.project.work_items = vec![wi1, wi2];
+
+    let mut state = State {
+        active_project: Some(handle),
+        ..State::default()
+    };
+
+    // 1. Drag output of an active prior work item onto Video work item -> auto-links WorkItemOutput (same as +In)!
+    state.attach_dropped_item_to_work_item(
+        &id2,
+        &LigmaDragItem::Output {
+            output_id: Some(rec.id.clone()),
+            rel_path: "outputs/hero-portrait.png".to_owned(),
+        },
+    );
+    assert_eq!(
+        state.active_project.as_ref().unwrap().project.work_items[1].inputs,
+        vec![WorkInput::WorkItemOutput {
+            work_item_id: id1.clone(),
+            role: InputRole::FirstFrame,
+        }]
+    );
+
+    // Also verify dragging a historical output (whose work item was deleted) links via OutputRef.
+    state.delete_work_item(0);
+    // Deleting parent with dependent opens cascade confirmation modal (#6)!
+    assert!(state.delete_work_item_confirm.is_some());
+    state.delete_work_item_confirm = None;
+
+    // 2. Rename output file cleanly (omitting extension -> preserves .png) and verify OutputRef stays linked!
+    state.begin_rename_output("outputs/hero-portrait.png".to_owned());
+    state.rename_output_edit = TextEdit::new("golden_final");
+    state.commit_rename_output();
+
+    assert!(!dir.join("outputs/hero-portrait.png").exists());
+    assert!(dir.join("outputs/golden_final.png").is_file());
+    let proj = &state.active_project.as_ref().unwrap().project;
+    assert_eq!(
+        proj.output_record_by_id(&rec.id).unwrap().path,
+        "outputs/golden_final.png"
+    );
+    let plan = queue::plan_execution_with_history(
+        &proj.work_items,
+        &proj.output_history,
+        std::slice::from_ref(&id2),
+        true,
+    )
+    .unwrap();
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[1].resolved_inputs[0].path, "outputs/golden_final.png");
+
+    // 3. Restore work item from immutable provenance bundle -> opens restore dialog by default, then restores!
+    let before_count = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .len();
+    state.restore_work_item_from_output(rec.id.clone());
+    assert!(state.restore_output_modal.is_some());
+    state.execute_restore_from_output(rec.id.clone(), false, false);
+    let proj = &state.active_project.as_ref().unwrap().project;
+    assert_eq!(proj.work_items.len(), before_count + 1);
+    let restored = proj.work_items.last().unwrap();
+    assert_ne!(restored.id, id1);
+    assert_eq!(restored.id.len(), 36);
+    assert_eq!(restored.prompt, "Golden hour editorial portrait");
+
+    // 4. Reject invalid rename attempts cleanly.
+    assert!(
+        state
+            .active_project
+            .as_mut()
+            .unwrap()
+            .project
+            .rename_output_file(&dir, "outputs/golden_final.png", "../escape.png")
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

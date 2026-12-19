@@ -16,7 +16,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            python: python3
+          - os: macos-latest
+            python: python3
+          - os: windows-latest
+            python: python
 
     steps:
       - name: Checkout
@@ -49,5 +55,11 @@ jobs:
       - name: Run Rust unit & integration tests
         run: cargo test
 
+      - name: Headless UI tree smoke check
+        run: cargo run -- --tree target/tree.json --settle
+
+      - name: Verify Python worker syntax
+        run: ${{ matrix.python }} -m compileall -q worker
+
       - name: Run Python worker unit tests
-        run: python3 -m unittest discover -s worker/tests -v
+        run: ${{ matrix.python }} -m unittest discover -s worker/tests -v

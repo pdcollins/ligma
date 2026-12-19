@@ -76,8 +76,9 @@ struct RunItemCommand<'a> {
     resolved_inputs: &'a [ResolvedInput],
 }
 
-/// Resolves the Python executable path from `SystemConfig`, falling back to `.venv/bin/python`
-/// and then `python3`.
+/// Resolves the Python executable path from `SystemConfig`, falling back to the local `.venv`
+/// interpreter (`.venv/Scripts/python.exe` on Windows, `.venv/bin/python` on Unix) and then
+/// system `python` / `python3`.
 pub fn resolve_python_bin(configured: &str) -> String {
     let trimmed = configured.trim();
     if !trimmed.is_empty() {
@@ -86,13 +87,25 @@ pub fn resolve_python_bin(configured: &str) -> String {
             return trimmed.to_owned();
         }
     }
-    if Path::new(".venv/bin/python").is_file() {
-        return ".venv/bin/python".to_owned();
+    #[cfg(target_os = "windows")]
+    {
+        let win_venv = Path::new(".venv").join("Scripts").join("python.exe");
+        if win_venv.is_file() {
+            return win_venv.to_string_lossy().into_owned();
+        }
+        "python".to_owned()
     }
-    "python3".to_owned()
+    #[cfg(not(target_os = "windows"))]
+    {
+        if Path::new(".venv/bin/python").is_file() {
+            return ".venv/bin/python".to_owned();
+        }
+        "python3".to_owned()
+    }
 }
 
-/// Resolves the path to `worker/main.py` relative to the workspace or binary location.
+/// Resolves the path to `worker/main.py` relative to the workspace, packaged bundle
+/// (including macOS `.app/Contents/Resources/worker/`), or binary location.
 pub fn resolve_worker_script() -> Result<PathBuf, String> {
     let local = PathBuf::from("worker").join("main.py");
     if local.is_file() {
@@ -103,6 +116,10 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
             let candidate = ancestor.join("worker").join("main.py");
             if candidate.is_file() {
                 return Ok(candidate);
+            }
+            let resources = ancestor.join("Resources").join("worker").join("main.py");
+            if resources.is_file() {
+                return Ok(resources);
             }
         }
     }

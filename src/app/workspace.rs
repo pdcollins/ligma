@@ -1,0 +1,1591 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rune::{FileDialogOptions, TextEdit, Tx};
+
+use crate::bundle;
+use crate::config::RestoreBehavior;
+use crate::project::{self, InputRole, ProjectHandle, WorkInput, WorkItem, WorkItemKind};
+use crate::queue::WorkItemRunState;
+use crate::workspace::{
+    self, ConfigEditMode, ExecutionReport, PreviewContent, ProjectFilesSnapshot, TreeSelection,
+};
+use crate::{
+    AppEvent, DeleteAssetConfirmState, DeleteOutputConfirmState, DeleteWorkItemConfirmState,
+    LigmaDragItem, RenameOutputSource, RestoreOutputModalState, SimpleSystemEdits,
+    SimpleTuningEdits, State, reveal_path_in_os_file_manager, slugify_folder_name,
+};
+
+impl State {
+    pub(crate) fn mark_project_dirty(&mut self) {
+        if self.active_project.is_none() {
+            return;
+        }
+        self.project_dirty = true;
+        self.schedule_autosave();
+    }
+
+    pub(crate) fn schedule_autosave(&mut self) {
+        if !self.config.autosave_enabled || self.active_project.is_none() {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        self.autosave_gen = self.autosave_gen.wrapping_add(1);
+        let epoch = self.autosave_gen;
+        let delay = Duration::from_secs(self.config.autosave_interval_secs.clamp(5, 3600));
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("project-autosave-timer", move || {
+            std::thread::sleep(delay);
+            let _ = tx.send(AppEvent::AutosaveTick(epoch));
+            waker();
+        });
+    }
+
+    pub(crate) fn spawn_save_project(&mut self) {
+        self.spawn_save_project_inner(false);
+    }
+
+    pub(crate) fn spawn_save_project_inner(&mut self, autosave: bool) {
+        // Flush any in-flight prompt or simple-mode edits before writing to disk (#7, #18).
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.clone() else {
+            if !autosave {
+                self.status_text = "No active project to save".to_owned();
+            }
+            return;
+        };
+        self.project_dirty = false;
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        if autosave {
+            self.autosave_in_flight = true;
+        } else {
+            self.status_text = format!("Saving project '{}'...", handle.project.name);
+        }
+        let tx = self.event_tx.clone();
+        let name = handle.project.name.clone();
+        let _ = rune::task::spawn("project-save", move || {
+            let res = handle
+                .project
+                .save(&handle.root)
+                .map(|()| name)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ProjectSaved {
+                autosave,
+                result: res,
+            });
+            waker();
+        });
+    }
+
+    pub(crate) fn activate_project(&mut self, handle: ProjectHandle, action: &str) {
+        let name = handle.project.name.clone();
+        let root = handle.root.clone();
+        let first_sel = handle
+            .project
+            .work_items
+            .first()
+            .map(|w| TreeSelection::WorkItemPrompt(w.id.clone()))
+            .unwrap_or(TreeSelection::SystemConfig);
+        self.expanded_items.clear();
+        if let Some(first) = handle.project.work_items.first() {
+            self.expanded_items.insert(first.id.clone());
+        }
+        self.work_item_states.clear();
+        self.work_item_reports.clear();
+        self.renaming_work_item_id = None;
+        self.context_menu = None;
+        self.open_dropdown = None;
+        self.project_dirty = false;
+        self.preview = PreviewContent::Empty;
+        self.config.link_project(name.clone(), root.clone());
+        self.config.last_project_path = Some(root);
+        self.sync_settings_edits();
+        self.active_project = Some(handle);
+        self.select_tree_node(first_sel);
+        self.status_text = format!("{action} project: {name}");
+        self.spawn_scan_project_files();
+        self.spawn_save_config();
+    }
+
+    pub(crate) fn spawn_scan_project_files(&mut self) {
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("project-files-scan", move || {
+            let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
+            let _ = tx.send(AppEvent::ProjectFilesScanned(snap));
+            waker();
+        });
+    }
+
+    pub(crate) fn sync_simple_edits_from_selection(&mut self) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        match &self.tree_selection {
+            TreeSelection::SystemConfig => {
+                self.simple_sys = SimpleSystemEdits::from_system(&handle.project.system);
+            }
+            TreeSelection::WorkItemConfig(id) => {
+                if let Some(item) = handle.project.work_items.iter().find(|w| w.id == *id) {
+                    self.simple_tuning = SimpleTuningEdits::from_item(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn sync_json_editor_from_selection(&mut self) {
+        if let Some(handle) = &self.active_project
+            && let Some(text) =
+                workspace::serialize_selection_for_editor(&handle.project, &self.tree_selection)
+        {
+            self.editor_text = TextEdit::new(&text);
+        }
+    }
+
+    pub(crate) fn flush_simple_edits_into_project(
+        &mut self,
+        report_error: bool,
+    ) -> Result<(), String> {
+        if self.editor_config_mode != ConfigEditMode::Simple {
+            return Ok(());
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return Ok(());
+        };
+        let res = match &self.tree_selection {
+            TreeSelection::SystemConfig => self.simple_sys.apply_to(&mut handle.project.system),
+            TreeSelection::WorkItemConfig(id) => {
+                let mut candidate = handle.project.clone();
+                if let Some(item) = candidate.work_items.iter_mut().find(|w| w.id == *id) {
+                    self.simple_tuning.apply_to(item)?;
+                    candidate.validate().map_err(|e| e.to_string())?;
+                    handle.project = candidate;
+                    Ok(())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
+        if let Err(err) = res {
+            if report_error {
+                self.editor_error = Some(err.clone());
+            }
+            return Err(err);
+        }
+        self.editor_error = None;
+        Ok(())
+    }
+
+    pub(crate) fn set_editor_config_mode(&mut self, mode: ConfigEditMode) {
+        if self.editor_config_mode == mode {
+            return;
+        }
+        self.open_dropdown = None;
+        if mode == ConfigEditMode::Advanced {
+            // Flush current simple edits so the JSON view reflects any unapplied simple inputs.
+            let _ = self.flush_simple_edits_into_project(false);
+            self.sync_json_editor_from_selection();
+        } else {
+            // If switching back to Simple from Advanced, try parsing any valid JSON edits first.
+            if let Some(handle) = self.active_project.as_mut() {
+                let _ = workspace::apply_editor_text(
+                    &mut handle.project,
+                    &self.tree_selection,
+                    &self.editor_text.text,
+                );
+            }
+            self.sync_simple_edits_from_selection();
+        }
+        self.editor_error = None;
+        self.editor_config_mode = mode;
+    }
+
+    pub(crate) fn select_tree_node(&mut self, sel: TreeSelection) {
+        // Persist in-flight prompt, prompt-file, or simple form edits before switching selection (#7, #18).
+        let prev_sel = self.tree_selection.clone();
+        self.flush_active_editor_into_project();
+        if matches!(prev_sel, TreeSelection::PromptFile(_)) && self.project_dirty {
+            self.save_active_prompt_file();
+        } else if self.project_dirty {
+            self.spawn_save_project_inner(true);
+        }
+        self.editor_error = None;
+        self.open_dropdown = None;
+        self.context_menu = None;
+        self.tree_selection = sel.clone();
+
+        let editor_and_preview = self.active_project.as_ref().and_then(|handle| {
+            let text = workspace::serialize_selection_for_editor(&handle.project, &sel)?;
+            let out_path = sel.work_item_id().and_then(|id| {
+                handle
+                    .project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == id)
+                    .map(|w| w.output_path.clone())
+            });
+            Some((text, out_path))
+        });
+
+        if let Some((text, out_path)) = editor_and_preview {
+            self.editor_text = TextEdit::new(&text);
+            self.sync_simple_edits_from_selection();
+            if !matches!(sel, TreeSelection::WorkItemInput { .. }) {
+                if let Some(id) = sel.work_item_id() {
+                    if let Some(report) = self.work_item_reports.get(id).cloned() {
+                        self.preview = PreviewContent::Report(report);
+                        return;
+                    }
+                    if let Some(out) = out_path {
+                        self.spawn_load_preview(out);
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(handle) = self.active_project.clone() {
+            match sel {
+                TreeSelection::WorkItemInput {
+                    work_item_id,
+                    input_idx,
+                } => {
+                    if let Some(item) = handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| w.id == work_item_id)
+                        && let Some(inp) = item.inputs.get(input_idx)
+                    {
+                        match inp {
+                            WorkInput::AssetFile { path, .. } => {
+                                self.spawn_load_preview(path.clone());
+                            }
+                            WorkInput::OutputRef { output_id, .. } => {
+                                if let Some(rec) = handle.project.output_record_by_id(output_id) {
+                                    let rel = rec.path.clone();
+                                    self.spawn_load_preview(rel);
+                                } else {
+                                    self.preview =
+                                        PreviewContent::Missing(format!("output ({output_id})"));
+                                }
+                            }
+                            WorkInput::WorkItemOutput {
+                                work_item_id: up_id,
+                                ..
+                            } => {
+                                let up_name = handle
+                                    .project
+                                    .work_items
+                                    .iter()
+                                    .find(|w| w.id == *up_id)
+                                    .map(|w| w.name.clone())
+                                    .unwrap_or_else(|| up_id.clone());
+                                let candidate_rel = handle
+                                    .project
+                                    .latest_output_for_work_item(up_id)
+                                    .map(|r| r.path.clone())
+                                    .or_else(|| {
+                                        handle
+                                            .project
+                                            .work_items
+                                            .iter()
+                                            .find(|w| w.id == *up_id)
+                                            .map(|w| w.output_path.clone())
+                                    })
+                                    .unwrap_or_default();
+                                let exists = !candidate_rel.is_empty()
+                                    && (self.project_files.file_sizes.contains_key(&candidate_rel)
+                                        || handle.root.join(&candidate_rel).is_file());
+                                if exists {
+                                    self.spawn_load_preview(candidate_rel);
+                                } else {
+                                    self.preview = PreviewContent::PendingUpstream {
+                                        upstream_name: up_name,
+                                        expected_path: candidate_rel,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                TreeSelection::PromptFile(rel) => {
+                    self.spawn_load_prompt_file(rel);
+                }
+                TreeSelection::OutputFile(rel) => {
+                    self.spawn_load_preview(rel);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn open_reference_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let is_concat = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+            .is_some_and(|w| w.kind == WorkItemKind::VideoConcat);
+        let filters = if is_concat {
+            vec![(
+                "Videos".to_owned(),
+                vec!["mp4".to_owned(), "mov".to_owned(), "mkv".to_owned()],
+            )]
+        } else {
+            vec![(
+                "Images".to_owned(),
+                vec![
+                    "png".to_owned(),
+                    "jpg".to_owned(),
+                    "jpeg".to_owned(),
+                    "webp".to_owned(),
+                ],
+            )]
+        };
+        let opts = FileDialogOptions {
+            title: "Select reference file(s) to copy into project".to_owned(),
+            directory: Some(handle.root.join(&handle.project.assets_dir)),
+            filters,
+            ..FileDialogOptions::default()
+        };
+        tx.open_files::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.spawn_import_reference_files(work_item_id.clone(), paths);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("File picker unavailable: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn spawn_import_reference_files(
+        &mut self,
+        work_item_id: String,
+        src_paths: Vec<PathBuf>,
+    ) {
+        self.spawn_import_assets_inner(Some(work_item_id), src_paths);
+    }
+
+    pub(crate) fn spawn_import_assets_to_project(&mut self, src_paths: Vec<PathBuf>) {
+        self.spawn_import_assets_inner(None, src_paths);
+    }
+
+    fn spawn_import_assets_inner(&mut self, work_item_id: Option<String>, src_paths: Vec<PathBuf>) {
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let root = handle.root;
+        let assets_dir = handle.project.assets_dir;
+        let Some(waker) = self.waker.clone() else {
+            let mut imported = Vec::new();
+            for src in src_paths {
+                if let Ok(rel) = project::import_asset_file(&root, &assets_dir, &src) {
+                    imported.push(rel);
+                }
+            }
+            self.apply_event(AppEvent::AssetImported {
+                work_item_id,
+                result: Ok(imported),
+            });
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = "Copying reference file(s) into project assets...".to_owned();
+        let _ = rune::task::spawn("import-reference-assets", move || {
+            let mut imported = Vec::new();
+            for src in src_paths {
+                match project::import_asset_file(&root, &assets_dir, &src) {
+                    Ok(rel) => imported.push(rel),
+                    Err(err) => {
+                        let _ = tx.send(AppEvent::AssetImported {
+                            work_item_id,
+                            result: Err(format!("Failed copying {}: {err}", src.display())),
+                        });
+                        waker();
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(AppEvent::AssetImported {
+                work_item_id,
+                result: Ok(imported),
+            });
+            waker();
+        });
+    }
+
+    /// Attaches an in-app dragged output, asset, or work item as an input to `target_work_item_id`.
+    pub(crate) fn attach_dropped_item_to_work_item(
+        &mut self,
+        target_work_item_id: &str,
+        dragged: &LigmaDragItem,
+    ) {
+        self.drag_hover_target = None;
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        // If dragging an Output that belongs to an active prior work item in this project,
+        // automatically link via WorkItemOutput (same as +In) (#1).
+        let active_upstream_id: Option<String> = match dragged {
+            LigmaDragItem::Output {
+                output_id,
+                rel_path,
+            } => output_id
+                .as_deref()
+                .and_then(|oid| handle.project.output_record_by_id(oid))
+                .and_then(|rec| {
+                    handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| w.id == rec.work_item_id && w.id != target_work_item_id)
+                        .map(|w| w.id.clone())
+                })
+                .or_else(|| {
+                    handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| w.output_path == *rel_path && w.id != target_work_item_id)
+                        .map(|w| w.id.clone())
+                }),
+            _ => None,
+        };
+        let Some(item) = handle
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.id == target_work_item_id)
+        else {
+            return;
+        };
+        let role = workspace::default_chain_role(item);
+        let next_input = if let Some(up_id) = active_upstream_id {
+            WorkInput::WorkItemOutput {
+                work_item_id: up_id,
+                role,
+            }
+        } else {
+            match dragged {
+                LigmaDragItem::Output {
+                    output_id: Some(oid),
+                    ..
+                } => WorkInput::OutputRef {
+                    output_id: oid.clone(),
+                    role,
+                },
+                LigmaDragItem::Output {
+                    output_id: None,
+                    rel_path,
+                }
+                | LigmaDragItem::Asset { rel_path } => WorkInput::AssetFile {
+                    path: rel_path.clone(),
+                    role,
+                },
+                LigmaDragItem::WorkItem { work_item_id } => {
+                    if work_item_id == target_work_item_id {
+                        self.status_text = "Cannot chain a work item into itself".to_owned();
+                        return;
+                    }
+                    WorkInput::WorkItemOutput {
+                        work_item_id: work_item_id.clone(),
+                        role,
+                    }
+                }
+            }
+        };
+
+        let target_name = item.name.clone();
+        if !item.inputs.contains(&next_input) {
+            item.inputs.push(next_input);
+        }
+        self.expanded_items.insert(target_work_item_id.to_owned());
+        self.sync_json_editor_from_selection();
+        self.status_text = format!("Attached dropped input to '{target_name}'");
+        self.mark_project_dirty();
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn spawn_reveal_in_file_browser(&mut self, rel_path: String) {
+        self.context_menu = None;
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let abs_path = handle.root.join(&rel_path);
+        let Some(waker) = self.waker.clone() else {
+            self.status_text = format!("Reveal in file browser: {}", abs_path.display());
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("reveal-file", move || {
+            let res = reveal_path_in_os_file_manager(&abs_path);
+            let _ = tx.send(AppEvent::FileRevealed(res));
+            waker();
+        });
+    }
+
+    pub(crate) fn open_export_file_dialog(&mut self, rel_path: String, tx: &mut Tx) {
+        self.context_menu = None;
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let src_abs = handle.root.join(&rel_path);
+        if !src_abs.is_file() {
+            self.status_text = format!("Cannot export {rel_path}: file has not been generated yet");
+            return;
+        }
+        let default_name = Path::new(&rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export.png")
+            .to_owned();
+        let ext = Path::new(&rel_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let filters = if !ext.is_empty() {
+            vec![(format!("{} files", ext.to_ascii_uppercase()), vec![ext])]
+        } else {
+            Vec::new()
+        };
+        let opts = FileDialogOptions {
+            title: "Export output to location".to_owned(),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            file_name: Some(default_name),
+            filters,
+            ..FileDialogOptions::default()
+        };
+        tx.save_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(dest)) => s.spawn_export_file(src_abs.clone(), dest),
+            Ok(None) => {}
+            Err(err) => {
+                s.status_text = format!("Export dialog unavailable: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn spawn_export_file(&mut self, src_abs: PathBuf, dest_abs: PathBuf) {
+        let Some(waker) = self.waker.clone() else {
+            let res = std::fs::copy(&src_abs, &dest_abs)
+                .map(|_| dest_abs)
+                .map_err(|e| e.to_string());
+            self.apply_event(AppEvent::FileExported(res));
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = format!("Exporting to {}...", dest_abs.display());
+        let _ = rune::task::spawn("export-output-file", move || {
+            if let Some(parent) = dest_abs.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let res = std::fs::copy(&src_abs, &dest_abs)
+                .map(|_| dest_abs)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::FileExported(res));
+            waker();
+        });
+    }
+
+    pub(crate) fn restore_work_item_from_output(&mut self, record_id: String) {
+        self.context_menu = None;
+        match self.config.restore_behavior {
+            RestoreBehavior::EntireChain => {
+                self.execute_restore_from_output(record_id, false, false);
+            }
+            RestoreBehavior::SingleItem => {
+                self.execute_restore_from_output(record_id, true, false);
+            }
+            RestoreBehavior::Ask => {
+                let output_name = self
+                    .active_project
+                    .as_ref()
+                    .and_then(|h| h.project.output_record_by_id(&record_id))
+                    .map(|r| {
+                        let fname = Path::new(&r.path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&r.path);
+                        format!("{} ({fname})", r.work_item_name)
+                    })
+                    .unwrap_or_else(|| "Selected Output".to_owned());
+                self.restore_output_modal = Some(RestoreOutputModalState {
+                    record_id,
+                    output_name,
+                    make_default: false,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn execute_restore_from_output(
+        &mut self,
+        record_id: String,
+        single_item: bool,
+        save_as_default: bool,
+    ) {
+        self.restore_output_modal = None;
+        if save_as_default {
+            self.config.restore_behavior = if single_item {
+                RestoreBehavior::SingleItem
+            } else {
+                RestoreBehavior::EntireChain
+            };
+            self.spawn_save_config();
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let root = handle.root.clone();
+        let res = if single_item {
+            handle
+                .project
+                .restore_single_work_item_from_record(&record_id, Some(&root))
+                .map(|id| vec![id])
+        } else {
+            handle.project.restore_from_output_record(&record_id)
+        };
+        match res {
+            Ok(restored_ids) => {
+                let count = restored_ids.len();
+                for id in &restored_ids {
+                    self.expanded_items.insert(id.clone());
+                }
+                if let Some(target_id) = restored_ids.last().cloned() {
+                    self.select_tree_node(TreeSelection::WorkItemConfig(target_id));
+                }
+                self.status_text = if single_item {
+                    "Restored single work item with original input references".to_owned()
+                } else if count == 1 {
+                    "Restored 1 work item from output snapshot".to_owned()
+                } else {
+                    format!("Restored {count} chained work items from output snapshot")
+                };
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+            Err(err) => {
+                self.status_text = format!("Restore failed: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn open_add_asset_file_dialog(&mut self, tx: &mut Tx) {
+        self.context_menu = None;
+        let opts = FileDialogOptions {
+            title: "Add Reference Asset(s) to Project".to_owned(),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            filters: vec![(
+                "Images & Videos".to_owned(),
+                vec![
+                    "png".to_owned(),
+                    "jpg".to_owned(),
+                    "jpeg".to_owned(),
+                    "webp".to_owned(),
+                    "mp4".to_owned(),
+                    "mov".to_owned(),
+                    "webm".to_owned(),
+                ],
+            )],
+            ..FileDialogOptions::default()
+        };
+        tx.open_files::<State>(opts, |s, result, _tx| match result {
+            Ok(Some(paths)) if !paths.is_empty() => s.spawn_import_assets_to_project(paths),
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("Asset picker unavailable: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn request_delete_output(
+        &mut self,
+        rel_path: String,
+        output_record_id: Option<String>,
+    ) {
+        self.context_menu = None;
+        if self.config.confirm_delete_output {
+            self.delete_output_confirm = Some(DeleteOutputConfirmState {
+                rel_path,
+                output_record_id,
+                dont_ask_again: false,
+            });
+        } else {
+            self.execute_delete_output(rel_path, output_record_id, false);
+        }
+    }
+
+    pub(crate) fn execute_delete_output(
+        &mut self,
+        rel_path: String,
+        output_record_id: Option<String>,
+        disable_confirm: bool,
+    ) {
+        self.delete_output_confirm = None;
+        if disable_confirm && self.config.confirm_delete_output {
+            self.config.confirm_delete_output = false;
+            self.spawn_save_config();
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let abs = handle.root.join(&rel_path);
+        if abs.is_file()
+            && let Err(err) = std::fs::remove_file(&abs)
+        {
+            self.status_text = format!("Failed to delete output {rel_path}: {err}");
+            return;
+        }
+        // Remove matching OutputRecord(s) from history.
+        handle.project.output_history.retain(|r| {
+            r.path != rel_path && output_record_id.as_deref().is_none_or(|oid| r.id != oid)
+        });
+        self.preview_image_lru.retain(|e| e.abs_path != abs);
+        if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
+            self.tree_selection = TreeSelection::SystemConfig;
+            self.preview = PreviewContent::Empty;
+        }
+        match &self.preview {
+            PreviewContent::Image { rel_path: p, .. }
+            | PreviewContent::Video { rel_path: p, .. }
+            | PreviewContent::Missing(p)
+                if *p == rel_path =>
+            {
+                self.preview = PreviewContent::Empty;
+            }
+            _ => {}
+        }
+        self.status_text = format!("Deleted output: {rel_path}");
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+        self.spawn_scan_project_files();
+    }
+
+    pub(crate) fn request_delete_asset(&mut self, rel_path: String) {
+        self.context_menu = None;
+        if self.config.confirm_delete_asset {
+            self.delete_asset_confirm = Some(DeleteAssetConfirmState {
+                rel_path,
+                dont_ask_again: false,
+            });
+        } else {
+            self.execute_delete_asset(rel_path, false);
+        }
+    }
+
+    pub(crate) fn execute_delete_asset(&mut self, rel_path: String, disable_confirm: bool) {
+        self.delete_asset_confirm = None;
+        if disable_confirm && self.config.confirm_delete_asset {
+            self.config.confirm_delete_asset = false;
+            self.spawn_save_config();
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let abs = handle.root.join(&rel_path);
+        if abs.is_file()
+            && let Err(err) = std::fs::remove_file(&abs)
+        {
+            self.status_text = format!("Failed to delete asset {rel_path}: {err}");
+            return;
+        }
+        // Remove stale AssetFile references to the deleted copy.
+        for wi in &mut handle.project.work_items {
+            wi.inputs.retain(
+                |inp| !matches!(inp, WorkInput::AssetFile { path, .. } if path == &rel_path),
+            );
+        }
+        self.preview_image_lru.retain(|e| e.abs_path != abs);
+        if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
+            self.tree_selection = TreeSelection::SystemConfig;
+            self.preview = PreviewContent::Empty;
+        }
+        self.status_text = format!("Deleted project asset copy: {rel_path}");
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+        self.spawn_scan_project_files();
+    }
+
+    pub(crate) fn spawn_clear_all_outputs(&mut self) {
+        self.clear_outputs_modal_open = false;
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let root = handle.root;
+        let output_dir = handle.project.output_dir;
+        let Some(waker) = self.waker.clone() else {
+            let res = project::clear_outputs_on_disk(&root, &output_dir).map_err(|e| e.to_string());
+            self.apply_event(AppEvent::OutputsCleared(res));
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = "Clearing all outputs...".to_owned();
+        let _ = rune::task::spawn("clear-outputs", move || {
+            let res = project::clear_outputs_on_disk(&root, &output_dir).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::OutputsCleared(res));
+            waker();
+        });
+    }
+
+    pub(crate) fn begin_rename_work_item(&mut self, id: String) {
+        self.context_menu = None;
+        if let Some(handle) = &self.active_project
+            && let Some(item) = handle.project.work_items.iter().find(|w| w.id == id)
+        {
+            self.rename_edit = TextEdit::new(&item.name);
+            self.renaming_work_item_id = Some(id);
+        }
+    }
+
+    pub(crate) fn commit_rename_work_item(&mut self) {
+        let Some(id) = self.renaming_work_item_id.take() else {
+            return;
+        };
+        let new_name = self.rename_edit.text.trim().to_owned();
+        if new_name.is_empty() {
+            return;
+        }
+        if let Some(handle) = self.active_project.as_mut() {
+            if let Some(conflict) = handle.project.check_work_item_name_conflict(&id, &new_name) {
+                self.notice_modal = Some(("Naming Conflict".to_owned(), conflict.clone()));
+                self.status_text = conflict;
+                return;
+            }
+            if let Some(item) = handle.project.work_items.iter_mut().find(|w| w.id == id) {
+                item.name = new_name.clone();
+                self.status_text = format!("Renamed work item to '{new_name}'");
+                self.sync_json_editor_from_selection();
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+        }
+    }
+
+    pub(crate) fn cancel_rename_work_item(&mut self) {
+        self.renaming_work_item_id = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_rename_output(&mut self, rel_path: String) {
+        self.begin_rename_output_from(rel_path, RenameOutputSource::OutputsList);
+    }
+
+    pub(crate) fn begin_rename_output_from(
+        &mut self,
+        rel_path: String,
+        source: RenameOutputSource,
+    ) {
+        self.context_menu = None;
+        self.renaming_work_item_id = None;
+        let stem_or_name = Path::new(&rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&rel_path)
+            .to_owned();
+        self.rename_output_edit = TextEdit::new(&stem_or_name);
+        self.renaming_output_rel_path = Some(rel_path);
+        self.renaming_output_source = Some(source);
+    }
+
+    pub(crate) fn commit_rename_output(&mut self) {
+        let Some(old_rel) = self.renaming_output_rel_path.take() else {
+            return;
+        };
+        self.renaming_output_source = None;
+        let requested = self.rename_output_edit.text.trim().to_owned();
+        if requested.is_empty() {
+            return;
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let root = handle.root.clone();
+        match handle
+            .project
+            .rename_output_file(&root, &old_rel, &requested)
+        {
+            Ok((old_path, new_path)) => {
+                if old_path == new_path {
+                    return;
+                }
+                let old_abs = root.join(&old_path);
+                self.preview_image_lru.retain(|e| e.abs_path != old_abs);
+                if self.tree_selection == TreeSelection::OutputFile(old_path.clone()) {
+                    self.tree_selection = TreeSelection::OutputFile(new_path.clone());
+                }
+                match &mut self.preview {
+                    PreviewContent::Image { rel_path, .. }
+                    | PreviewContent::Video { rel_path, .. }
+                    | PreviewContent::Missing(rel_path)
+                        if *rel_path == old_path =>
+                    {
+                        *rel_path = new_path.clone();
+                    }
+                    _ => {}
+                }
+                self.status_text = format!("Renamed output to {new_path}");
+                self.sync_json_editor_from_selection();
+                self.mark_project_dirty();
+                self.spawn_save_project();
+                self.spawn_scan_project_files();
+            }
+            Err(err) => {
+                self.notice_modal = Some(("Naming Conflict".to_owned(), err.clone()));
+                self.status_text = format!("Rename output failed: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn cancel_rename_output(&mut self) {
+        self.renaming_output_rel_path = None;
+        self.renaming_output_source = None;
+    }
+
+    pub(crate) fn show_work_item_report(&mut self, work_item_id: &str) {
+        self.context_menu = None;
+        if let Some(report) = self.work_item_reports.get(work_item_id).cloned() {
+            self.report_text_edit = TextEdit::new(report.formatted_text());
+            self.preview = PreviewContent::Report(report);
+            self.status_text = format!("Viewing failure report for {work_item_id}");
+        }
+    }
+
+    pub(crate) fn clear_hf_search(&mut self) {
+        self.hf_search_input = TextEdit::default();
+        self.hf_search_results.clear();
+        self.hf_search_error = None;
+        self.hf_search_filter = None;
+    }
+
+    pub(crate) fn open_url_in_browser(&mut self, url: &str, status: &str) {
+        self.context_menu = None;
+        let url_owned = url.to_owned();
+        self.status_text = status.to_owned();
+        let _ = rune::task::spawn("open-browser-url", move || {
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&url_owned).spawn();
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url_owned)
+                .spawn();
+            #[cfg(target_os = "windows")]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url_owned])
+                .spawn();
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            let _ = &url_owned;
+        });
+    }
+
+    pub(crate) fn open_hf_model_in_browser(&mut self, repo_id: &str) {
+        let trimmed = repo_id.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let url = format!("https://huggingface.co/{trimmed}");
+        self.open_url_in_browser(&url, &format!("Opening {url} in browser..."));
+    }
+
+    pub(crate) fn open_hf_signin_in_browser(&mut self) {
+        self.open_url_in_browser(
+            "https://huggingface.co/settings/tokens/new?ownUserPermissions=repo.content.read&tokenType=fineGrained",
+            "Opened Hugging Face token page in browser — create a Read token and paste it below",
+        );
+    }
+
+    pub(crate) fn open_hf_signup_in_browser(&mut self) {
+        self.open_url_in_browser(
+            "https://huggingface.co/join",
+            "Opened Hugging Face account sign-up page in browser",
+        );
+    }
+
+    pub(crate) fn execute_delete_project(&mut self, path: PathBuf) {
+        self.delete_project_confirm = None;
+        let is_active = self.active_project.as_ref().is_some_and(|h| h.root == path);
+        if path.exists()
+            && let Err(err) = std::fs::remove_dir_all(&path)
+        {
+            self.notice_modal = Some((
+                "Delete Project Failed".to_owned(),
+                format!("Could not delete `{}`: {err}", path.display()),
+            ));
+            self.status_text = format!("Delete project failed: {err}");
+            return;
+        }
+        if is_active {
+            self.active_project = None;
+            self.project_files = ProjectFilesSnapshot::default();
+            self.tree_selection = TreeSelection::None;
+            self.preview = PreviewContent::Empty;
+            self.work_item_states.clear();
+            self.work_item_reports.clear();
+            self.project_dirty = false;
+        }
+        self.config.unlink_project(&path);
+        self.spawn_save_config();
+        self.status_text = format!("Deleted and unlinked project at {}", path.display());
+    }
+
+    pub(crate) fn export_bundle_then_delete_project(
+        &mut self,
+        name: String,
+        path: PathBuf,
+        tx: &mut Tx,
+    ) {
+        self.delete_project_confirm = None;
+        let default_name = format!("{}.ligma-bundle", slugify_folder_name(&name));
+        let opts = FileDialogOptions {
+            title: format!("Export backup bundle before deleting \"{name}\""),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            file_name: Some(default_name),
+            filters: vec![("ligma Bundle".to_owned(), vec!["ligma-bundle".to_owned()])],
+            ..FileDialogOptions::default()
+        };
+        tx.save_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(dest)) => match project::Project::load(&path) {
+                Ok(handle) => {
+                    match bundle::pack_project_bundle(&handle.root, &handle.project, &dest, true) {
+                        Ok(summary) => {
+                            s.execute_delete_project(path.clone());
+                            s.status_text = format!(
+                                "Exported backup bundle ({} files) to {} and deleted project",
+                                summary.file_count,
+                                dest.display()
+                            );
+                        }
+                        Err(err) => {
+                            s.notice_modal = Some((
+                                "Bundle Export Failed".to_owned(),
+                                format!("Backup export failed ({err}); project was NOT deleted."),
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    s.notice_modal = Some((
+                        "Bundle Export Failed".to_owned(),
+                        format!(
+                            "Could not load project for backup ({err}); project was NOT deleted."
+                        ),
+                    ));
+                }
+            },
+            Ok(None) => {
+                s.status_text = "Backup export cancelled — project was NOT deleted".to_owned();
+            }
+            Err(err) => {
+                s.status_text = format!("Save dialog unavailable: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn toggle_preview_enabled(&mut self) {
+        self.context_menu = None;
+        self.config.preview_enabled = !self.config.preview_enabled;
+        if self.config.preview_enabled {
+            self.status_text = "Previews enabled".to_owned();
+            if self.video_preview_playing && self.video_preview_frames.len() > 1 {
+                self.start_video_playback_timer();
+            }
+        } else {
+            self.status_text = "Previews disabled".to_owned();
+            self.stop_video_playback_timer();
+        }
+        self.spawn_save_config();
+    }
+
+    pub(crate) fn toggle_local_llm_enabled(&mut self) {
+        let first_llm_id = self
+            .hf_cached_models
+            .iter()
+            .find(|m| m.category == crate::hf::cache::ModelCategory::LocalInference)
+            .map(|m| m.repo_id.clone());
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let next = !handle.project.system.local_llm.enabled;
+        handle.project.system.local_llm.enabled = next;
+        if next
+            && handle.project.system.local_llm.model_id.is_empty()
+            && let Some(first_llm) = first_llm_id
+        {
+            handle.project.system.local_llm.model_id = first_llm.clone();
+            self.simple_sys.llm_model_id = TextEdit::new(&first_llm);
+        }
+        // Flag previously completed/skipped prompt-using items to re-run since prompt
+        // expansion state changed (#5).
+        for wi in &handle.project.work_items {
+            if wi.adapter.capabilities(&wi.model_id).uses_prompt
+                && matches!(
+                    self.work_item_states.get(&wi.id),
+                    Some(WorkItemRunState::Completed | WorkItemRunState::Skipped)
+                )
+            {
+                self.work_item_states
+                    .insert(wi.id.clone(), WorkItemRunState::Idle);
+            }
+        }
+        self.status_text = if next {
+            "Local LLM prompt expansion enabled — affected items flagged to re-run".to_owned()
+        } else {
+            "Local LLM prompt expansion disabled — affected items flagged to re-run".to_owned()
+        };
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn clear_finished_queue_and_reports(&mut self) {
+        self.job_coordinator.clear_finished();
+        self.coordinator_queue = self.job_coordinator.snapshot_queue();
+        self.work_item_reports.clear();
+        if matches!(self.preview, PreviewContent::Report(_)) {
+            self.preview = PreviewContent::Empty;
+            self.report_text_edit = TextEdit::default();
+        }
+        self.status_text = "Cleared finished queue entries and error reports".to_owned();
+    }
+
+    pub(crate) fn export_error_report(&mut self, report: ExecutionReport, tx: &mut Tx) {
+        self.context_menu = None;
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let slug: String = report
+            .work_item_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let default_name = format!(
+            "{}-error-report.txt",
+            if slug.trim_matches('-').is_empty() {
+                "ligma"
+            } else {
+                slug.trim_matches('-')
+            }
+        );
+        let body = report.formatted_text();
+        let opts = FileDialogOptions {
+            title: "Export Error Report".to_owned(),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            file_name: Some(default_name),
+            filters: vec![(
+                "Text files".to_owned(),
+                vec!["txt".to_owned(), "log".to_owned()],
+            )],
+            ..FileDialogOptions::default()
+        };
+        tx.save_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(dest)) => {
+                let dest_clone = dest.clone();
+                let text_to_write = body.clone();
+                let tx_clone = event_tx.clone();
+                let waker_clone = waker.clone();
+                s.status_text = format!("Exporting error report to {}...", dest.display());
+                let _ = rune::task::spawn("export-error-report", move || {
+                    let res = std::fs::write(&dest_clone, text_to_write)
+                        .map(|_| dest_clone)
+                        .map_err(|e| e.to_string());
+                    let _ = tx_clone.send(AppEvent::FileExported(res));
+                    (waker_clone)();
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                s.status_text = format!("Export dialog unavailable: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn apply_workspace_editor(&mut self) {
+        if self.active_project.is_none() {
+            self.editor_error = Some("Open or create a project first.".to_owned());
+            return;
+        }
+        if self.tree_selection.supports_simple_mode()
+            && self.editor_config_mode == ConfigEditMode::Simple
+        {
+            if self.flush_simple_edits_into_project(true).is_ok() {
+                self.sync_json_editor_from_selection();
+                self.status_text = "Applied config edits".to_owned();
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+            return;
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        match &self.tree_selection {
+            TreeSelection::PromptFile(rel) => {
+                let rel = rel.clone();
+                let root = handle.root.clone();
+                let content = self.editor_text.text.clone();
+                self.editor_error = None;
+                let Some(waker) = self.waker.clone() else {
+                    self.status_text = format!("Saved {rel}");
+                    return;
+                };
+                let tx = self.event_tx.clone();
+                let _ = rune::task::spawn("prompt-file-save", move || {
+                    let target = root.join(&rel);
+                    let res = std::fs::write(&target, content)
+                        .map(|()| rel)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AppEvent::PromptFileSaved(res));
+                    waker();
+                });
+            }
+            sel => {
+                let text = self.editor_text.text.clone();
+                match workspace::apply_editor_text(&mut handle.project, sel, &text) {
+                    Ok(()) => {
+                        self.editor_error = None;
+                        self.sync_simple_edits_from_selection();
+                        self.status_text = "Applied edits to project".to_owned();
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                    }
+                    Err(err) => {
+                        self.editor_error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn add_work_item(&mut self, item: WorkItem) {
+        let Some(handle) = self.active_project.as_mut() else {
+            self.status_text = "Create or open a project before adding work items".to_owned();
+            return;
+        };
+        let id = item.id.clone();
+        let name = item.name.clone();
+        handle.project.work_items.push(item);
+        self.expanded_items.insert(id.clone());
+        self.select_tree_node(TreeSelection::WorkItemPrompt(id));
+        self.status_text = format!("Added work item: {name}");
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn duplicate_work_item(&mut self, idx: usize) {
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let Some(src) = handle.project.work_items.get(idx).cloned() else {
+            return;
+        };
+        let new_id = handle.project.next_work_item_id("wi");
+        let mut copy = src;
+        copy.name = format!("{} (copy)", copy.name);
+        copy.output_path = if copy.output_path.ends_with(".mp4") {
+            format!("outputs/{new_id}.mp4")
+        } else {
+            format!("outputs/{new_id}.png")
+        };
+        copy.id = new_id.clone();
+        handle.project.work_items.insert(idx + 1, copy);
+        self.expanded_items.insert(new_id.clone());
+        self.select_tree_node(TreeSelection::WorkItemPrompt(new_id));
+        self.status_text = "Duplicated work item".to_owned();
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn delete_work_item(&mut self, idx: usize) {
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let Some(target) = handle.project.work_items.get(idx) else {
+            return;
+        };
+        let dep_ids = handle.project.dependent_work_items(&target.id);
+        if !dep_ids.is_empty() {
+            let dep_names: Vec<String> = dep_ids
+                .iter()
+                .filter_map(|did| {
+                    handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| &w.id == did)
+                        .map(|w| w.name.clone())
+                })
+                .collect();
+            self.delete_work_item_confirm = Some(DeleteWorkItemConfirmState {
+                work_item_id: target.id.clone(),
+                work_item_name: target.name.clone(),
+                dependent_ids: dep_ids,
+                dependent_names: dep_names,
+            });
+            return;
+        }
+        let target_id = target.id.clone();
+        self.delete_work_items_by_ids(std::slice::from_ref(&target_id));
+    }
+
+    pub(crate) fn confirm_delete_work_item_cascade(&mut self) {
+        let Some(confirm) = self.delete_work_item_confirm.take() else {
+            return;
+        };
+        let mut ids = vec![confirm.work_item_id];
+        ids.extend(confirm.dependent_ids);
+        self.delete_work_items_by_ids(&ids);
+    }
+
+    pub(crate) fn delete_work_items_by_ids(&mut self, ids: &[String]) {
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let remove_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let removed_names: Vec<String> = handle
+            .project
+            .work_items
+            .iter()
+            .filter(|w| remove_set.contains(w.id.as_str()))
+            .map(|w| w.name.clone())
+            .collect();
+        if removed_names.is_empty() {
+            return;
+        }
+        handle
+            .project
+            .work_items
+            .retain(|w| !remove_set.contains(w.id.as_str()));
+        for item in &mut handle.project.work_items {
+            item.inputs.retain(|inp| {
+                !matches!(inp, WorkInput::WorkItemOutput { work_item_id, .. } if remove_set.contains(work_item_id.as_str()))
+            });
+        }
+        for id in ids {
+            self.expanded_items.remove(id);
+            self.work_item_states.remove(id);
+            self.work_item_reports.remove(id);
+            if self.renaming_work_item_id.as_deref() == Some(id.as_str()) {
+                self.renaming_work_item_id = None;
+            }
+            if self.tree_selection.work_item_id() == Some(id.as_str()) {
+                self.select_tree_node(TreeSelection::SystemConfig);
+            }
+        }
+        self.status_text = if removed_names.len() == 1 {
+            format!("Removed work item: {}", removed_names[0])
+        } else {
+            format!(
+                "Removed {} work items: {}",
+                removed_names.len(),
+                removed_names.join(", ")
+            )
+        };
+        self.mark_project_dirty();
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn toggle_work_item_queued(&mut self, idx: usize) {
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        if let Some(item) = handle.project.work_items.get_mut(idx) {
+            item.queued = !item.queued;
+            let state_word = if item.queued { "Queued" } else { "Unqueued" };
+            self.status_text = format!("{state_word}: {}", item.name);
+            self.spawn_save_project();
+        }
+    }
+
+    pub(crate) fn chain_previous_work_item(&mut self, idx: usize) {
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        if idx == 0 || idx >= handle.project.work_items.len() {
+            return;
+        }
+        let prev_id = handle.project.work_items[idx - 1].id.clone();
+        let prev_name = handle.project.work_items[idx - 1].name.clone();
+        let target = &mut handle.project.work_items[idx];
+        let role = workspace::default_chain_role(target);
+        let input = WorkInput::WorkItemOutput {
+            work_item_id: prev_id,
+            role,
+        };
+        if !target.inputs.contains(&input) {
+            target.inputs.push(input);
+        }
+        let target_id = target.id.clone();
+        let target_name = target.name.clone();
+        self.select_tree_node(TreeSelection::WorkItemConfig(target_id));
+        self.status_text = format!("Chained '{prev_name}' output -> '{target_name}'");
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn add_asset_to_selected_work_item(&mut self, asset_rel: String) {
+        let Some(selected_id) = self.tree_selection.work_item_id().map(str::to_owned) else {
+            self.status_text = "Select a work item in the tree to attach an asset".to_owned();
+            return;
+        };
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        if let Some(item) = handle
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.id == selected_id)
+        {
+            let input = WorkInput::AssetFile {
+                path: asset_rel.clone(),
+                role: InputRole::Reference,
+            };
+            if !item.inputs.contains(&input) {
+                item.inputs.push(input);
+            }
+            let item_name = item.name.clone();
+            self.select_tree_node(TreeSelection::WorkItemConfig(selected_id));
+            self.status_text = format!("Attached {asset_rel} to {item_name}");
+            self.spawn_save_project();
+        }
+    }
+
+    /// Flushes any in-progress edits from either Simple mode fields OR the bottom text editor
+    /// (prompts, negative prompts, expanded prompts, or Advanced JSON) into the active project
+    /// before queuing/running so unapplied prompt edits are never dropped.
+    pub(crate) fn flush_active_editor_into_project(&mut self) {
+        if self.tree_selection.supports_simple_mode()
+            && self.editor_config_mode == ConfigEditMode::Simple
+        {
+            let _ = self.flush_simple_edits_into_project(false);
+            return;
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let sel = self.tree_selection.clone();
+        if matches!(
+            sel,
+            TreeSelection::WorkItemPrompt(_)
+                | TreeSelection::WorkItemNegative(_)
+                | TreeSelection::WorkItemInput { .. }
+                | TreeSelection::SystemConfig
+                | TreeSelection::WorkItemConfig(_)
+        ) {
+            let before = workspace::serialize_selection_for_editor(&handle.project, &sel);
+            if before.as_deref() != Some(self.editor_text.text.as_str())
+                && workspace::apply_editor_text(&mut handle.project, &sel, &self.editor_text.text)
+                    .is_ok()
+            {
+                self.project_dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn save_active_prompt_file(&mut self) {
+        let TreeSelection::PromptFile(rel) = self.tree_selection.clone() else {
+            return;
+        };
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let root = handle.root.clone();
+        let content = self.editor_text.text.clone();
+        self.project_dirty = false;
+        let Some(waker) = self.waker.clone() else {
+            let _ = std::fs::write(root.join(&rel), content);
+            self.status_text = format!("Saved {rel}");
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("prompt-file-save", move || {
+            let target = root.join(&rel);
+            let res = std::fs::write(&target, content)
+                .map(|()| rel)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::PromptFileSaved(res));
+            waker();
+        });
+    }
+
+    /// Global Ctrl+S / Cmd+S handler: flushes and immediately saves whatever the user is editing (#17).
+    pub(crate) fn save_current_work(&mut self) {
+        if self.active_project.is_none() {
+            return;
+        }
+        if matches!(self.tree_selection, TreeSelection::PromptFile(_)) {
+            self.save_active_prompt_file();
+            return;
+        }
+        if self.tree_selection.supports_simple_mode()
+            && self.editor_config_mode == ConfigEditMode::Advanced
+        {
+            self.apply_workspace_editor();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        self.spawn_save_project();
+    }
+
+    /// Keeps prompt edits autosaved while typing and enforces read-only Expanded Prompt fields (#6, #7, #18).
+    pub(crate) fn sync_live_editor_state(&mut self) -> bool {
+        let Some(handle) = self.active_project.as_mut() else {
+            return false;
+        };
+        match &self.tree_selection {
+            TreeSelection::WorkItemExpandedPrompt(_)
+            | TreeSelection::WorkItemExpandedNegativePrompt(_) => {
+                // Revert any accidental edits to read-only expanded prompts while preserving selection/copy (#6).
+                if let Some(expected) =
+                    workspace::serialize_selection_for_editor(&handle.project, &self.tree_selection)
+                    && self.editor_text.text != expected
+                {
+                    self.editor_text = TextEdit::new(&expected);
+                    return true;
+                }
+                false
+            }
+            TreeSelection::WorkItemPrompt(_)
+            | TreeSelection::WorkItemNegative(_)
+            | TreeSelection::WorkItemInput { .. } => {
+                let sel = self.tree_selection.clone();
+                let current = workspace::serialize_selection_for_editor(&handle.project, &sel);
+                if current.as_deref() != Some(self.editor_text.text.as_str())
+                    && workspace::apply_editor_text(
+                        &mut handle.project,
+                        &sel,
+                        &self.editor_text.text,
+                    )
+                    .is_ok()
+                {
+                    self.mark_project_dirty();
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}

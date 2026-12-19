@@ -309,13 +309,20 @@ where
 }
 
 fn find_hf_cli() -> Option<PathBuf> {
-    let venv_hf = PathBuf::from(".venv/bin/hf");
+    #[cfg(target_os = "windows")]
+    let (venv_hf, bin_name) = (
+        PathBuf::from(".venv").join("Scripts").join("hf.exe"),
+        "hf.exe",
+    );
+    #[cfg(not(target_os = "windows"))]
+    let (venv_hf, bin_name) = (PathBuf::from(".venv/bin/hf"), "hf");
+
     if venv_hf.is_file() {
         return Some(venv_hf);
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join("hf");
+        let candidate = dir.join(bin_name);
         if candidate.is_file() {
             return Some(candidate);
         }

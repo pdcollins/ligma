@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & Architecture
+    url: https://github.com/pdcollins/ligma/tree/main/docs
+    about: Browse architecture notes, dependency install guides, and model references.
+  - name: Report a Security Vulnerability
+    url: https://github.com/pdcollins/ligma/security/advisories/new
+    about: Privately report security issues (path traversal, LAN exposure, credential handling).
