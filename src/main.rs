@@ -11,17 +11,21 @@ mod hf;
 mod project;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
-    AppSpec, Color, Cx, El, Icon, ScrollSpec, SecretInput, TextEdit, Tx, Waker, col, el, hairline,
-    icon, row, secret_input, text, text_input,
+    AppSpec, Color, Cx, El, Icon, Latest, ScrollSpec, SecretInput, TextEdit, Tx, Waker, col, el,
+    hairline, icon, row, secret_input, text, text_input,
 };
 
 use crate::config::AppConfig;
 use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
+use crate::hf::hub::{self, DownloadEvent, DownloadState, HubModelResult};
 use crate::project::{Project, ProjectHandle};
 
 const TITLE_BAR_H: f32 = 36.0;
@@ -85,7 +89,10 @@ enum AppEvent {
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
     HfCacheScanned(Result<Vec<CachedModel>, String>),
+    HfDownload(DownloadEvent),
 }
+
+type SearchReply = Result<(String, Vec<HubModelResult>), String>;
 
 struct State {
     active_project: Option<ProjectHandle>,
@@ -101,6 +108,12 @@ struct State {
     hf_cached_models: Vec<CachedModel>,
     hf_cache_loaded: bool,
     hf_cache_scanning: bool,
+    hf_search_input: TextEdit,
+    hf_search_filter: Option<ModelCategory>,
+    hf_search_results: Vec<HubModelResult>,
+    hf_search_error: Option<String>,
+    hf_search_latest: Option<Latest<SearchReply>>,
+    hf_download: DownloadState,
     waker: Option<Waker>,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
@@ -123,6 +136,12 @@ impl Default for State {
             hf_cached_models: Vec::new(),
             hf_cache_loaded: false,
             hf_cache_scanning: false,
+            hf_search_input: TextEdit::default(),
+            hf_search_filter: None,
+            hf_search_results: Vec::new(),
+            hf_search_error: None,
+            hf_search_latest: None,
+            hf_download: DownloadState::Idle,
             waker: None,
             event_tx,
             event_rx,
@@ -337,6 +356,99 @@ impl State {
         });
     }
 
+    fn sync_hf_search(&mut self) -> bool {
+        if rune::is_headless() {
+            return false;
+        }
+        let Some(latest) = &self.hf_search_latest else {
+            return false;
+        };
+        let query = self.hf_search_input.text.trim().to_owned();
+        if query.len() < 2 {
+            let had_results = !self.hf_search_results.is_empty() || self.hf_search_error.is_some();
+            latest.cancel();
+            self.hf_search_results.clear();
+            self.hf_search_error = None;
+            return had_results;
+        }
+        latest.request_if_changed(&query, |q: String| {
+            let store = rune::credentials::Credentials::system();
+            let token = auth::resolve_token(&store).map(|(t, _)| t);
+            hub::search_models(&q, token.as_deref(), 24)
+                .map(|res| (q, res))
+                .map_err(|e| e.to_string())
+        });
+        false
+    }
+
+    fn spawn_hf_download(&mut self, repo_id: String) {
+        if self.hf_download.is_downloading() {
+            self.status_text = "A model download is already in progress".to_owned();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let detail = format!("Downloading {repo_id}...");
+        self.status_text = detail.clone();
+        self.hf_download = DownloadState::Downloading {
+            repo_id: repo_id.clone(),
+            detail,
+            cancel: cancel.clone(),
+        };
+
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let override_dir = self.config.hf_cache_dir.clone();
+        let _ = rune::task::spawn("hf-download", move || {
+            let store = rune::credentials::Credentials::system();
+            let token = auth::resolve_token(&store).map(|(t, _)| t);
+            let progress_tx = tx.clone();
+            let progress_waker = waker.clone();
+            let progress_repo = repo_id.clone();
+
+            let res = hub::download_model_to_cache(
+                &repo_id,
+                override_dir.as_deref(),
+                token.as_deref(),
+                &cancel,
+                move |msg| {
+                    let _ = progress_tx.send(AppEvent::HfDownload(DownloadEvent::Progress {
+                        repo_id: progress_repo.clone(),
+                        detail: msg,
+                    }));
+                    progress_waker();
+                },
+            );
+
+            let ev = match res {
+                Ok(()) => DownloadEvent::Done { repo_id },
+                Err(hub::HubError::Cancelled) => DownloadEvent::Cancelled { repo_id },
+                Err(err) => DownloadEvent::Error {
+                    repo_id,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(AppEvent::HfDownload(ev));
+            waker();
+        });
+    }
+
+    fn cancel_hf_download(&mut self) {
+        if let Some(repo) = self.hf_download.active_repo().map(str::to_owned) {
+            self.hf_download.cancel_active();
+            self.status_text = format!("Cancelling download of {repo}...");
+            if self.waker.is_none() {
+                self.hf_download = DownloadState::Idle;
+                self.status_text = format!("Cancelled download: {repo}");
+            }
+        }
+    }
+
+    fn is_model_cached(&self, repo_id: &str) -> bool {
+        self.hf_cached_models.iter().any(|m| m.repo_id == repo_id)
+    }
+
     fn apply_event(&mut self, event: AppEvent) -> bool {
         match event {
             AppEvent::ConfigLoaded(Ok(cfg)) => {
@@ -427,11 +539,43 @@ impl State {
                 self.status_text = format!("HF cache scan failed: {err}");
                 true
             }
+            AppEvent::HfDownload(ev) => match ev {
+                DownloadEvent::Progress { repo_id, detail } => {
+                    if let DownloadState::Downloading {
+                        repo_id: active,
+                        detail: cur,
+                        ..
+                    } = &mut self.hf_download
+                        && active == &repo_id
+                    {
+                        *cur = detail.clone();
+                    }
+                    self.status_text = detail;
+                    true
+                }
+                DownloadEvent::Done { repo_id } => {
+                    self.hf_download = DownloadState::Idle;
+                    self.status_text = format!("Downloaded {repo_id}");
+                    self.spawn_scan_hf_cache();
+                    true
+                }
+                DownloadEvent::Cancelled { repo_id } => {
+                    self.hf_download = DownloadState::Idle;
+                    self.status_text = format!("Cancelled download: {repo_id}");
+                    true
+                }
+                DownloadEvent::Error { repo_id, message } => {
+                    self.hf_download = DownloadState::Idle;
+                    self.status_text = format!("Download failed ({repo_id}): {message}");
+                    true
+                }
+            },
         }
     }
 }
 
 fn setup(s: &mut State, waker: Waker) {
+    s.hf_search_latest = Some(Latest::new(waker.clone()).debounce(Duration::from_millis(250)));
     s.waker = Some(waker);
     if !rune::is_headless() {
         s.spawn_load_config();
@@ -445,6 +589,24 @@ fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
         if s.apply_event(ev) {
             changed = true;
         }
+    }
+    if s.active_menu == Some(MenuTab::HuggingFace) && s.sync_hf_search() {
+        changed = true;
+    }
+    if let Some(reply) = s.hf_search_latest.as_ref().and_then(Latest::take) {
+        match reply {
+            Ok((query, results)) => {
+                let count = results.len();
+                s.hf_search_results = results;
+                s.hf_search_error = None;
+                s.status_text = format!("HF search '{query}': {count} models");
+            }
+            Err(err) => {
+                s.hf_search_error = Some(err.clone());
+                s.status_text = format!("HF search failed: {err}");
+            }
+        }
+        changed = true;
     }
     changed
 }
@@ -1113,6 +1275,8 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         ));
     }
 
+    let search_section = hf_search_section(s, t, accent);
+
     col()
         .key("hf-drawer")
         .w_full()
@@ -1123,7 +1287,204 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                 .color(t.text_secondary),
         )
         .child(auth_card)
+        .child(search_section)
         .child(cache_section)
+}
+
+fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
+    let filter_bar = row()
+        .key("hf-filter-bar")
+        .w_full()
+        .flex_wrap()
+        .gap(4.0)
+        .child(hf_filter_pill(
+            "hf-filter-all",
+            "All",
+            None,
+            s.hf_search_filter.is_none(),
+            t,
+            accent,
+        ))
+        .child(hf_filter_pill(
+            "hf-filter-local",
+            "Local",
+            Some(ModelCategory::LocalInference),
+            s.hf_search_filter == Some(ModelCategory::LocalInference),
+            t,
+            accent,
+        ))
+        .child(hf_filter_pill(
+            "hf-filter-image",
+            "Image",
+            Some(ModelCategory::ImageGeneration),
+            s.hf_search_filter == Some(ModelCategory::ImageGeneration),
+            t,
+            accent,
+        ))
+        .child(hf_filter_pill(
+            "hf-filter-video",
+            "Video",
+            Some(ModelCategory::VideoGeneration),
+            s.hf_search_filter == Some(ModelCategory::VideoGeneration),
+            t,
+            accent,
+        ));
+
+    let search_box = field_input(
+        "hf-search-input",
+        &s.hf_search_input,
+        "Search HF models...",
+        t,
+    )
+    .on_edit(|s: &mut State| &mut s.hf_search_input)
+    .on_submit(|s: &mut State, _tx| {
+        s.sync_hf_search();
+    });
+
+    let mut section = col()
+        .key("hf-search-section")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("SEARCH & DOWNLOAD")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(search_box)
+        .child(filter_bar);
+
+    if let DownloadState::Downloading { detail, .. } = &s.hf_download {
+        section = section.child(
+            row()
+                .key("hf-download-banner")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(t.bg)
+                .border(1.0, accent)
+                .child(
+                    text(detail.clone())
+                        .shrink()
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(action_button(
+                    "hf-download-cancel",
+                    "Cancel",
+                    t.control_track,
+                    t.text,
+                    |s: &mut State| s.cancel_hf_download(),
+                )),
+        );
+    }
+
+    if let Some(err) = &s.hf_search_error {
+        section = section.child(
+            text(err.clone())
+                .font(type_::MONO_CAPTION)
+                .color(tok::accent(2, s.config.dark_mode))
+                .wrap(),
+        );
+    }
+
+    let visible = hub::filter_results_by_category(&s.hf_search_results, s.hf_search_filter);
+    if !visible.is_empty() {
+        let mut results_col = col().key("hf-search-results").w_full().gap(6.0);
+        for (idx, item) in visible.iter().take(8).enumerate() {
+            let cached = s.is_model_cached(&item.repo_id);
+            let downloading_this = s.hf_download.active_repo() == Some(item.repo_id.as_str());
+            let repo_for_dl = item.repo_id.clone();
+
+            let mut meta_text = item.category.label().to_owned();
+            if item.gated {
+                meta_text.push_str(" · gated");
+            }
+
+            let right_control = if cached {
+                text("Cached")
+                    .font(type_::MONO_CAPTION)
+                    .color(tok::accent(4, s.config.dark_mode))
+            } else if downloading_this {
+                text("Active").font(type_::MONO_CAPTION).color(accent)
+            } else {
+                el().key(format!("hf-download-{idx}"))
+                    .role("button")
+                    .label(format!("Download {}", item.repo_id))
+                    .focusable(true)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(radius::SM)
+                    .center()
+                    .fill(accent)
+                    .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
+                    .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
+            };
+
+            results_col = results_col.child(
+                row()
+                    .key(format!("hf-result-{idx}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .padding(8.0)
+                    .radius(radius::SM)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(item.repo_id.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(meta_text)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(right_control),
+            );
+        }
+        section = section.child(results_col);
+    }
+
+    section
+}
+
+fn hf_filter_pill(
+    key: &'static str,
+    label: &'static str,
+    filter: Option<ModelCategory>,
+    selected: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    el().key(key)
+        .role("tab")
+        .label(label)
+        .a11y_selected(selected)
+        .focusable(true)
+        .px(8.0)
+        .py(4.0)
+        .radius(radius::SM)
+        .fill(if selected { accent } else { t.bg })
+        .border(1.0, if selected { accent } else { t.card_border })
+        .on_press(move |s: &mut State| s.hf_search_filter = filter)
+        .child(text(label).font(type_::MONO_CAPTION).color(if selected {
+            t.knob
+        } else {
+            t.text_secondary
+        }))
 }
 
 fn hf_category_group(category: ModelCategory, models: &[CachedModel], t: Theme) -> El {
@@ -1318,6 +1679,25 @@ fn main() {
                         path: PathBuf::from("/cache/wan22"),
                     },
                 ];
+                s.hf_search_input.text = "flux".to_owned();
+                s.hf_search_results = vec![
+                    HubModelResult {
+                        repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
+                        pipeline_tag: Some("text-to-image".to_owned()),
+                        category: ModelCategory::ImageGeneration,
+                        downloads: 42000,
+                        likes: 950,
+                        gated: true,
+                    },
+                    HubModelResult {
+                        repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                        pipeline_tag: Some("text-to-image".to_owned()),
+                        category: ModelCategory::ImageGeneration,
+                        downloads: 68000,
+                        likes: 1400,
+                        gated: false,
+                    },
+                ];
                 s.status_text = "HF cache: 3 models found".to_owned();
             }),
             ("light", |s| {
@@ -1501,6 +1881,63 @@ mod tests {
         );
         assert_eq!(rt.state.hf_cached_models.len(), 1);
         assert_eq!(rt.state.status_text, "HF cache: 1 models found");
+    }
+
+    #[test]
+    fn hf_search_filters_and_download_lifecycle_work() {
+        let mut rt = new_runtime();
+        rt.state.hf_search_results = vec![
+            HubModelResult {
+                repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
+                pipeline_tag: Some("text-to-image".to_owned()),
+                category: ModelCategory::ImageGeneration,
+                downloads: 40000,
+                likes: 900,
+                gated: true,
+            },
+            HubModelResult {
+                repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+                pipeline_tag: Some("image-to-video".to_owned()),
+                category: ModelCategory::VideoGeneration,
+                downloads: 20000,
+                likes: 500,
+                gated: false,
+            },
+        ];
+
+        let (hx, hy) = rt.find("menu-hf").unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("hf-search-input").is_some());
+        assert!(rt.find("hf-result-0").is_some());
+        assert!(rt.find("hf-result-1").is_some());
+
+        let (vx, vy) = rt.find("hf-filter-video").unwrap();
+        rt.pointer_down(vx, vy);
+        rt.pointer_up(vx, vy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.hf_search_filter,
+            Some(ModelCategory::VideoGeneration)
+        );
+        assert!(rt.find("hf-result-0").is_some());
+        assert!(rt.find("hf-result-1").is_none());
+
+        let (dx, dy) = rt.find("hf-download-0").unwrap();
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.hf_download.is_downloading());
+        assert!(rt.find("hf-download-cancel").is_some());
+
+        let (cx, cy) = rt.find("hf-download-cancel").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.hf_download.is_downloading());
+        assert!(rt.state.status_text.contains("Cancelled"));
     }
 
     #[test]
