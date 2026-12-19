@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod project;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
