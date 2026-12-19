@@ -2047,7 +2047,10 @@ mod tests {
             path: "assets/room.png".to_owned(),
             role: InputRole::Reference,
         });
-        wi.set_input_description(0, "Reference 1: golden retriever wearing a red scarf".to_owned());
+        wi.set_input_description(
+            0,
+            "Reference 1: golden retriever wearing a red scarf".to_owned(),
+        );
         wi.set_input_description(1, "Reference 2: stone cabin living room".to_owned());
 
         assert_eq!(wi.expanded_prompt, None);

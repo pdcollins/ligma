@@ -564,15 +564,11 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             t.hover
                         })
                         .on_press(move |s: &mut State| s.toggle_work_item_queued(idx))
-                        .child(
-                            text("Q")
-                                .font(type_::MONO_CAPTION)
-                                .color(if item.queued {
-                                    t.knob
-                                } else {
-                                    t.text_secondary
-                                }),
-                        ),
+                        .child(text("Q").font(type_::MONO_CAPTION).color(if item.queued {
+                            t.knob
+                        } else {
+                            t.text_secondary
+                        })),
                     tips,
                     if item.queued {
                         "Queued for batch run — click to exclude"
@@ -742,11 +738,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .child(
                                     text(format!("Prompt Expansion ({adapter_label})"))
                                         .font(type_::MONO_CAPTION)
-                                        .color(if toggle_on {
-                                            t.text
-                                        } else {
-                                            t.text_secondary
-                                        }),
+                                        .color(if toggle_on { t.text } else { t.text_secondary }),
                                 )
                                 .child(exp_switch),
                             tips,

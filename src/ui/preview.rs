@@ -919,14 +919,15 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 ),
         );
     if zoom_enabled {
-        zoom_slider =
-            zoom_slider.on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
+        zoom_slider = zoom_slider.on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+            match drag.phase {
                 Phase::Down => drag.data = zoom_frac,
                 Phase::Move | Phase::Up => {
                     let next_frac = (drag.data + drag.dx / zoom_track_w).clamp(0.0, 1.0);
                     s.set_preview_zoom(1.0 + next_frac * 5.0);
                 }
-            });
+            }
+        });
     }
 
     let mut zoom_out_btn = el()
@@ -979,9 +980,8 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
             .on_press(|s: &mut State| s.adjust_preview_zoom(0.25));
     }
 
-    let zoom_modified = s.preview_zoom > 1.01
-        || s.preview_pan.0.abs() > 0.5
-        || s.preview_pan.1.abs() > 0.5;
+    let zoom_modified =
+        s.preview_zoom > 1.01 || s.preview_pan.0.abs() > 0.5 || s.preview_pan.1.abs() > 0.5;
     let mut zoom_reset_btn = el()
         .key("preview-zoom-reset-btn")
         .role("button")
@@ -1533,22 +1533,14 @@ fn resource_meter_pill(
                     .color(t.text_secondary),
             )
             .child(
-                el().w(44.0)
-                    .h(5.0)
-                    .radius(2.5)
-                    .fill(t.control_track)
-                    .child(
-                        el().w((44.0 * clamped).max(0.0))
-                            .h(5.0)
-                            .radius(2.5)
-                            .fill(bar_color),
-                    ),
+                el().w(44.0).h(5.0).radius(2.5).fill(t.control_track).child(
+                    el().w((44.0 * clamped).max(0.0))
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(bar_color),
+                ),
             )
-            .child(
-                text(value_text)
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text),
-            ),
+            .child(text(value_text).font(type_::MONO_CAPTION).color(t.text)),
         tips,
         tooltip,
     )
@@ -1575,7 +1567,11 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
             format!("System RAM: {used_gb:.1} GB used of {total_gb:.1} GB total"),
         )
     } else {
-        (0.0, "—".to_owned(), "System RAM usage (sampling...)".to_owned())
+        (
+            0.0,
+            "—".to_owned(),
+            "System RAM usage (sampling...)".to_owned(),
+        )
     };
 
     let mut bar = row()
@@ -1600,15 +1596,7 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
             accent,
         ))
         .child(resource_meter_pill(
-            "res-ram",
-            "RAM",
-            ram_str,
-            ram_frac,
-            ram_tip,
-            tips,
-            dark,
-            t,
-            accent,
+            "res-ram", "RAM", ram_str, ram_frac, ram_tip, tips, dark, t, accent,
         ));
 
     if let Some(gpu_pct) = u.gpu_util_pct {

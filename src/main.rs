@@ -36,9 +36,7 @@ use rune::{
 
 use crate::config::{AppConfig, RememberedServer, RestoreBehavior};
 use crate::deps::{DepInstallEvent, DependencyReport};
-use crate::hardware::{
-    HardwareProfile, PreflightWarning, SystemUsageSnapshot, WarningSeverity,
-};
+use crate::hardware::{HardwareProfile, PreflightWarning, SystemUsageSnapshot, WarningSeverity};
 use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadEvent, DownloadState, HubModelResult};
@@ -525,6 +523,8 @@ pub(crate) struct State {
     pub(crate) hf_search_error: Option<String>,
     pub(crate) hf_search_latest: Option<Latest<SearchReply>>,
     pub(crate) hf_download: DownloadState,
+    pub(crate) tour_open: bool,
+    pub(crate) tour_step: usize,
     pub(crate) waker: Option<Waker>,
     pub(crate) event_tx: Sender<AppEvent>,
     pub(crate) event_rx: Receiver<AppEvent>,
@@ -656,6 +656,8 @@ impl Default for State {
             hf_search_error: None,
             hf_search_latest: None,
             hf_download: DownloadState::Idle,
+            tour_open: false,
+            tour_step: 0,
             waker: None,
             event_tx,
             event_rx,
@@ -835,6 +837,72 @@ impl State {
         };
         self.new_project_error = None;
         self.spawn_create_project(name, dir);
+    }
+
+    pub(crate) fn open_welcome_tour(&mut self) {
+        self.tour_open = true;
+        self.tour_step = 0;
+        self.active_menu = None;
+        self.context_menu = None;
+        self.open_dropdown = None;
+    }
+
+    pub(crate) fn finish_welcome_tour(&mut self) {
+        self.tour_open = false;
+        self.tour_step = 0;
+        if !self.config.has_completed_tour {
+            self.config.has_completed_tour = true;
+            self.sync_settings_edits();
+            self.spawn_save_config();
+        }
+    }
+
+    pub(crate) fn create_starter_cat_project(&mut self) {
+        let model_id = self
+            .hf_cached_models
+            .iter()
+            .find(|m| m.category == crate::hf::cache::ModelCategory::ImageGeneration)
+            .map(|m| m.repo_id.clone())
+            .unwrap_or_else(|| "black-forest-labs/FLUX.2-klein-4B".to_owned());
+
+        let base_parent = default_projects_parent_dir(self.active_project.as_ref());
+        let mut target_dir = base_parent.join("orange-cat-fireplace");
+        let mut suffix = 2u32;
+        while target_dir.exists() {
+            target_dir = base_parent.join(format!("orange-cat-fireplace-{suffix}"));
+            suffix += 1;
+        }
+
+        let Some(waker) = self.waker.clone() else {
+            self.finish_welcome_tour();
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.finish_welcome_tour();
+        self.status_text = "Creating starter project: Orange Cat by the Fireplace...".to_owned();
+        let _ = rune::task::spawn("tour-starter-project", move || {
+            let res = crate::project::Project::create(&target_dir, "Orange Cat by the Fireplace")
+                .and_then(|mut handle| {
+                    let mut wi = crate::project::WorkItem::new_image(
+                        "wi-cat-1",
+                        "Orange Cat by the Fireplace",
+                    );
+                    wi.model_id = model_id;
+                    wi.expand_prompt = false;
+                    wi.queued = true;
+                    wi.prompt = "A cozy orange tabby cat curled up peacefully asleep on a soft woven rug in front of a crackling stone fireplace, warm golden firelight reflecting on its fur, shallow depth of field, photorealistic, high detail".to_owned();
+                    wi.tuning.steps = 4;
+                    wi.tuning.width = 1024;
+                    wi.tuning.height = 1024;
+                    wi.tuning.seed = 42;
+                    handle.project.work_items.push(wi);
+                    handle.project.save(&handle.root)?;
+                    Ok(handle)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ProjectCreated(res));
+            waker();
+        });
     }
 
     pub(crate) fn spawn_load_config(&mut self) {
@@ -2146,10 +2214,7 @@ impl State {
         }
         // Remove matching OutputRecord(s) from history.
         handle.project.output_history.retain(|r| {
-            r.path != rel_path
-                && output_record_id
-                    .as_deref()
-                    .is_none_or(|oid| r.id != oid)
+            r.path != rel_path && output_record_id.as_deref().is_none_or(|oid| r.id != oid)
         });
         self.preview_image_lru.retain(|e| e.abs_path != abs);
         if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
@@ -2854,10 +2919,8 @@ impl State {
             ".venv/bin/python"
         });
         let _ = rune::task::spawn("video-preview-decode", move || {
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "ligma-vid-prev-{}",
-                crate::project::new_uuid_v4()
-            ));
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("ligma-vid-prev-{}", crate::project::new_uuid_v4()));
             if let Err(err) = std::fs::create_dir_all(&tmp_dir) {
                 let _ = tx.send(AppEvent::VideoFramesLoaded {
                     rel_path,
@@ -2874,12 +2937,7 @@ impl State {
             let ffmpeg_ok = std::process::Command::new("ffmpeg")
                 .args(["-v", "error", "-y", "-i"])
                 .arg(&abs_path)
-                .args([
-                    "-vf",
-                    "fps=10,scale='min(720,iw)':-2",
-                    "-frames:v",
-                    "100",
-                ])
+                .args(["-vf", "fps=10,scale='min(720,iw)':-2", "-frames:v", "100"])
                 .arg(&out_pattern)
                 .status()
                 .map(|st| st.success())
@@ -3906,6 +3964,10 @@ sys.exit(0 if saved > 0 else 1)
                 self.sync_node_snapshot();
                 self.status_text = "Ready".to_owned();
                 if !rune::is_headless() {
+                    if !self.config.has_completed_tour {
+                        self.tour_open = true;
+                        self.tour_step = 0;
+                    }
                     if start_server {
                         self.start_lan_server();
                     }
@@ -4782,6 +4844,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         if s.restore_output_modal.is_some() {
             s.restore_output_modal = None;
+            return true;
+        }
+        if s.tour_open {
+            s.finish_welcome_tour();
             return true;
         }
         if s.notice_modal.is_some() {

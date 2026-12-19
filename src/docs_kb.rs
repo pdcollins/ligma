@@ -158,7 +158,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
             },
             KbSection {
                 heading: "Packaged Prompt Guides & Preservation",
-                body: "ligma compiles its model-specific prompting guides directly into the application binary. Toggle Local LLM directly in the Work Items bar or System Config (toggling automatically flags affected items to re-run). When you enable Expand / Autotune Prompt on a work item, Phase 1 boots `llama-server` (default 8192 context / 2048 max tokens), injects the exact guide for that item's target model (FLUX prose, Ideogram 4.6 0–1000 bbox JSON, Qwen-Image-Edit, or Wan 2.2's 4-layer motion formula), optionally auto-generates a tailored Negative Prompt for models that support it, extracts answers cleanly from `<think>` / `reasoning_content`, saves them into the separate `Expanded Prompt` / `Expanded Negative Prompt` fields (always visible in the tree and greyed out when disabled/unsupported), and shuts down `llama-server` before Phase 2 diffusion loads.",
+                body: "ligma compiles its model-specific prompting guides directly into the application binary. Configure your Local LLM once in System Config, then enable the per-work-item `Expand & Autotune Prompt` toggle directly beneath `Prompt` on any work item (greyed out until Local LLM is enabled in System Config). Each Reference input can also carry its own optional description; ligma automatically composites all reference descriptions `0..N` ahead of your base prompt and feeds the full composite into both Local LLM expansion (positive + optional negative) and diffusion inference. Expanded Prompts are read-only (selectable/copyable) and automatically clear whenever you edit the base prompt.",
             },
         ],
         related: &["system-config", "models", "dependencies"],
@@ -211,15 +211,18 @@ When you run the queue, ligma automatically sorts dependencies in topological or
             },
             KbSection {
                 heading: "Editing, Renaming, Assets & Restore",
-                body: "• Double-click any work item or output (in Outputs or inside a work item) to rename inline (`Enter` applies & saves, `Esc` cancels; duplicate names are prevented with a conflict dialog).\n\
-• Drag previews, Outputs, or Assets onto any work item (or its References row) to attach them—dragging an active work item's output auto-links it just like `+In`.\n\
-• Use Assets → `+ Add Reference` to copy external reference files into `assets/`, preview/drag them, export copies via right-click, or delete project copies with `x` (originals are never touched).\n\
-• Simple Tuning autosaves immediately on edit, with Aspect Ratio/Size presets, Seed randomizer, and snapped sliders with `Use Default`.\n\
-• Restoring an Output lets you choose **Restore Entire Chain** vs **Restore Single Work Item** (and optionally save your default in Settings).",
+                body: "• All prompt, reference description, Simple Tuning, and Simple System Config edits autosave automatically; press `Ctrl+S` / `Cmd+S` anytime to save immediately.\n\
+• Click any Reference input in a work item to preview it and edit its optional reference description (composited ahead of the prompt during generation & LLM expansion), or click `x` to remove it.\n\
+• Newly created work items use consistent UUID output filenames (`outputs/<uuid>.png` / `.mp4`) and show `Output: n/a` until generated; double-click any work item or output to rename inline (`Enter` applies, `Esc` cancels, duplicates blocked).\n\
+• Drag previews, Outputs, or Assets onto any work item to attach them; delete project Assets or Outputs with `x` (confirmation dialog with optional `Don't Ask Again` in Settings).\n\
+• Restoring an Output lets you choose **Restore Entire Chain** vs **Restore Single Work Item** (with optional default preference in Settings).",
             },
             KbSection {
-                heading: "Working Queue, Preview Toggle & Error Reports",
-                body: "The bottom-right Working Queue (below the resizable Preview pane) hosts Run Queue, live progress, and any failed item Error Reports (cleared automatically by Clear Done). Error Reports are selectable/copyable in the Preview pane and exportable to text files. You can also toggle media previews On/Off persistently from the Preview footer bar, right-click menu, or Settings.",
+                heading: "Preview Zoom/Pan, Video Playback, Resource Monitor & Welcome Tour",
+                body: "• Preview Zoom & Pan: Scroll the mouse wheel or use the `-` / slider / `+` / `Reset` controls on the Preview bar (`100%`–`600%`). When zoomed in, left-click drag pans around the image or video; at `100%` fit view, dragging links the preview into work items.\n\
+• Video Previews: Generated `.mp4` / `.webm` clips decode off the UI thread with inline Play/Pause, timeline scrubbing, and zoom/pan support.\n\
+• Working Queue & Live Resource Monitor: The bottom-right Working Queue hosts Run Queue, live progress, failed Error Reports (selectable/exportable), and a live GPU / VRAM / RAM / CPU utilization bar anchored to the bottom.\n\
+• Welcome Tour & Hugging Face Sign-In: First-time users are guided through dependencies, browser-assisted Hugging Face Sign In / Account Creation, downloading a lightweight starter model (`FLUX.2-klein-4B`), and scaffolding an \"Orange Cat by the Fireplace\" test project. Relaunch the tour anytime from Settings → Welcome Tour.",
             },
         ],
         related: &["models", "diffusion", "system-config"],

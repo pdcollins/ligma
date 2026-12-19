@@ -145,11 +145,7 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
     let composite = item.composite_prompt();
     let mut user = format!(
         "Target model ID: {}\nResolution: {}x{}\nInputs: {}\n\nUser prompt:\n{}",
-        item.model_id,
-        item.tuning.width,
-        item.tuning.height,
-        inputs_desc,
-        composite
+        item.model_id, item.tuning.width, item.tuning.height, inputs_desc, composite
     );
     if !item.negative_prompt.trim().is_empty() {
         user.push_str("\n\nUser negative prompt:\n");

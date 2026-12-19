@@ -20,13 +20,22 @@ from ..common import (
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
     import torch
-    from diffusers import Flux2KleinKVPipeline
+    from diffusers import DiffusionPipeline, Flux2KleinKVPipeline
 
     device = pick_device(torch, system)
     dtype = pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
-    pipe = Flux2KleinKVPipeline.from_pretrained(model_id, torch_dtype=dtype)
+    lower = model_id.lower()
+    if "kv" in lower:
+        pipe = Flux2KleinKVPipeline.from_pretrained(model_id, torch_dtype=dtype)
+    else:
+        try:
+            from diffusers import Flux2KleinPipeline
+
+            pipe = Flux2KleinPipeline.from_pretrained(model_id, torch_dtype=dtype)
+        except Exception:
+            pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
     apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)
     return pipe

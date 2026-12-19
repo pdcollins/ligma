@@ -292,6 +292,41 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                                         accent,
                                     )),
                             ),
+                    )
+                    .child(hairline(t.separator))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                col()
+                                    .shrink()
+                                    .gap(2.0)
+                                    .child(
+                                        text("Welcome Tour")
+                                            .font(type_::LABEL)
+                                            .color(t.text),
+                                    )
+                                    .child(
+                                        text("Walk through setup, HF login, starter model & test project")
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.text_secondary)
+                                            .wrap(),
+                                    ),
+                            )
+                            .child(tip(
+                                secondary_button(
+                                    "settings-launch-tour",
+                                    "Launch Tour",
+                                    t,
+                                    accent,
+                                    |s: &mut State| s.open_welcome_tour(),
+                                ),
+                                tips,
+                                "Open the interactive Welcome Tour setup wizard",
+                            )),
                     ),
             )
             .child(

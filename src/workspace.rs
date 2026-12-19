@@ -343,9 +343,7 @@ pub fn serialize_selection_for_editor(project: &Project, sel: &TreeSelection) ->
             .iter()
             .find(|w| w.id == *work_item_id)
             .map(|w| w.input_description(*input_idx).to_owned()),
-        TreeSelection::None
-        | TreeSelection::PromptFile(_)
-        | TreeSelection::OutputFile(_) => None,
+        TreeSelection::None | TreeSelection::PromptFile(_) | TreeSelection::OutputFile(_) => None,
     }
 }
 
@@ -418,9 +416,7 @@ pub fn apply_editor_text(
             item.set_input_description(*input_idx, text.to_owned());
             Ok(())
         }
-        TreeSelection::None
-        | TreeSelection::PromptFile(_)
-        | TreeSelection::OutputFile(_) => Ok(()),
+        TreeSelection::None | TreeSelection::PromptFile(_) | TreeSelection::OutputFile(_) => Ok(()),
     }
 }
 
