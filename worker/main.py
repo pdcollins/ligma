@@ -1,0 +1,221 @@
+"""ligma persistent JSONL stdio Python worker.
+
+Protocol:
+  stdin  (Rust -> Python): one JSON object per line (`run_item`, `cancel`, `unload`, `shutdown`)
+  stdout (Python -> Rust): one JSON object per line (`status`, `progress`, `done`, `cancelled`, `error`)
+  stderr: diagnostic logs only
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+# Ensure repo root is importable when invoked as `python -u worker/main.py`
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from worker.adapters import get_adapter
+from worker.common import CancelledError, cleanup_gpu, configure_cuda_env, emit_event
+
+
+class PipelineManager:
+    """Keeps at most one heavy diffusion pipeline resident; reuses it across consecutive
+    work items sharing `(adapter, model_id, system_signature)` and frees VRAM on switch."""
+
+    def __init__(self) -> None:
+        self._key: tuple[str, str, str] | None = None
+        self._pipe: Any = None
+        self.load_count: int = 0
+
+    @staticmethod
+    def _system_signature(system: dict[str, Any], tuning: dict[str, Any]) -> str:
+        relevant = {
+            "device": system.get("device"),
+            "dtype": system.get("dtype"),
+            "offload_mode": system.get("offload_mode"),
+            "quantization": system.get("quantization"),
+            "vae_tiling": system.get("vae_tiling"),
+            "vae_slicing": system.get("vae_slicing"),
+            "gguf_file": tuning.get("gguf_file"),
+            "lora_weights": tuning.get("lora_weights"),
+            "scheduler": tuning.get("scheduler"),
+            "flow_shift": tuning.get("flow_shift"),
+        }
+        return json.dumps(relevant, sort_keys=True)
+
+    def acquire(
+        self,
+        adapter_name: str,
+        model_id: str,
+        system: dict[str, Any],
+        tuning: dict[str, Any],
+        job_id: int,
+    ) -> Any:
+        reuse = bool(system.get("reuse_pipeline_across_items", True))
+        sig = self._system_signature(system, tuning)
+        key = (adapter_name, model_id, sig)
+
+        if reuse and self._pipe is not None and self._key == key:
+            return self._pipe
+
+        if self._pipe is not None:
+            self.unload()
+
+        emit_event(
+            {
+                "id": job_id,
+                "event": "status",
+                "message": f"Loading {model_id} ({adapter_name})...",
+            }
+        )
+        adapter = get_adapter(adapter_name)
+        self._pipe = adapter.load_pipeline(model_id, system, tuning)
+        self._key = key
+        self.load_count += 1
+        return self._pipe
+
+    def unload(self) -> None:
+        if self._pipe is not None:
+            del self._pipe
+            self._pipe = None
+            self._key = None
+            cleanup_gpu()
+
+
+def execute_run_item(
+    manager: PipelineManager,
+    cmd: dict[str, Any],
+    cancel_flag: threading.Event,
+) -> None:
+    job_id = int(cmd.get("id", 0))
+    project_root = Path(str(cmd["project_root"]))
+    system = dict(cmd.get("system", {}))
+    item = dict(cmd["item"])
+    resolved_inputs = list(cmd.get("resolved_inputs", []))
+
+    configure_cuda_env(system)
+
+    output_rel = str(item["output_path"])
+    output_abs = project_root / output_rel
+    if system.get("skip_existing_outputs", True) and output_abs.is_file():
+        emit_event(
+            {
+                "id": job_id,
+                "event": "done",
+                "output_path": output_rel,
+                "elapsed_ms": 0,
+                "skipped": True,
+            }
+        )
+        return
+
+    adapter_name = str(item["adapter"])
+    model_id = str(item["model_id"])
+    tuning = dict(item.get("tuning", {}))
+    adapter = get_adapter(adapter_name)
+
+    t0 = time.monotonic()
+    try:
+        pipe = manager.acquire(adapter_name, model_id, system, tuning, job_id)
+
+        def on_progress(step: int, total: int, message: str) -> None:
+            emit_event(
+                {
+                    "id": job_id,
+                    "event": "progress",
+                    "step": step,
+                    "total": total,
+                    "message": message,
+                }
+            )
+
+        adapter.run_item(
+            pipe=pipe,
+            project_root=project_root,
+            item=item,
+            resolved_inputs=resolved_inputs,
+            system=system,
+            is_cancelled=cancel_flag.is_set,
+            on_progress=on_progress,
+        )
+
+        if not system.get("reuse_pipeline_across_items", True):
+            manager.unload()
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        emit_event(
+            {
+                "id": job_id,
+                "event": "done",
+                "output_path": output_rel,
+                "elapsed_ms": elapsed_ms,
+                "skipped": False,
+            }
+        )
+    except CancelledError:
+        emit_event({"id": job_id, "event": "cancelled"})
+    except Exception as exc:
+        emit_event({"id": job_id, "event": "error", "message": str(exc)})
+
+
+def main() -> int:
+    manager = PipelineManager()
+    cancel_flag = threading.Event()
+    active_thread: threading.Thread | None = None
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            cmd = json.loads(line)
+        except json.JSONDecodeError as exc:
+            emit_event({"id": 0, "event": "error", "message": f"invalid JSON command: {exc}"})
+            continue
+
+        op = cmd.get("op")
+        if op == "shutdown":
+            cancel_flag.set()
+            if active_thread is not None and active_thread.is_alive():
+                active_thread.join(timeout=5.0)
+            manager.unload()
+            break
+        elif op == "cancel":
+            cancel_flag.set()
+        elif op == "unload":
+            if active_thread is not None and active_thread.is_alive():
+                active_thread.join()
+            manager.unload()
+            emit_event({"id": int(cmd.get("id", 0)), "event": "status", "message": "Model unloaded"})
+        elif op == "run_item":
+            if active_thread is not None and active_thread.is_alive():
+                active_thread.join()
+            cancel_flag.clear()
+            active_thread = threading.Thread(
+                target=execute_run_item,
+                args=(manager, cmd, cancel_flag),
+                daemon=True,
+            )
+            active_thread.start()
+        else:
+            emit_event(
+                {
+                    "id": int(cmd.get("id", 0)),
+                    "event": "error",
+                    "message": f"unknown op `{op}`",
+                }
+            )
+
+    if active_thread is not None and active_thread.is_alive():
+        active_thread.join(timeout=5.0)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

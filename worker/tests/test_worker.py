@@ -1,0 +1,130 @@
+"""Unit & IPC integration tests for the ligma Python worker (no GPU required)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+WORKER_MAIN = REPO_ROOT / "worker" / "main.py"
+
+
+class WorkerProtocolTests(unittest.TestCase):
+    def _run_session(self, commands: list[dict]) -> list[dict]:
+        payload = "\n".join(json.dumps(c) for c in commands) + "\n"
+        proc = subprocess.run(
+            [sys.executable, "-u", str(WORKER_MAIN)],
+            input=payload,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+
+    def test_chained_mock_work_items_and_skip_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system = {
+                "reuse_pipeline_across_items": True,
+                "skip_existing_outputs": True,
+            }
+            item_a = {
+                "id": "headshot-1",
+                "adapter": "mock",
+                "model_id": "mock/image-v1",
+                "output_path": "outputs/headshot.png",
+                "tuning": {"steps": 2, "width": 32, "height": 32, "seed": 7},
+            }
+            item_b = {
+                "id": "composite-1",
+                "adapter": "mock",
+                "model_id": "mock/image-v1",
+                "output_path": "outputs/composite.png",
+                "tuning": {"steps": 2, "width": 32, "height": 32, "seed": 8},
+            }
+
+            events = self._run_session(
+                [
+                    {
+                        "id": 1,
+                        "op": "run_item",
+                        "project_root": str(root),
+                        "system": system,
+                        "item": item_a,
+                        "resolved_inputs": [],
+                    },
+                    {
+                        "id": 2,
+                        "op": "run_item",
+                        "project_root": str(root),
+                        "system": system,
+                        "item": item_b,
+                        "resolved_inputs": [
+                            {
+                                "path": "outputs/headshot.png",
+                                "role": "reference",
+                                "from_work_item": "headshot-1",
+                            }
+                        ],
+                    },
+                    {
+                        "id": 3,
+                        "op": "run_item",
+                        "project_root": str(root),
+                        "system": system,
+                        "item": item_b,
+                        "resolved_inputs": [],
+                    },
+                    {"id": 4, "op": "shutdown"},
+                ]
+            )
+
+            # Pipeline loaded only once across items 1 and 2 (same model_id)
+            load_events = [e for e in events if e.get("event") == "status" and "Loading" in e.get("message", "")]
+            self.assertEqual(len(load_events), 1)
+
+            done_by_id = {e["id"]: e for e in events if e.get("event") == "done"}
+            self.assertFalse(done_by_id[1]["skipped"])
+            self.assertFalse(done_by_id[2]["skipped"])
+            self.assertTrue(done_by_id[3]["skipped"])
+
+            headshot = root / "outputs" / "headshot.png"
+            composite = root / "outputs" / "composite.png"
+            self.assertTrue(headshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertTrue(composite.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_missing_chained_input_returns_error_event(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            events = self._run_session(
+                [
+                    {
+                        "id": 1,
+                        "op": "run_item",
+                        "project_root": tmp,
+                        "system": {"skip_existing_outputs": False},
+                        "item": {
+                            "id": "broken",
+                            "adapter": "mock",
+                            "model_id": "mock/v1",
+                            "output_path": "outputs/out.png",
+                            "tuning": {"steps": 1},
+                        },
+                        "resolved_inputs": [
+                            {"path": "assets/missing.png", "role": "reference", "from_work_item": None}
+                        ],
+                    },
+                    {"id": 2, "op": "shutdown"},
+                ]
+            )
+            errors = [e for e in events if e.get("event") == "error"]
+            self.assertEqual(len(errors), 1)
+            self.assertIn("missing", errors[0]["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()
