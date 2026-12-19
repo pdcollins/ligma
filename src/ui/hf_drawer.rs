@@ -1,13 +1,18 @@
 //! Hugging Face drawer: keychain/env auth, Hub search, downloads, and local cache management.
 
 use rune::tok::{self, Theme, motion, radius, type_};
-use rune::{Align, Color, Cursor, Drag, El, Phase, Tx, col, el, hairline, row, secret_input, text};
+use rune::{
+    Align, Color, Cursor, Drag, El, Phase, PointerPress, Tx, col, el, hairline, row, secret_input,
+    text,
+};
 
 use crate::hf::auth::HfAuthState;
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadState};
 use crate::ui::widgets::{field_input, primary_button, secondary_button, tip};
-use crate::{DELETE_COL_W, MAX_SIZE_COL_W, MIN_SIZE_COL_W, State};
+use crate::{
+    ContextMenuState, ContextMenuTarget, DELETE_COL_W, MAX_SIZE_COL_W, MIN_SIZE_COL_W, State,
+};
 
 pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
@@ -199,54 +204,43 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
 }
 
 fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
-    let filter_bar = row()
-        .key("hf-filter-bar")
-        .w_full()
-        .flex_wrap()
-        .gap(4.0)
-        .child(hf_filter_pill(
-            "hf-filter-all",
-            "All",
-            None,
-            s.hf_search_filter.is_none(),
-            t,
-            accent,
-        ))
-        .child(hf_filter_pill(
-            "hf-filter-local",
-            "Local",
-            Some(ModelCategory::LocalInference),
-            s.hf_search_filter == Some(ModelCategory::LocalInference),
-            t,
-            accent,
-        ))
-        .child(hf_filter_pill(
-            "hf-filter-image",
-            "Image",
-            Some(ModelCategory::ImageGeneration),
-            s.hf_search_filter == Some(ModelCategory::ImageGeneration),
-            t,
-            accent,
-        ))
-        .child(hf_filter_pill(
-            "hf-filter-video",
-            "Video",
-            Some(ModelCategory::VideoGeneration),
-            s.hf_search_filter == Some(ModelCategory::VideoGeneration),
-            t,
-            accent,
-        ));
+    let tips = s.config.enable_tooltips;
+    let actively_searching = !s.hf_search_input.text.trim().is_empty()
+        || !s.hf_search_results.is_empty();
 
-    let search_box = field_input(
-        "hf-search-input",
-        &s.hf_search_input,
-        "Search HF models...",
-        t,
-    )
-    .on_edit(|s: &mut State| &mut s.hf_search_input)
-    .on_submit(|s: &mut State, _tx| {
-        s.sync_hf_search();
-    });
+    let mut search_row = row().w_full().items_center().gap(4.0).child(
+        field_input(
+            "hf-search-input",
+            &s.hf_search_input,
+            "Search HF models...",
+            t,
+        )
+        .grow(1.0)
+        .min_w(0.0)
+        .on_edit(|s: &mut State| &mut s.hf_search_input)
+        .on_submit(|s: &mut State, _tx| {
+            s.sync_hf_search();
+        }),
+    );
+
+    if !s.hf_search_input.text.is_empty() {
+        search_row = search_row.child(tip(
+            el().key("hf-search-clear")
+                .role("button")
+                .label("Clear search")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(24.0, 24.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.control_track)
+                .hover_fill(t.hover)
+                .on_press(|s: &mut State| s.clear_hf_search())
+                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+            tips,
+            "Clear the search query and results",
+        ));
+    }
 
     let mut section = col()
         .key("hf-search-section")
@@ -257,8 +251,52 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                 .font(type_::SECTION)
                 .color(t.text_secondary),
         )
-        .child(search_box)
-        .child(filter_bar);
+        .child(search_row);
+
+    if actively_searching {
+        let filter_bar = row()
+            .key("hf-filter-bar")
+            .w_full()
+            .flex_wrap()
+            .gap(4.0)
+            .child(hf_filter_pill(
+                "hf-filter-all",
+                "All",
+                None,
+                s.hf_search_filter.is_none(),
+                tips,
+                t,
+                accent,
+            ))
+            .child(hf_filter_pill(
+                "hf-filter-local",
+                "Local",
+                Some(ModelCategory::LocalInference),
+                s.hf_search_filter == Some(ModelCategory::LocalInference),
+                tips,
+                t,
+                accent,
+            ))
+            .child(hf_filter_pill(
+                "hf-filter-image",
+                "Image",
+                Some(ModelCategory::ImageGeneration),
+                s.hf_search_filter == Some(ModelCategory::ImageGeneration),
+                tips,
+                t,
+                accent,
+            ))
+            .child(hf_filter_pill(
+                "hf-filter-video",
+                "Video",
+                Some(ModelCategory::VideoGeneration),
+                s.hf_search_filter == Some(ModelCategory::VideoGeneration),
+                tips,
+                t,
+                accent,
+            ));
+        section = section.child(filter_bar);
+    }
 
     if let DownloadState::Downloading {
         detail, progress, ..
@@ -374,7 +412,8 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                     .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
             };
 
-            results_col = results_col.child(
+            let repo_for_ctx = item.repo_id.clone();
+            results_col = results_col.child(tip(
                 row()
                     .key(format!("hf-result-{idx}"))
                     .w_full()
@@ -385,6 +424,17 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                     .radius(radius::SM)
                     .fill(t.bg)
                     .border(1.0, t.card_border)
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::HfModel {
+                                repo_id: repo_for_ctx.clone(),
+                                cached_model: None,
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
+                    })
                     .child(
                         col()
                             .shrink()
@@ -403,7 +453,9 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                             ),
                     )
                     .child(right_control),
-            );
+                tips,
+                format!("Right-click `{}` to open on Hugging Face in your browser", item.repo_id),
+            ));
         }
         section = section.child(results_col);
     }
@@ -416,38 +468,43 @@ fn hf_filter_pill(
     label: &'static str,
     filter: Option<ModelCategory>,
     selected: bool,
+    tips: bool,
     t: Theme,
     accent: Color,
 ) -> El {
-    el().key(key)
-        .role("tab")
-        .label(label)
-        .a11y_selected(selected)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(8.0)
-        .py(4.0)
-        .radius(radius::SM)
-        .fill(if selected { accent } else { t.bg })
-        .hover_fill(if selected {
-            accent.mix(Color::WHITE, 0.14)
-        } else {
-            t.hover
-        })
-        .press_fill(if selected {
-            accent.mix(Color::BLACK, 0.14)
-        } else {
-            t.press
-        })
-        .border(1.0, if selected { accent } else { t.card_border })
-        .hover_border(accent.alpha(0.65))
-        .motion(motion::SNAPPY)
-        .on_press(move |s: &mut State| s.hf_search_filter = filter)
-        .child(text(label).font(type_::MONO_CAPTION).color(if selected {
-            t.knob
-        } else {
-            t.text_secondary
-        }))
+    tip(
+        el().key(key)
+            .role("tab")
+            .label(label)
+            .a11y_selected(selected)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(8.0)
+            .py(4.0)
+            .radius(radius::SM)
+            .fill(if selected { accent } else { t.bg })
+            .hover_fill(if selected {
+                accent.mix(Color::WHITE, 0.14)
+            } else {
+                t.hover
+            })
+            .press_fill(if selected {
+                accent.mix(Color::BLACK, 0.14)
+            } else {
+                t.press
+            })
+            .border(1.0, if selected { accent } else { t.card_border })
+            .hover_border(accent.alpha(0.65))
+            .motion(motion::SNAPPY)
+            .on_press(move |s: &mut State| s.hf_search_filter = filter)
+            .child(text(label).font(type_::MONO_CAPTION).color(if selected {
+                t.knob
+            } else {
+                t.text_secondary
+            })),
+        tips,
+        format!("Filter search results by {label}"),
+    )
 }
 
 fn hf_category_group(
@@ -544,19 +601,45 @@ fn hf_category_group(
 
         for (idx, model) in items.into_iter().enumerate() {
             let model_for_del = model.clone();
+            let model_for_ctx = model.clone();
+            let repo_for_ctx = model.repo_id.clone();
+            let del_tip = format!(
+                "Delete `{}` from your local Hugging Face model cache (asks for confirmation first)",
+                model.repo_id
+            );
             table = table.child(
                 row()
                     .w_full()
                     .items_center()
                     .py(2.0)
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::HfModel {
+                                repo_id: repo_for_ctx.clone(),
+                                cached_model: Some(model_for_ctx.clone()),
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
+                    })
                     .child(
-                        text(model.repo_id.clone())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .pr(4.0)
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text)
-                            .truncate(),
+                        tip(
+                            text(model.repo_id.clone())
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .pr(4.0)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                            true,
+                            format!(
+                                "{} · Right-click to open on Hugging Face in browser or delete from cache",
+                                model.repo_id
+                            ),
+                        )
+                        .grow(1.0)
+                        .min_w(0.0),
                     )
                     .child(
                         el().w(8.0)
@@ -572,7 +655,7 @@ fn hf_category_group(
                             .color(t.text_secondary),
                     )
                     .child(
-                        row().w(DELETE_COL_W).h(20.0).center().child(
+                        row().w(DELETE_COL_W).h(20.0).center().child(tip(
                             el().key(format!("hf-delete-{group_key}-{idx}"))
                                 .role("button")
                                 .label(format!("Delete {}", model.repo_id))
@@ -587,7 +670,9 @@ fn hf_category_group(
                                     s.hf_confirm_delete = Some(model_for_del.clone());
                                 })
                                 .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                        ),
+                            true,
+                            del_tip,
+                        )),
                     ),
             );
         }

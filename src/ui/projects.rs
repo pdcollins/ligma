@@ -7,7 +7,7 @@ use rune::{Color, Cursor, El, FileDialogOptions, Tx, col, el, row, text};
 
 use crate::hf::cache;
 use crate::ui::widgets::{field_input, primary_button, secondary_button, secondary_button_tx, tip};
-use crate::{State, default_projects_parent_dir};
+use crate::{DeleteProjectConfirmState, State, default_projects_parent_dir};
 
 pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
@@ -193,10 +193,13 @@ pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El 
         );
     } else {
         let active_root = s.active_project.as_ref().map(|h| h.root.as_path());
+        let danger = rune::tok::accent(2, s.config.dark_mode);
         for (idx, item) in s.config.linked_projects.iter().enumerate() {
             let is_active = active_root == Some(item.path.as_path());
             let open_path = item.path.clone();
             let unlink_path = item.path.clone();
+            let del_name = item.name.clone();
+            let del_path = item.path.clone();
             linked_list = linked_list.child(
                 row()
                     .key(format!("linked-project-{idx}"))
@@ -212,45 +215,89 @@ pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                     .border(1.0, if is_active { accent } else { t.card_border })
                     .hover_border(accent.alpha(0.6))
                     .child(
-                        col()
-                            .key(format!("project-open-linked-{idx}"))
-                            .role("button")
-                            .label(format!("Open {}", item.name))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .on_press(move |s: &mut State| {
-                                s.spawn_open_project(open_path.clone());
-                            })
-                            .child(
-                                text(item.name.clone())
-                                    .font(type_::LABEL)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(item.path.display().to_string())
-                                    .w_full()
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
-                                    .truncate(),
-                            ),
+                        tip(
+                            col()
+                                .key(format!("project-open-linked-{idx}"))
+                                .role("button")
+                                .label(format!("Open {}", item.name))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .on_press(move |s: &mut State| {
+                                    s.spawn_open_project(open_path.clone());
+                                })
+                                .child(
+                                    text(item.name.clone())
+                                        .font(type_::LABEL)
+                                        .color(t.text)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(item.path.display().to_string())
+                                        .w_full()
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary)
+                                        .truncate(),
+                                ),
+                            tips,
+                            format!("Open project \"{}\" at {}", item.name, item.path.display()),
+                        )
+                        .grow(1.0)
+                        .min_w(0.0),
                     )
                     .child(
-                        el().key(format!("project-unlink-{idx}"))
-                            .role("button")
-                            .label(format!("Unlink {}", item.name))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .size(22.0, 22.0)
-                            .radius(radius::SM)
-                            .center()
-                            .hover_fill(t.control_track)
-                            .press_fill(t.press)
-                            .on_press(move |s: &mut State| s.unlink_project(&unlink_path))
-                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        row()
+                            .items_center()
+                            .gap(4.0)
+                            .child(tip(
+                                el().key(format!("project-unlink-{idx}"))
+                                    .role("button")
+                                    .label(format!("Unlink {}", item.name))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(radius::SM)
+                                    .center()
+                                    .fill(t.control_track)
+                                    .hover_fill(t.hover)
+                                    .on_press(move |s: &mut State| s.unlink_project(&unlink_path))
+                                    .child(
+                                        text("Unlink")
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.text_secondary),
+                                    ),
+                                tips,
+                                "Remove this project from the Linked Projects list (keeps all project files untouched on disk)",
+                            ))
+                            .child(tip(
+                                el().key(format!("project-delete-{idx}"))
+                                    .role("button")
+                                    .label(format!("Delete {}", item.name))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(radius::SM)
+                                    .center()
+                                    .fill(danger.alpha(0.14))
+                                    .hover_fill(danger.alpha(0.28))
+                                    .on_press(move |s: &mut State| {
+                                        s.delete_project_confirm = Some(DeleteProjectConfirmState {
+                                            name: del_name.clone(),
+                                            path: del_path.clone(),
+                                        });
+                                    })
+                                    .child(
+                                        text("Del")
+                                            .font(type_::MONO_CAPTION)
+                                            .color(danger),
+                                    ),
+                                tips,
+                                "Permanently delete this project folder from disk and unlink it (asks for confirmation and offers exporting a .ligma-bundle backup first)",
+                            )),
                     ),
             );
         }
@@ -285,19 +332,23 @@ pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         .color(t.text_secondary)
                         .truncate(),
                 )
-                .child(secondary_button(
-                    "project-open-btn",
-                    "Open",
-                    t,
-                    accent,
-                    |s: &mut State| {
-                        let raw = s.project_open_path.text.trim();
-                        if raw.is_empty() {
-                            s.status_text = "Enter a project path to open".to_owned();
-                        } else {
-                            s.spawn_open_project(PathBuf::from(raw));
-                        }
-                    },
+                .child(tip(
+                    secondary_button(
+                        "project-open-btn",
+                        "Open",
+                        t,
+                        accent,
+                        |s: &mut State| {
+                            let raw = s.project_open_path.text.trim();
+                            if raw.is_empty() {
+                                s.status_text = "Enter a project path to open".to_owned();
+                            } else {
+                                s.spawn_open_project(PathBuf::from(raw));
+                            }
+                        },
+                    ),
+                    tips,
+                    "Open the project directory or project.json path entered above",
                 )),
         );
 

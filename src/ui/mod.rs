@@ -20,8 +20,8 @@ use crate::ui::help::help_drawer_content;
 use crate::ui::hf_drawer::hf_drawer_content;
 use crate::ui::modals::{
     clear_outputs_confirm_modal, context_menu_overlay, delete_asset_confirm_modal,
-    delete_work_item_confirm_modal, hf_delete_confirm_modal, new_project_modal, notice_modal,
-    preflight_warning_modal, restore_output_modal,
+    delete_project_confirm_modal, delete_work_item_confirm_modal, hf_delete_confirm_modal,
+    new_project_modal, notice_modal, preflight_warning_modal, restore_output_modal,
 };
 use crate::ui::preview::preview_panel_view;
 use crate::ui::projects::projects_drawer_content;
@@ -372,6 +372,14 @@ pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
 
     if let Some((title, msg)) = &s.notice_modal {
         root = root.child(notice_modal(title, msg, t, accent));
+    } else if let Some(confirm) = &s.delete_project_confirm {
+        root = root.child(delete_project_confirm_modal(
+            confirm,
+            s.config.dark_mode,
+            tips,
+            t,
+            accent,
+        ));
     } else if let Some(confirm) = &s.delete_work_item_confirm {
         root = root.child(delete_work_item_confirm_modal(
             confirm,

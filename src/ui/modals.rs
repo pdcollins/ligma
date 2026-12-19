@@ -14,9 +14,111 @@ use crate::project;
 use crate::ui::widgets::{field_input, primary_button, secondary_button, secondary_button_tx, tip};
 use crate::workspace::TreeSelection;
 use crate::{
-    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteWorkItemConfirmState,
-    PreflightPromptState, RestoreOutputModalState, State, default_projects_parent_dir,
+    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteProjectConfirmState,
+    DeleteWorkItemConfirmState, PreflightPromptState, RestoreOutputModalState, State,
+    default_projects_parent_dir,
 };
+
+pub(crate) fn delete_project_confirm_modal(
+    confirm: &DeleteProjectConfirmState,
+    dark: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let name_exp = confirm.name.clone();
+    let path_exp = confirm.path.clone();
+
+    let dialog = col()
+        .key("delete-project-confirm-modal")
+        .w(480.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, danger.alpha(0.55))
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            text(format!("Delete Project \"{}\"?", confirm.name))
+                .font(type_::TITLE)
+                .color(danger),
+        )
+        .child(
+            text(format!(
+                "This will permanently delete the project folder `{}` (including all prompts, assets, and outputs) from disk and unlink it from ligma.",
+                confirm.path.display()
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        )
+        .child(
+            text("If you only want to remove it from the Linked Projects list without deleting files, use the Unlink button instead. Or export a portable .ligma-bundle backup first.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .flex_wrap()
+                .gap(8.0)
+                .child(tip(
+                    secondary_button(
+                        "delete-project-cancel",
+                        "Cancel",
+                        t,
+                        accent,
+                        |s: &mut State| s.delete_project_confirm = None,
+                    ),
+                    tips,
+                    "Cancel without deleting any files",
+                ))
+                .child(tip(
+                    secondary_button_tx(
+                        "delete-project-export-then-del",
+                        "Export Bundle & Delete",
+                        t,
+                        accent,
+                        move |s: &mut State, tx: &mut Tx| {
+                            s.export_bundle_then_delete_project(
+                                name_exp.clone(),
+                                path_exp.clone(),
+                                tx,
+                            );
+                        },
+                    ),
+                    tips,
+                    "Choose where to save a .ligma-bundle backup archive first, then delete the project folder and unlink it",
+                ))
+                .child(tip(
+                    primary_button(
+                        "delete-project-confirm",
+                        "Delete Project",
+                        danger,
+                        Color::WHITE,
+                        |s: &mut State| {
+                            if let Some(c) = s.delete_project_confirm.clone() {
+                                s.execute_delete_project(c.path);
+                            }
+                        },
+                    ),
+                    tips,
+                    "Permanently delete the project directory from disk and remove it from Linked Projects",
+                )),
+        );
+
+    col()
+        .key("delete-project-confirm-backdrop")
+        .w_full()
+        .h_full()
+        .center()
+        .absolute(0.0, 0.0)
+        .fill(Color::srgba(0x00000073))
+        .child(dialog)
+}
 
 pub(crate) fn delete_work_item_confirm_modal(
     confirm: &DeleteWorkItemConfirmState,
@@ -363,9 +465,6 @@ pub(crate) fn context_menu_overlay(
     t: Theme,
     accent: Color,
 ) -> El {
-    let Some(handle) = &s.active_project else {
-        return el();
-    };
     let menu_w = 216.0;
     let menu_h = 230.0;
     let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
@@ -374,6 +473,9 @@ pub(crate) fn context_menu_overlay(
 
     let card = match &menu.target {
         ContextMenuTarget::WorkItem { work_item_id } => {
+            let Some(handle) = &s.active_project else {
+                return el();
+            };
             let Some((idx, item)) = handle
                 .project
                 .work_items
@@ -703,6 +805,42 @@ pub(crate) fn context_menu_overlay(
                     danger.alpha(0.18),
                     move |s| s.request_delete_asset(rel_del.clone()),
                 ))
+        }
+        ContextMenuTarget::HfModel {
+            repo_id,
+            cached_model,
+        } => {
+            let repo_open = repo_id.clone();
+            let mut c = col()
+                .key("hf-model-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item(
+                    "ctx-hf-show-browser",
+                    "Show in Browser",
+                    accent,
+                    t.hover,
+                    move |s| s.open_hf_model_in_browser(&repo_open),
+                ));
+            if let Some(model) = cached_model.clone() {
+                c = c.child(hairline(t.separator)).child(context_menu_item(
+                    "ctx-hf-delete-cache",
+                    "Delete from Model Cache...",
+                    danger,
+                    danger.alpha(0.18),
+                    move |s| {
+                        s.context_menu = None;
+                        s.hf_confirm_delete = Some(model.clone());
+                    },
+                ));
+            }
+            c
         }
         ContextMenuTarget::PreviewArea => col()
             .key("preview-area-context-menu")

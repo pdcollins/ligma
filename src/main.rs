@@ -413,9 +413,19 @@ pub(crate) enum ContextMenuTarget {
     Asset {
         rel_path: String,
     },
+    HfModel {
+        repo_id: String,
+        cached_model: Option<CachedModel>,
+    },
     ErrorReport {
         work_item_id: String,
     },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteProjectConfirmState {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -504,6 +514,7 @@ pub(crate) struct State {
     pub(crate) notice_modal: Option<(String, String)>,
     pub(crate) delete_work_item_confirm: Option<DeleteWorkItemConfirmState>,
     pub(crate) delete_asset_confirm: Option<DeleteAssetConfirmState>,
+    pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
     pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
     pub(crate) project_new_name: TextEdit,
     pub(crate) project_new_dir: TextEdit,
@@ -618,6 +629,7 @@ impl Default for State {
             notice_modal: None,
             delete_work_item_confirm: None,
             delete_asset_confirm: None,
+            delete_project_confirm: None,
             restore_output_modal: None,
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),
@@ -2275,6 +2287,112 @@ impl State {
             self.preview = PreviewContent::Report(report);
             self.status_text = format!("Viewing failure report for {work_item_id}");
         }
+    }
+
+    pub(crate) fn clear_hf_search(&mut self) {
+        self.hf_search_input = TextEdit::default();
+        self.hf_search_results.clear();
+        self.hf_search_error = None;
+        self.hf_search_filter = None;
+    }
+
+    pub(crate) fn open_hf_model_in_browser(&mut self, repo_id: &str) {
+        self.context_menu = None;
+        let trimmed = repo_id.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        let url = format!("https://huggingface.co/{trimmed}");
+        self.status_text = format!("Opening {url} in browser...");
+        let _ = rune::task::spawn("open-hf-browser", move || {
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&url).spawn();
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        });
+    }
+
+    pub(crate) fn execute_delete_project(&mut self, path: PathBuf) {
+        self.delete_project_confirm = None;
+        let is_active = self
+            .active_project
+            .as_ref()
+            .is_some_and(|h| h.root == path);
+        if path.exists()
+            && let Err(err) = std::fs::remove_dir_all(&path)
+        {
+            self.notice_modal = Some((
+                "Delete Project Failed".to_owned(),
+                format!("Could not delete `{}`: {err}", path.display()),
+            ));
+            self.status_text = format!("Delete project failed: {err}");
+            return;
+        }
+        if is_active {
+            self.active_project = None;
+            self.project_files = ProjectFilesSnapshot::default();
+            self.tree_selection = TreeSelection::None;
+            self.preview = PreviewContent::Empty;
+            self.work_item_states.clear();
+            self.work_item_reports.clear();
+            self.project_dirty = false;
+        }
+        self.config.unlink_project(&path);
+        self.spawn_save_config();
+        self.status_text = format!("Deleted and unlinked project at {}", path.display());
+    }
+
+    pub(crate) fn export_bundle_then_delete_project(
+        &mut self,
+        name: String,
+        path: PathBuf,
+        tx: &mut Tx,
+    ) {
+        self.delete_project_confirm = None;
+        let default_name = format!("{}.ligma-bundle", slugify_folder_name(&name));
+        let opts = FileDialogOptions {
+            title: format!("Export backup bundle before deleting \"{name}\""),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            file_name: Some(default_name),
+            filters: vec![("ligma Bundle".to_owned(), vec!["ligma-bundle".to_owned()])],
+            ..FileDialogOptions::default()
+        };
+        tx.save_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(dest)) => match project::Project::load(&path) {
+                Ok(handle) => match bundle::pack_project_bundle(&handle.root, &handle.project, &dest, true) {
+                    Ok(summary) => {
+                        s.execute_delete_project(path.clone());
+                        s.status_text = format!(
+                            "Exported backup bundle ({} files) to {} and deleted project",
+                            summary.file_count,
+                            dest.display()
+                        );
+                    }
+                    Err(err) => {
+                        s.notice_modal = Some((
+                            "Bundle Export Failed".to_owned(),
+                            format!(
+                                "Backup export failed ({err}); project was NOT deleted."
+                            ),
+                        ));
+                    }
+                },
+                Err(err) => {
+                    s.notice_modal = Some((
+                        "Bundle Export Failed".to_owned(),
+                        format!(
+                            "Could not load project for backup ({err}); project was NOT deleted."
+                        ),
+                    ));
+                }
+            },
+            Ok(None) => {
+                s.status_text = "Backup export cancelled — project was NOT deleted".to_owned();
+            }
+            Err(err) => {
+                s.status_text = format!("Save dialog unavailable: {err}");
+            }
+        });
     }
 
     pub(crate) fn toggle_preview_enabled(&mut self) {
@@ -4115,6 +4233,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         if s.open_dropdown.is_some() {
             s.open_dropdown = None;
+            return true;
+        }
+        if s.delete_project_confirm.is_some() {
+            s.delete_project_confirm = None;
             return true;
         }
         if s.delete_work_item_confirm.is_some() {
