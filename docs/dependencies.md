@@ -76,9 +76,9 @@ cargo run -- --snap target/ligma.png
 
 ---
 
-## 3. Python Worker Environment (Planned)
+## 3. Python Worker Environment (Required for Local Generation)
 
-Not wired yet. Will live in repo-local `.venv/` (gitignored).
+Lives in repo-local `.venv/` (gitignored). You can install everything automatically from inside **ligma** via **Settings → Runtime Dependencies → Install Required Dependencies** (which creates `.venv/`, detects CUDA/ROCm/MPS, installs PyTorch + `diffusers` + `transformers` + `accelerate` + `pillow` + `gguf` + `opencv-python` + `imageio` + `imageio-ffmpeg` + `bitsandbytes`, and verifies each package), or install manually below:
 
 - **Python:** `3.10+` (macOS: `brew install python` or system Python; Arch: `sudo pacman -S python`).
 

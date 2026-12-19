@@ -1,0 +1,940 @@
+//! Cross-platform hardware detection (GPU, VRAM, compute capability, system RAM),
+//! common GPU capability catalog, and queue-time settings compatibility evaluator.
+//! Always invoke `detect_hardware()` off the Rune UI thread.
+
+use std::process::Command;
+
+use crate::project::{DTypeMode, ModelAdapter, OffloadMode, QuantizationMode, SystemConfig};
+use crate::queue::PlannedStep;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum GpuBackend {
+    Cuda,
+    Rocm,
+    Mps,
+    CpuOnly,
+}
+
+impl GpuBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuBackend::Cuda => "NVIDIA CUDA",
+            GpuBackend::Rocm => "AMD ROCm",
+            GpuBackend::Mps => "Apple Silicon MPS",
+            GpuBackend::CpuOnly => "CPU Only (No GPU)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareTier {
+    Unsupported,
+    LowVram,     // < 10 GB
+    MidVram,     // 10–16 GB (e.g. RTX 3060 12G, RTX 3080 Ti 12G, RTX 4070/4080 16G)
+    HighVram,    // 20–24 GB (e.g. RTX 3090, RTX 4090, RX 7900 XTX, 32 GB Apple Silicon)
+    Workstation, // >= 32 GB (e.g. RTX 5090 32G, A6000, 64+ GB Apple Silicon)
+}
+
+impl HardwareTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            HardwareTier::Unsupported => "Unsupported / CPU-only",
+            HardwareTier::LowVram => "Low VRAM (<10 GB)",
+            HardwareTier::MidVram => "Mid VRAM (10–16 GB)",
+            HardwareTier::HighVram => "High VRAM (20–24 GB)",
+            HardwareTier::Workstation => "Workstation (32+ GB)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HardwareProfile {
+    pub backend: GpuBackend,
+    pub gpu_name: Option<String>,
+    pub vram_mb: u64,
+    pub system_ram_mb: u64,
+    pub compute_cap: Option<(u32, u32)>,
+    pub supports_bf16: bool,
+    pub supports_fp8: bool,
+    pub unified_memory: bool,
+    pub tier: HardwareTier,
+}
+
+impl Default for HardwareProfile {
+    fn default() -> Self {
+        Self {
+            backend: GpuBackend::CpuOnly,
+            gpu_name: None,
+            vram_mb: 0,
+            system_ram_mb: 0,
+            compute_cap: None,
+            supports_bf16: false,
+            supports_fp8: false,
+            unified_memory: false,
+            tier: HardwareTier::Unsupported,
+        }
+    }
+}
+
+struct KnownGpuSpec {
+    pattern: &'static str,
+    default_vram_mb: u64,
+    supports_bf16: bool,
+    supports_fp8: bool,
+}
+
+/// Static catalog of common consumer & workstation GPUs used to infer capabilities
+/// when driver metadata is partial and to calibrate model VRAM compatibility warnings.
+const GPU_CATALOG: &[KnownGpuSpec] = &[
+    // NVIDIA Blackwell (sm_120)
+    KnownGpuSpec {
+        pattern: "5090",
+        default_vram_mb: 32_768,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "5080",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "5070 ti",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "5070",
+        default_vram_mb: 12_288,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    // NVIDIA Ada Lovelace (sm_89)
+    KnownGpuSpec {
+        pattern: "4090",
+        default_vram_mb: 24_576,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "4080",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "4070 ti super",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "4070",
+        default_vram_mb: 12_288,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "4060 ti",
+        default_vram_mb: 8_192,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "4060",
+        default_vram_mb: 8_192,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    // NVIDIA Ampere (sm_80 / sm_86 — native BF16 + TF32, no native FP8)
+    KnownGpuSpec {
+        pattern: "3090",
+        default_vram_mb: 24_576,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "3080 ti",
+        default_vram_mb: 12_288,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "3080",
+        default_vram_mb: 10_240,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "3070",
+        default_vram_mb: 8_192,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "3060",
+        default_vram_mb: 12_288,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "a100",
+        default_vram_mb: 81_920,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "h100",
+        default_vram_mb: 81_920,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "a6000",
+        default_vram_mb: 49_152,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    // NVIDIA Turing (sm_75 — FP16 only, no native BF16 tensor cores)
+    KnownGpuSpec {
+        pattern: "2080 ti",
+        default_vram_mb: 11_264,
+        supports_bf16: false,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "2080",
+        default_vram_mb: 8_192,
+        supports_bf16: false,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "2070",
+        default_vram_mb: 8_192,
+        supports_bf16: false,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "2060",
+        default_vram_mb: 6_144,
+        supports_bf16: false,
+        supports_fp8: false,
+    },
+    // AMD RDNA3 / RDNA4 (ROCm)
+    KnownGpuSpec {
+        pattern: "7900 xtx",
+        default_vram_mb: 24_576,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "7900 xt",
+        default_vram_mb: 20_480,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "7800 xt",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "9070 xt",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+];
+
+fn lookup_catalog(name: &str) -> Option<&'static KnownGpuSpec> {
+    let lower = name.to_ascii_lowercase();
+    GPU_CATALOG.iter().find(|spec| lower.contains(spec.pattern))
+}
+
+fn classify_tier(backend: GpuBackend, vram_mb: u64) -> HardwareTier {
+    if backend == GpuBackend::CpuOnly || vram_mb < 4_096 {
+        HardwareTier::Unsupported
+    } else if vram_mb < 10_000 {
+        HardwareTier::LowVram
+    } else if vram_mb < 19_000 {
+        HardwareTier::MidVram
+    } else if vram_mb < 30_000 {
+        HardwareTier::HighVram
+    } else {
+        HardwareTier::Workstation
+    }
+}
+
+impl HardwareProfile {
+    pub fn vram_gb(&self) -> f32 {
+        self.vram_mb as f32 / 1024.0
+    }
+
+    pub fn system_ram_gb(&self) -> f32 {
+        self.system_ram_mb as f32 / 1024.0
+    }
+
+    /// Short human-readable hardware summary shown in Settings and tooltips.
+    pub fn summary(&self) -> String {
+        match &self.gpu_name {
+            Some(name) if self.unified_memory => format!(
+                "{name} · {:.0} GB unified RAM ({})",
+                self.system_ram_gb(),
+                self.backend.label()
+            ),
+            Some(name) => format!(
+                "{name} · {:.0} GB VRAM / {:.0} GB RAM",
+                self.vram_gb(),
+                self.system_ram_gb()
+            ),
+            None => format!(
+                "No supported GPU detected · {:.0} GB RAM",
+                self.system_ram_gb()
+            ),
+        }
+    }
+
+    /// Returns a concise title-bar warning badge & tooltip explanation if this system has no
+    /// GPU or is unlikely to run local diffusion models cleanly.
+    pub fn title_bar_warning(&self) -> Option<(String, String)> {
+        if self.backend == GpuBackend::CpuOnly {
+            return Some((
+                "No GPU detected".to_owned(),
+                format!(
+                    "{}. Local image/video diffusion requires an NVIDIA CUDA GPU, AMD ROCm GPU, or Apple Silicon Mac. Generation on CPU is unsupported or extremely slow.",
+                    self.summary()
+                ),
+            ));
+        }
+        if self.vram_mb < 8_000 {
+            return Some((
+                format!("Low VRAM ({:.1} GB)", self.vram_gb()),
+                format!(
+                    "{}. Modern models (FLUX.2, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2) generally require at least 8–12 GB VRAM with CPU offload.",
+                    self.summary()
+                ),
+            ));
+        }
+        if !self.supports_bf16 && self.backend == GpuBackend::Cuda {
+            return Some((
+                "Legacy GPU (no BF16)".to_owned(),
+                format!(
+                    "{}. This GPU lacks native bfloat16 tensor cores; switch Precision to float16 in System Config for best compatibility.",
+                    self.summary()
+                ),
+            ));
+        }
+        None
+    }
+}
+
+/// Probes the local system's GPU, VRAM, compute capability, and host RAM.
+/// Always run off the Rune UI thread.
+pub fn detect_hardware() -> HardwareProfile {
+    let system_ram_mb = detect_system_ram_mb();
+
+    // 1. Try NVIDIA CUDA via `nvidia-smi` (Linux / cross-platform).
+    if let Some(mut profile) = detect_nvidia_gpu(system_ram_mb) {
+        profile.tier = classify_tier(profile.backend, profile.vram_mb);
+        return profile;
+    }
+
+    // 2. Try macOS Apple Silicon (unified memory MPS).
+    #[cfg(target_os = "macos")]
+    if let Some(mut profile) = detect_apple_silicon(system_ram_mb) {
+        profile.tier = classify_tier(profile.backend, profile.vram_mb);
+        return profile;
+    }
+
+    // 3. Try Linux AMD ROCm (`rocm-smi` or sysfs VRAM).
+    #[cfg(target_os = "linux")]
+    if let Some(mut profile) = detect_amd_rocm_gpu(system_ram_mb) {
+        profile.tier = classify_tier(profile.backend, profile.vram_mb);
+        return profile;
+    }
+
+    HardwareProfile {
+        backend: GpuBackend::CpuOnly,
+        gpu_name: None,
+        vram_mb: 0,
+        system_ram_mb,
+        compute_cap: None,
+        supports_bf16: false,
+        supports_fp8: false,
+        unified_memory: false,
+        tier: HardwareTier::Unsupported,
+    }
+}
+
+fn detect_system_ram_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    return kb / 1024;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+            && out.status.success()
+        {
+            let bytes = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0);
+            return bytes / (1024 * 1024);
+        }
+    }
+    0
+}
+
+fn detect_nvidia_gpu(system_ram_mb: u64) -> Option<HardwareProfile> {
+    let out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.total,compute_cap",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_nvidia_smi_csv(&stdout, system_ram_mb)
+}
+
+pub fn parse_nvidia_smi_csv(stdout: &str, system_ram_mb: u64) -> Option<HardwareProfile> {
+    let line = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let name = parts[0].to_owned();
+    let catalog = lookup_catalog(&name);
+    let vram_mb = parts
+        .get(1)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| catalog.map(|c| c.default_vram_mb))
+        .unwrap_or(0);
+    let compute_cap = parts.get(2).and_then(|s| {
+        let (maj, min) = s.split_once('.')?;
+        Some((maj.parse::<u32>().ok()?, min.parse::<u32>().ok()?))
+    });
+    let (supports_bf16, supports_fp8) = match compute_cap {
+        Some((maj, min)) => (maj >= 8, maj > 8 || (maj == 8 && min >= 9)),
+        None => catalog
+            .map(|c| (c.supports_bf16, c.supports_fp8))
+            .unwrap_or((false, false)),
+    };
+    Some(HardwareProfile {
+        backend: GpuBackend::Cuda,
+        gpu_name: Some(name),
+        vram_mb,
+        system_ram_mb,
+        compute_cap,
+        supports_bf16,
+        supports_fp8,
+        unified_memory: false,
+        tier: classify_tier(GpuBackend::Cuda, vram_mb),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn detect_apple_silicon(system_ram_mb: u64) -> Option<HardwareProfile> {
+    let out = Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let brand = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !brand.contains("Apple") {
+        return None;
+    }
+    // macOS Metal typically allows ~75% of unified memory to be wired for GPU workloads.
+    let usable_vram_mb = (system_ram_mb * 3) / 4;
+    let is_m1 = brand.contains("M1");
+    Some(HardwareProfile {
+        backend: GpuBackend::Mps,
+        gpu_name: Some(brand),
+        vram_mb: usable_vram_mb,
+        system_ram_mb,
+        compute_cap: None,
+        supports_bf16: !is_m1,
+        supports_fp8: false,
+        unified_memory: true,
+        tier: classify_tier(GpuBackend::Mps, usable_vram_mb),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn detect_amd_rocm_gpu(system_ram_mb: u64) -> Option<HardwareProfile> {
+    let out = Command::new("rocm-smi")
+        .args(["--showproductname", "--showmeminfo", "vram", "--csv"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut gpu_name = None;
+    let mut vram_mb = 0u64;
+    for line in stdout.lines().skip(1) {
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() >= 2 && !cols[1].is_empty() && gpu_name.is_none() {
+            gpu_name = Some(cols[1].to_owned());
+        }
+        for col in &cols {
+            if let Ok(bytes) = col.parse::<u64>()
+                && bytes > 512 * 1024 * 1024
+            {
+                vram_mb = bytes / (1024 * 1024);
+                break;
+            }
+        }
+    }
+    let name = gpu_name?;
+    let catalog = lookup_catalog(&name);
+    if vram_mb == 0 {
+        vram_mb = catalog.map(|c| c.default_vram_mb).unwrap_or(0);
+    }
+    Some(HardwareProfile {
+        backend: GpuBackend::Rocm,
+        gpu_name: Some(name),
+        vram_mb,
+        system_ram_mb,
+        compute_cap: None,
+        supports_bf16: catalog.map(|c| c.supports_bf16).unwrap_or(true),
+        supports_fp8: catalog.map(|c| c.supports_fp8).unwrap_or(false),
+        unified_memory: false,
+        tier: classify_tier(GpuBackend::Rocm, vram_mb),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarningSeverity {
+    Warning,
+    Critical,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreflightWarning {
+    pub severity: WarningSeverity,
+    pub scope: String,
+    pub title: String,
+    pub suggestion: String,
+}
+
+/// Evaluates whether the planned work items and `SystemConfig` are likely to succeed on `hw`.
+/// Returns an empty vector when settings look healthy for the detected hardware.
+pub fn evaluate_queue_compatibility(
+    hw: &HardwareProfile,
+    system: &SystemConfig,
+    steps: &[PlannedStep],
+) -> Vec<PreflightWarning> {
+    let mut warnings = Vec::new();
+    let has_gpu_work = steps.iter().any(|s| {
+        !matches!(
+            s.item.adapter,
+            ModelAdapter::VideoConcat | ModelAdapter::Mock
+        )
+    });
+
+    if !has_gpu_work {
+        return warnings;
+    }
+
+    let vram_gb = hw.vram_mb as f32 / 1024.0;
+    let ram_gb = hw.system_ram_mb as f32 / 1024.0;
+
+    // Global hardware checks.
+    if hw.backend == GpuBackend::CpuOnly {
+        warnings.push(PreflightWarning {
+            severity: WarningSeverity::Critical,
+            scope: "Hardware".to_owned(),
+            title: "No supported GPU detected (CPU-only)".to_owned(),
+            suggestion: "Running diffusion models on CPU is unsupported or takes hours. Install NVIDIA CUDA drivers, AMD ROCm, or run on Apple Silicon.".to_owned(),
+        });
+    } else if system.dtype == DTypeMode::Bfloat16 && !hw.supports_bf16 {
+        warnings.push(PreflightWarning {
+            severity: WarningSeverity::Warning,
+            scope: "System Config".to_owned(),
+            title: format!(
+                "bfloat16 selected on GPU without native BF16 ({})",
+                hw.gpu_name.as_deref().unwrap_or("GPU")
+            ),
+            suggestion: "Switch Precision to float16 in System Config to avoid slow software fallback or NaN artifacts.".to_owned(),
+        });
+    }
+
+    // Local LLM expansion check.
+    let any_expand = steps.iter().any(|s| s.item.expand_prompt);
+    if any_expand {
+        if !system.local_llm.enabled {
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Critical,
+                scope: "Local LLM".to_owned(),
+                title: "Prompt expansion is enabled on a work item, but Local LLM is disabled".to_owned(),
+                suggestion: "Enable Local LLM and pick a GGUF model in System Config, or turn off Expand Prompt on the work item.".to_owned(),
+            });
+        } else {
+            let llm_lower = system.local_llm.model_id.to_ascii_lowercase();
+            let is_large_llm = llm_lower.contains("35b")
+                || llm_lower.contains("32b")
+                || llm_lower.contains("70b")
+                || llm_lower.contains("72b");
+            if is_large_llm
+                && vram_gb < 20.0
+                && !hw.unified_memory
+                && system
+                    .local_llm
+                    .gpu_layers
+                    .trim()
+                    .eq_ignore_ascii_case("all")
+            {
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Local LLM".to_owned(),
+                    title: format!(
+                        "`{}` with `-ngl all` may exceed {:.0} GB VRAM",
+                        system.local_llm.model_id, vram_gb
+                    ),
+                    suggestion: "Set GPU Layers (-ngl) to a partial number (e.g. 20–30) or `auto` in System Config so llama-server splits layers across VRAM and system RAM.".to_owned(),
+                });
+            }
+        }
+    }
+
+    // Per-work-item model vs VRAM / RAM / dimension checks.
+    for step in steps {
+        let item = &step.item;
+        let scope = item.name.clone();
+        let lower_model = item.model_id.to_ascii_lowercase();
+        let is_gguf = lower_model.contains("gguf") || system.quantization == QuantizationMode::Gguf;
+        let is_nf4 = system.quantization == QuantizationMode::BnbNf4;
+        let pixels = (item.tuning.width as u64) * (item.tuning.height as u64);
+
+        match item.adapter {
+            ModelAdapter::Flux2KleinKv => {
+                // Full BF16 ~29 GB VRAM; transformer ~18 GB, Qwen3 ~16 GB.
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None && vram_gb < 30.0 && !is_nf4 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.2-klein without offload needs ~29 GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Set Offload Mode to Sequential CPU, Group Leaf, or Model CPU (20+ GB) in System Config.".to_owned(),
+                        });
+                    } else if system.offload_mode == OffloadMode::ModelCpu
+                        && vram_gb < 19.0
+                        && !is_nf4
+                        && !lower_model.contains("fp8")
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.2-klein BF16 Model CPU Offload can exceed {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "On 12–16 GB GPUs, use Sequential CPU / Group Leaf offload or enable 4-bit NF4 quantization.".to_owned(),
+                        });
+                    }
+                    if lower_model.contains("fp8") && !hw.supports_fp8 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: "FP8 checkpoint selected on GPU without native FP8 tensor cores".to_owned(),
+                            suggestion: "Ampere (RTX 30xx) and older GPUs lack native FP8; prefer BF16 with offload or 4-bit NF4.".to_owned(),
+                        });
+                    }
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "FLUX.2-klein requires width and height divisible by 16 (e.g. 1024x1024, 1344x768).".to_owned(),
+                    });
+                }
+                if item.tuning.steps > 16 && !lower_model.contains("base") {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "FLUX.2-klein is step-distilled for 4–8 steps (currently {})",
+                            item.tuning.steps
+                        ),
+                        suggestion: "High step counts (20+) slow generation and can degrade distilled FLUX.2-klein outputs.".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::Ideogram46 => {
+                // Full BF16 ~38 GB; DiT ~18.6 GB, Qwen3-VL ~16 GB.
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None && vram_gb < 42.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Ideogram 4.6 without offload needs ~38–44 GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Use Group Leaf offload (BF16 with 48+ GB RAM) or 4-bit NF4 + Model CPU Offload.".to_owned(),
+                        });
+                    } else if system.offload_mode == OffloadMode::ModelCpu
+                        && !is_nf4
+                        && vram_gb < 20.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Ideogram 4.6 BF16 + Model CPU Offload OOMs on {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Switch Offload Mode to Group Leaf (with use_stream=false) or set Quantization to 4-bit NF4.".to_owned(),
+                        });
+                    }
+                    if system.offload_mode == OffloadMode::GroupLeaf
+                        && system.group_offload_use_stream
+                        && vram_gb <= 13.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: "Group offload CUDA stream enabled on 12 GB VRAM".to_owned(),
+                            suggestion: "Set `group_offload_use_stream: false` in System Config (Advanced) to prevent VRAM ceiling spikes on 12 GB GPUs.".to_owned(),
+                        });
+                    }
+                    if !is_nf4 && ram_gb > 0.0 && ram_gb < 44.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Ideogram 4.6 BF16 needs ~38 GB host RAM when offloading (detected {:.0} GB)",
+                                ram_gb
+                            ),
+                            suggestion: "Enable 4-bit NF4 quantization in System Config to cut RAM usage dramatically.".to_owned(),
+                        });
+                    }
+                }
+            }
+            ModelAdapter::QwenImageEdit => {
+                // Q4_K_M ~12.8 GB + Qwen2.5-VL ~16.6 GB; full BF16 ~58 GB.
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None
+                        && ((is_gguf && vram_gb < 30.0) || (!is_gguf && vram_gb < 60.0))
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Qwen-Image-Edit without offload will OOM on {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Enable Sequential CPU (12 GB) or Model CPU Offload (16–24 GB) in System Config.".to_owned(),
+                        });
+                    } else if system.offload_mode == OffloadMode::ModelCpu && vram_gb < 15.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Qwen-Image-Edit Model CPU Offload is tight on {:.0} GB VRAM (Qwen2.5-VL is ~16 GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Switch Offload Mode to Sequential CPU or Group Leaf in System Config for reliable 12 GB execution.".to_owned(),
+                        });
+                    }
+                }
+            }
+            ModelAdapter::Wan22 => {
+                let is_14b = lower_model.contains("14b") || lower_model.contains("a14b");
+                let grid = if lower_model.contains("5b") { 32 } else { 16 };
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None
+                        && ((is_14b && vram_gb < 44.0) || (!is_14b && vram_gb < 22.0))
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Wan video without offload exceeds {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Set Offload Mode to Sequential CPU or Group Leaf (12–16 GB) or Model CPU (24 GB).".to_owned(),
+                        });
+                    } else if is_14b
+                        && system.offload_mode == OffloadMode::ModelCpu
+                        && !is_gguf
+                        && vram_gb < 22.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Wan 14B/A14B BF16 + Model CPU Offload will OOM on {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Use Sequential CPU / Group Leaf offload or select a GGUF variant for 12–16 GB GPUs.".to_owned(),
+                        });
+                    }
+                    if is_14b && ram_gb > 0.0 && ram_gb < 40.0 && !is_gguf {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Wan 2.2 A14B MoE offloading uses ~35–50 GB RAM (detected {:.0} GB)",
+                                ram_gb
+                            ),
+                            suggestion: "Consider Wan2.2-TI2V-5B or a GGUF quantized variant to avoid heavy disk swap.".to_owned(),
+                        });
+                    }
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && (frames < 5 || (frames - 1) % 4 != 0)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!("Frame count {frames} does not match Wan's 4n+1 rule"),
+                        suggestion: "Use a 4n+1 frame count such as 49, 81, or 121 to prevent temporal artifacts or pipeline errors.".to_owned(),
+                    });
+                }
+                if !item.tuning.width.is_multiple_of(grid)
+                    || !item.tuning.height.is_multiple_of(grid)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Video size {}x{} is not divisible by {grid}",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: format!(
+                            "Adjust width and height to multiples of {grid} (e.g. 704x1280 for TI2V-5B or 480x832 for 14B)."
+                        ),
+                    });
+                }
+                if vram_gb <= 16.0 && (!system.vae_tiling || !system.vae_slicing) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: "VAE Tiling / Slicing disabled for video on <=16 GB VRAM".to_owned(),
+                        suggestion: "Enable both VAE Tiling and VAE Slicing in System Config to prevent OOM during final video decode.".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::VideoConcat | ModelAdapter::Mock => {}
+        }
+
+        if vram_gb > 0.0
+            && vram_gb <= 16.0
+            && pixels > 1_600_000
+            && (!system.vae_tiling || !system.vae_slicing)
+            && item.adapter != ModelAdapter::Wan22
+        {
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Warning,
+                scope,
+                title: format!(
+                    "High resolution ({}x{}) with VAE Tiling/Slicing disabled",
+                    item.tuning.width, item.tuning.height
+                ),
+                suggestion:
+                    "Enable VAE Tiling and VAE Slicing in System Config to avoid decode OOM spikes."
+                        .to_owned(),
+            });
+        }
+    }
+
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::WorkItem;
+
+    fn rtx_3080_ti() -> HardwareProfile {
+        parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536).unwrap()
+    }
+
+    #[test]
+    fn parses_nvidia_smi_and_classifies_rtx_3080_ti() {
+        let hw = rtx_3080_ti();
+        assert_eq!(hw.backend, GpuBackend::Cuda);
+        assert_eq!(hw.vram_mb, 12_288);
+        assert_eq!(hw.compute_cap, Some((8, 6)));
+        assert!(hw.supports_bf16);
+        assert!(!hw.supports_fp8);
+        assert_eq!(hw.tier, HardwareTier::MidVram);
+        assert!(hw.title_bar_warning().is_none());
+    }
+
+    #[test]
+    fn cpu_only_and_low_vram_emit_title_bar_warnings() {
+        let cpu = HardwareProfile::default();
+        assert!(cpu.title_bar_warning().is_some());
+
+        let low = parse_nvidia_smi_csv("NVIDIA GeForce RTX 2060, 6144, 7.5", 16_384).unwrap();
+        assert!(!low.supports_bf16);
+        assert!(low.title_bar_warning().is_some());
+    }
+
+    #[test]
+    fn preflight_flags_oom_offload_and_passes_healthy_3080_ti_config() {
+        let hw = rtx_3080_ti();
+        let mut sys = SystemConfig {
+            offload_mode: OffloadMode::SequentialCpu,
+            ..SystemConfig::default()
+        };
+
+        // Healthy FLUX.2-klein setup on RTX 3080 Ti -> zero warnings.
+        let step_ok = PlannedStep {
+            item: WorkItem::new_image("img-1", "Shot 1"),
+            resolved_inputs: Vec::new(),
+        };
+        assert!(evaluate_queue_compatibility(&hw, &sys, &[step_ok]).is_empty());
+
+        // Ideogram 4.6 with ModelCpu and no NF4 on 12 GB -> Critical warning.
+        let mut ideo = WorkItem::new_image("img-2", "Ideo");
+        ideo.adapter = ModelAdapter::Ideogram46;
+        ideo.model_id = "ideogram-ai/Ideogram-4.6-dev".to_owned();
+        sys.offload_mode = OffloadMode::ModelCpu;
+        sys.quantization = QuantizationMode::None;
+        let warnings = evaluate_queue_compatibility(
+            &hw,
+            &sys,
+            &[PlannedStep {
+                item: ideo,
+                resolved_inputs: Vec::new(),
+            }],
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.severity == WarningSeverity::Critical)
+        );
+    }
+}

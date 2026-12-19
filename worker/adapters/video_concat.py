@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
 from ..common import CancelledError, inputs_by_role
+
+
+def _resolve_ffmpeg_bin() -> str:
+    sys_bin = shutil.which("ffmpeg")
+    if sys_bin:
+        return sys_bin
+    try:
+        import imageio_ffmpeg
+
+        return str(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:
+        return "ffmpeg"
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
@@ -40,10 +53,11 @@ def run_item(
             escaped = str(clip.resolve()).replace("'", "'\\''")
             fh.write(f"file '{escaped}'\n")
 
+    ffmpeg_bin = _resolve_ffmpeg_bin()
     on_progress(1, 2, f"Concatenating {len(clips)} clips with ffmpeg...")
     subprocess.run(
         [
-            "ffmpeg",
+            ffmpeg_bin,
             "-y",
             "-f",
             "concat",

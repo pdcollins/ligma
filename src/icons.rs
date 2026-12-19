@@ -40,6 +40,12 @@ pub const ICON_FOLDER: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>"#,
 };
 
+pub const ICON_HELP: Icon = Icon {
+    name: "help",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9.4 9.2a2.7 2.7 0 0 1 5.2.9c0 1.8-2.6 2.3-2.6 3.9"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor"/>"#,
+};
+
 /// Rasterizes [`APP_ICON_SVG`] to a 256×256 PNG and registers it as the OS window/app icon.
 pub fn install_app_icon() {
     if let Ok((w, h, rgba)) =

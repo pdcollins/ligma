@@ -7,6 +7,9 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod deps;
+mod docs_kb;
+mod hardware;
 mod hf;
 mod icons;
 mod project;
@@ -30,10 +33,12 @@ use rune::{
 };
 
 use crate::config::AppConfig;
+use crate::deps::{DepInstallEvent, DependencyReport};
+use crate::hardware::{HardwareProfile, PreflightWarning, WarningSeverity};
 use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadEvent, DownloadState, HubModelResult};
-use crate::icons::{ICON_APP_L, ICON_FOLDER, ICON_SETTINGS};
+use crate::icons::{ICON_APP_L, ICON_FOLDER, ICON_HELP, ICON_SETTINGS};
 use crate::project::{
     DTypeMode, DeviceMode, InputRole, ModelAdapter, OffloadMode, Project, ProjectHandle,
     PromptFormat, QuantizationMode, SystemConfig, WorkInput, WorkItem, WorkItemKind,
@@ -63,16 +68,18 @@ enum MenuTab {
     Settings,
     Projects,
     HuggingFace,
+    Help,
 }
 
 impl MenuTab {
-    const ALL: [MenuTab; 3] = [MenuTab::Settings, MenuTab::Projects, MenuTab::HuggingFace];
+    const TOP: [MenuTab; 3] = [MenuTab::Settings, MenuTab::Projects, MenuTab::HuggingFace];
 
     fn key(self) -> &'static str {
         match self {
             MenuTab::Settings => "menu-settings",
             MenuTab::Projects => "menu-projects",
             MenuTab::HuggingFace => "menu-hf",
+            MenuTab::Help => "menu-help",
         }
     }
 
@@ -81,6 +88,7 @@ impl MenuTab {
             MenuTab::Settings => "Settings",
             MenuTab::Projects => "Projects",
             MenuTab::HuggingFace => "Hugging Face",
+            MenuTab::Help => "Knowledge Base",
         }
     }
 
@@ -89,6 +97,7 @@ impl MenuTab {
             MenuTab::Settings => Some(&ICON_SETTINGS),
             MenuTab::Projects => Some(&ICON_FOLDER),
             MenuTab::HuggingFace => None,
+            MenuTab::Help => Some(&ICON_HELP),
         }
     }
 }
@@ -96,6 +105,9 @@ impl MenuTab {
 enum AppEvent {
     ConfigLoaded(Result<AppConfig, String>),
     ConfigSaved(Result<(), String>),
+    HardwareDetected(HardwareProfile),
+    DepsChecked(DependencyReport),
+    DepInstall(DepInstallEvent),
     ProjectOpened(Result<ProjectHandle, String>),
     ProjectCreated(Result<ProjectHandle, String>),
     ProjectSaved {
@@ -119,6 +131,13 @@ enum AppEvent {
     HfCacheScanned(Result<Vec<CachedModel>, String>),
     HfModelDeleted(Result<String, String>),
     HfDownload(DownloadEvent),
+}
+
+#[derive(Clone, Debug)]
+struct PreflightPromptState {
+    target_ids: Vec<String>,
+    warnings: Vec<PreflightWarning>,
+    missing_deps: bool,
 }
 
 #[derive(Default)]
@@ -389,6 +408,15 @@ struct State {
     context_menu: Option<ContextMenuState>,
     work_item_states: BTreeMap<String, WorkItemRunState>,
     work_item_reports: BTreeMap<String, ExecutionReport>,
+    hardware: Option<HardwareProfile>,
+    deps: DependencyReport,
+    dep_installing: bool,
+    dep_install_cancel: Option<Arc<AtomicBool>>,
+    dep_install_status: String,
+    dep_install_logs: Vec<String>,
+    preflight_modal: Option<PreflightPromptState>,
+    kb_article_id: String,
+    kb_search: TextEdit,
     queue_running: bool,
     queue_cancel: Option<Arc<AtomicBool>>,
     image_cache: Option<ImageCache>,
@@ -456,6 +484,15 @@ impl Default for State {
             context_menu: None,
             work_item_states: BTreeMap::new(),
             work_item_reports: BTreeMap::new(),
+            hardware: None,
+            deps: DependencyReport::default(),
+            dep_installing: false,
+            dep_install_cancel: None,
+            dep_install_status: String::new(),
+            dep_install_logs: Vec::new(),
+            preflight_modal: None,
+            kb_article_id: "overview".to_owned(),
+            kb_search: TextEdit::default(),
             queue_running: false,
             queue_cancel: None,
             image_cache: None,
@@ -487,7 +524,80 @@ impl State {
             self.active_menu = Some(tab);
             if tab == MenuTab::HuggingFace && !self.hf_cache_loaded && !self.hf_cache_scanning {
                 self.spawn_scan_hf_cache();
+            } else if tab == MenuTab::Settings && !self.deps.checked {
+                self.spawn_check_dependencies();
+            } else if tab == MenuTab::Help && self.drawer_width < 380.0 {
+                self.drawer_width = 410.0;
             }
+        }
+    }
+
+    fn open_kb_article(&mut self, article_id: &str) {
+        self.kb_article_id = article_id.to_owned();
+        self.active_menu = Some(MenuTab::Help);
+        if self.drawer_width < 380.0 {
+            self.drawer_width = 410.0;
+        }
+    }
+
+    fn spawn_detect_hardware(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("hardware-detect", move || {
+            let hw = hardware::detect_hardware();
+            let _ = tx.send(AppEvent::HardwareDetected(hw));
+            waker();
+        });
+    }
+
+    fn spawn_check_dependencies(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let configured_py = self
+            .active_project
+            .as_ref()
+            .map(|h| h.project.system.python_bin.clone())
+            .unwrap_or_else(|| ".venv/bin/python".to_owned());
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("deps-check", move || {
+            let rep = deps::check_dependencies(&configured_py);
+            let _ = tx.send(AppEvent::DepsChecked(rep));
+            waker();
+        });
+    }
+
+    fn spawn_install_dependencies(&mut self) {
+        if self.dep_installing {
+            return;
+        }
+        self.preflight_modal = None;
+        self.active_menu = Some(MenuTab::Settings);
+        self.dep_installing = true;
+        self.dep_install_status = "Starting dependency installation...".to_owned();
+        self.dep_install_logs.clear();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dep_install_cancel = Some(cancel.clone());
+        let hw = self.hardware.clone().unwrap_or_default();
+
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("deps-install", move || {
+            deps::install_dependencies_blocking(&hw, &cancel, |ev| {
+                let _ = tx.send(AppEvent::DepInstall(ev));
+                waker();
+            });
+        });
+    }
+
+    fn cancel_install_dependencies(&mut self) {
+        if let Some(flag) = &self.dep_install_cancel {
+            flag.store(true, Ordering::Relaxed);
+            self.dep_install_status = "Cancelling installation...".to_owned();
         }
     }
 
@@ -1232,6 +1342,90 @@ impl State {
             self.status_text = "Queue is already running".to_owned();
             return;
         }
+        let Some(handle) = self.active_project.as_ref() else {
+            self.status_text = "Open a project with work items first".to_owned();
+            return;
+        };
+
+        let steps = match queue::plan_execution(&handle.project.work_items, &target_ids, true) {
+            Ok(s) => s,
+            Err(err) => {
+                self.status_text = format!("Queue error: {err}");
+                return;
+            }
+        };
+
+        let mut warnings = Vec::new();
+        let mut missing_deps = false;
+        let has_real_gpu_work = steps.iter().any(|s| {
+            !matches!(
+                s.item.adapter,
+                ModelAdapter::Mock | ModelAdapter::VideoConcat
+            )
+        });
+        let has_video_work = steps.iter().any(|s| {
+            matches!(
+                s.item.adapter,
+                ModelAdapter::Wan22 | ModelAdapter::VideoConcat
+            )
+        });
+
+        if self.deps.checked && has_real_gpu_work && !self.deps.is_installed("torch") {
+            missing_deps = true;
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Critical,
+                scope: "Dependencies".to_owned(),
+                title: "PyTorch (torch) is not installed in .venv".to_owned(),
+                suggestion: "Click 'Install Deps' below (or Settings -> Dependencies -> Install Required Dependencies) to create .venv with PyTorch and diffusers.".to_owned(),
+            });
+        } else if self.deps.checked && has_real_gpu_work && !self.deps.is_installed("diffusers") {
+            missing_deps = true;
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Critical,
+                scope: "Dependencies".to_owned(),
+                title: "Hugging Face diffusers is not installed in .venv".to_owned(),
+                suggestion:
+                    "Click 'Install Deps' below to install diffusers, transformers, and accelerate."
+                        .to_owned(),
+            });
+        }
+        if self.deps.checked && has_video_work && !self.deps.is_installed("ffmpeg") {
+            missing_deps = true;
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Warning,
+                scope: "Dependencies".to_owned(),
+                title: "FFmpeg / imageio-ffmpeg is not installed".to_owned(),
+                suggestion: "Video export and concatenation need ffmpeg or imageio-ffmpeg. Click 'Install Deps' to install it.".to_owned(),
+            });
+        }
+
+        if let Some(hw) = &self.hardware {
+            warnings.extend(hardware::evaluate_queue_compatibility(
+                hw,
+                &handle.project.system,
+                &steps,
+            ));
+        }
+
+        if !warnings.is_empty() {
+            self.preflight_modal = Some(PreflightPromptState {
+                target_ids,
+                warnings,
+                missing_deps,
+            });
+            self.status_text = "Review hardware & dependency warnings before running".to_owned();
+            return;
+        }
+
+        self.execute_planned_queue(target_ids);
+    }
+
+    fn execute_planned_queue(&mut self, target_ids: Vec<String>) {
+        self.preflight_modal = None;
+        if self.queue_running {
+            self.status_text = "Queue is already running".to_owned();
+            return;
+        }
         if self.project_dirty {
             self.spawn_save_project_inner(true);
         }
@@ -1545,6 +1739,56 @@ impl State {
                 self.status_text = format!("Config save failed: {err}");
                 true
             }
+            AppEvent::HardwareDetected(hw) => {
+                self.hardware = Some(hw);
+                true
+            }
+            AppEvent::DepsChecked(report) => {
+                if let Some((short, _)) = report.title_bar_warning()
+                    && self.status_text == "Ready"
+                {
+                    self.status_text = format!(
+                        "{short} — open Settings -> Dependencies to install required packages"
+                    );
+                }
+                self.deps = report;
+                true
+            }
+            AppEvent::DepInstall(ev) => match ev {
+                DepInstallEvent::Progress {
+                    step,
+                    total,
+                    message,
+                } => {
+                    self.dep_install_status = format!("[{step}/{total}] {message}");
+                    self.status_text = self.dep_install_status.clone();
+                    true
+                }
+                DepInstallEvent::LogLine(line) => {
+                    self.dep_install_logs.push(line);
+                    if self.dep_install_logs.len() > 80 {
+                        let drain = self.dep_install_logs.len() - 80;
+                        self.dep_install_logs.drain(0..drain);
+                    }
+                    true
+                }
+                DepInstallEvent::Finished {
+                    report,
+                    ok,
+                    summary,
+                } => {
+                    self.dep_installing = false;
+                    self.dep_install_cancel = None;
+                    self.deps = report;
+                    self.dep_install_status = summary.clone();
+                    self.status_text = if ok {
+                        "Dependencies installed and verified".to_owned()
+                    } else {
+                        summary
+                    };
+                    true
+                }
+            },
             AppEvent::ProjectOpened(Ok(handle)) => {
                 self.project_open_path = TextEdit::default();
                 self.activate_project(handle, "Opened");
@@ -1913,6 +2157,8 @@ fn setup(s: &mut State, waker: Waker) {
         icons::install_app_icon();
         s.spawn_load_config();
         s.spawn_check_hf_auth();
+        s.spawn_detect_hardware();
+        s.spawn_check_dependencies();
     }
 }
 
@@ -1962,6 +2208,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.open_dropdown = None;
             return true;
         }
+        if s.preflight_modal.is_some() {
+            s.preflight_modal = None;
+            return true;
+        }
         if s.hf_confirm_delete.is_some() {
             s.hf_confirm_delete = None;
             return true;
@@ -1983,23 +2233,88 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     let tips = s.config.enable_tooltips;
     let t = tok::theme(dark);
     let accent = tok::accent(0, dark);
+    let warn_color = tok::accent(3, dark);
+    let danger_color = tok::accent(2, dark);
+
+    let mut warning_pills = row().items_center().gap(6.0);
+    if let Some((badge, badge_tip)) = s
+        .hardware
+        .as_ref()
+        .and_then(HardwareProfile::title_bar_warning)
+    {
+        warning_pills = warning_pills.child(tip(
+            el().key("title-hw-warning")
+                .role("button")
+                .label(badge.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(danger_color.alpha(0.18))
+                .hover_fill(danger_color.alpha(0.30))
+                .border(1.0, danger_color.alpha(0.45))
+                .on_press(|s: &mut State| s.open_kb_article("hardware"))
+                .child(
+                    text(format!("! {badge}"))
+                        .font(type_::MONO_CAPTION)
+                        .color(danger_color),
+                ),
+            tips,
+            badge_tip,
+        ));
+    }
+    if let Some((badge, badge_tip)) = s.deps.title_bar_warning() {
+        warning_pills = warning_pills.child(tip(
+            el().key("title-deps-warning")
+                .role("button")
+                .label(badge.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(warn_color.alpha(0.18))
+                .hover_fill(warn_color.alpha(0.30))
+                .border(1.0, warn_color.alpha(0.45))
+                .on_press(|s: &mut State| {
+                    s.active_menu = Some(MenuTab::Settings);
+                    s.settings_edit_mode = ConfigEditMode::Simple;
+                })
+                .child(
+                    text(format!("! {badge}"))
+                        .font(type_::MONO_CAPTION)
+                        .color(warn_color),
+                ),
+            tips,
+            badge_tip,
+        ));
+    }
 
     let title_bar = row()
         .key("title-bar")
         .w_full()
         .h(TITLE_BAR_H)
         .px(12.0)
+        .justify_between()
+        .items_center()
         .gap(8.0)
-        .center()
         .fill(t.card)
-        .child(icon(&ICON_APP_L, 20.0).key("app-logo-icon"))
+        .child(el().w(12.0))
         .child(
-            text(s.title_text())
-                .key("title-bar-text")
-                .font(type_::TITLE)
-                .color(t.text)
-                .truncate(),
-        );
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(icon(&ICON_APP_L, 20.0).key("app-logo-icon"))
+                .child(
+                    text(s.title_text())
+                        .key("title-bar-text")
+                        .font(type_::TITLE)
+                        .color(t.text)
+                        .truncate(),
+                ),
+        )
+        .child(warning_pills);
 
     let mut menu_bar = col()
         .key("menu-bar")
@@ -2011,7 +2326,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .items_center()
         .fill(t.card);
 
-    for tab in MenuTab::ALL {
+    for tab in MenuTab::TOP {
         menu_bar = menu_bar.child(menu_rail_button(
             tab,
             s.active_menu == Some(tab),
@@ -2020,6 +2335,13 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             accent,
         ));
     }
+    menu_bar = menu_bar.child(el().grow(1.0)).child(menu_rail_button(
+        MenuTab::Help,
+        s.active_menu == Some(MenuTab::Help),
+        tips,
+        t,
+        accent,
+    ));
 
     let workspace_panel = workspace_panel_view(s, t, accent);
     let preview_panel = preview_panel_view(s, t, accent);
@@ -2108,6 +2430,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         root = root.child(hf_delete_confirm_modal(
             model,
             s.config.dark_mode,
+            t,
+            accent,
+        ));
+    } else if let Some(pf) = &s.preflight_modal {
+        root = root.child(preflight_warning_modal(
+            pf,
+            s.config.dark_mode,
+            tips,
             t,
             accent,
         ));
@@ -3032,13 +3362,51 @@ where
     )
 }
 
+fn section_header_with_help(
+    title: impl Into<String>,
+    kb_id: &'static str,
+    help_tip: &'static str,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(6.0)
+        .child(
+            text(title.into())
+                .shrink()
+                .font(type_::SECTION)
+                .color(t.text_secondary)
+                .truncate(),
+        )
+        .child(tip(
+            el().key(format!("kb-jump-{kb_id}"))
+                .role("button")
+                .label(format!("Open Knowledge Base: {kb_id}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(t.control_track)
+                .hover_fill(accent.alpha(0.22))
+                .on_press(move |s: &mut State| s.open_kb_article(kb_id))
+                .child(text("?").font(type_::MONO_CAPTION).color(accent)),
+            tips,
+            help_tip,
+        ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn simple_dropdown<F>(
     dropdown_id: &'static str,
     label_text: &'static str,
     tooltip: &'static str,
     current_label: String,
-    options: Vec<(String, String)>,
+    options: Vec<(String, String, String)>,
     is_open: bool,
     tips: bool,
     t: Theme,
@@ -3057,7 +3425,7 @@ where
             .gap(8.0)
             .child(
                 text(label_text)
-                    .w(128.0)
+                    .w(108.0)
                     .font(type_::LABEL)
                     .color(t.text_secondary)
                     .truncate(),
@@ -3120,50 +3488,54 @@ where
             .fill(t.card)
             .border(1.0, accent.alpha(0.6));
 
-        for (i, (val, display)) in options.into_iter().enumerate() {
+        for (i, (val, display, opt_tip)) in options.into_iter().enumerate() {
             let selected = display == current_label || val == current_label;
             let cb = on_select.clone();
             let val_clone = val.clone();
-            menu = menu.child(
-                el().key(format!("dd-opt-{dropdown_id}-{i}"))
-                    .role("button")
-                    .label(display.clone())
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(4.0)
-                    .fill(if selected {
-                        accent.alpha(0.18)
-                    } else {
-                        t.bg.alpha(0.0)
-                    })
-                    .hover_fill(t.hover)
-                    .on_press(move |s: &mut State| {
-                        s.open_dropdown = None;
-                        cb(s, val_clone.clone());
-                    })
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(6.0)
-                            .child(
-                                text(display)
-                                    .shrink()
-                                    .font(type_::MONO_CAPTION)
-                                    .color(if selected { accent } else { t.text })
-                                    .truncate(),
-                            )
-                            .child(
-                                text(if selected { "*" } else { "" })
-                                    .font(type_::MONO_CAPTION)
-                                    .color(accent),
-                            ),
-                    ),
-            );
+            let item_el = el()
+                .key(format!("dd-opt-{dropdown_id}-{i}"))
+                .role("button")
+                .label(display.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(4.0)
+                .fill(if selected {
+                    accent.alpha(0.18)
+                } else {
+                    t.control_track.alpha(0.02)
+                })
+                .hover_fill(t.hover)
+                .on_press(move |s: &mut State| {
+                    s.open_dropdown = None;
+                    cb(s, val_clone.clone());
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(display)
+                                .shrink()
+                                .font(type_::MONO_CAPTION)
+                                .color(if selected { accent } else { t.text })
+                                .truncate(),
+                        )
+                        .child(
+                            text(if selected { "*" } else { "" })
+                                .font(type_::MONO_CAPTION)
+                                .color(accent),
+                        ),
+                );
+            menu = menu.child(if opt_tip.is_empty() {
+                item_el
+            } else {
+                tip(item_el, tips, opt_tip)
+            });
         }
         wrapper = wrapper.child(menu);
     }
@@ -3177,32 +3549,96 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
     };
     let sys = &handle.project.system;
 
-    let device_opts: Vec<(String, String)> = DeviceMode::ALL
-        .iter()
-        .map(|d| (format!("{d:?}"), d.label().to_owned()))
-        .collect();
-    let dtype_opts: Vec<(String, String)> = DTypeMode::ALL
-        .iter()
-        .map(|d| (format!("{d:?}"), d.label().to_owned()))
-        .collect();
-    let offload_opts: Vec<(String, String)> = OffloadMode::ALL
-        .iter()
-        .map(|o| (format!("{o:?}"), o.label().to_owned()))
-        .collect();
-    let quant_opts: Vec<(String, String)> = QuantizationMode::ALL
-        .iter()
-        .map(|q| (format!("{q:?}"), q.label().to_owned()))
-        .collect();
+    let device_opts: Vec<(String, String, String)> = vec![
+        (
+            "Auto".to_owned(),
+            DeviceMode::Auto.label().to_owned(),
+            "Automatically selects CUDA on NVIDIA Linux/Windows, MPS on Apple Silicon macOS, or CPU fallback.".to_owned(),
+        ),
+        (
+            "Cuda".to_owned(),
+            DeviceMode::Cuda.label().to_owned(),
+            "Force NVIDIA CUDA GPU acceleration (requires CUDA-enabled PyTorch and NVIDIA drivers).".to_owned(),
+        ),
+        (
+            "Mps".to_owned(),
+            DeviceMode::Mps.label().to_owned(),
+            "Force Apple Silicon Metal Performance Shaders (M1/M2/M3/M4 Macs with unified memory).".to_owned(),
+        ),
+        (
+            "Cpu".to_owned(),
+            DeviceMode::Cpu.label().to_owned(),
+            "Run strictly on CPU RAM. Extremely slow for diffusion—only useful for debugging.".to_owned(),
+        ),
+    ];
+    let dtype_opts: Vec<(String, String, String)> = vec![
+        (
+            "Bfloat16".to_owned(),
+            DTypeMode::Bfloat16.label().to_owned(),
+            "Brain Float 16 (Recommended on RTX 30xx/40xx/50xx & M2+): wide exponent range avoids NaN/black outputs at half the VRAM of float32.".to_owned(),
+        ),
+        (
+            "Float16".to_owned(),
+            DTypeMode::Float16.label().to_owned(),
+            "Half Precision FP16: best choice for older GPUs without native BF16 (RTX 20xx Turing, Apple M1). Can occasionally overflow on heavy video/edit models.".to_owned(),
+        ),
+        (
+            "Float32".to_owned(),
+            DTypeMode::Float32.label().to_owned(),
+            "Full 32-bit Precision: maximum numerical precision (Wan 2.2 already uses FP32 for its VAE automatically), but doubles VRAM usage and runs much slower.".to_owned(),
+        ),
+    ];
+    let offload_opts: Vec<(String, String, String)> = vec![
+        (
+            "SequentialCpu".to_owned(),
+            OffloadMode::SequentialCpu.label().to_owned(),
+            "Streams one sublayer at a time between RAM and VRAM. Lowest peak VRAM (fits 12 GB GPUs reliably), slower per step due to PCIe transfers.".to_owned(),
+        ),
+        (
+            "GroupLeaf".to_owned(),
+            OffloadMode::GroupLeaf.label().to_owned(),
+            "Streams leaf module groups asynchronously from pinned CPU RAM. Much faster than Sequential on 12 GB GPUs when you have 48–64 GB system RAM.".to_owned(),
+        ),
+        (
+            "ModelCpu".to_owned(),
+            OffloadMode::ModelCpu.label().to_owned(),
+            "Moves whole components (Text Encoder, Transformer, VAE) onto GPU one at a time. Ideal for 16–24 GB VRAM, or 12 GB VRAM with 4-bit NF4 quantization.".to_owned(),
+        ),
+        (
+            "None".to_owned(),
+            OffloadMode::None.label().to_owned(),
+            "Keeps the entire pipeline resident in GPU VRAM. Fastest throughput; requires 24–48+ GB VRAM depending on model.".to_owned(),
+        ),
+    ];
+    let quant_opts: Vec<(String, String, String)> = vec![
+        (
+            "None".to_owned(),
+            QuantizationMode::None.label().to_owned(),
+            "Full unquantized checkpoint weights (highest visual fidelity, largest VRAM/RAM footprint).".to_owned(),
+        ),
+        (
+            "BnbNf4".to_owned(),
+            QuantizationMode::BnbNf4.label().to_owned(),
+            "4-bit NormalFloat quantization via bitsandbytes (~4x smaller VRAM, fits Ideogram 4.6 & FLUX.2 in 12 GB VRAM with Model Offload). Skips adaln_modulation to prevent color drift.".to_owned(),
+        ),
+        (
+            "Gguf".to_owned(),
+            QuantizationMode::Gguf.label().to_owned(),
+            "Loads pre-quantized .gguf transformer weights (Q4_K_M–Q8_0) for GGUF checkpoints like Qwen-Image-Edit-2511-GGUF or Wan2.2-GGUF.".to_owned(),
+        ),
+    ];
 
     // Installed local LLM models from HF cache for llama-server.
-    let mut llm_model_opts: Vec<(String, String)> = s
+    let mut llm_model_opts: Vec<(String, String, String)> = s
         .hf_cached_models
         .iter()
         .filter(|m| m.category == ModelCategory::LocalInference)
         .map(|m| {
+            let size_str = cache::format_bytes(m.size_bytes);
             (
                 m.repo_id.clone(),
-                format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
+                format!("{} ({size_str})", m.repo_id),
+                format!("Installed local LLM ({size_str}). Served by llama-server during Phase 1 prompt expansion, then unloaded before diffusion."),
             )
         })
         .collect();
@@ -3210,16 +3646,27 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
         llm_model_opts.push((
             "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
             "unsloth/Qwen4-35B-A3B-GGUF (not cached)".to_owned(),
+            "Download a Local Inference GGUF model in the Hugging Face drawer to enable offline prompt expansion.".to_owned(),
         ));
     }
 
-    let selected_llm_ggufs: Vec<(String, String)> = s
+    let selected_llm_ggufs: Vec<(String, String, String)> = s
         .hf_cached_models
         .iter()
         .find(|m| m.repo_id == sys.local_llm.model_id)
         .map(|m| {
-            let mut v = vec![(String::new(), "Auto-select first GGUF".to_owned())];
-            v.extend(m.gguf_files.iter().map(|f| (f.clone(), f.clone())));
+            let mut v = vec![(
+                String::new(),
+                "Auto-select first GGUF".to_owned(),
+                "Automatically picks the first valid .gguf model shard in the cached snapshot (ignoring mmproj files).".to_owned(),
+            )];
+            v.extend(m.gguf_files.iter().map(|f| {
+                (
+                    f.clone(),
+                    f.clone(),
+                    format!("Use quantization file `{f}` with llama-server (higher Q number = better quality, more VRAM/RAM)."),
+                )
+            }));
             v
         })
         .unwrap_or_default();
@@ -3232,11 +3679,14 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
         .scroll(ScrollSpec::default())
         .padding(12.0)
         .gap(10.0)
-        .child(
-            text("COMPUTE & VRAM OFFLOAD")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
+        .child(section_header_with_help(
+            "COMPUTE & VRAM OFFLOAD",
+            "system-config",
+            "Open Knowledge Base: Project System Config Reference (precision, offload, quantization)",
+            tips,
+            t,
+            accent,
+        ))
         .child(simple_dropdown(
             "sys-device",
             "Device",
@@ -3418,11 +3868,14 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
             },
         ))
         .child(hairline(t.separator))
-        .child(
-            text("LOCAL INFERENCE (LLAMA-SERVER PROMPT EXPANSION)")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
+        .child(section_header_with_help(
+            "LOCAL INFERENCE (LLAMA-SERVER)",
+            "local-llm",
+            "Open Knowledge Base: Local LLMs & Prompt Expansion guide",
+            tips,
+            t,
+            accent,
+        ))
         .child(simple_toggle_row(
             "sys-llm-enabled",
             "sys-llm-enabled-knob",
@@ -3572,6 +4025,38 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
     form
 }
 
+fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
+    let lower = repo_id.to_ascii_lowercase();
+    let size = if size_bytes > 0 {
+        format!(" ({})", cache::format_bytes(size_bytes))
+    } else {
+        String::new()
+    };
+    if lower.contains("flux") {
+        format!(
+            "FLUX.2-klein{size}: 4–8 step distilled image generation & multi-ref editing (no negative prompt needed). Auto-selects FLUX.2 pipeline."
+        )
+    } else if lower.contains("ideogram") {
+        format!(
+            "Ideogram 4.6{size}: typography, structured JSON layout prompts, and surgical multi-turn edits. Auto-selects Ideogram 4.6 pipeline."
+        )
+    } else if lower.contains("qwen") && lower.contains("image") {
+        format!(
+            "Qwen-Image-Edit{size}: instruction-driven image editing using True CFG Scale (~4.0) + Negative Prompt. Auto-selects Qwen-Image-Edit pipeline."
+        )
+    } else if lower.contains("wan") {
+        format!(
+            "Wan Video{size}: high-fidelity T2V/I2V/FLF2V video generation (4n+1 frames, FP32 VAE, negative prompts). Auto-selects Wan 2.2 pipeline."
+        )
+    } else if lower.starts_with("mock/") {
+        "Offline deterministic mock generator for testing queue execution, chaining, and error handling without a GPU.".to_owned()
+    } else {
+        format!(
+            "Model `{repo_id}`{size}. ligma automatically selects the matching Python diffusion pipeline."
+        )
+    }
+}
+
 fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
     let Some(handle) = &s.active_project else {
@@ -3584,47 +4069,47 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     let llm_enabled = handle.project.system.local_llm.enabled;
     let id_for_cb = item.id.clone();
 
-    // Build installed model list matching this work item's generation kind.
     let target_cat = match item.kind {
         WorkItemKind::ImageGenerate => Some(ModelCategory::ImageGeneration),
         WorkItemKind::VideoGenerate => Some(ModelCategory::VideoGeneration),
         WorkItemKind::VideoConcat => None,
     };
 
-    let mut model_opts: Vec<(String, String)> = Vec::new();
+    let mut model_opts: Vec<(String, String, String)> = Vec::new();
     if let Some(cat) = target_cat {
         for m in s.hf_cached_models.iter().filter(|m| m.category == cat) {
             model_opts.push((
                 m.repo_id.clone(),
                 format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
+                model_option_tooltip(&m.repo_id, m.size_bytes),
             ));
         }
-        // Ensure current model or sensible defaults are always selectable.
         if model_opts.is_empty() {
             match cat {
                 ModelCategory::ImageGeneration => {
-                    model_opts.push((
-                        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
-                        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
-                    ));
-                    model_opts.push((
-                        "ideogram-ai/Ideogram-4.6-dev".to_owned(),
-                        "ideogram-ai/Ideogram-4.6-dev".to_owned(),
-                    ));
-                    model_opts.push((
-                        "Qwen/Qwen-Image-Edit-2511".to_owned(),
-                        "Qwen/Qwen-Image-Edit-2511".to_owned(),
-                    ));
+                    for repo in [
+                        "black-forest-labs/FLUX.2-klein-9b-kv",
+                        "ideogram-ai/Ideogram-4.6-dev",
+                        "Qwen/Qwen-Image-Edit-2511",
+                    ] {
+                        model_opts.push((
+                            repo.to_owned(),
+                            repo.to_owned(),
+                            model_option_tooltip(repo, 0),
+                        ));
+                    }
                 }
                 ModelCategory::VideoGeneration => {
-                    model_opts.push((
-                        "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
-                        "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
-                    ));
-                    model_opts.push((
-                        "Wan-AI/Wan2.2-I2V-A14B-Diffusers".to_owned(),
-                        "Wan-AI/Wan2.2-I2V-A14B-Diffusers".to_owned(),
-                    ));
+                    for repo in [
+                        "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                        "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+                    ] {
+                        model_opts.push((
+                            repo.to_owned(),
+                            repo.to_owned(),
+                            model_option_tooltip(repo, 0),
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -3632,13 +4117,9 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         model_opts.push((
             "mock/test".to_owned(),
             "mock/test (Offline Mock)".to_owned(),
+            model_option_tooltip("mock/test", 0),
         ));
     }
-
-    let adapter_opts: Vec<(String, String)> = ModelAdapter::for_kind(item.kind)
-        .iter()
-        .map(|a| (a.id().to_owned(), a.label().to_owned()))
-        .collect();
 
     let mut form = col()
         .key("simple-tuning-config")
@@ -3648,19 +4129,22 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         .scroll(ScrollSpec::default())
         .padding(12.0)
         .gap(10.0)
-        .child(
-            text(format!("MODEL & OUTPUT ({})", item.kind.badge()))
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        );
+        .child(section_header_with_help(
+            format!("MODEL & OUTPUT ({})", item.kind.badge()),
+            "models",
+            "Open Knowledge Base: Supported Models Deep Dive (FLUX.2, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2)",
+            tips,
+            t,
+            accent,
+        ));
 
     if item.kind != WorkItemKind::VideoConcat {
         let id_model = id_for_cb.clone();
         let kind_copy = item.kind;
         form = form.child(simple_dropdown(
             "wi-model",
-            "Installed Model",
-            "Pick any installed Hugging Face model matching this work item's generation type (auto-selects adapter)",
+            "Model",
+            "Pick any installed model — ligma automatically chooses the matching Python diffusion pipeline and shows only parameters this model supports (hover options for details)",
             item.model_id.clone(),
             model_opts,
             s.open_dropdown.as_deref() == Some("wi-model"),
@@ -3681,43 +4165,24 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
             },
         ));
 
-        let id_adapter = id_for_cb.clone();
-        form = form.child(simple_dropdown(
-            "wi-adapter",
-            "Adapter",
-            "Python pipeline adapter used to load and run this model",
-            item.adapter.label().to_owned(),
-            adapter_opts,
-            s.open_dropdown.as_deref() == Some("wi-adapter"),
-            tips,
-            t,
-            accent,
-            move |s, val| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_adapter)
-                {
-                    wi.adapter = match val.as_str() {
-                        "ideogram46" => ModelAdapter::Ideogram46,
-                        "qwen_image_edit" => ModelAdapter::QwenImageEdit,
-                        "wan22" => ModelAdapter::Wan22,
-                        "video_concat" => ModelAdapter::VideoConcat,
-                        "mock" => ModelAdapter::Mock,
-                        _ => ModelAdapter::Flux2KleinKv,
-                    };
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ));
-
         if caps.uses_gguf_file {
-            let gguf_opts: Vec<(String, String)> = s
+            let gguf_opts: Vec<(String, String, String)> = s
                 .hf_cached_models
                 .iter()
                 .find(|m| m.repo_id == item.model_id)
                 .map(|m| {
-                    let mut v = vec![(String::new(), "Auto-select GGUF".to_owned())];
-                    v.extend(m.gguf_files.iter().map(|f| (f.clone(), f.clone())));
+                    let mut v = vec![(
+                        String::new(),
+                        "Auto-select GGUF".to_owned(),
+                        "Automatically chooses the first compatible .gguf transformer file in the cached model.".to_owned(),
+                    )];
+                    v.extend(m.gguf_files.iter().map(|f| {
+                        (
+                            f.clone(),
+                            f.clone(),
+                            format!("Load quantized GGUF weight `{f}` (Q4_K_M is the recommended 12 GB floor; Q6_K/Q8_0 for 24+ GB)."),
+                        )
+                    }));
                     v
                 })
                 .unwrap_or_default();
@@ -3731,7 +4196,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                 form = form.child(simple_dropdown(
                     "wi-gguf",
                     "GGUF File",
-                    "Select which quantized .gguf weight file to load from this cached repo",
+                    "Select which quantized .gguf weight file to load from this cached repository",
                     cur_gguf,
                     gguf_opts,
                     s.open_dropdown.as_deref() == Some("wi-gguf"),
@@ -3758,13 +4223,18 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         form = form.child(simple_dropdown(
             "wi-prompt-format",
             "Prompt Format",
-            "Ideogram 4.6 supports both natural language and structured JSON prompts with 0–1000 bbox layout",
+            "Ideogram 4.6 supports both natural language and structured JSON layout prompts (hover options for details)",
             item.prompt_format.label().to_owned(),
             vec![
-                ("plain".to_owned(), PromptFormat::Plain.label().to_owned()),
+                (
+                    "plain".to_owned(),
+                    PromptFormat::Plain.label().to_owned(),
+                    "Natural English description with exact quoted text for typography. Best for quick exploration.".to_owned(),
+                ),
                 (
                     "ideogram_json".to_owned(),
                     PromptFormat::IdeogramJson.label().to_owned(),
+                    "Structured Ideogram 4.6 JSON with 0–1000 bbox grid for precise multi-object & text placement (pairs great with Local LLM Prompt Expansion!).".to_owned(),
                 ),
             ],
             s.open_dropdown.as_deref() == Some("wi-prompt-format"),
@@ -3829,11 +4299,14 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     if caps.uses_seed_steps_size {
         form = form
             .child(hairline(t.separator))
-            .child(
-                text("GENERATION PARAMETERS")
-                    .font(type_::SECTION)
-                    .color(t.text_secondary),
-            )
+            .child(section_header_with_help(
+                "GENERATION PARAMETERS",
+                "diffusion",
+                "Open Knowledge Base: How Diffusion & Generation Work (steps, CFG, flow shift, schedulers, seeds)",
+                tips,
+                t,
+                accent,
+            ))
             .child(simple_field_row(
                 "wi-seed",
                 "Seed",
@@ -3934,12 +4407,24 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         form = form.child(simple_dropdown(
             "wi-scheduler",
             "Scheduler",
-            "Diffusion sampler scheduler used by Wan 2.2",
+            "Denoising sampler algorithm used by Wan 2.2 (hover options to compare)",
             cur_sched,
             vec![
-                ("unipc".to_owned(), "UniPC Multistep".to_owned()),
-                ("flow_match_euler".to_owned(), "FlowMatch Euler".to_owned()),
-                (String::new(), "Pipeline Default".to_owned()),
+                (
+                    "unipc".to_owned(),
+                    "UniPC Multistep".to_owned(),
+                    "Recommended default for Wan 2.2: predictor-corrector multistep solver that converges smoothly in 25–40 steps.".to_owned(),
+                ),
+                (
+                    "flow_match_euler".to_owned(),
+                    "FlowMatch Euler".to_owned(),
+                    "First-order Euler ODE solver: simple and deterministic; pairs well with higher step counts or distilled LoRAs.".to_owned(),
+                ),
+                (
+                    String::new(),
+                    "Pipeline Default".to_owned(),
+                    "Leaves whatever scheduler is configured in the checkpoint's model_index.json untouched.".to_owned(),
+                ),
             ],
             s.open_dropdown.as_deref() == Some("wi-scheduler"),
             tips,
@@ -4036,11 +4521,19 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     }
 
     // Inputs management card (show chained upstream items & assets, remove or add easily).
-    let mut inputs_card = col().w_full().gap(6.0).child(hairline(t.separator)).child(
-        text(format!("INPUTS ({})", item.inputs.len()))
-            .font(type_::SECTION)
-            .color(t.text_secondary),
-    );
+    let mut inputs_card =
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(hairline(t.separator))
+            .child(section_header_with_help(
+                format!("INPUTS ({})", item.inputs.len()),
+                "work-items",
+                "Open Knowledge Base: Work Items & Output-to-Input Chaining guide",
+                tips,
+                t,
+                accent,
+            ));
 
     if item.inputs.is_empty() {
         inputs_card = inputs_card.child(
@@ -4107,12 +4600,18 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     }
 
     // Add upstream work item dropdown if other work items exist in the project.
-    let upstream_opts: Vec<(String, String)> = handle
+    let upstream_opts: Vec<(String, String, String)> = handle
         .project
         .work_items
         .iter()
         .filter(|w| w.id != item.id)
-        .map(|w| (w.id.clone(), format!("{} ({})", w.name, w.id)))
+        .map(|w| {
+            (
+                w.id.clone(),
+                format!("{} ({})", w.name, w.id),
+                format!("Feed `{}` (`{}`) into this work item; ligma automatically runs upstream items first.", w.name, w.output_path),
+            )
+        })
         .collect();
     if !upstream_opts.is_empty() {
         let id_add_up = id_for_cb.clone();
@@ -4928,9 +5427,14 @@ fn menu_rail_button(tab: MenuTab, active: bool, tips: bool, t: Theme, accent: Co
         None => text("HF").font(type_::SECTION).color(icon_color),
     };
     let tooltip = match tab {
-        MenuTab::Settings => "Application Settings (theme, tooltips, autosave, AppConfig JSON)",
+        MenuTab::Settings => {
+            "Settings (theme, tooltips, autosave, hardware info, one-click dependency installer, AppConfig JSON)"
+        }
         MenuTab::Projects => "Projects (create, open, save, and switch linked projects)",
         MenuTab::HuggingFace => "Hugging Face (account auth, local model cache, search & download)",
+        MenuTab::Help => {
+            "Knowledge Base & Documentation (models, diffusion concepts, local LLMs, hardware & settings wiki)"
+        }
     };
     let mut btn = tip(
         el().key(tab.key())
@@ -4970,6 +5474,7 @@ fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
         MenuTab::Settings => settings_drawer_content(s, t, accent),
         MenuTab::Projects => projects_drawer_content(s, t, accent),
         MenuTab::HuggingFace => hf_drawer_content(s, t, accent),
+        MenuTab::Help => help_drawer_content(s, t, accent),
     };
 
     col()
@@ -5264,6 +5769,569 @@ fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                     ),
             ),
     )
+    .child(settings_hardware_and_deps_section(s, t, accent))
+}
+
+fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let ok_color = tok::accent(4, s.config.dark_mode);
+    let warn_color = tok::accent(3, s.config.dark_mode);
+    let danger_color = tok::accent(2, s.config.dark_mode);
+
+    let hw_card = match &s.hardware {
+        Some(hw) => {
+            let features = format!(
+                "{} · BF16: {} · FP8: {}",
+                hw.tier.label(),
+                if hw.supports_bf16 { "yes" } else { "no" },
+                if hw.supports_fp8 { "yes" } else { "no" },
+            );
+            let mut card = col()
+                .key("settings-hardware-card")
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(text(hw.summary()).font(type_::LABEL).color(t.text).wrap())
+                .child(
+                    text(features)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+            if let Some((warn_title, warn_tip)) = hw.title_bar_warning() {
+                card = card.child(
+                    text(format!("! {warn_title}: {warn_tip}"))
+                        .font(type_::MONO_CAPTION)
+                        .color(danger_color)
+                        .wrap(),
+                );
+            }
+            card
+        }
+        None => col()
+            .key("settings-hardware-card")
+            .w_full()
+            .padding(10.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                text("Detecting GPU and system memory...")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            ),
+    };
+
+    let mut deps_card = col()
+        .key("settings-deps-card")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border);
+
+    let install_btn = if s.dep_installing {
+        tip(
+            secondary_button(
+                "deps-cancel-btn",
+                "Cancel Install",
+                t,
+                danger_color,
+                |s: &mut State| s.cancel_install_dependencies(),
+            )
+            .grow(1.0),
+            tips,
+            "Stop the active dependency installation process",
+        )
+    } else {
+        tip(
+            primary_button(
+                "deps-install-btn",
+                "Install Required Dependencies",
+                accent,
+                t.knob,
+                |s: &mut State| s.spawn_install_dependencies(),
+            )
+            .grow(1.0),
+            tips,
+            "Creates .venv/ and installs PyTorch (matching your GPU), Diffusers, Transformers, Accelerate, Pillow, GGUF, OpenCV, and ImageIO-FFmpeg",
+        )
+    };
+
+    deps_card = deps_card.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(install_btn)
+            .child(tip(
+                secondary_button("deps-recheck-btn", "Check", t, accent, |s: &mut State| {
+                    s.spawn_check_dependencies();
+                    s.spawn_detect_hardware();
+                }),
+                tips,
+                "Rescan installed Python packages, FFmpeg, llama-server, and GPU hardware",
+            )),
+    );
+
+    if !s.dep_install_status.is_empty() {
+        deps_card = deps_card.child(
+            text(s.dep_install_status.clone())
+                .key("deps-install-status")
+                .font(type_::MONO_CAPTION)
+                .color(accent)
+                .wrap(),
+        );
+    }
+
+    if !s.dep_install_logs.is_empty() {
+        let log_body = s.dep_install_logs.join("\n");
+        deps_card = deps_card.child(
+            col()
+                .key("deps-install-log")
+                .w_full()
+                .max_h(130.0)
+                .scroll(ScrollSpec::default())
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text(log_body)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+
+    if !s.deps.checked {
+        deps_card = deps_card.child(
+            text("Checking Python .venv, PyTorch, Diffusers, and FFmpeg...")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    } else {
+        for dep in &s.deps.items {
+            let (badge, badge_color) = if dep.installed {
+                ("OK", ok_color)
+            } else if dep.required {
+                ("MISSING", warn_color)
+            } else {
+                ("OPT", t.text_secondary)
+            };
+            deps_card = deps_card.child(tip(
+                row()
+                    .key(format!("dep-row-{}", dep.id))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(1.0)
+                            .child(text(dep.name).font(type_::LABEL).color(t.text).truncate())
+                            .child(
+                                text(dep.detail.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(badge_color.alpha(0.16))
+                            .child(text(badge).font(type_::MONO_CAPTION).color(badge_color)),
+                    ),
+                tips,
+                dep.tooltip,
+            ));
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(section_header_with_help(
+            "SYSTEM HARDWARE",
+            "hardware",
+            "Open Knowledge Base: Hardware, GPUs & VRAM Guide",
+            tips,
+            t,
+            accent,
+        ))
+        .child(hw_card)
+        .child(section_header_with_help(
+            "RUNTIME DEPENDENCIES",
+            "dependencies",
+            "Open Knowledge Base: Dependencies & Libraries Explained",
+            tips,
+            t,
+            accent,
+        ))
+        .child(deps_card)
+}
+
+fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let matching = docs_kb::search_articles(&s.kb_search.text);
+    let active_article = if matching.iter().any(|a| a.id == s.kb_article_id) {
+        docs_kb::find_article(&s.kb_article_id)
+    } else if let Some(first) = matching.first() {
+        first
+    } else {
+        docs_kb::find_article(&s.kb_article_id)
+    };
+
+    let search_box = tip(
+        field_input(
+            "kb-search-input",
+            &s.kb_search,
+            "Search wiki (models, bf16, torch, wan, offload)...",
+            t,
+        )
+        .on_edit(|s: &mut State| &mut s.kb_search),
+        tips,
+        "Filter Knowledge Base articles by keyword, model name, error message, or setting name",
+    );
+
+    let mut toc = col()
+        .key("kb-toc")
+        .w_full()
+        .padding(8.0)
+        .gap(4.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            text(format!(
+                "CONTENTS ({}/{})",
+                matching.len(),
+                docs_kb::KB_ARTICLES.len()
+            ))
+            .font(type_::SECTION)
+            .color(t.text_secondary),
+        );
+
+    if matching.is_empty() {
+        toc = toc.child(
+            text("No matching articles. Try searching 'flux', 'wan', 'bfloat16', 'torch', or 'llama'.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        for article in &matching {
+            let is_cur = article.id == active_article.id;
+            let art_id = article.id;
+            toc = toc.child(tip(
+                el().key(format!("kb-toc-{}", article.id))
+                    .role("button")
+                    .label(article.title)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(4.0)
+                    .fill(if is_cur {
+                        accent.alpha(0.18)
+                    } else {
+                        t.control_track.alpha(0.02)
+                    })
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut State| {
+                        s.kb_article_id = art_id.to_owned();
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(article.title)
+                                    .shrink()
+                                    .font(type_::LABEL)
+                                    .color(if is_cur { accent } else { t.text })
+                                    .truncate(),
+                            )
+                            .child(
+                                text(article.category)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    ),
+                tips,
+                article.summary,
+            ));
+        }
+    }
+
+    let mut page = col()
+        .key(format!("kb-article-{}", active_article.id))
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            text(active_article.category.to_ascii_uppercase())
+                .font(type_::MONO_CAPTION)
+                .color(accent),
+        )
+        .child(
+            text(active_article.title)
+                .key("kb-article-title")
+                .font(type_::TITLE)
+                .color(t.text)
+                .wrap(),
+        )
+        .child(
+            text(active_article.summary)
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(hairline(t.separator));
+
+    for sec in active_article.sections {
+        page = page.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(text(sec.heading).font(type_::LABEL).color(t.text).wrap())
+                .child(
+                    text(sec.body)
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+
+    if !active_article.related.is_empty() {
+        let mut links = row().w_full().flex_wrap().gap(6.0);
+        for &rel_id in active_article.related {
+            let rel = docs_kb::find_article(rel_id);
+            links = links.child(tip(
+                el().key(format!("kb-link-{rel_id}"))
+                    .role("button")
+                    .label(format!("Read {}", rel.title))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(4.0)
+                    .fill(t.card)
+                    .hover_fill(accent.alpha(0.20))
+                    .border(1.0, t.card_border)
+                    .on_press(move |s: &mut State| {
+                        s.kb_article_id = rel_id.to_owned();
+                    })
+                    .child(
+                        text(format!("-> {}", rel.title))
+                            .font(type_::MONO_CAPTION)
+                            .color(accent),
+                    ),
+                tips,
+                rel.summary,
+            ));
+        }
+        page = page
+            .child(hairline(t.separator))
+            .child(
+                text("RELATED ARTICLES")
+                    .font(type_::SECTION)
+                    .color(t.text_secondary),
+            )
+            .child(links);
+    }
+
+    col()
+        .key("help-drawer")
+        .w_full()
+        .gap(10.0)
+        .child(search_box)
+        .child(toc)
+        .child(page)
+}
+
+fn preflight_warning_modal(
+    pf: &PreflightPromptState,
+    dark: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let warn_color = tok::accent(3, dark);
+    let ids_for_run = pf.target_ids.clone();
+
+    let mut list = col()
+        .w_full()
+        .max_h(280.0)
+        .scroll(ScrollSpec::default())
+        .gap(8.0);
+
+    for (idx, w) in pf.warnings.iter().enumerate() {
+        let (tag, col_c) = match w.severity {
+            WarningSeverity::Critical => ("CRITICAL", danger),
+            WarningSeverity::Warning => ("WARNING", warn_color),
+        };
+        list = list.child(
+            col()
+                .key(format!("preflight-warn-{idx}"))
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(radius::SM)
+                .fill(col_c.alpha(0.11))
+                .border(1.0, col_c.alpha(0.4))
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .fill(col_c.alpha(0.22))
+                                .child(text(tag).font(type_::MONO_CAPTION).color(col_c)),
+                        )
+                        .child(
+                            text(format!("[{}] {}", w.scope, w.title))
+                                .shrink()
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    text(w.suggestion.clone())
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+
+    let mut action_row = row().gap(8.0).items_center();
+    action_row = action_row.child(tip(
+        secondary_button("preflight-cancel", "Cancel & Adjust", t, accent, |s| {
+            s.preflight_modal = None;
+        }),
+        tips,
+        "Close this dialog so you can adjust System Config or Tuning settings first",
+    ));
+    if pf.missing_deps {
+        action_row = action_row.child(tip(
+            primary_button(
+                "preflight-install-deps",
+                "Install Missing Deps",
+                accent,
+                t.knob,
+                |s| s.spawn_install_dependencies(),
+            ),
+            tips,
+            "Open Settings and automatically create .venv with PyTorch, Diffusers, and FFmpeg",
+        ));
+    }
+    action_row = action_row.child(tip(
+        el().key("preflight-run-anyway")
+            .role("button")
+            .label("Run Anyway")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(12.0)
+            .py(6.0)
+            .radius(radius::SM)
+            .fill(if pf.missing_deps { t.card } else { warn_color })
+            .hover_fill(if pf.missing_deps {
+                t.hover
+            } else {
+                warn_color.mix(Color::WHITE, 0.14)
+            })
+            .border(
+                1.0,
+                if pf.missing_deps {
+                    t.card_border
+                } else {
+                    warn_color
+                },
+            )
+            .on_press(move |s: &mut State| s.execute_planned_queue(ids_for_run.clone()))
+            .child(
+                text("Run Anyway")
+                    .font(type_::LABEL)
+                    .color(if pf.missing_deps { t.text } else { t.knob }),
+            ),
+        tips,
+        "Ignore warnings and start queue execution anyway",
+    ));
+
+    let dialog = col()
+        .key("preflight-modal")
+        .w(540.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Queue Preflight Warnings")
+                        .font(type_::TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    text(format!("{} issue(s)", pf.warnings.len()))
+                        .font(type_::MONO_CAPTION)
+                        .color(warn_color),
+                ),
+        )
+        .child(
+            text("One or more queued settings or dependencies may fail on your detected hardware:")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(list)
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Esc to cancel")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                )
+                .child(action_row),
+        );
+
+    el().key("preflight-modal-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 150))
+        .child(dialog)
 }
 
 fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
@@ -6675,6 +7743,99 @@ fn main() {
                 s.select_tree_node(TreeSelection::WorkItemPrompt("vid-001".to_owned()));
                 s.status_text = "Work item `vid-001` failed: CUDA out of memory".to_owned();
             }),
+            ("help", |s| {
+                s.active_menu = Some(MenuTab::Help);
+                s.drawer_width = 430.0;
+                s.kb_article_id = "models".to_owned();
+                s.hardware = hardware::parse_nvidia_smi_csv(
+                    "NVIDIA GeForce RTX 3080 Ti, 12288, 8.6",
+                    65_536,
+                );
+                s.status_text = "Knowledge Base".to_owned();
+            }),
+            ("preflight", |s| {
+                let mut proj = Project::new("Editorial Studio");
+                proj.system.offload_mode = OffloadMode::None;
+                proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
+                s.active_project = Some(ProjectHandle {
+                    root: PathBuf::from("/projects/editorial-studio"),
+                    project: proj,
+                });
+                s.hardware = Some(HardwareProfile::default());
+                s.deps = DependencyReport {
+                    checked: true,
+                    venv_exists: false,
+                    python_bin_used: "python3".to_owned(),
+                    items: vec![deps::DependencyItem {
+                        id: "torch",
+                        name: "PyTorch (torch)",
+                        required: true,
+                        installed: false,
+                        detail: "not installed".to_owned(),
+                        tooltip: "PyTorch",
+                    }],
+                };
+                s.preflight_modal = Some(PreflightPromptState {
+                    target_ids: vec!["img-001".to_owned()],
+                    missing_deps: true,
+                    warnings: vec![
+                        PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: "Dependencies".to_owned(),
+                            title: "PyTorch (torch) is not installed in .venv".to_owned(),
+                            suggestion: "Click 'Install Missing Deps' to create .venv with PyTorch and diffusers.".to_owned(),
+                        },
+                        PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: "Hardware".to_owned(),
+                            title: "No supported GPU detected (CPU-only)".to_owned(),
+                            suggestion: "Install NVIDIA CUDA drivers, AMD ROCm, or run on Apple Silicon.".to_owned(),
+                        },
+                    ],
+                });
+                s.status_text = "Review hardware & dependency warnings before running".to_owned();
+            }),
+            ("settings-deps", |s| {
+                s.active_menu = Some(MenuTab::Settings);
+                s.drawer_width = 360.0;
+                s.hardware = hardware::parse_nvidia_smi_csv(
+                    "NVIDIA GeForce RTX 3080 Ti, 12288, 8.6",
+                    65_536,
+                );
+                s.deps = DependencyReport {
+                    checked: true,
+                    venv_exists: false,
+                    python_bin_used: "python3".to_owned(),
+                    items: vec![
+                        deps::DependencyItem {
+                            id: "venv",
+                            name: "Python .venv",
+                            required: true,
+                            installed: false,
+                            detail: "missing .venv/".to_owned(),
+                            tooltip: "Python venv",
+                        },
+                        deps::DependencyItem {
+                            id: "torch",
+                            name: "PyTorch (torch)",
+                            required: true,
+                            installed: false,
+                            detail: "not installed".to_owned(),
+                            tooltip: "PyTorch",
+                        },
+                        deps::DependencyItem {
+                            id: "ffmpeg",
+                            name: "FFmpeg / Video I/O",
+                            required: true,
+                            installed: true,
+                            detail: "ffmpeg version 7.1".to_owned(),
+                            tooltip: "FFmpeg",
+                        },
+                    ],
+                };
+                s.status_text =
+                    "Missing 2 deps — open Settings -> Dependencies to install".to_owned();
+            }),
         ],
         ..AppSpec::new("ligma", (1120.0, 720.0), State::default, view)
     });
@@ -7230,5 +8391,73 @@ mod tests {
         rt.pointer_up(sax, say);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("settings-json-editor").is_some());
+    }
+
+    #[test]
+    fn title_warnings_preflight_modal_adapter_hidden_and_knowledge_base_work() {
+        let mut proj = Project::new("Preflight Demo");
+        proj.system.offload_mode = OffloadMode::None;
+        proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
+
+        let mut init_state = State::default();
+        init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+            root: PathBuf::from("/tmp/preflight"),
+            project: proj,
+        })));
+        // Simulate CPU-only hardware + missing torch dependency.
+        init_state.apply_event(AppEvent::HardwareDetected(HardwareProfile::default()));
+        init_state.apply_event(AppEvent::DepsChecked(DependencyReport {
+            checked: true,
+            venv_exists: false,
+            python_bin_used: "python3".to_owned(),
+            items: vec![deps::DependencyItem {
+                id: "torch",
+                name: "PyTorch (torch)",
+                required: true,
+                installed: false,
+                detail: "not installed".to_owned(),
+                tooltip: "PyTorch",
+            }],
+        }));
+        init_state.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+        rt.frame(1.0 / 60.0);
+
+        // Title bar displays both hardware warning and missing-dependency warning pills.
+        assert!(rt.find("title-hw-warning").is_some());
+        assert!(rt.find("title-deps-warning").is_some());
+
+        // Simple Tuning view must NOT show a manual Adapter dropdown (auto-selected from Model).
+        assert!(rt.find("dd-wi-model").is_some());
+        assert!(rt.find("dd-wi-adapter").is_none());
+
+        // Knowledge Base icon is pinned at the bottom of the left menu rail below HF.
+        let (_, hf_y) = rt.find("menu-hf").unwrap();
+        let (_, help_y) = rt.find("menu-help").unwrap();
+        assert!(help_y > hf_y + 100.0);
+
+        // Clicking Run Queue triggers the Queue Preflight Warnings modal instead of blindly running.
+        rt.click("queue-run-btn");
+        assert!(rt.find("preflight-modal").is_some());
+        assert!(rt.find("preflight-install-deps").is_some());
+        assert!(rt.find("preflight-run-anyway").is_some());
+
+        // Dismiss preflight modal cleanly.
+        rt.click("preflight-cancel");
+        assert!(rt.find("preflight-modal").is_none());
+
+        // Open Knowledge Base via bottom ? icon and follow a cross-article link.
+        rt.click("menu-help");
+        assert!(rt.find("help-drawer").is_some());
+        assert!(rt.find("kb-search-input").is_some());
+        assert!(rt.find("kb-toc-hardware").is_some());
+        rt.click("kb-toc-hardware");
+        assert_eq!(rt.state.kb_article_id, "hardware");
+        assert!(rt.find("kb-article-hardware").is_some());
     }
 }

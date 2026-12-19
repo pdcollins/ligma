@@ -1,0 +1,304 @@
+//! Embedded Wiki-style Knowledge Base for ligma.
+//! Provides searchable, cross-linked documentation covering supported models, diffusion
+//! concepts, local LLMs, hardware & VRAM trade-offs, every project/work-item setting,
+//! and the full dependency stack.
+
+#[derive(Clone, Copy, Debug)]
+pub struct KbSection {
+    pub heading: &'static str,
+    pub body: &'static str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KbArticle {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub sections: &'static [KbSection],
+    pub related: &'static [&'static str],
+}
+
+pub const KB_ARTICLES: &[KbArticle] = &[
+    KbArticle {
+        id: "overview",
+        category: "Getting Started",
+        title: "Welcome & How ligma Works",
+        summary: "Architecture overview: how the native Rust UI orchestrates local LLMs and PyTorch diffusion workers.",
+        sections: &[
+            KbSection {
+                heading: "What ligma Is",
+                body: "ligma (Local Image Generation and Media Application) is a native desktop orchestrator built in Rust with the Rune GPU UI engine. Every project is a portable folder containing a `project.json` manifest alongside `assets/`, `prompts/`, and `outputs/`.",
+            },
+            KbSection {
+                heading: "Two-Phase Execution Pipeline",
+                body: "When you click Run Queue, ligma resolves all work item dependencies into a topological DAG (grouping consecutive items that share the same model for fast pipeline reuse) and executes in two VRAM-safe phases:\n\
+1. Phase 1 (Optional Local LLM Prompt Expansion): If any queued item enables Expand Prompt, ligma boots `llama-server` on loopback (127.0.0.1), refines each prompt using packaged model-specific prompting guides, saves the result separately so your original prompt is never overwritten, and shuts `llama-server` down completely to release 100% of VRAM.\n\
+2. Phase 2 (Python Diffusion Worker): ligma launches `worker/main.py` inside your `.venv/` over JSONL stdio, streams live step progress, captures full tracebacks/stderr on error, and automatically continues independent work items even if one item fails or crashes.",
+            },
+            KbSection {
+                heading: "Simple vs. Advanced Mode",
+                body: "Every JSON configuration (Application Config, System Config, and Work Item Tuning) opens in Simple mode by default—showing only dropdowns, toggles, and fields relevant to your chosen model. Flip to Advanced anytime to inspect or edit the underlying raw JSON directly.",
+            },
+        ],
+        related: &["hardware", "models", "work-items", "dependencies"],
+    },
+    KbArticle {
+        id: "hardware",
+        category: "Getting Started",
+        title: "Hardware, GPUs & VRAM Guide",
+        summary: "Understanding VRAM vs. System RAM, GPU architectures (Ampere/Ada/Blackwell/MPS/ROCm), and offload strategies.",
+        sections: &[
+            KbSection {
+                heading: "Why VRAM Matters Most",
+                body: "Modern 9B–27B diffusion checkpoints weigh 15–40 GB in bfloat16. GPU VRAM is ultra-fast (~600–1000 GB/s), while system RAM is much larger (32–128 GB) but connected over PCIe (~16–32 GB/s). Offloading lets a 12 GB GPU run 38 GB models by keeping inactive layers in system RAM and streaming active layers to VRAM on demand.",
+            },
+            KbSection {
+                heading: "GPU Architecture Features",
+                body: "• NVIDIA Turing (RTX 2060–2080 Ti, sm_75): Supports FP16 tensor cores, NO native bfloat16—use Precision = float16.\n\
+• NVIDIA Ampere (RTX 3060–3090, RTX 3080 Ti 12 GB, sm_86): Native bfloat16 + TF32 (fast FP32 matmuls). No native FP8—prefer BF16 + offload or 4-bit NF4.\n\
+• NVIDIA Ada Lovelace (RTX 4060–4090, sm_89) & Blackwell (RTX 5070–5090, sm_120): Native BF16, TF32, and FP8.\n\
+• Apple Silicon (M1–M4 Pro/Max/Ultra): Uses Metal (MPS) unified memory (~75% of RAM usable by GPU). M2+ supports BF16; M1 works best in FP16.\n\
+• AMD ROCm (RX 7800/7900 XT/XTX, 9070 XT): Supported on Linux with ROCm PyTorch wheels.",
+            },
+            KbSection {
+                heading: "Proven Settings by VRAM Tier",
+                body: "• 8–12 GB VRAM (e.g. RTX 3080 Ti 12 GB + 64 GB RAM): Use Sequential CPU Offload or Group Leaf Offload (with `use_stream: false`) + VAE Tiling + VAE Slicing + `max_reference_dim: 768–1024`. For Ideogram 4.6, 4-bit NF4 + Model CPU Offload is much faster than unquantized sequential offload.\n\
+• 16–24 GB VRAM (RTX 4080 / 3090 / 4090): Model CPU Offload works great for FLUX.2-klein, Qwen-Image-Edit GGUF, and Wan 2.2 TI2V-5B.\n\
+• 32–48+ GB VRAM (RTX 5090 / A6000 / 64 GB+ Mac): Set Offload Mode = None for maximum speed on most models.",
+            },
+        ],
+        related: &["system-config", "models", "diffusion"],
+    },
+    KbArticle {
+        id: "models",
+        category: "Models",
+        title: "Supported Models Deep Dive",
+        summary: "How FLUX.2-klein, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2, and Qwen4 work—and what auto-selected adapters do.",
+        sections: &[
+            KbSection {
+                heading: "What Are Models vs. Adapters?",
+                body: "Each model family in Hugging Face `diffusers` has a completely different Python pipeline class and parameter contract (for example, Ideogram 4.6 expects nested `reference_images=[[...]]`, Qwen-Image-Edit requires `true_cfg_scale` + `negative_prompt`, and Wan 2.2 loads an FP32 VAE). In Simple mode, ligma hides this plumbing and automatically picks the matching internal adapter when you select an installed model.",
+            },
+            KbSection {
+                heading: "FLUX.2-klein (9B / 9B-KV / FP8)",
+                body: "Step-distilled 9B flow-matching image model (`Flux2KleinKVPipeline`) paired with Qwen3-8B text encoder.\n\
+• Sweet spot: 4–8 steps (distilled—never needs 30+ steps or a negative prompt!).\n\
+• KV-Caching: Step 0 encodes reference images and caches K/V attention projections for ~2x faster multi-reference editing.\n\
+• Grid: Width and height must be multiples of 16 (~1 MP like 1024x1024 or 1344x768).",
+            },
+            KbSection {
+                heading: "Ideogram 4.6-dev (T2I, Typography & Surgical Edits)",
+                body: "9.3B single-stream DiT + Qwen3-VL-8B (`Ideogram46Pipeline`, gated on HF).\n\
+• Strengths: Accurate text rendering, structured JSON layout prompts (0–1000 bbox grid), and chained surgical multi-turn edits.\n\
+• 12-step CFG-free default (or 4 steps with the TurboTime LoRA).\n\
+• VRAM: ~38 GB BF16—on 12 GB GPUs use Group Leaf Offload (requires ≥48 GB RAM) or 4-bit NF4 (`bitsandbytes`) + Model CPU Offload.",
+            },
+            KbSection {
+                heading: "Qwen-Image-Edit-2511 (Diffusers & GGUF)",
+                body: "20.4B instruction-driven editing transformer + Qwen2.5-VL-8B (`QwenImageEditPlusPipeline`, Apache 2.0).\n\
+• Crucial rule: Standard `guidance_scale` is ignored! Use `True CFG Scale` (~4.0) alongside a non-empty `Negative Prompt` (even a single space activates CFG).\n\
+• GGUF support: `.gguf` files contain only the quantized transformer (Q4_K_M ~12.8 GB floor); VAE and Qwen2.5-VL load from the base repo.",
+            },
+            KbSection {
+                heading: "Wan 2.2 / Wan 2.1 Video (TI2V-5B & I2V-A14B)",
+                body: "High-fidelity text-to-video, image-to-video, and first-to-last-frame video generation (`WanImageToVideoPipeline` / `WanPipeline`).\n\
+• TI2V-5B: 5B dense, 720p (704x1280, multiples of 32), 121 frames @ 24 fps.\n\
+• I2V-A14B: 27B Mixture-of-Experts (14B active high-noise + low-noise experts) supporting dual `Guidance Scale` + `Guidance Scale 2`, 81 frames @ 16 fps.\n\
+• Rules: Frame count MUST satisfy `4n + 1` (49, 81, 121). `AutoencoderKLWan` always loads in FP32 for clean color/motion.",
+            },
+        ],
+        related: &["diffusion", "local-llm", "hardware", "work-items"],
+    },
+    KbArticle {
+        id: "diffusion",
+        category: "Concepts",
+        title: "How Diffusion & Generation Work",
+        summary: "Latent space, denoising steps, CFG vs. True CFG, Flow Matching, schedulers, seeds, and VAE tiling.",
+        sections: &[
+            KbSection {
+                heading: "Latent Space & VAE",
+                body: "Diffusion models do not operate directly on raw RGB pixels. A Variational Autoencoder (VAE) compresses images/videos into a compact latent tensor (8x–16x smaller per side). After denoising completes, the VAE decodes latents back into pixels. Because VAE decode allocates huge temporary feature maps, enabling VAE Tiling and VAE Slicing prevents out-of-memory crashes at the final step.",
+            },
+            KbSection {
+                heading: "Steps & Distilled vs. Base Models",
+                body: "Generation starts from pure Gaussian noise (determined by your Seed) and iteratively predicts velocity/noise to reach the image described by your prompt.\n\
+• Distilled models (FLUX.2-klein, Ideogram TurboTime LoRA) bake the trajectory into 4–12 steps—raising steps too high wastes time and can over-sharpen or distort.\n\
+• Base/video models (Qwen-Image-Edit, Wan 2.2) typically need 25–50 steps for crisp motion and detail.",
+            },
+            KbSection {
+                heading: "CFG, True CFG & Negative Prompts",
+                body: "Classifier-Free Guidance (CFG) runs two passes per step—one with your prompt and one with the Negative Prompt—and amplifies the difference by `guidance_scale`.\n\
+• Higher CFG adheres more strictly to the prompt, but too high causes oversaturated/burnt textures.\n\
+• Distilled models like FLUX.2-klein do NOT use CFG or negative prompts.\n\
+• Qwen-Image-Edit uses `true_cfg_scale` (set ~4.0 + a negative prompt).",
+            },
+            KbSection {
+                heading: "Flow Shift & Schedulers (Wan 2.2)",
+                body: "Rectified flow models use a `flow_shift` parameter to allocate more denoising budget to global motion/composition early on (higher shift like 5.0 for 720p/14B; lower 3.0–3.5 for 480p/5B). `UniPC Multistep` converges smoothly in 25–40 steps, while `FlowMatch Euler` is simpler and deterministic.",
+            },
+        ],
+        related: &["models", "system-config", "work-items"],
+    },
+    KbArticle {
+        id: "local-llm",
+        category: "Concepts",
+        title: "Local LLMs & Prompt Expansion",
+        summary: "How llama-server runs GGUF text models (like Qwen4), expands queued prompts with packaged guides, and frees VRAM.",
+        sections: &[
+            KbSection {
+                heading: "How Local LLM Inference Works",
+                body: "`llama.cpp` (`llama-server`) runs quantized GGUF large language models locally over a loopback-only HTTP OpenAI-compatible API (`127.0.0.1:<free_port>`). Models are compressed to 4–8 bits per weight (GGUF) so a 35B MoE model like `unsloth/Qwen4-35B-A3B-GGUF` runs efficiently across GPU VRAM + system RAM.",
+            },
+            KbSection {
+                heading: "GGUF Quants & GPU Layers (-ngl)",
+                body: "• `Q4_K_M` / `UD-Q4_K_M`: Best balance of quality and memory footprint.\n\
+• `Q6_K` / `Q8_0`: Near-lossless quality when memory allows.\n\
+• `GPU Layers (-ngl)`: Use `all` if the GGUF fits entirely in VRAM. On a 12 GB GPU running a 35B GGUF (~22 GB), set `-ngl` to a partial number (e.g., `24` or `auto`) so excess layers stay in your 64 GB system RAM cleanly without OOM.",
+            },
+            KbSection {
+                heading: "Packaged Prompt Guides & Preservation",
+                body: "ligma compiles its model-specific prompting guides directly into the application binary. When you enable Expand Prompt on a work item, Phase 1 boots `llama-server`, injects the exact guide for that item's target model (e.g., FLUX prose rules, Ideogram 4.6 0–1000 bbox JSON schema, or Wan 2.2's 4-layer motion formula), strips any `<think>...</think>` reasoning tags, saves the enhanced prompt to a separate `Expanded Prompt` field (never overwriting your original prompt!), and immediately shuts down `llama-server` before Phase 2 diffusion loads.",
+            },
+        ],
+        related: &["system-config", "models", "dependencies"],
+    },
+    KbArticle {
+        id: "system-config",
+        category: "Reference",
+        title: "Project System Config Reference",
+        summary: "Complete guide to every project-level hardware, precision, offload, and Local LLM setting.",
+        sections: &[
+            KbSection {
+                heading: "Device & Precision (dtype)",
+                body: "• Device (`Auto`, `CUDA`, `MPS`, `CPU`): Auto picks CUDA on Linux NVIDIA or MPS on Apple Silicon.\n\
+• Precision (`bfloat16`, `float16`, `float32`):\n\
+  - `bfloat16` (Recommended on RTX 30xx/40xx/50xx & M2+): Same wide dynamic range as FP32 (prevents NaN black frames) at half the memory.\n\
+  - `float16`: Best for older GPUs without native BF16 (RTX 20xx Turing, Apple M1).\n\
+  - `float32`: Double the VRAM, much slower—rarely needed except internally for Wan's VAE (handled automatically).",
+            },
+            KbSection {
+                heading: "VRAM Offload & Quantization",
+                body: "• Sequential CPU Offload: Streams individual layers on demand. Fits almost any model into 12 GB VRAM, slowest speed.\n\
+• Group Leaf Offload: Asynchronously streams leaf groups from pinned RAM. Much faster than sequential offload on 12 GB GPUs with 48–64 GB host RAM (keep `group_offload_use_stream: false` on 12 GB).\n\
+• Model CPU Offload: Swaps whole components (Text Encoder ↔ Transformer ↔ VAE). Ideal for 16–24 GB GPUs or 4-bit NF4 on 12 GB.\n\
+• None (Full GPU): Entire pipeline stays in VRAM (needs 24–48+ GB).\n\
+• Quantization (`None`, `4-bit NF4`, `GGUF`): Shrinks weights so large transformers fit in less VRAM.",
+            },
+            KbSection {
+                heading: "Memory & Workflow Toggles",
+                body: "• Max Ref Dim (default 768): Downscales reference images before encoding so multi-ref attention doesn't blow up VRAM.\n\
+• VAE Tiling / VAE Slicing: Splits final image/video decode into chunks to eliminate end-of-generation OOM spikes.\n\
+• Reuse Pipeline: Keeps the loaded model resident across consecutive queued items using the same checkpoint.\n\
+• Skip Existing Outputs: Lets you resume a multi-item batch without regenerating finished clips/frames.",
+            },
+        ],
+        related: &["hardware", "work-items", "local-llm"],
+    },
+    KbArticle {
+        id: "work-items",
+        category: "Reference",
+        title: "Work Items, Tuning & Chaining",
+        summary: "Organizing multi-stage image/video workflows, chaining outputs into downstream inputs, and reading failure reports.",
+        sections: &[
+            KbSection {
+                heading: "Work Item Types & Chaining (DAG)",
+                body: "Projects hold any number of Image (`IMG`), Video (`VID`), and Concat (`CAT`) work items. You can attach project files from `assets/` OR chain an upstream work item's output directly into a downstream item:\n\
+• Reference: Character/wardrobe/style reference for FLUX.2, Ideogram 4.6, or Qwen-Image-Edit.\n\
+• First Frame / Last Frame: Start and optional end keyframes for Wan 2.2 I2V / FLF2V bridges.\n\
+• Video Clip: Ordered video segments fed into a lossless FFmpeg Concat step.\n\
+When you run the queue, ligma automatically sorts dependencies in topological order and checks for cycles.",
+            },
+            KbSection {
+                heading: "Editing, Renaming & Context Menu",
+                body: "• Double-click any work item name in the tree to rename it inline (`Enter` confirms, `Esc` cancels).\n\
+• Right-click a work item for Rename, Run This Item, Queue/Unqueue, Edit Tuning, Duplicate, Chain Previous Output, View Error Report, or Delete.\n\
+• Periodic autosave persists changes to `project.json` in the background (configurable in Settings).",
+            },
+            KbSection {
+                heading: "Error Resilience & Failure Reports",
+                body: "If a work item fails (e.g., CUDA OOM, missing library, or worker crash), ligma captures the full Python traceback, stderr logs, and exit code into a read-only Error Report shown in the Preview panel (with a one-click Copy Log button). Downstream items that depend on the failed output are cleanly marked skipped, while independent items continue running.",
+            },
+        ],
+        related: &["models", "diffusion", "system-config"],
+    },
+    KbArticle {
+        id: "dependencies",
+        category: "Architecture",
+        title: "Dependencies & Libraries Explained",
+        summary: "Every tool and Python library ligma uses, how they fit together, and fixing 'No module named torch'.",
+        sections: &[
+            KbSection {
+                heading: "Fixing 'No module named torch'",
+                body: "This error means ligma's repo-local Python virtual environment (`.venv/`) hasn't been created or populated with PyTorch yet, so ligma fell back to your bare system `python3`.\n\
+Fix: Open the Settings menu (top-left gear icon) → scroll to Dependencies → click 'Install Required Dependencies'. ligma will create `.venv/`, install PyTorch for your GPU, and install Diffusers, Transformers, Accelerate, Pillow, GGUF, OpenCV, and ImageIO-FFmpeg automatically.",
+            },
+            KbSection {
+                heading: "How the Stack Fits Together",
+                body: "• Rust + Rune: Renders the 60 FPS GPU interface, manages config/projects, runs hardware preflight checks, and supervises subprocesses so nothing is orphaned if ligma closes.\n\
+• PyTorch (`torch`): Executes GPU matrix math over CUDA (NVIDIA), ROCm (AMD), or MPS (Apple Silicon).\n\
+• Diffusers (`diffusers`): High-level image/video pipelines (FLUX.2, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2).\n\
+• Transformers (`transformers`): Runs the language/vision encoders (Qwen3, Qwen3-VL, Qwen2.5-VL, UMT5-XXL).\n\
+• Accelerate (`accelerate`): Coordinates CPU/GPU memory offloading.\n\
+• BitsAndBytes & GGUF: Enable 4-bit NF4 and K-quant weight loading for 12–16 GB VRAM.\n\
+• Pillow, OpenCV & FFmpeg (`imageio-ffmpeg`): Handle image resizing, video frame encoding, and lossless clip concatenation.\n\
+• `llama.cpp` (`llama-server`): Optional fast C++ server for local GGUF LLM prompt expansion.",
+            },
+        ],
+        related: &["overview", "hardware", "local-llm"],
+    },
+];
+
+pub fn find_article(id: &str) -> &'static KbArticle {
+    KB_ARTICLES
+        .iter()
+        .find(|a| a.id == id)
+        .unwrap_or(&KB_ARTICLES[0])
+}
+
+/// Filters Knowledge Base articles matching `query` across title, category, summary,
+/// section headings, and section body text (case-insensitive substring match).
+pub fn search_articles(query: &str) -> Vec<&'static KbArticle> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return KB_ARTICLES.iter().collect();
+    }
+    KB_ARTICLES
+        .iter()
+        .filter(|a| {
+            a.title.to_ascii_lowercase().contains(&q)
+                || a.category.to_ascii_lowercase().contains(&q)
+                || a.summary.to_ascii_lowercase().contains(&q)
+                || a.sections.iter().any(|s| {
+                    s.heading.to_ascii_lowercase().contains(&q)
+                        || s.body.to_ascii_lowercase().contains(&q)
+                })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kb_articles_are_valid_searchable_and_cross_linked() {
+        assert!(KB_ARTICLES.len() >= 8);
+        for article in KB_ARTICLES {
+            assert!(!article.sections.is_empty());
+            for rel_id in article.related {
+                assert_eq!(
+                    find_article(rel_id).id,
+                    *rel_id,
+                    "broken KB cross-link `{rel_id}` in `{}`",
+                    article.id
+                );
+            }
+        }
+        let torch_hits = search_articles("No module named torch");
+        assert!(torch_hits.iter().any(|a| a.id == "dependencies"));
+        let bf16_hits = search_articles("bfloat16");
+        assert!(bf16_hits.iter().any(|a| a.id == "system-config"));
+        assert!(bf16_hits.iter().any(|a| a.id == "hardware"));
+    }
+}

@@ -211,7 +211,13 @@ def execute_run_item(
             manager.unload()
         else:
             cleanup_gpu()
-        emit_event({"id": job_id, "event": "error", "message": str(exc), "details": tb})
+        msg = str(exc)
+        if isinstance(exc, ModuleNotFoundError):
+            msg = (
+                f"{msg} — Open Settings -> Dependencies and click "
+                "'Install Required Dependencies' to set up .venv with PyTorch & diffusers."
+            )
+        emit_event({"id": job_id, "event": "error", "message": msg, "details": tb})
 
 
 def main() -> int:
