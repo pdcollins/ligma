@@ -2,7 +2,7 @@
 //! Always invoke `scan_hf_cache` off the Rune UI thread.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -185,12 +185,7 @@ pub fn scan_hf_cache(
         let snapshots_dir = path.join("snapshots");
         let (snapshot_count, snapshot_files) = inspect_snapshots(&snapshots_dir);
 
-        let blobs_dir = path.join("blobs");
-        let size_bytes = if blobs_dir.is_dir() {
-            sum_regular_files(&blobs_dir)
-        } else {
-            sum_regular_files(&snapshots_dir)
-        };
+        let (_, size_bytes) = collect_model_files(&path);
 
         let category = overrides
             .get(&repo_id)
@@ -212,6 +207,8 @@ pub fn scan_hf_cache(
 
 /// Safely removes a cached Hugging Face model directory (`models--*`) that is a direct child
 /// of `hub_dir`. Refuses paths outside `hub_dir` or without the `models--` prefix.
+/// Also prunes any shared blobs under `<hub_dir>/blobs/` that were referenced by the deleted
+/// model and are no longer referenced by any remaining cached repo.
 pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), CacheError> {
     let hub_canon = fs::canonicalize(hub_dir)?;
     let model_canon = fs::canonicalize(model_path)?;
@@ -226,7 +223,26 @@ pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), Cach
             "refusing to delete path outside Hugging Face hub cache",
         )));
     }
+
+    let shared_blobs_canon = fs::canonicalize(hub_canon.join("blobs")).ok();
+    let candidate_shared: Vec<PathBuf> = match &shared_blobs_canon {
+        Some(shared_dir) if shared_dir.is_dir() => {
+            let (files, _) = collect_model_files(&model_canon);
+            files
+                .into_iter()
+                .filter(|p| p.starts_with(shared_dir) && p != shared_dir)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+
     fs::remove_dir_all(&model_canon)?;
+
+    if let Some(shared_dir) = shared_blobs_canon
+        && !candidate_shared.is_empty()
+    {
+        prune_unreferenced_shared_blobs(&hub_canon, &shared_dir, &candidate_shared);
+    }
     Ok(())
 }
 
@@ -253,28 +269,97 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>) {
     (count, files)
 }
 
-fn sum_regular_files(root: &Path) -> u64 {
+/// Collects all unique canonical backing files referenced under a model's `blobs/` and
+/// `snapshots/` directories, following symlinks (including hub-level shared `hub/blobs/`
+/// targets) while deduplicating repeated references across snapshots.
+fn collect_model_files(model_dir: &Path) -> (HashSet<PathBuf>, u64) {
+    let mut seen = HashSet::new();
     let mut total = 0u64;
+    for sub in ["blobs", "snapshots"] {
+        collect_canonical_files(&model_dir.join(sub), &mut seen, &mut total);
+    }
+    (seen, total)
+}
+
+fn collect_canonical_files(root: &Path, seen: &mut HashSet<PathBuf>, total: &mut u64) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                stack.push(entry.path());
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                stack.push(entry_path);
+            } else if ft.is_file() || ft.is_symlink() {
+                let Ok(canon) = fs::canonicalize(&entry_path) else {
+                    continue;
+                };
+                if seen.contains(&canon) {
+                    continue;
+                }
+                if let Ok(target_meta) = fs::metadata(&canon)
+                    && target_meta.is_file()
+                {
+                    *total = total.saturating_add(target_meta.len());
+                    seen.insert(canon);
+                }
             }
         }
     }
-    total
+}
+
+fn prune_unreferenced_shared_blobs(
+    hub_canon: &Path,
+    shared_blobs_canon: &Path,
+    candidates: &[PathBuf],
+) {
+    let Ok(entries) = fs::read_dir(hub_canon) else {
+        return;
+    };
+    let mut still_referenced = HashSet::new();
+    let mut ignored_bytes = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == "blobs" || name == ".locks" {
+            continue;
+        }
+        let repo_dir = entry.path();
+        for sub in ["blobs", "snapshots"] {
+            collect_canonical_files(
+                &repo_dir.join(sub),
+                &mut still_referenced,
+                &mut ignored_bytes,
+            );
+        }
+    }
+
+    for blob in candidates {
+        if still_referenced.contains(blob) {
+            continue;
+        }
+        if !blob.starts_with(shared_blobs_canon) || blob == shared_blobs_canon {
+            continue;
+        }
+        if fs::remove_file(blob).is_ok()
+            && let Some(parent) = blob.parent()
+            && parent != shared_blobs_canon
+            && parent.starts_with(shared_blobs_canon)
+        {
+            // Non-recursive: only removes the `<xx>` shard folder if it is now empty.
+            let _ = fs::remove_dir(parent);
+        }
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -318,7 +403,7 @@ mod tests {
         fs::create_dir_all(&blobs).unwrap();
         fs::create_dir_all(&snap).unwrap();
         fs::write(blobs.join("blob0"), vec![0u8; blob_bytes]).unwrap();
-        fs::write(snap.join(snap_file), b"{}").unwrap();
+        fs::write(snap.join(snap_file), b"").unwrap();
     }
 
     #[test]
@@ -416,5 +501,93 @@ mod tests {
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5 MB");
         assert_eq!(format_bytes(13_743_895_347), "12.8 GB");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_shared_hub_blob_symlinks_without_double_counting() {
+        use std::os::unix::fs::symlink;
+
+        let hub = temp_hub("shared-blobs");
+        let shared_shard = hub.join("blobs").join("ec");
+        fs::create_dir_all(&shared_shard).unwrap();
+        let big_blob = shared_shard.join("ec93f3f7");
+        fs::write(&big_blob, vec![7u8; 16_384]).unwrap();
+
+        let model_dir = hub.join("models--black-forest-labs--FLUX.2-klein-9b-kv");
+        let repo_blobs = model_dir.join("blobs");
+        let snap1 = model_dir.join("snapshots").join("rev1");
+        let snap2 = model_dir.join("snapshots").join("rev2");
+        fs::create_dir_all(&repo_blobs).unwrap();
+        fs::create_dir_all(&snap1).unwrap();
+        fs::create_dir_all(&snap2).unwrap();
+
+        // Small regular config blob inside repo blobs + symlinked large weight blob in hub/blobs.
+        fs::write(repo_blobs.join("cfg_blob"), vec![1u8; 512]).unwrap();
+        symlink("../../blobs/ec/ec93f3f7", repo_blobs.join("weight_blob")).unwrap();
+        // Broken symlink must be ignored safely.
+        symlink("../../blobs/ec/missing", repo_blobs.join("broken_blob")).unwrap();
+
+        // Two snapshots both pointing to the same repo blobs must not double-count.
+        symlink("../../blobs/cfg_blob", snap1.join("model_index.json")).unwrap();
+        symlink(
+            "../../blobs/weight_blob",
+            snap1.join("transformer.safetensors"),
+        )
+        .unwrap();
+        symlink(
+            "../../blobs/weight_blob",
+            snap2.join("transformer.safetensors"),
+        )
+        .unwrap();
+
+        let models = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].repo_id, "black-forest-labs/FLUX.2-klein-9b-kv");
+        assert_eq!(models[0].category, ModelCategory::ImageGeneration);
+        assert_eq!(models[0].snapshot_count, 2);
+        assert_eq!(models[0].size_bytes, 16_384 + 512);
+
+        let _ = fs::remove_dir_all(&hub);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_cached_model_prunes_unreferenced_shared_blobs_only() {
+        use std::os::unix::fs::symlink;
+
+        let hub = temp_hub("delete-shared");
+        let shard_a = hub.join("blobs").join("aa");
+        let shard_shared = hub.join("blobs").join("bb");
+        fs::create_dir_all(&shard_a).unwrap();
+        fs::create_dir_all(&shard_shared).unwrap();
+        let only_a = shard_a.join("aa1111");
+        let shared_ab = shard_shared.join("bb2222");
+        fs::write(&only_a, vec![0u8; 4096]).unwrap();
+        fs::write(&shared_ab, vec![0u8; 8192]).unwrap();
+
+        let model_a = hub.join("models--org--model-a");
+        let model_b = hub.join("models--org--model-b");
+        fs::create_dir_all(model_a.join("blobs")).unwrap();
+        fs::create_dir_all(model_b.join("blobs")).unwrap();
+        symlink("../../blobs/aa/aa1111", model_a.join("blobs/unique")).unwrap();
+        symlink("../../blobs/bb/bb2222", model_a.join("blobs/shared")).unwrap();
+        symlink("../../blobs/bb/bb2222", model_b.join("blobs/shared")).unwrap();
+
+        delete_cached_model(&hub, &model_a).unwrap();
+
+        assert!(!model_a.exists());
+        assert!(
+            !only_a.exists(),
+            "unreferenced shared blob should be pruned"
+        );
+        assert!(!shard_a.exists(), "empty shard folder should be pruned");
+        assert!(
+            shared_ab.exists(),
+            "shared blob still referenced by model-b must be preserved"
+        );
+        assert!(model_b.exists());
+
+        let _ = fs::remove_dir_all(&hub);
     }
 }
