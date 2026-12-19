@@ -156,6 +156,7 @@ pub(crate) enum AppEvent {
     OnDemandReferenceDescribed {
         work_item_id: String,
         input_idx: usize,
+        source_hash: Option<String>,
         result: Result<String, crate::prompt_expand::ExpansionFailure>,
     },
     OnDemandPromptExpanded {
@@ -3609,6 +3610,14 @@ sys.exit(1)
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("vision-describe-ref", move || {
+            let source_hash = std::fs::read(&abs_path).ok().map(|bytes| {
+                WorkItem::reference_description_fingerprint(
+                    &bytes,
+                    &role_label,
+                    adapter,
+                    &vision_cfg.model_id,
+                )
+            });
             let result = if let Some((host, port, _)) = remote_target {
                 network::remote_describe_reference(
                     &host,
@@ -3637,6 +3646,7 @@ sys.exit(1)
             let _ = tx.send(AppEvent::OnDemandReferenceDescribed {
                 work_item_id,
                 input_idx,
+                source_hash,
                 result,
             });
             waker();
@@ -4698,6 +4708,7 @@ sys.exit(1)
                     work_item_id,
                     input_idx,
                     description,
+                    source_hash,
                 } => {
                     if let Some(handle) = self.active_project.as_mut()
                         && let Some(item) = handle
@@ -4706,7 +4717,11 @@ sys.exit(1)
                             .iter_mut()
                             .find(|w| w.id == work_item_id)
                     {
-                        item.set_input_description(input_idx, description);
+                        if let Some(hash) = source_hash {
+                            item.set_input_description_with_hash(input_idx, description, hash);
+                        } else {
+                            item.set_input_description(input_idx, description);
+                        }
                         if self.tree_selection
                             == (TreeSelection::WorkItemInput {
                                 work_item_id: work_item_id.clone(),
@@ -4858,6 +4873,7 @@ sys.exit(1)
             AppEvent::OnDemandReferenceDescribed {
                 work_item_id,
                 input_idx,
+                source_hash,
                 result,
             } => {
                 self.on_demand_gpu_task = None;
@@ -4871,7 +4887,11 @@ sys.exit(1)
                                 .iter_mut()
                                 .find(|w| w.id == work_item_id)
                         {
-                            item.set_input_description(input_idx, desc);
+                            if let Some(hash) = source_hash {
+                                item.set_input_description_with_hash(input_idx, desc, hash);
+                            } else {
+                                item.set_input_description(input_idx, desc);
+                            }
                             if self.tree_selection
                                 == (TreeSelection::WorkItemInput {
                                     work_item_id: work_item_id.clone(),
@@ -5865,10 +5885,27 @@ mod tests {
             "Hero Portrait"
         );
 
-        // Prompt expansion preserves original prompt and stores expanded_prompt separately.
+        // Reference description + prompt expansion events sync into the client project
+        // with matching source hashes so subsequent runs implicitly skip.
+        {
+            let wi0_mut = &mut rt.state.active_project.as_mut().unwrap().project.work_items[0];
+            wi0_mut.expand_prompt = true;
+            wi0_mut.inputs.push(project::WorkInput::AssetFile {
+                path: "assets/ref.png".to_owned(),
+                role: project::InputRole::Reference,
+            });
+        }
         let orig_prompt = rt.state.active_project.as_ref().unwrap().project.work_items[0]
             .prompt
             .clone();
+        assert!(rt.state.apply_event(AppEvent::QueueEvent(
+            QueueRunEvent::ItemReferenceDescribed {
+                work_item_id: "img-001".to_owned(),
+                input_idx: 0,
+                description: "Reference 1: studio subject".to_owned(),
+                source_hash: Some("deadbeef12345678".to_owned()),
+            }
+        )));
         assert!(
             rt.state
                 .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemPromptExpanded {
@@ -5877,12 +5914,25 @@ mod tests {
                     expanded_negative_prompt: None,
                 }))
         );
+        let llm_model = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .system
+            .local_llm
+            .model_id
+            .clone();
         let wi0 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
         assert_eq!(wi0.prompt, orig_prompt);
+        assert_eq!(wi0.input_description(0), "Reference 1: studio subject");
+        assert!(!wi0.needs_reference_description(0, "deadbeef12345678"));
         assert_eq!(
             wi0.expanded_prompt.as_deref(),
             Some("Expanded rich studio lighting portrait")
         );
+        assert!(!wi0.needs_prompt_expansion(&llm_model));
 
         // Failure event populates read-only ExecutionReport in Preview panel.
         let rep = ExecutionReport {

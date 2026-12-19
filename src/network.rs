@@ -414,10 +414,21 @@ pub struct RemoteOutputMeta {
     pub upstream_items: Vec<WorkItem>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteReferenceDescription {
+    pub work_item_id: String,
+    pub input_idx: usize,
+    pub description: String,
+    #[serde(default)]
+    pub source_hash: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteJobStatus {
     pub summary: QueuedJobSummary,
     pub item_states: BTreeMap<String, WorkItemRunState>,
+    #[serde(default)]
+    pub reference_descriptions: Vec<RemoteReferenceDescription>,
     pub expanded_prompts: BTreeMap<String, (String, Option<String>)>,
     pub reports: BTreeMap<String, ExecutionReport>,
     pub outputs: Vec<RemoteOutputMeta>,
@@ -492,6 +503,7 @@ impl Default for LocalNodeSnapshot {
 struct JobRecord {
     summary: QueuedJobSummary,
     item_states: BTreeMap<String, WorkItemRunState>,
+    reference_descriptions: Vec<RemoteReferenceDescription>,
     expanded_prompts: BTreeMap<String, (String, Option<String>)>,
     reports: BTreeMap<String, ExecutionReport>,
     outputs: Vec<RemoteOutputMeta>,
@@ -615,6 +627,7 @@ impl JobCoordinator {
                 JobRecord {
                     summary,
                     item_states,
+                    reference_descriptions: Vec::new(),
                     expanded_prompts: BTreeMap::new(),
                     reports: BTreeMap::new(),
                     outputs: Vec::new(),
@@ -688,6 +701,7 @@ impl JobCoordinator {
                 JobRecord {
                     summary,
                     item_states,
+                    reference_descriptions: Vec::new(),
                     expanded_prompts: BTreeMap::new(),
                     reports: BTreeMap::new(),
                     outputs: Vec::new(),
@@ -786,6 +800,7 @@ impl JobCoordinator {
         Some(RemoteJobStatus {
             summary: rec.summary.clone(),
             item_states: rec.item_states.clone(),
+            reference_descriptions: rec.reference_descriptions.clone(),
             expanded_prompts: rec.expanded_prompts.clone(),
             reports: rec.reports.clone(),
             outputs: rec.outputs.clone(),
@@ -904,8 +919,18 @@ impl JobCoordinator {
                             QueueRunEvent::ItemReferenceDescribed {
                                 work_item_id,
                                 input_idx,
-                                ..
+                                description,
+                                source_hash,
                             } => {
+                                rec.reference_descriptions.retain(|r| {
+                                    !(r.work_item_id == *work_item_id && r.input_idx == *input_idx)
+                                });
+                                rec.reference_descriptions.push(RemoteReferenceDescription {
+                                    work_item_id: work_item_id.clone(),
+                                    input_idx: *input_idx,
+                                    description: description.clone(),
+                                    source_hash: source_hash.clone(),
+                                });
                                 rec.summary.active_item_name =
                                     item_names.get(work_item_id).cloned();
                                 rec.summary.active_message =
@@ -1609,6 +1634,9 @@ fn handle_http_connection(
             }
         }
         ("POST", "/api/v1/jobs") => {
+            let _ = reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(300)));
             let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
             let staging_dir = std::env::temp_dir()
                 .join("ligma-server-jobs")
@@ -1687,6 +1715,7 @@ fn handle_http_connection(
                     Ok((f, len))
                 }) {
                     Ok((mut file, len)) => {
+                        let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(600)));
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
                         );
@@ -1766,6 +1795,7 @@ fn handle_http_connection(
 fn short_http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .max_idle_connections(0)
         .build()
         .into()
 }
@@ -1951,7 +1981,7 @@ pub fn remote_expand_prompt(
 /// Fetches full `ServerInfo` (hardware, dependencies, cached models, queue) from a LAN server.
 pub fn fetch_server_info(host: &str, port: u16) -> Result<ServerInfo, String> {
     let url = format!("http://{}:{}/api/v1/info", host.trim(), port);
-    let agent = short_http_agent(4);
+    let agent = short_http_agent(8);
     let mut resp = agent
         .get(&url)
         .call()
@@ -2061,25 +2091,38 @@ fn download_remote_output(
 ) -> Result<u64, String> {
     let encoded = percent_encode_query(remote_rel_path);
     let url = format!("http://{host}:{port}/api/v1/jobs/{job_id}/output?path={encoded}");
-    let agent = short_http_agent(180);
-    let mut resp = agent
-        .get(&url)
-        .call()
-        .map_err(|e| format!("Failed downloading `{remote_rel_path}` from server: {e}"))?;
-
+    let agent = short_http_agent(600);
     if let Some(parent) = local_dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating local output dir: {e}"))?;
     }
-    let mut out = BufWriter::new(
-        File::create(local_dest_path)
-            .map_err(|e| format!("Failed creating local output file: {e}"))?,
-    );
-    let mut body_reader = resp.body_mut().as_reader();
-    let written = io::copy(&mut body_reader, &mut out)
-        .map_err(|e| format!("Failed streaming output `{remote_rel_path}`: {e}"))?;
-    out.flush()
-        .map_err(|e| format!("Failed flushing output `{remote_rel_path}`: {e}"))?;
-    Ok(written)
+
+    let mut last_err = String::new();
+    for attempt in 1..=3usize {
+        match agent.get(&url).call() {
+            Ok(mut resp) => {
+                let mut out = BufWriter::new(
+                    File::create(local_dest_path)
+                        .map_err(|e| format!("Failed creating local output file: {e}"))?,
+                );
+                let mut body_reader = resp.body_mut().as_reader();
+                match io::copy(&mut body_reader, &mut out)
+                    .and_then(|written| out.flush().map(|()| written))
+                {
+                    Ok(written) => return Ok(written),
+                    Err(e) => {
+                        last_err = format!("Failed streaming output `{remote_rel_path}`: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!("Failed downloading `{remote_rel_path}` from server: {e}");
+            }
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_secs(attempt as u64 * 2));
+        }
+    }
+    Err(last_err)
 }
 
 /// Parameters for executing a planned project batch on a remote LAN `ligma` server.
@@ -2183,7 +2226,7 @@ pub fn run_remote_queue_blocking<F>(
     };
 
     let submit_url = format!("http://{host}:{port}/api/v1/jobs");
-    let submit_agent = short_http_agent(120);
+    let submit_agent = short_http_agent(300);
     let submit_res = submit_agent
         .post(&submit_url)
         .header("Content-Type", "application/octet-stream")
@@ -2217,11 +2260,12 @@ pub fn run_remote_queue_blocking<F>(
         }
     };
 
-    let poll_agent = short_http_agent(10);
+    let poll_agent = short_http_agent(20);
     let status_url = format!("http://{host}:{port}/api/v1/jobs/{job_id}");
     let cancel_url = format!("http://{host}:{port}/api/v1/jobs/{job_id}/cancel");
 
     let mut last_states: BTreeMap<String, WorkItemRunState> = BTreeMap::new();
+    let mut emitted_ref_descs: BTreeSet<(String, usize, String)> = BTreeSet::new();
     let mut emitted_expanded: BTreeSet<String> = BTreeSet::new();
     let mut emitted_failed: BTreeSet<String> = BTreeSet::new();
     let mut downloaded_outputs: BTreeSet<String> = BTreeSet::new();
@@ -2229,6 +2273,8 @@ pub fn run_remote_queue_blocking<F>(
     let mut completed_count = 0usize;
     let mut failed_count = 0usize;
     let mut poll_errors = 0usize;
+    let mut disconnected_since: Option<std::time::Instant> = None;
+    const MAX_DISCONNECT_DURATION: Duration = Duration::from_secs(600);
 
     loop {
         if cancel.load(Ordering::Relaxed) && !cancel_sent {
@@ -2236,31 +2282,102 @@ pub fn run_remote_queue_blocking<F>(
             cancel_sent = true;
         }
 
-        let status: RemoteJobStatus = match poll_agent
+        let poll_res: Result<RemoteJobStatus, (bool, String)> = match poll_agent
             .get(&status_url)
             .call()
-            .ok()
-            .and_then(|mut r| r.body_mut().read_to_string().ok())
-            .and_then(|s| serde_json::from_str::<RemoteJobStatus>(&s).ok())
         {
-            Some(st) => {
+            Ok(mut r) => match r.body_mut().read_to_string() {
+                Ok(s) => serde_json::from_str::<RemoteJobStatus>(&s)
+                    .map_err(|e| (false, format!("Invalid status JSON: {e}"))),
+                Err(e) => Err((false, format!("Failed reading status body: {e}"))),
+            },
+            Err(ureq::Error::StatusCode(404)) => Err((
+                true,
+                format!(
+                    "Job `{job_id}` no longer exists on {server_display_name} (server may have restarted)."
+                ),
+            )),
+            Err(e) => Err((false, e.to_string())),
+        };
+
+        let status: RemoteJobStatus = match poll_res {
+            Ok(st) => {
                 poll_errors = 0;
+                disconnected_since = None;
                 st
             }
-            None => {
-                poll_errors += 1;
-                if poll_errors >= 15 {
+            Err((fatal, err_msg)) => {
+                if fatal {
                     fail_all(
-                        format!("Lost connection to server {server_display_name}"),
-                        format!("Failed polling {status_url} after 15 consecutive attempts."),
+                        format!("Server {server_display_name} lost job `{job_id}`"),
+                        err_msg,
                         &mut on_event,
                     );
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(400));
+                poll_errors += 1;
+                let since = *disconnected_since.get_or_insert_with(std::time::Instant::now);
+                let elapsed = since.elapsed();
+                if cancel.load(Ordering::Relaxed) {
+                    on_event(QueueRunEvent::QueueCancelled);
+                    return;
+                }
+                if elapsed >= MAX_DISCONNECT_DURATION {
+                    fail_all(
+                        format!("Lost connection to server {server_display_name}"),
+                        format!(
+                            "Failed polling {status_url} for {}s ({poll_errors} attempts). Last error: {err_msg}",
+                            elapsed.as_secs()
+                        ),
+                        &mut on_event,
+                    );
+                    return;
+                }
+                if (poll_errors == 1 || poll_errors.is_multiple_of(5))
+                    && let Some(active_id) = steps
+                        .iter()
+                        .map(|s| s.item.id.as_str())
+                        .find(|id| {
+                            matches!(last_states.get(*id), Some(WorkItemRunState::Running { .. }))
+                        })
+                        .or_else(|| steps.first().map(|s| s.item.id.as_str()))
+                {
+                    on_event(QueueRunEvent::ItemStatus {
+                        work_item_id: active_id.to_owned(),
+                        message: format!(
+                            "[{server_display_name}] Connection hiccup — reconnecting (attempt {poll_errors})..."
+                        ),
+                    });
+                }
+                // Exponential backoff capped at 5s, sleeping in short slices so cancel stays responsive.
+                let backoff_ms = (500u64 << (poll_errors.saturating_sub(1).min(4))).min(5000);
+                let deadline = std::time::Instant::now() + Duration::from_millis(backoff_ms);
+                while std::time::Instant::now() < deadline {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
                 continue;
             }
         };
+
+        // Emit newly generated reference descriptions BEFORE expanded prompts so the client
+        // updates input_descriptions first and computes a matching expansion_fingerprint.
+        for r in &status.reference_descriptions {
+            if emitted_ref_descs.insert((
+                r.work_item_id.clone(),
+                r.input_idx,
+                r.description.clone(),
+            )) {
+                on_event(QueueRunEvent::ItemReferenceDescribed {
+                    work_item_id: r.work_item_id.clone(),
+                    input_idx: r.input_idx,
+                    description: r.description.clone(),
+                    source_hash: r.source_hash.clone(),
+                });
+            }
+        }
 
         // Emit newly expanded prompts.
         for (id, (exp, exp_neg)) in &status.expanded_prompts {
@@ -2372,7 +2489,7 @@ pub fn run_remote_queue_blocking<F>(
             return;
         }
 
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(750));
     }
 }
 

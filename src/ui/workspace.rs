@@ -3933,7 +3933,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                                         h.project.work_items.iter_mut().find(|w| w.id == id_rm)
                                     && inp_idx < wi.inputs.len()
                                 {
-                                    wi.inputs.remove(inp_idx);
+                                    wi.remove_input(inp_idx);
                                     s.sync_json_editor_from_selection();
                                     s.mark_project_dirty();
                                 }

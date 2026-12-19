@@ -370,6 +370,7 @@ pub fn apply_editor_text(
                 item.prompt = text.to_owned();
                 item.expanded_prompt = None;
                 item.expanded_negative_prompt = None;
+                item.expanded_source_hash = None;
             }
             Ok(())
         }
@@ -387,6 +388,7 @@ pub fn apply_editor_text(
             if item.negative_prompt != text {
                 item.negative_prompt = text.to_owned();
                 item.expanded_negative_prompt = None;
+                item.expanded_source_hash = None;
             }
             Ok(())
         }

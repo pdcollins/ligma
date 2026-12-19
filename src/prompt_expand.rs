@@ -1214,6 +1214,7 @@ pub enum VisionDescribeEvent {
         work_item_id: String,
         input_idx: usize,
         description: String,
+        source_hash: String,
     },
     Failed {
         work_item_id: String,
@@ -1242,16 +1243,14 @@ where
         return Vec::new();
     }
 
-    // Collect (step_idx, input_idx, abs_image_path, role_label) for empty image references.
-    let mut targets: Vec<(usize, usize, PathBuf, String)> = Vec::new();
+    // Collect (step_idx, input_idx, abs_image_path, role_label, source_hash) for image
+    // references that are empty or whose underlying image/role/model changed.
+    let mut targets: Vec<(usize, usize, PathBuf, String, String)> = Vec::new();
     for (s_idx, step) in steps.iter().enumerate() {
         if step.skip_unchanged_output.is_some() {
             continue;
         }
         for (i_idx, inp) in step.item.inputs.iter().enumerate() {
-            if !step.item.input_description(i_idx).trim().is_empty() {
-                continue;
-            }
             let rel_path = step
                 .resolved_inputs
                 .get(i_idx)
@@ -1272,9 +1271,20 @@ where
                 continue;
             }
             let abs = project_root.join(rel);
-            if abs.is_file() {
-                targets.push((s_idx, i_idx, abs, inp.role().label().to_owned()));
+            let Ok(bytes) = std::fs::read(&abs) else {
+                continue;
+            };
+            let role_label = inp.role().label().to_owned();
+            let source_hash = WorkItem::reference_description_fingerprint(
+                &bytes,
+                &role_label,
+                step.item.adapter,
+                &cfg.model_id,
+            );
+            if !step.item.needs_reference_description(i_idx, &source_hash) {
+                continue;
             }
+            targets.push((s_idx, i_idx, abs, role_label, source_hash));
         }
     }
 
@@ -1291,7 +1301,7 @@ where
                 details: String::new(),
                 exit_code: None,
             };
-            for (s_idx, _, _, _) in targets {
+            for (s_idx, _, _, _, _) in targets {
                 let id = steps[s_idx].item.id.clone();
                 if !failed_ids.contains(&id) {
                     failed_ids.push(id.clone());
@@ -1311,7 +1321,7 @@ where
         match spawn_llama_server(&llm_cfg, hf_hub_dir, hf_token, port, mmproj.as_deref()) {
             Ok(s) => s,
             Err(failure) => {
-                for (s_idx, _, _, _) in targets {
+                for (s_idx, _, _, _, _) in targets {
                     let id = steps[s_idx].item.id.clone();
                     if !failed_ids.contains(&id) {
                         failed_ids.push(id.clone());
@@ -1326,7 +1336,7 @@ where
         };
 
     if let Err(failure) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
-        for (s_idx, _, _, _) in targets {
+        for (s_idx, _, _, _, _) in targets {
             let id = steps[s_idx].item.id.clone();
             if !failed_ids.contains(&id) {
                 failed_ids.push(id.clone());
@@ -1339,7 +1349,7 @@ where
         return failed_ids;
     }
 
-    for (s_idx, i_idx, abs_path, role_label) in targets {
+    for (s_idx, i_idx, abs_path, role_label, source_hash) in targets {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -1352,11 +1362,16 @@ where
         match request_vision_description(port, cfg, &abs_path, adapter, i_idx, &role_label, &server)
         {
             Ok(desc) => {
-                steps[s_idx].item.set_input_description(i_idx, desc.clone());
+                steps[s_idx].item.set_input_description_with_hash(
+                    i_idx,
+                    desc.clone(),
+                    source_hash.clone(),
+                );
                 on_event(VisionDescribeEvent::Described {
                     work_item_id: item_id,
                     input_idx: i_idx,
                     description: desc,
+                    source_hash,
                 });
             }
             Err(failure) => {
@@ -1502,5 +1517,50 @@ mod tests {
         assert!(wi.needs_prompt_expansion("llm-b"));
         wi.prompt = "Updated prompt".to_owned();
         assert!(wi.needs_prompt_expansion("llm-a"));
+
+        // Re-sync hash, then verify adding a new reference image invalidates expansion.
+        wi.expanded_source_hash = Some(wi.expansion_fingerprint("llm-a"));
+        assert!(!wi.needs_prompt_expansion("llm-a"));
+        wi.inputs.push(crate::project::WorkInput::AssetFile {
+            path: "assets/ref1.png".to_owned(),
+            role: crate::project::InputRole::Reference,
+        });
+        assert!(wi.needs_prompt_expansion("llm-a"));
+
+        // Reference description implicit-skip & content-change invalidation.
+        let h1 = WorkItem::reference_description_fingerprint(
+            b"png-bytes-v1",
+            "Reference",
+            ModelAdapter::Flux2KleinKv,
+            "vision-a",
+        );
+        let h2 = WorkItem::reference_description_fingerprint(
+            b"png-bytes-v2",
+            "Reference",
+            ModelAdapter::Flux2KleinKv,
+            "vision-a",
+        );
+        assert!(wi.needs_reference_description(0, &h1));
+        wi.set_input_description_with_hash(
+            0,
+            "Reference 1: woman in red coat".to_owned(),
+            h1.clone(),
+        );
+        assert!(!wi.needs_reference_description(0, &h1));
+        assert!(wi.needs_reference_description(0, &h2));
+
+        // Manual reference description (empty hash) is never overwritten automatically.
+        wi.set_input_description(0, "Manual custom description".to_owned());
+        assert!(!wi.needs_reference_description(0, &h2));
+
+        // Negative prompt expansion on Wan 2.2 regenerates if expanded_negative_prompt is empty.
+        let mut wan = WorkItem::new_video("wi-wan", "Wan Test");
+        wan.expand_prompt = true;
+        wan.expand_negative_prompt = true;
+        wan.expanded_prompt = Some("Expanded video prompt".to_owned());
+        wan.expanded_source_hash = Some(wan.expansion_fingerprint("llm-a"));
+        assert!(wan.needs_prompt_expansion("llm-a"));
+        wan.expanded_negative_prompt = Some("blurry, warp".to_owned());
+        assert!(!wan.needs_prompt_expansion("llm-a"));
     }
 }

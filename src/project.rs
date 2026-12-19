@@ -680,6 +680,8 @@ pub struct WorkItem {
     pub inputs: Vec<WorkInput>,
     #[serde(default)]
     pub input_descriptions: Vec<String>,
+    #[serde(default)]
+    pub input_description_hashes: Vec<String>,
     pub tuning: ModelTuning,
     pub output_path: String,
     pub queued: bool,
@@ -714,6 +716,7 @@ impl WorkItem {
             expand_negative_prompt: false,
             inputs: Vec::new(),
             input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
             tuning: ModelTuning {
                 seed: 42,
                 steps: 8,
@@ -748,6 +751,7 @@ impl WorkItem {
             expand_negative_prompt: true,
             inputs: Vec::new(),
             input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
             tuning: ModelTuning {
                 seed: 42,
                 steps: 30,
@@ -787,6 +791,7 @@ impl WorkItem {
             expand_negative_prompt: false,
             inputs: Vec::new(),
             input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
             tuning: ModelTuning {
                 steps: 1,
                 fps: Some(24),
@@ -803,13 +808,33 @@ impl WorkItem {
             .unwrap_or("")
     }
 
+    pub fn input_description_hash(&self, idx: usize) -> &str {
+        self.input_description_hashes
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
     pub fn set_input_description(&mut self, idx: usize, desc: String) {
+        self.set_input_description_with_hash(idx, desc, String::new());
+    }
+
+    pub fn set_input_description_with_hash(
+        &mut self,
+        idx: usize,
+        desc: String,
+        source_hash: String,
+    ) {
         if idx >= self.inputs.len() {
             return;
         }
         if self.input_descriptions.len() <= idx {
             self.input_descriptions.resize(idx + 1, String::new());
         }
+        if self.input_description_hashes.len() <= idx {
+            self.input_description_hashes.resize(idx + 1, String::new());
+        }
+        self.input_description_hashes[idx] = source_hash;
         if self.input_descriptions[idx] != desc {
             self.input_descriptions[idx] = desc;
             self.expanded_prompt = None;
@@ -824,15 +849,59 @@ impl WorkItem {
             if idx < self.input_descriptions.len() {
                 self.input_descriptions.remove(idx);
             }
+            if idx < self.input_description_hashes.len() {
+                self.input_description_hashes.remove(idx);
+            }
             self.expanded_prompt = None;
             self.expanded_negative_prompt = None;
             self.expanded_source_hash = None;
         }
     }
 
+    /// Deterministic content fingerprint for Vision LLM reference description caching.
+    /// Hashes the actual image bytes plus role, target adapter, and vision model ID so
+    /// client and remote server produce identical hashes and implicitly skip unchanged inputs.
+    pub fn reference_description_fingerprint(
+        image_bytes: &[u8],
+        role_label: &str,
+        adapter: ModelAdapter,
+        vision_model_id: &str,
+    ) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, image_bytes);
+        mix(&mut h, role_label.as_bytes());
+        mix(&mut h, adapter.id().as_bytes());
+        mix(&mut h, vision_model_id.as_bytes());
+        format!("{h:016x}")
+    }
+
+    /// Returns true if reference `idx` needs Vision LLM description generation:
+    /// - Always true if the description is currently empty.
+    /// - False (implicit skip) if a manual description exists (empty hash) or the stored
+    ///   hash matches `source_hash`.
+    /// - True if a previously auto-generated description's source image/role/model changed.
+    pub fn needs_reference_description(&self, idx: usize, source_hash: &str) -> bool {
+        if self.input_description(idx).trim().is_empty() {
+            return true;
+        }
+        let stored = self.input_description_hash(idx);
+        if stored.is_empty() {
+            return false;
+        }
+        stored != source_hash
+    }
+
     /// Deterministic fingerprint of all inputs to Local LLM prompt expansion.
     /// Used to auto-skip Phase 1 expansion when the prompt, negative prompt,
-    /// reference descriptions, and target model/LLM have not changed.
+    /// reference images/descriptions, and target model/LLM have not changed.
     pub fn expansion_fingerprint(&self, llm_model_id: &str) -> String {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, bytes: &[u8]| {
@@ -843,10 +912,34 @@ impl WorkItem {
             *h ^= 0xff;
             *h = h.wrapping_mul(0x0100_0000_01b3);
         };
+        let effective_adapter = if self.adapter == ModelAdapter::Mock {
+            ModelAdapter::Mock
+        } else {
+            ModelAdapter::infer_for_model(self.kind, &self.model_id)
+        };
         mix(&mut h, self.composite_prompt().as_bytes());
         mix(&mut h, self.negative_prompt.as_bytes());
+        for inp in &self.inputs {
+            match inp {
+                WorkInput::AssetFile { path, role } => {
+                    mix(&mut h, b"asset");
+                    mix(&mut h, path.as_bytes());
+                    mix(&mut h, role.label().as_bytes());
+                }
+                WorkInput::WorkItemOutput { work_item_id, role } => {
+                    mix(&mut h, b"upstream");
+                    mix(&mut h, work_item_id.as_bytes());
+                    mix(&mut h, role.label().as_bytes());
+                }
+                WorkInput::OutputRef { output_id, role } => {
+                    mix(&mut h, b"output_ref");
+                    mix(&mut h, output_id.as_bytes());
+                    mix(&mut h, role.label().as_bytes());
+                }
+            }
+        }
         mix(&mut h, self.model_id.as_bytes());
-        mix(&mut h, self.adapter.id().as_bytes());
+        mix(&mut h, effective_adapter.id().as_bytes());
         mix(
             &mut h,
             if self.expand_negative_prompt {
@@ -860,7 +953,8 @@ impl WorkItem {
     }
 
     /// Returns true if this work item still needs Local LLM expansion (either never
-    /// expanded or its source prompt/negative prompt/references/model changed).
+    /// expanded, missing an expected expanded negative prompt, or its source
+    /// prompt/negative prompt/references/model changed).
     pub fn needs_prompt_expansion(&self, llm_model_id: &str) -> bool {
         if !self.expand_prompt {
             return false;
@@ -869,6 +963,23 @@ impl WorkItem {
             return true;
         };
         if existing.trim().is_empty() {
+            return true;
+        }
+        let effective_adapter = if self.adapter == ModelAdapter::Mock {
+            ModelAdapter::Mock
+        } else {
+            ModelAdapter::infer_for_model(self.kind, &self.model_id)
+        };
+        if self.expand_negative_prompt
+            && matches!(
+                effective_adapter,
+                ModelAdapter::Wan22 | ModelAdapter::QwenImageEdit
+            )
+            && self
+                .expanded_negative_prompt
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
             return true;
         }
         let fp = self.expansion_fingerprint(llm_model_id);

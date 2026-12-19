@@ -32,6 +32,7 @@ pub enum QueueRunEvent {
         work_item_id: String,
         input_idx: usize,
         description: String,
+        source_hash: Option<String>,
     },
     ItemPromptExpanded {
         work_item_id: String,
@@ -300,10 +301,12 @@ pub fn run_queue_blocking<F>(
                 work_item_id,
                 input_idx,
                 description,
+                source_hash,
             } => on_event(QueueRunEvent::ItemReferenceDescribed {
                 work_item_id,
                 input_idx,
                 description,
+                source_hash: Some(source_hash),
             }),
             VisionDescribeEvent::Failed {
                 work_item_id,
