@@ -18,6 +18,9 @@
 
 </div>
 
+> [!NOTE]
+> **AI-Generated Codebase:** This application is entirely generated using a combination of **Gemini Neon**, **Claude Opus**, and **Qwen**.
+
 ---
 
 ## Why ligma?
