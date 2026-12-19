@@ -1545,16 +1545,18 @@ impl State {
         if let Some((text, out_path)) = editor_and_preview {
             self.editor_text = TextEdit::new(&text);
             self.sync_simple_edits_from_selection();
-            if let Some(id) = sel.work_item_id() {
-                if let Some(report) = self.work_item_reports.get(id).cloned() {
-                    self.preview = PreviewContent::Report(report);
-                    return;
+            if !matches!(sel, TreeSelection::WorkItemInput { .. }) {
+                if let Some(id) = sel.work_item_id() {
+                    if let Some(report) = self.work_item_reports.get(id).cloned() {
+                        self.preview = PreviewContent::Report(report);
+                        return;
+                    }
+                    if let Some(out) = out_path {
+                        self.spawn_load_preview(out);
+                    }
                 }
-                if let Some(out) = out_path {
-                    self.spawn_load_preview(out);
-                }
+                return;
             }
-            return;
         }
         if let Some(handle) = self.active_project.clone() {
             match sel {
@@ -2794,6 +2796,7 @@ impl State {
             sel,
             TreeSelection::WorkItemPrompt(_)
                 | TreeSelection::WorkItemNegative(_)
+                | TreeSelection::WorkItemInput { .. }
                 | TreeSelection::SystemConfig
                 | TreeSelection::WorkItemConfig(_)
         ) {
@@ -2870,7 +2873,9 @@ impl State {
                 }
                 false
             }
-            TreeSelection::WorkItemPrompt(_) | TreeSelection::WorkItemNegative(_) => {
+            TreeSelection::WorkItemPrompt(_)
+            | TreeSelection::WorkItemNegative(_)
+            | TreeSelection::WorkItemInput { .. } => {
                 let sel = self.tree_selection.clone();
                 let current = workspace::serialize_selection_for_editor(&handle.project, &sel);
                 if current.as_deref() != Some(self.editor_text.text.as_str())

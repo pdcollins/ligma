@@ -615,6 +615,8 @@ pub struct WorkItem {
     pub expand_prompt: bool,
     pub expand_negative_prompt: bool,
     pub inputs: Vec<WorkInput>,
+    #[serde(default)]
+    pub input_descriptions: Vec<String>,
     pub tuning: ModelTuning,
     pub output_path: String,
     pub queued: bool,
@@ -647,6 +649,7 @@ impl WorkItem {
             expand_prompt: false,
             expand_negative_prompt: false,
             inputs: Vec::new(),
+            input_descriptions: Vec::new(),
             tuning: ModelTuning {
                 seed: 42,
                 steps: 8,
@@ -679,6 +682,7 @@ impl WorkItem {
             expand_prompt: false,
             expand_negative_prompt: true,
             inputs: Vec::new(),
+            input_descriptions: Vec::new(),
             tuning: ModelTuning {
                 seed: 42,
                 steps: 30,
@@ -716,6 +720,7 @@ impl WorkItem {
             expand_prompt: false,
             expand_negative_prompt: false,
             inputs: Vec::new(),
+            input_descriptions: Vec::new(),
             tuning: ModelTuning {
                 steps: 1,
                 fps: Some(24),
@@ -725,6 +730,56 @@ impl WorkItem {
             queued: true,
         }
     }
+    pub fn input_description(&self, idx: usize) -> &str {
+        self.input_descriptions
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_input_description(&mut self, idx: usize, desc: String) {
+        if idx >= self.inputs.len() {
+            return;
+        }
+        if self.input_descriptions.len() <= idx {
+            self.input_descriptions.resize(idx + 1, String::new());
+        }
+        if self.input_descriptions[idx] != desc {
+            self.input_descriptions[idx] = desc;
+            self.expanded_prompt = None;
+            self.expanded_negative_prompt = None;
+        }
+    }
+
+    pub fn remove_input(&mut self, idx: usize) {
+        if idx < self.inputs.len() {
+            self.inputs.remove(idx);
+            if idx < self.input_descriptions.len() {
+                self.input_descriptions.remove(idx);
+            }
+            self.expanded_prompt = None;
+            self.expanded_negative_prompt = None;
+        }
+    }
+
+    /// Concatenates all non-empty per-reference descriptions (in reference order `0..N`)
+    /// ahead of the base `prompt` so both diffusion generation and Local LLM expansion
+    /// receive the complete composite prompt (#5).
+    pub fn composite_prompt(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for idx in 0..self.inputs.len() {
+            let d = self.input_description(idx).trim();
+            if !d.is_empty() {
+                parts.push(d.to_owned());
+            }
+        }
+        let base = self.prompt.trim();
+        if !base.is_empty() {
+            parts.push(base.to_owned());
+        }
+        parts.join("\n\n")
+    }
+
     /// Returns `true` if `self` and `prior` have identical generation-affecting settings
     /// (kind, adapter, model, prompts, prompt format/file, expansion toggle, inputs, and tuning).
     /// Non-output metadata like display `name`, `description`, `queued`, and versioned `output_path`
@@ -740,6 +795,7 @@ impl WorkItem {
             && self.expand_prompt == prior.expand_prompt
             && self.expand_negative_prompt == prior.expand_negative_prompt
             && self.inputs == prior.inputs
+            && self.input_descriptions == prior.input_descriptions
             && self.tuning == prior.tuning
     }
 }
@@ -1970,5 +2026,37 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composite_prompt_prepends_reference_descriptions_and_clears_expanded() {
+        let mut wi = WorkItem::new_image("wi-ref", "Dog Shot");
+        wi.prompt = "The dog sits beside the cozy fireplace.".to_owned();
+        wi.expanded_prompt = Some("Old expanded".to_owned());
+        wi.expanded_negative_prompt = Some("Old neg".to_owned());
+        wi.inputs.push(WorkInput::AssetFile {
+            path: "assets/dog.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        wi.inputs.push(WorkInput::AssetFile {
+            path: "assets/room.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        wi.set_input_description(0, "Reference 1: golden retriever wearing a red scarf".to_owned());
+        wi.set_input_description(1, "Reference 2: stone cabin living room".to_owned());
+
+        assert_eq!(wi.expanded_prompt, None);
+        assert_eq!(wi.expanded_negative_prompt, None);
+        assert_eq!(
+            wi.composite_prompt(),
+            "Reference 1: golden retriever wearing a red scarf\n\nReference 2: stone cabin living room\n\nThe dog sits beside the cozy fireplace."
+        );
+
+        wi.remove_input(0);
+        assert_eq!(wi.inputs.len(), 1);
+        assert_eq!(
+            wi.composite_prompt(),
+            "Reference 2: stone cabin living room\n\nThe dog sits beside the cozy fireplace."
+        );
     }
 }

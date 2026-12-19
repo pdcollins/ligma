@@ -272,84 +272,8 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 )),
         );
 
-    let llm_on = handle.project.system.local_llm.enabled;
-    let llm_model_summary = if handle.project.system.local_llm.model_id.trim().is_empty() {
-        "no model selected".to_owned()
-    } else {
-        handle
-            .project
-            .system
-            .local_llm
-            .model_id
-            .rsplit('/')
-            .next()
-            .unwrap_or(&handle.project.system.local_llm.model_id)
-            .to_owned()
-    };
-    let llm_quick_bar = tip(
-        row()
-            .key("editor-local-llm-bar")
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap(8.0)
-            .px(8.0)
-            .py(4.0)
-            .radius(radius::SM)
-            .fill(if llm_on {
-                accent.alpha(0.12)
-            } else {
-                t.bg.alpha(0.6)
-            })
-            .border(
-                1.0,
-                if llm_on {
-                    accent.alpha(0.4)
-                } else {
-                    t.card_border
-                },
-            )
-            .child(
-                row()
-                    .items_center()
-                    .gap(6.0)
-                    .shrink()
-                    .child(
-                        text("Local LLM Prompt Expansion")
-                            .font(type_::MONO_CAPTION)
-                            .color(if llm_on { t.text } else { t.text_secondary }),
-                    )
-                    .child(
-                        text(format!("({llm_model_summary})"))
-                            .shrink()
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary)
-                            .truncate(),
-                    ),
-            )
-            .child(
-                el().key("editor-local-llm-toggle")
-                    .role("switch")
-                    .checked(llm_on)
-                    .label("Enable Local LLM")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .size(34.0, 18.0)
-                    .radius(9.0)
-                    .fill(if llm_on { accent } else { t.control_off })
-                    .motion(motion::SNAPPY)
-                    .on_press(|s: &mut State| s.toggle_local_llm_enabled())
-                    .child(
-                        el().key("editor-local-llm-toggle-knob")
-                            .size(14.0, 14.0)
-                            .radius(7.0)
-                            .fill(t.knob)
-                            .absolute(if llm_on { 18.0 } else { 2.0 }, 2.0),
-                    ),
-            ),
-        tips,
-        "Toggle Local LLM (llama-server) prompt expansion on or off. Toggling automatically flags previously completed items to re-run with the updated prompt pipeline.",
-    );
+    let llm_on = handle.project.system.local_llm.enabled
+        && !handle.project.system.local_llm.model_id.trim().is_empty();
 
     let mut wi_section = col()
         .key("section-work-items")
@@ -359,8 +283,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         .radius(radius::MD)
         .fill(t.card.alpha(0.45))
         .border(1.0, t.card_border)
-        .child(wi_header)
-        .child(llm_quick_bar);
+        .child(wi_header);
 
     if !s.work_items_collapsed {
         if handle.project.work_items.is_empty() {
@@ -764,6 +687,71 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         tips,
                         "Primary prompt describing what to generate or edit (always preserved verbatim)",
                     ));
+
+                        // 1b. Per-work-item Expand & Autotune toggle directly beneath Prompt (#1)
+                        let id_exp_toggle = item.id.clone();
+                        let adapter_label = item.adapter.label();
+                        let toggle_on = llm_on && item.expand_prompt;
+                        let exp_toggle_tip = if llm_on {
+                            format!(
+                                "Expand & autotune this work item's prompt (including reference descriptions) specifically for {adapter_label} using Local LLM before generation."
+                            )
+                        } else {
+                            "Prompt Expansion unavailable: Enable Local LLM and select a GGUF model in System Config first.".to_owned()
+                        };
+                        let mut exp_switch = el()
+                            .key(format!("tree-wi-{idx}-expand-toggle"))
+                            .role("switch")
+                            .checked(toggle_on)
+                            .label(format!("Expand prompt for {}", item.name))
+                            .focusable(llm_on)
+                            .cursor(if llm_on {
+                                Cursor::Pointer
+                            } else {
+                                Cursor::Default
+                            })
+                            .size(30.0, 16.0)
+                            .radius(8.0)
+                            .fill(if toggle_on { accent } else { t.control_off })
+                            .motion(motion::SNAPPY)
+                            .child(
+                                el().key(format!("tree-wi-{idx}-expand-toggle-knob"))
+                                    .size(12.0, 12.0)
+                                    .radius(6.0)
+                                    .fill(t.knob)
+                                    .absolute(if toggle_on { 16.0 } else { 2.0 }, 2.0),
+                            );
+                        if llm_on {
+                            exp_switch = exp_switch.on_press(move |s: &mut State| {
+                                s.mutate_work_item_autosave(&id_exp_toggle, |wi| {
+                                    wi.expand_prompt = !wi.expand_prompt;
+                                });
+                            });
+                        }
+                        wi_section = wi_section.child(tip(
+                            row()
+                                .w_full()
+                                .pl(26.0)
+                                .pr(8.0)
+                                .py(3.0)
+                                .justify_between()
+                                .items_center()
+                                .gap(6.0)
+                                .opacity(if llm_on { 1.0 } else { 0.48 })
+                                .aria_disabled(!llm_on)
+                                .child(
+                                    text(format!("Prompt Expansion ({adapter_label})"))
+                                        .font(type_::MONO_CAPTION)
+                                        .color(if toggle_on {
+                                            t.text
+                                        } else {
+                                            t.text_secondary
+                                        }),
+                                )
+                                .child(exp_switch),
+                            tips,
+                            exp_toggle_tip,
+                        ));
 
                         // 2. User-authored Negative Prompt (when model supports negative prompts)
                         if caps.uses_negative_prompt {
@@ -3728,6 +3716,8 @@ fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
         };
         let placeholder_text = if is_readonly_expanded {
             "No expanded prompt generated yet. Enable Expand Prompt and run the queue to populate."
+        } else if matches!(s.tree_selection, TreeSelection::WorkItemInput { .. }) {
+            "Optional reference description (e.g. 'golden retriever wearing a red scarf'). Prepended ahead of the main prompt for generation and LLM expansion..."
         } else {
             "Edit prompt or JSON config..."
         };

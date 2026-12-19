@@ -729,7 +729,7 @@ pub(crate) fn context_menu_overlay(
                         && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_rm)
                         && idx_copy < wi.inputs.len()
                     {
-                        wi.inputs.remove(idx_copy);
+                        wi.remove_input(idx_copy);
                         s.sync_json_editor_from_selection();
                         s.mark_project_dirty();
                         s.spawn_save_project();

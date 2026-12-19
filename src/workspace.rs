@@ -335,8 +335,15 @@ pub fn serialize_selection_for_editor(project: &Project, sel: &TreeSelection) ->
             .iter()
             .find(|w| w.id == *id)
             .and_then(|w| serde_json::to_string_pretty(&WorkItemConfigPatch::from_item(w)).ok()),
+        TreeSelection::WorkItemInput {
+            work_item_id,
+            input_idx,
+        } => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *work_item_id)
+            .map(|w| w.input_description(*input_idx).to_owned()),
         TreeSelection::None
-        | TreeSelection::WorkItemInput { .. }
         | TreeSelection::PromptFile(_)
         | TreeSelection::OutputFile(_) => None,
     }
@@ -399,8 +406,19 @@ pub fn apply_editor_text(
             *project = candidate;
             Ok(())
         }
+        TreeSelection::WorkItemInput {
+            work_item_id,
+            input_idx,
+        } => {
+            let item = project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == *work_item_id)
+                .ok_or_else(|| format!("Work item `{work_item_id}` not found"))?;
+            item.set_input_description(*input_idx, text.to_owned());
+            Ok(())
+        }
         TreeSelection::None
-        | TreeSelection::WorkItemInput { .. }
         | TreeSelection::PromptFile(_)
         | TreeSelection::OutputFile(_) => Ok(()),
     }

@@ -142,13 +142,14 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
          {guide_block}"
     );
 
+    let composite = item.composite_prompt();
     let mut user = format!(
         "Target model ID: {}\nResolution: {}x{}\nInputs: {}\n\nUser prompt:\n{}",
         item.model_id,
         item.tuning.width,
         item.tuning.height,
         inputs_desc,
-        item.prompt.trim()
+        composite
     );
     if !item.negative_prompt.trim().is_empty() {
         user.push_str("\n\nUser negative prompt:\n");
@@ -718,7 +719,7 @@ where
             s.skip_unchanged_output.is_none()
                 && s.item.expand_prompt
                 && s.item.adapter.capabilities(&s.item.model_id).uses_prompt
-                && !s.item.prompt.trim().is_empty()
+                && !s.item.composite_prompt().is_empty()
         })
         .map(|(i, _)| i)
         .collect();

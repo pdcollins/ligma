@@ -145,8 +145,20 @@ def resolve_prompt_text(project_root: Path, item: dict[str, Any]) -> str:
     if prompt_file:
         p = project_root / prompt_file
         if p.is_file():
-            return p.read_text(encoding="utf-8").strip()
-    return str(item.get("prompt", "")).strip()
+            base = p.read_text(encoding="utf-8").strip()
+        else:
+            base = str(item.get("prompt", "")).strip()
+    else:
+        base = str(item.get("prompt", "")).strip()
+
+    if item.get("_using_expanded_prompt"):
+        return base
+
+    descs = item.get("input_descriptions") or []
+    parts = [str(d).strip() for d in descs if isinstance(d, str) and str(d).strip()]
+    if base:
+        parts.append(base)
+    return "\n\n".join(parts)
 
 
 def inputs_by_role(project_root: Path, resolved_inputs: list[dict[str, Any]], role: str) -> list[Path]:
