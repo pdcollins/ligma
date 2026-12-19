@@ -19,11 +19,11 @@ Main workspace will be 2 panels split vertically, the left panel will be for edi
 
 -- Project scaffolding
 
-User will be able to create/save a project, all settings for the project, output structure, config/prompts, everything configurable will eventually be part of a Project. Add folder icon in the main menu to select projects, open a project on disk, show existing projects that have been opened/linked.
+User will be able to create/save a project, all settings for the project, output structure, config/prompts, everything configurable will eventually be part of a Project. Add folder icon in the main menu to select projects, open a project on disk, show existing projects that have been opened/linked. The concept of a project should be exportable as a .json config alongside any relevant files, for example a project would have reference images, prompts, models to use, workflows, etc. These aren't defined yet but just to give an idea. Projects will eventually be importable. In the future, a project can be exported from one system, imported into another, executed on a different system, etc. This application will act as both a client and server.
 
 -- Persistant application config
 
-Persistent application settings to maintain non-Project settings, this includes projects that have been opened and are in the project list
+Persistent application settings to maintain non-Project settings, this includes projects that have been opened and are in the project list. See other comments in project structure, also add a gear icon in the main menu which will always be at the top and it will expose global settings as I add them.
 
 -- Huggingface settings
 
