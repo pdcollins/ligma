@@ -97,10 +97,46 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                 );
             }
             card.child(
+                text("Sign in via browser to create a free Read token (stored securely in your OS keychain), or create a new Hugging Face account.")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        tip(
+                            secondary_button(
+                                "hf-browser-signin-btn",
+                                "Get Token in Browser",
+                                t,
+                                accent,
+                                |s: &mut State| s.open_hf_signin_in_browser(),
+                            ),
+                            tips,
+                            "Open Hugging Face in your browser to sign in and generate a read-only access token",
+                        )
+                        .grow(1.0),
+                    )
+                    .child(tip(
+                        secondary_button(
+                            "hf-create-account-btn",
+                            "Create Account",
+                            t,
+                            accent,
+                            |s: &mut State| s.open_hf_signup_in_browser(),
+                        ),
+                        tips,
+                        "Open https://huggingface.co/join in your browser to create a free Hugging Face account",
+                    )),
+            )
+            .child(
                 secret_input(&s.hf_token_input, type_::BODY)
                     .key("hf-token-input")
                     .label("Hugging Face access token")
-                    .placeholder("hf_... (read token)", t.text_secondary)
+                    .placeholder("Paste hf_... read token", t.text_secondary)
                     .w_full()
                     .px(8.0)
                     .py(6.0)
@@ -110,12 +146,16 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                     .color(t.text)
                     .on_secret_edit(|s: &mut State| &mut s.hf_token_input),
             )
-            .child(primary_button(
-                "hf-login-btn",
-                "Sign In",
-                accent,
-                t.knob,
-                |s: &mut State| s.submit_hf_login(),
+            .child(tip(
+                primary_button(
+                    "hf-login-btn",
+                    "Sign In",
+                    accent,
+                    t.knob,
+                    |s: &mut State| s.submit_hf_login(),
+                ),
+                tips,
+                "Verify this Hugging Face access token and store it securely in your OS keychain",
             ))
         }
     };

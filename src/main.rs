@@ -2334,20 +2334,41 @@ impl State {
         self.hf_search_filter = None;
     }
 
-    pub(crate) fn open_hf_model_in_browser(&mut self, repo_id: &str) {
+    pub(crate) fn open_url_in_browser(&mut self, url: &str, status: &str) {
         self.context_menu = None;
+        let url_owned = url.to_owned();
+        self.status_text = status.to_owned();
+        let _ = rune::task::spawn("open-browser-url", move || {
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&url_owned).spawn();
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url_owned)
+                .spawn();
+        });
+    }
+
+    pub(crate) fn open_hf_model_in_browser(&mut self, repo_id: &str) {
         let trimmed = repo_id.trim().trim_matches('/');
         if trimmed.is_empty() {
             return;
         }
         let url = format!("https://huggingface.co/{trimmed}");
-        self.status_text = format!("Opening {url} in browser...");
-        let _ = rune::task::spawn("open-hf-browser", move || {
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&url).spawn();
-            #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
-        });
+        self.open_url_in_browser(&url, &format!("Opening {url} in browser..."));
+    }
+
+    pub(crate) fn open_hf_signin_in_browser(&mut self) {
+        self.open_url_in_browser(
+            "https://huggingface.co/settings/tokens/new?ownUserPermissions=repo.content.read&tokenType=fineGrained",
+            "Opened Hugging Face token page in browser — create a Read token and paste it below",
+        );
+    }
+
+    pub(crate) fn open_hf_signup_in_browser(&mut self) {
+        self.open_url_in_browser(
+            "https://huggingface.co/join",
+            "Opened Hugging Face account sign-up page in browser",
+        );
     }
 
     pub(crate) fn execute_delete_project(&mut self, path: PathBuf) {
