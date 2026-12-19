@@ -35,4 +35,5 @@ Minimal Git-native workflow for one looping worker (local LLM or Gemini). No ext
 
 - Do not force-push `main` or rewrite pushed history.
 - Do not merge to `main` if verification fails.
+- Update `docs/dependencies.md` whenever a task adds, removes, or bumps a dependency, system package, Python package, env var, or model.
 - Keep diffs focused on the current task packet; put follow-up ideas in `INBOX.md`.

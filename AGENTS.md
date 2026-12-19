@@ -12,7 +12,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/python-worker.md`](docs/context/python-worker.md) — Planned Python venv & JSONL stdio IPC.
 - [`docs/context/flux-wan.md`](docs/context/flux-wan.md) — Planned `FluxPipeline`, `WanPipeline`, and prompt expansion notes.
 
-Overview: [`docs/architecture.md`](docs/architecture.md). Task queue & worker loop: [`docs/tasks/README.md`](docs/tasks/README.md).
+Overview: [`docs/architecture.md`](docs/architecture.md). Dependencies & install guide: [`docs/dependencies.md`](docs/dependencies.md). Task queue & worker loop: [`docs/tasks/README.md`](docs/tasks/README.md).
 
 ## Commands
 
@@ -38,4 +38,5 @@ Arch Linux runtime packages for windowed runs (loaded via `dlopen`): `sudo pacma
 - Check Rune layout traps before editing UI (`flex-shrink: 0` by default; `center_y()` centers horizontally in `col()`; borders take 0 pt; text is single-line until `.wrap()`; scroll containers inside `col()` need bounded parent height + `.min_h(0.0)`).
 - After any UI change, verify with `cargo test` and a headless snapshot/tree check (`--snap` + `--tree`) and inspect the rendered PNG.
 - Never commit secrets, local paths, `.venv/`, model weights, or generated `outputs/` media.
+- Whenever adding, removing, or bumping a crate, system package, Python package, env var, or model, update [`docs/dependencies.md`](docs/dependencies.md) in the same change.
 - Keep `docs/context/*.md` terse and factual when updating library versions or APIs.

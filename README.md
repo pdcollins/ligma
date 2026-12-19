@@ -6,7 +6,10 @@ Local Image Generation and Media Application — a native Rust GPU-rendered UI b
 
 ## Prerequisites
 
-- **Rust** (edition `2024`; Rune upstream tests on `1.99.1`, verified locally on `1.100.1`).
+See [`docs/dependencies.md`](docs/dependencies.md) for the full, continuously updated install guide (system tools, Rust, crates, planned Python/PyTorch packages, and models) for both **macOS** and **Arch Linux**.
+
+Quick minimum today:
+- **Rust** (edition `2024`; Rune upstream tests on `1.99.1`, verified locally on `1.100.1`) with `clippy` and `rustfmt`.
   - macOS: Xcode Command Line Tools (`xcode-select --install`).
   - Arch Linux: `sudo pacman -S libxkbcommon wayland` (loaded dynamically at runtime for windowed apps; not needed for headless `--snap`).
 
@@ -38,6 +41,7 @@ AGENTS.md                  # Working rules & commands for coding agents
 docs/
   README.md                # Docs index
   architecture.md          # Planned UI <-> Python worker <-> FLUX/WAN outline
+  dependencies.md          # All required/planned installs (system, Rust, Python, models)
   context/                 # Distilled low-token references for short-context local LLMs (e.g., Qwen4)
     README.md
     rune.md
