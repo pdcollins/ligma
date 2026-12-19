@@ -48,6 +48,9 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
                 crate::project::WorkInput::WorkItemOutput { work_item_id, role } => {
                     format!("upstream work item `{work_item_id}` ({})", role.label())
                 }
+                crate::project::WorkInput::OutputRef { output_id, role } => {
+                    format!("prior output `{output_id}` ({})", role.label())
+                }
             })
             .collect::<Vec<_>>()
             .join(", ")

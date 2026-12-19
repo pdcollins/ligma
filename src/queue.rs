@@ -95,8 +95,21 @@ impl std::error::Error for QueueError {}
 ///
 /// When multiple items are ready simultaneously, preserves model/adapter locality first (to maximize
 /// pipeline reuse in the Python worker) and then original project order.
+#[cfg(test)]
 pub fn plan_execution(
     items: &[WorkItem],
+    target_ids: &[String],
+    include_dependencies: bool,
+) -> Result<Vec<PlannedStep>, QueueError> {
+    plan_execution_with_history(items, &[], target_ids, include_dependencies)
+}
+
+/// Plans a topologically sorted execution sequence for `target_ids`, resolving
+/// `WorkInput::OutputRef { output_id }` against `output_history` so renamed outputs
+/// remain seamlessly linked to downstream work items.
+pub fn plan_execution_with_history(
+    items: &[WorkItem],
+    output_history: &[OutputRecord],
     target_ids: &[String],
     include_dependencies: bool,
 ) -> Result<Vec<PlannedStep>, QueueError> {
@@ -232,6 +245,15 @@ pub fn plan_execution(
                         role: *role,
                         from_work_item: Some(work_item_id.clone()),
                     });
+                }
+                WorkInput::OutputRef { output_id, role } => {
+                    if let Some(rec) = output_history.iter().find(|r| r.id == *output_id) {
+                        resolved_inputs.push(ResolvedInput {
+                            path: rec.path.clone(),
+                            role: *role,
+                            from_work_item: None,
+                        });
+                    }
                 }
             }
         }

@@ -160,6 +160,7 @@ pub(crate) fn context_menu_overlay(
             let rel_show = rel_path.clone();
             let rel_export = rel_path.clone();
             let rel_preview = rel_path.clone();
+            let rel_rename = rel_path.clone();
 
             let mut c = col()
                 .key("output-context-menu")
@@ -186,6 +187,13 @@ pub(crate) fn context_menu_overlay(
             }
 
             c = c
+                .child(context_menu_item(
+                    "ctx-output-rename",
+                    "Rename Output...",
+                    t.text,
+                    t.hover,
+                    move |s| s.begin_rename_output(rel_rename.clone()),
+                ))
                 .child(context_menu_item(
                     "ctx-output-reveal",
                     "Show in File Browser",

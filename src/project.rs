@@ -3,17 +3,71 @@
 //! prompts, inputs (including output-to-input chaining), models, and tuning parameters.
 
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROJECT_FILE: &str = "project.json";
-pub const PROJECT_SCHEMA_VERSION: u32 = 3;
+pub const PROJECT_SCHEMA_VERSION: u32 = 4;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generates an opaque, immutable RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`)
+/// without external crates or `unsafe` code.
+pub fn new_uuid_v4() -> String {
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let seq = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(nanos);
+    h1.write_u64(seq);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u32(std::process::id());
+    h2.write_u64(seq.wrapping_mul(0x517c_c1b7_2722_0a95));
+
+    let hi = splitmix64(h1.finish() ^ nanos);
+    let lo = splitmix64(h2.finish() ^ seq);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    // Set RFC 4122 version 4 and variant 10xx bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -469,12 +523,20 @@ pub enum WorkInput {
         work_item_id: String,
         role: InputRole,
     },
+    /// Anchors directly to a specific historical `OutputRecord` by its immutable UUID so
+    /// renaming that output file never breaks downstream work item inputs.
+    OutputRef {
+        output_id: String,
+        role: InputRole,
+    },
 }
 
 impl WorkInput {
     pub fn role(&self) -> InputRole {
         match self {
-            WorkInput::AssetFile { role, .. } | WorkInput::WorkItemOutput { role, .. } => *role,
+            WorkInput::AssetFile { role, .. }
+            | WorkInput::WorkItemOutput { role, .. }
+            | WorkInput::OutputRef { role, .. } => *role,
         }
     }
 }
@@ -557,10 +619,11 @@ impl Default for WorkItem {
 impl WorkItem {
     pub fn new_image(id: impl Into<String>, name: impl Into<String>) -> Self {
         let id = id.into();
-        let slug = sanitize_id_for_path(&id);
+        let name = name.into();
+        let slug = sanitize_name_for_output(&name, &id);
         Self {
             id,
-            name: name.into(),
+            name,
             description: String::new(),
             kind: WorkItemKind::ImageGenerate,
             adapter: ModelAdapter::Flux2KleinKv,
@@ -587,10 +650,11 @@ impl WorkItem {
 
     pub fn new_video(id: impl Into<String>, name: impl Into<String>) -> Self {
         let id = id.into();
-        let slug = sanitize_id_for_path(&id);
+        let name = name.into();
+        let slug = sanitize_name_for_output(&name, &id);
         Self {
             id,
-            name: name.into(),
+            name,
             description: String::new(),
             kind: WorkItemKind::VideoGenerate,
             adapter: ModelAdapter::Wan22,
@@ -622,10 +686,11 @@ impl WorkItem {
 
     pub fn new_concat(id: impl Into<String>, name: impl Into<String>) -> Self {
         let id = id.into();
-        let slug = sanitize_id_for_path(&id);
+        let name = name.into();
+        let slug = sanitize_name_for_output(&name, &id);
         Self {
             id,
-            name: name.into(),
+            name,
             description: "Lossless ffmpeg concatenation of prior video clips".to_owned(),
             kind: WorkItemKind::VideoConcat,
             adapter: ModelAdapter::VideoConcat,
@@ -665,6 +730,28 @@ impl WorkItem {
     }
 }
 
+fn sanitize_name_for_output(name: &str, fallback_id: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        sanitize_id_for_path(fallback_id)
+    } else {
+        out
+    }
+}
+
 fn sanitize_id_for_path(id: &str) -> String {
     let clean: String = id
         .chars()
@@ -683,9 +770,10 @@ fn sanitize_id_for_path(id: &str) -> String {
     }
 }
 
-/// Immutable record of a generated output file together with a full snapshot of the
-/// work item (and any upstream work items) that produced it, enabling one-click restore
-/// even after the original work item is modified or deleted.
+/// Immutable provenance bundle recorded alongside every generated output file.
+/// Anchored by immutable UUIDs (`id`, `work_item_id`) so the user can freely rename
+/// the output file (`path`) or modify/delete the original work item without losing
+/// one-click restore of the entire producing work item chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutputRecord {
@@ -697,12 +785,13 @@ pub struct OutputRecord {
     pub size_bytes: u64,
     pub work_item_snapshot: WorkItem,
     pub upstream_snapshots: Vec<WorkItem>,
+    pub system_snapshot: Option<SystemConfig>,
 }
 
 impl Default for OutputRecord {
     fn default() -> Self {
         Self {
-            id: "out-0001".to_owned(),
+            id: new_uuid_v4(),
             work_item_id: String::new(),
             work_item_name: String::new(),
             path: String::new(),
@@ -710,6 +799,7 @@ impl Default for OutputRecord {
             size_bytes: 0,
             work_item_snapshot: WorkItem::default(),
             upstream_snapshots: Vec::new(),
+            system_snapshot: None,
         }
     }
 }
@@ -856,30 +946,43 @@ impl Project {
         }
     }
 
-    pub fn next_work_item_id(&self, prefix: &str) -> String {
-        let existing: HashSet<&str> = self.work_items.iter().map(|w| w.id.as_str()).collect();
-        for n in 1..10_000 {
-            let candidate = format!("{prefix}-{n:03}");
-            if !existing.contains(candidate.as_str()) {
+    /// Returns a fresh immutable UUID v4 for a new work item.
+    pub fn next_work_item_id(&self, _prefix: &str) -> String {
+        loop {
+            let candidate = new_uuid_v4();
+            if !self.work_items.iter().any(|w| w.id == candidate) {
                 return candidate;
             }
         }
-        format!("{prefix}-extra")
+    }
+
+    /// Returns a clean, sequential user-facing display name such as `"Image 1"`, `"Video 2"`.
+    pub fn next_work_item_display_name(&self, base: &str) -> String {
+        let existing: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.name.to_ascii_lowercase())
+            .collect();
+        for n in 1..10_000 {
+            let candidate = format!("{base} {n}");
+            if !existing.contains(&candidate.to_ascii_lowercase()) {
+                return candidate;
+            }
+        }
+        format!("{base} New")
     }
 
     pub fn next_output_record_id(&self) -> String {
-        let existing: HashSet<&str> = self.output_history.iter().map(|o| o.id.as_str()).collect();
-        for n in 1..100_000 {
-            let candidate = format!("out-{n:04}");
-            if !existing.contains(candidate.as_str()) {
+        loop {
+            let candidate = new_uuid_v4();
+            if !self.output_history.iter().any(|o| o.id == candidate) {
                 return candidate;
             }
         }
-        "out-extra".to_owned()
     }
 
-    /// Appends a retained `OutputRecord` capturing the full work item snapshot and any
-    /// upstream dependency snapshots that produced `output_path`.
+    /// Appends an immutable `OutputRecord` provenance bundle capturing the full work item
+    /// snapshot, transitive upstream snapshots, and current `SystemConfig`.
     pub fn record_output(
         &mut self,
         output_path: String,
@@ -900,6 +1003,7 @@ impl Project {
             size_bytes,
             work_item_snapshot: produced_item,
             upstream_snapshots: upstream_items,
+            system_snapshot: Some(self.system.clone()),
         };
         // Keep newest first in `output_history` so the Outputs list shows latest creations at top.
         self.output_history.insert(0, record.clone());
@@ -912,14 +1016,18 @@ impl Project {
             .find(|r| r.work_item_id == work_item_id)
     }
 
+    pub fn output_record_by_id(&self, record_id: &str) -> Option<&OutputRecord> {
+        self.output_history.iter().find(|r| r.id == record_id)
+    }
+
     pub fn output_record_by_path(&self, rel_path: &str) -> Option<&OutputRecord> {
         self.output_history.iter().find(|r| r.path == rel_path)
     }
 
-    /// Restores the work item (and any upstream work items in its snapshot chain) from a
-    /// recorded `OutputRecord`. Assigns fresh unique IDs if any original ID is already in use,
-    /// remapping internal `WorkItemOutput` references so the restored chain stays wired cleanly.
-    /// Returns the IDs of the newly added work items (target item last).
+    /// Restores the work item (and any upstream work items in its immutable provenance bundle)
+    /// as brand-new work items with fresh UUIDs, remapping internal `WorkItemOutput` links so
+    /// the restored chain stays cleanly wired without mutating existing work items.
+    /// Returns the UUIDs of the newly created work items (target item last).
     pub fn restore_from_output_record(&mut self, record_id: &str) -> Result<Vec<String>, String> {
         let record = self
             .output_history
@@ -936,20 +1044,19 @@ impl Project {
 
         for mut item in snapshots {
             let old_id = item.id.clone();
-            let id_exists = self.work_items.iter().any(|w| w.id == old_id);
-            let final_id = if id_exists {
-                let prefix = old_id.split('-').next().unwrap_or("wi");
-                let fresh = self.next_work_item_id(prefix);
+            let final_id = self.next_work_item_id("wi");
+            if self
+                .work_items
+                .iter()
+                .any(|w| w.name.eq_ignore_ascii_case(&item.name))
+            {
                 item.name = format!("{} (restored)", item.name);
-                fresh
-            } else {
-                old_id.clone()
-            };
+            }
 
             id_remap.insert(old_id, final_id.clone());
             item.id = final_id.clone();
 
-            // Remap upstream WorkItemOutput references to the newly restored IDs.
+            // Remap upstream WorkItemOutput references to the newly restored UUIDs.
             for inp in &mut item.inputs {
                 if let WorkInput::WorkItemOutput { work_item_id, .. } = inp
                     && let Some(mapped) = id_remap.get(work_item_id.as_str())
@@ -958,25 +1065,99 @@ impl Project {
                 }
             }
 
-            // Ensure output_path matches the restored item ID cleanly while keeping its extension.
-            if id_exists {
-                let ext = Path::new(&item.output_path)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or(if item.kind == WorkItemKind::ImageGenerate {
-                        "png"
-                    } else {
-                        "mp4"
-                    });
-                let slug = sanitize_id_for_path(&final_id);
-                item.output_path = format!("{}/{slug}.{ext}", self.output_dir);
-            }
+            // Assign a clean human-readable output path derived from the restored item name.
+            let ext = Path::new(&item.output_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or(if item.kind == WorkItemKind::ImageGenerate {
+                    "png"
+                } else {
+                    "mp4"
+                });
+            let slug = sanitize_name_for_output(&item.name, &final_id);
+            item.output_path = format!("{}/{slug}.{ext}", self.output_dir);
 
             self.work_items.push(item);
             restored_ids.push(final_id);
         }
 
         Ok(restored_ids)
+    }
+
+    /// Renames an output file on disk (keeping it in the same directory and preserving its
+    /// extension if omitted) and updates `output_history` + any path-based references while
+    /// keeping all UUID anchors (`OutputRecord.id`, `WorkInput::OutputRef`) intact.
+    /// Returns `(old_rel_path, new_rel_path)`.
+    pub fn rename_output_file(
+        &mut self,
+        project_root: &Path,
+        old_rel_path: &str,
+        requested_name: &str,
+    ) -> Result<(String, String), String> {
+        let trimmed = requested_name.trim();
+        if trimmed.is_empty() {
+            return Err("Output filename cannot be empty".to_owned());
+        }
+        if trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.contains('\0')
+        {
+            return Err("Output filename cannot contain path separators or '..'".to_owned());
+        }
+
+        let old_path = Path::new(old_rel_path);
+        let old_ext = old_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let new_file_name = if !old_ext.is_empty() && Path::new(trimmed).extension().is_none() {
+            format!("{trimmed}.{old_ext}")
+        } else {
+            trimmed.to_owned()
+        };
+
+        let parent = old_path
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let new_rel = if parent.is_empty() {
+            new_file_name
+        } else {
+            format!("{parent}/{new_file_name}")
+        };
+        validate_relative_path("output_path", &new_rel).map_err(|e| e.to_string())?;
+
+        if new_rel == old_rel_path {
+            return Ok((old_rel_path.to_owned(), new_rel));
+        }
+
+        let old_abs = project_root.join(old_rel_path);
+        let new_abs = project_root.join(&new_rel);
+        if new_abs.exists() {
+            return Err(format!("An output named `{new_rel}` already exists"));
+        }
+        if old_abs.is_file() {
+            fs::rename(&old_abs, &new_abs)
+                .map_err(|e| format!("Failed renaming output file on disk: {e}"))?;
+        }
+
+        for rec in &mut self.output_history {
+            if rec.path == old_rel_path {
+                rec.path = new_rel.clone();
+            }
+        }
+        for wi in &mut self.work_items {
+            if wi.output_path == old_rel_path {
+                wi.output_path = new_rel.clone();
+            }
+            for inp in &mut wi.inputs {
+                if let WorkInput::AssetFile { path, .. } = inp
+                    && path == old_rel_path
+                {
+                    *path = new_rel.clone();
+                }
+            }
+        }
+
+        Ok((old_rel_path.to_owned(), new_rel))
     }
 
     pub fn validate(&self) -> Result<(), ProjectError> {

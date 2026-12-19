@@ -17,3 +17,9 @@ ureq = "3"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# Optimize third-party crates (notably rune-image / png / flate2) in debug builds so
+# preview image decoding and UI rendering stay fast during `cargo run` without slowing
+# down incremental rebuilds of `ligma` itself.
+[profile.dev.package."*"]
+opt-level = 2

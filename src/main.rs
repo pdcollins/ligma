@@ -22,16 +22,16 @@ mod ui;
 mod worker;
 mod workspace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rune::{
-    AppSpec, FileDialogOptions, Icon, ImageCache, Key, KeyEvent, Latest, SecretInput, TextEdit, Tx,
-    Waker,
+    AppSpec, FileDialogOptions, Icon, Image, ImageCache, Key, KeyEvent, Latest, SecretInput,
+    TextEdit, Tx, Waker,
 };
 
 use crate::config::{AppConfig, RememberedServer};
@@ -129,7 +129,7 @@ pub(crate) enum AppEvent {
     },
     PromptFileSaved(Result<String, String>),
     AssetImported {
-        work_item_id: String,
+        work_item_id: Option<String>,
         result: Result<Vec<String>, String>,
     },
     FileExported(Result<PathBuf, String>),
@@ -137,7 +137,8 @@ pub(crate) enum AppEvent {
     FileRevealed(Result<String, String>),
     PreviewLoaded {
         rel_path: String,
-        result: Result<Option<(Vec<u8>, u64, bool)>, String>,
+        abs_path: PathBuf,
+        result: Result<Option<(u64, u128, bool)>, String>,
     },
     QueueEvent(QueueRunEvent),
     HfAuthUpdated(HfAuthState),
@@ -416,6 +417,32 @@ pub(crate) struct ContextMenuState {
     pub(crate) y: f32,
 }
 
+/// Typed in-app drag payload for dragging previews, outputs, assets, and work items
+/// onto any work item or input list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LigmaDragItem {
+    Output {
+        output_id: Option<String>,
+        rel_path: String,
+    },
+    Asset {
+        rel_path: String,
+    },
+    WorkItem {
+        work_item_id: String,
+    },
+}
+
+const PREVIEW_LRU_CAP: usize = 24;
+
+#[derive(Clone)]
+pub(crate) struct PreviewCacheEntry {
+    pub(crate) abs_path: PathBuf,
+    pub(crate) bytes_len: u64,
+    pub(crate) mtime_nanos: u128,
+    pub(crate) image: Image,
+}
+
 type SearchReply = Result<(String, Vec<HubModelResult>), String>;
 
 pub(crate) struct State {
@@ -456,6 +483,9 @@ pub(crate) struct State {
     pub(crate) simple_tuning: SimpleTuningEdits,
     pub(crate) renaming_work_item_id: Option<String>,
     pub(crate) rename_edit: TextEdit,
+    pub(crate) renaming_output_rel_path: Option<String>,
+    pub(crate) rename_output_edit: TextEdit,
+    pub(crate) drag_hover_target: Option<String>,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) work_item_states: BTreeMap<String, WorkItemRunState>,
     pub(crate) work_item_reports: BTreeMap<String, ExecutionReport>,
@@ -485,6 +515,7 @@ pub(crate) struct State {
     pub(crate) discovered_servers: Vec<DiscoveredServer>,
     pub(crate) remote_server_states: BTreeMap<String, RemoteServerState>,
     pub(crate) image_cache: Option<ImageCache>,
+    pub(crate) preview_image_lru: VecDeque<PreviewCacheEntry>,
     pub(crate) preview: PreviewContent,
     pub(crate) hf_auth: HfAuthState,
     pub(crate) hf_token_input: SecretInput,
@@ -556,6 +587,9 @@ impl Default for State {
             simple_tuning: SimpleTuningEdits::default(),
             renaming_work_item_id: None,
             rename_edit: TextEdit::default(),
+            renaming_output_rel_path: None,
+            rename_output_edit: TextEdit::default(),
+            drag_hover_target: None,
             context_menu: None,
             work_item_states: BTreeMap::new(),
             work_item_reports: BTreeMap::new(),
@@ -585,6 +619,7 @@ impl Default for State {
             discovered_servers: Vec::new(),
             remote_server_states: BTreeMap::new(),
             image_cache: None,
+            preview_image_lru: VecDeque::new(),
             preview: PreviewContent::Empty,
             hf_auth: HfAuthState::SignedOut,
             hf_token_input: SecretInput::empty().single_line(),
@@ -1568,6 +1603,15 @@ impl State {
                             WorkInput::AssetFile { path, .. } => {
                                 self.spawn_load_preview(path.clone());
                             }
+                            WorkInput::OutputRef { output_id, .. } => {
+                                if let Some(rec) = handle.project.output_record_by_id(output_id) {
+                                    let rel = rec.path.clone();
+                                    self.spawn_load_preview(rel);
+                                } else {
+                                    self.preview =
+                                        PreviewContent::Missing(format!("output ({output_id})"));
+                                }
+                            }
                             WorkInput::WorkItemOutput {
                                 work_item_id: up_id,
                                 ..
@@ -1666,6 +1710,14 @@ impl State {
         work_item_id: String,
         src_paths: Vec<PathBuf>,
     ) {
+        self.spawn_import_assets_inner(Some(work_item_id), src_paths);
+    }
+
+    pub(crate) fn spawn_import_assets_to_project(&mut self, src_paths: Vec<PathBuf>) {
+        self.spawn_import_assets_inner(None, src_paths);
+    }
+
+    fn spawn_import_assets_inner(&mut self, work_item_id: Option<String>, src_paths: Vec<PathBuf>) {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
@@ -1707,6 +1759,64 @@ impl State {
             });
             waker();
         });
+    }
+
+    /// Attaches an in-app dragged output, asset, or work item as an input to `target_work_item_id`.
+    pub(crate) fn attach_dropped_item_to_work_item(
+        &mut self,
+        target_work_item_id: &str,
+        dragged: &LigmaDragItem,
+    ) {
+        self.drag_hover_target = None;
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let Some(item) = handle
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.id == target_work_item_id)
+        else {
+            return;
+        };
+        let role = workspace::default_chain_role(item);
+        let next_input = match dragged {
+            LigmaDragItem::Output {
+                output_id: Some(oid),
+                ..
+            } => WorkInput::OutputRef {
+                output_id: oid.clone(),
+                role,
+            },
+            LigmaDragItem::Output {
+                output_id: None,
+                rel_path,
+            }
+            | LigmaDragItem::Asset { rel_path } => WorkInput::AssetFile {
+                path: rel_path.clone(),
+                role,
+            },
+            LigmaDragItem::WorkItem { work_item_id } => {
+                if work_item_id == target_work_item_id {
+                    self.status_text = "Cannot chain a work item into itself".to_owned();
+                    return;
+                }
+                WorkInput::WorkItemOutput {
+                    work_item_id: work_item_id.clone(),
+                    role,
+                }
+            }
+        };
+
+        let target_name = item.name.clone();
+        if !item.inputs.contains(&next_input) {
+            item.inputs.push(next_input);
+        }
+        self.expanded_items.insert(target_work_item_id.to_owned());
+        self.sync_json_editor_from_selection();
+        self.status_text = format!("Attached dropped input to '{target_name}'");
+        self.mark_project_dirty();
+        self.spawn_save_project();
     }
 
     pub(crate) fn spawn_reveal_in_file_browser(&mut self, rel_path: String) {
@@ -1874,6 +1984,69 @@ impl State {
         self.renaming_work_item_id = None;
     }
 
+    pub(crate) fn begin_rename_output(&mut self, rel_path: String) {
+        self.context_menu = None;
+        self.renaming_work_item_id = None;
+        let stem_or_name = Path::new(&rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&rel_path)
+            .to_owned();
+        self.rename_output_edit = TextEdit::new(&stem_or_name);
+        self.renaming_output_rel_path = Some(rel_path);
+    }
+
+    pub(crate) fn commit_rename_output(&mut self) {
+        let Some(old_rel) = self.renaming_output_rel_path.take() else {
+            return;
+        };
+        let requested = self.rename_output_edit.text.trim().to_owned();
+        if requested.is_empty() {
+            return;
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let root = handle.root.clone();
+        match handle
+            .project
+            .rename_output_file(&root, &old_rel, &requested)
+        {
+            Ok((old_path, new_path)) => {
+                if old_path == new_path {
+                    return;
+                }
+                let old_abs = root.join(&old_path);
+                self.preview_image_lru.retain(|e| e.abs_path != old_abs);
+                if self.tree_selection == TreeSelection::OutputFile(old_path.clone()) {
+                    self.tree_selection = TreeSelection::OutputFile(new_path.clone());
+                }
+                match &mut self.preview {
+                    PreviewContent::Image { rel_path, .. }
+                    | PreviewContent::Video { rel_path, .. }
+                    | PreviewContent::Missing(rel_path)
+                        if *rel_path == old_path =>
+                    {
+                        *rel_path = new_path.clone();
+                    }
+                    _ => {}
+                }
+                self.status_text = format!("Renamed output to {new_path}");
+                self.sync_json_editor_from_selection();
+                self.mark_project_dirty();
+                self.spawn_save_project();
+                self.spawn_scan_project_files();
+            }
+            Err(err) => {
+                self.status_text = format!("Rename output failed: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn cancel_rename_output(&mut self) {
+        self.renaming_output_rel_path = None;
+    }
+
     pub(crate) fn show_work_item_report(&mut self, work_item_id: &str) {
         self.context_menu = None;
         if let Some(report) = self.work_item_reports.get(work_item_id).cloned() {
@@ -1901,44 +2074,91 @@ impl State {
         });
     }
 
+    pub(crate) fn lookup_or_load_preview_image(
+        &mut self,
+        abs_path: &Path,
+        bytes_len: u64,
+        mtime_nanos: u128,
+    ) -> Option<Image> {
+        if let Some(pos) = self.preview_image_lru.iter().position(|e| {
+            e.abs_path == abs_path && e.bytes_len == bytes_len && e.mtime_nanos == mtime_nanos
+        }) && let Some(entry) = self.preview_image_lru.remove(pos)
+        {
+            let img = entry.image.clone();
+            self.preview_image_lru.push_back(entry);
+            return Some(img);
+        }
+        let cache = self.image_cache.as_ref()?;
+        let preview_pt =
+            (self.window_size.0 * (1.0 - self.workspace_split_frac)).clamp(512.0, 1400.0);
+        let img = cache.file_scaled(abs_path, preview_pt, 2.0);
+        self.preview_image_lru.retain(|e| e.abs_path != abs_path);
+        self.preview_image_lru.push_back(PreviewCacheEntry {
+            abs_path: abs_path.to_path_buf(),
+            bytes_len,
+            mtime_nanos,
+            image: img.clone(),
+        });
+        while self.preview_image_lru.len() > PREVIEW_LRU_CAP {
+            self.preview_image_lru.pop_front();
+        }
+        Some(img)
+    }
+
     pub(crate) fn spawn_load_preview(&mut self, rel_path: String) {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
+        let full = handle.root.join(&rel_path);
+        // Instant hot-cache display if this path was already decoded in our bounded LRU.
+        if let Some(pos) = self
+            .preview_image_lru
+            .iter()
+            .position(|e| e.abs_path == full)
+            && let Some(entry) = self.preview_image_lru.remove(pos)
+        {
+            let img = entry.image.clone();
+            let bytes_len = entry.bytes_len;
+            self.preview_image_lru.push_back(entry);
+            self.preview = PreviewContent::Image {
+                rel_path: rel_path.clone(),
+                image: img,
+                bytes_len,
+            };
+        }
         let Some(waker) = self.waker.clone() else {
             return;
         };
         let tx = self.event_tx.clone();
-        let _ = rune::task::spawn("preview-load", move || {
-            let full = handle.root.join(&rel_path);
-            if !full.is_file() {
-                let _ = tx.send(AppEvent::PreviewLoaded {
-                    rel_path,
-                    result: Ok(None),
-                });
-                waker();
-                return;
-            }
+        let _ = rune::task::spawn("preview-stat", move || {
+            let meta = match std::fs::metadata(&full) {
+                Ok(m) if m.is_file() => m,
+                _ => {
+                    let _ = tx.send(AppEvent::PreviewLoaded {
+                        rel_path,
+                        abs_path: full,
+                        result: Ok(None),
+                    });
+                    waker();
+                    return;
+                }
+            };
             let lower = rel_path.to_ascii_lowercase();
             let is_image = lower.ends_with(".png")
                 || lower.ends_with(".jpg")
                 || lower.ends_with(".jpeg")
                 || lower.ends_with(".webp");
-            let res = if is_image {
-                std::fs::read(&full)
-                    .map(|bytes| {
-                        let len = bytes.len() as u64;
-                        Some((bytes, len, true))
-                    })
-                    .map_err(|e| e.to_string())
-            } else {
-                std::fs::metadata(&full)
-                    .map(|meta| Some((Vec::new(), meta.len(), false)))
-                    .map_err(|e| e.to_string())
-            };
+            let bytes_len = meta.len();
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
             let _ = tx.send(AppEvent::PreviewLoaded {
                 rel_path,
-                result: res,
+                abs_path: full,
+                result: Ok(Some((bytes_len, mtime_nanos, is_image))),
             });
             waker();
         });
@@ -2191,7 +2411,12 @@ impl State {
             return;
         };
 
-        let mut steps = match queue::plan_execution(&handle.project.work_items, &target_ids, true) {
+        let mut steps = match queue::plan_execution_with_history(
+            &handle.project.work_items,
+            &handle.project.output_history,
+            &target_ids,
+            true,
+        ) {
             Ok(s) => s,
             Err(err) => {
                 self.status_text = format!("Queue error: {err}");
@@ -2317,7 +2542,12 @@ impl State {
             return;
         };
 
-        let mut steps = match queue::plan_execution(&handle.project.work_items, &target_ids, true) {
+        let mut steps = match queue::plan_execution_with_history(
+            &handle.project.work_items,
+            &handle.project.output_history,
+            &target_ids,
+            true,
+        ) {
             Ok(s) => s,
             Err(err) => {
                 self.status_text = format!("Queue error: {err}");
@@ -2813,36 +3043,35 @@ impl State {
                 Ok(rels) => {
                     let count = rels.len();
                     let last_rel = rels.last().cloned();
-                    let mut last_idx = None;
-                    if let Some(handle) = self.active_project.as_mut()
-                        && let Some(item) = handle
-                            .project
-                            .work_items
-                            .iter_mut()
-                            .find(|w| w.id == work_item_id)
-                    {
-                        for rel in rels {
-                            let role = workspace::default_chain_role(item);
-                            let input = WorkInput::AssetFile { path: rel, role };
-                            if !item.inputs.contains(&input) {
-                                item.inputs.push(input);
+                    if let Some(wi_id) = work_item_id {
+                        let mut last_idx = None;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(item) =
+                                handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
+                        {
+                            for rel in rels {
+                                let role = workspace::default_chain_role(item);
+                                let input = WorkInput::AssetFile { path: rel, role };
+                                if !item.inputs.contains(&input) {
+                                    item.inputs.push(input);
+                                }
+                                last_idx = item.inputs.len().checked_sub(1);
                             }
-                            last_idx = item.inputs.len().checked_sub(1);
                         }
-                    }
-                    self.expanded_items.insert(work_item_id.clone());
-                    if let Some(idx) = last_idx {
-                        self.select_tree_node(TreeSelection::WorkItemInput {
-                            work_item_id,
-                            input_idx: idx,
-                        });
+                        self.expanded_items.insert(wi_id.clone());
+                        if let Some(idx) = last_idx {
+                            self.select_tree_node(TreeSelection::WorkItemInput {
+                                work_item_id: wi_id,
+                                input_idx: idx,
+                            });
+                        }
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
                     }
                     if let Some(rel) = last_rel {
                         self.spawn_load_preview(rel);
                     }
                     self.status_text = format!("Imported {count} reference file(s) into project");
-                    self.mark_project_dirty();
-                    self.spawn_save_project();
                     self.spawn_scan_project_files();
                     true
                 }
@@ -2863,6 +3092,7 @@ impl State {
                 if let Some(handle) = self.active_project.as_mut() {
                     handle.project.output_history.clear();
                 }
+                self.preview_image_lru.clear();
                 if matches!(
                     self.preview,
                     PreviewContent::Image { .. }
@@ -2892,12 +3122,17 @@ impl State {
                 self.status_text = format!("Show in file browser failed: {err}");
                 true
             }
-            AppEvent::PreviewLoaded { rel_path, result } => {
+            AppEvent::PreviewLoaded {
+                rel_path,
+                abs_path,
+                result,
+            } => {
                 match result {
                     Ok(None) => self.preview = PreviewContent::Missing(rel_path),
-                    Ok(Some((bytes, bytes_len, true))) => {
-                        if let Some(cache) = &self.image_cache {
-                            let img = cache.load(bytes);
+                    Ok(Some((bytes_len, mtime_nanos, true))) => {
+                        if let Some(img) =
+                            self.lookup_or_load_preview_image(&abs_path, bytes_len, mtime_nanos)
+                        {
                             self.preview = PreviewContent::Image {
                                 rel_path,
                                 image: img,
@@ -2907,7 +3142,7 @@ impl State {
                             self.preview = PreviewContent::Missing(rel_path);
                         }
                     }
-                    Ok(Some((_, bytes_len, false))) => {
+                    Ok(Some((bytes_len, _, false))) => {
                         self.preview = PreviewContent::Video {
                             rel_path,
                             bytes_len,
@@ -3389,13 +3624,23 @@ fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    if ev.key == Key::Enter && s.renaming_work_item_id.is_some() {
-        s.commit_rename_work_item();
-        return true;
+    if ev.key == Key::Enter {
+        if s.renaming_work_item_id.is_some() {
+            s.commit_rename_work_item();
+            return true;
+        }
+        if s.renaming_output_rel_path.is_some() {
+            s.commit_rename_output();
+            return true;
+        }
     }
     if ev.key == Key::Escape {
         if s.renaming_work_item_id.is_some() {
             s.cancel_rename_work_item();
+            return true;
+        }
+        if s.renaming_output_rel_path.is_some() {
+            s.cancel_rename_output();
             return true;
         }
         if s.context_menu.is_some() {
@@ -3778,6 +4023,8 @@ mod tests {
 
         let proj = &rt.state.active_project.as_ref().unwrap().project;
         assert_eq!(proj.work_items.len(), 2);
+        let first_id = proj.work_items[0].id.clone();
+        assert_eq!(first_id.len(), 36); // RFC 4122 UUID v4
 
         let (cx, cy) = rt.find("wi-chain-prev-1").unwrap();
         rt.pointer_down(cx, cy);
@@ -3789,7 +4036,7 @@ mod tests {
         assert_eq!(
             proj.work_items[1].inputs[0],
             WorkInput::WorkItemOutput {
-                work_item_id: "img-001".to_owned(),
+                work_item_id: first_id.clone(),
                 role: InputRole::FirstFrame,
             }
         );
@@ -3801,8 +4048,8 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(
             rt.state.tree_selection,
-            TreeSelection::WorkItemPrompt("img-001".to_owned()),
-            "clicking tree-wi-0-prompt at ({px},{py}) should select img-001 prompt, presented={:?}, tree={:?}",
+            TreeSelection::WorkItemPrompt(first_id),
+            "clicking tree-wi-0-prompt at ({px},{py}) should select first work item prompt, presented={:?}, tree={:?}",
             rt.presented("tree-wi-0-prompt"),
             rt.presented("workspace-tree"),
         );
@@ -4320,5 +4567,105 @@ mod tests {
         assert!(rt.find("server-init-lan-btn").is_some());
         assert!(rt.find("lan-scan-btn").is_some());
         assert!(rt.find("remembered-server-0").is_some());
+    }
+
+    #[test]
+    fn uuid_provenance_output_rename_drag_drop_and_preview_lru_work() {
+        let dir =
+            std::env::temp_dir().join(format!("ligma-plan-features-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut handle = Project::create(&dir, "Studio Provenance".to_owned()).unwrap();
+
+        let id1 = handle.project.next_work_item_id("img");
+        let id2 = handle.project.next_work_item_id("vid");
+        assert_ne!(id1, id2);
+        assert_eq!(id1.len(), 36);
+
+        let mut wi1 = WorkItem::new_image(id1.clone(), "Hero Portrait");
+        assert_eq!(wi1.output_path, "outputs/hero-portrait.png");
+        wi1.prompt = "Golden hour editorial portrait".to_owned();
+
+        let wi2 = WorkItem::new_video(id2.clone(), "Slow Zoom");
+        assert_eq!(wi2.output_path, "outputs/slow-zoom.mp4");
+
+        std::fs::write(dir.join(&wi1.output_path), b"PNG-MOCK-BYTES").unwrap();
+        let rec =
+            handle
+                .project
+                .record_output(wi1.output_path.clone(), 14, wi1.clone(), Vec::new());
+        assert_eq!(rec.id.len(), 36);
+        assert!(rec.system_snapshot.is_some());
+        handle.project.work_items = vec![wi1, wi2];
+
+        let mut state = State {
+            active_project: Some(handle),
+            ..State::default()
+        };
+
+        // 1. Drag output from Preview/Outputs onto Video work item -> creates UUID-anchored OutputRef!
+        state.attach_dropped_item_to_work_item(
+            &id2,
+            &LigmaDragItem::Output {
+                output_id: Some(rec.id.clone()),
+                rel_path: "outputs/hero-portrait.png".to_owned(),
+            },
+        );
+        assert_eq!(
+            state.active_project.as_ref().unwrap().project.work_items[1].inputs,
+            vec![WorkInput::OutputRef {
+                output_id: rec.id.clone(),
+                role: InputRole::FirstFrame,
+            }]
+        );
+
+        // 2. Rename output file cleanly (omitting extension -> preserves .png) and verify OutputRef stays linked!
+        state.begin_rename_output("outputs/hero-portrait.png".to_owned());
+        state.rename_output_edit = TextEdit::new("golden_final");
+        state.commit_rename_output();
+
+        assert!(!dir.join("outputs/hero-portrait.png").exists());
+        assert!(dir.join("outputs/golden_final.png").is_file());
+        let proj = &state.active_project.as_ref().unwrap().project;
+        assert_eq!(
+            proj.output_record_by_id(&rec.id).unwrap().path,
+            "outputs/golden_final.png"
+        );
+        let plan = queue::plan_execution_with_history(
+            &proj.work_items,
+            &proj.output_history,
+            std::slice::from_ref(&id2),
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan[0].resolved_inputs[0].path, "outputs/golden_final.png");
+
+        // 3. Restore work item from immutable provenance bundle -> creates brand-new UUID work item!
+        let before_count = state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .len();
+        state.restore_work_item_from_output(rec.id.clone());
+        let proj = &state.active_project.as_ref().unwrap().project;
+        assert_eq!(proj.work_items.len(), before_count + 1);
+        let restored = proj.work_items.last().unwrap();
+        assert_ne!(restored.id, id1);
+        assert_eq!(restored.id.len(), 36);
+        assert_eq!(restored.prompt, "Golden hour editorial portrait");
+
+        // 4. Reject invalid rename attempts cleanly.
+        assert!(
+            state
+                .active_project
+                .as_mut()
+                .unwrap()
+                .project
+                .rename_output_file(&dir, "outputs/golden_final.png", "../escape.png")
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

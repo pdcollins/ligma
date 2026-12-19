@@ -307,7 +307,21 @@ pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El 
         .gap(12.0)
         .on_drop_files(|s: &mut State, files: &[PathBuf], _tx| {
             if let Some(first) = files.first() {
-                s.spawn_open_project(first.clone());
+                let is_bundle = first
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ligma-bundle"));
+                if is_bundle {
+                    let parent = default_projects_parent_dir(s.active_project.as_ref());
+                    let stem = first
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("imported-project");
+                    let dest = parent.join(crate::slugify_folder_name(stem));
+                    s.spawn_import_project_bundle(first.clone(), dest);
+                } else {
+                    s.spawn_open_project(first.clone());
+                }
             }
         })
         .child(quick_actions)

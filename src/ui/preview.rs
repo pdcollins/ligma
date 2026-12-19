@@ -1,15 +1,18 @@
 //! Preview panel: rendered images, video metadata cards, pending upstream placeholders,
 //! and read-only failure/execution reports.
 
+use std::path::Path;
+
 use rune::tok::{self, Theme, radius, type_};
 use rune::{
     Color, Cursor, El, PointerPress, ScrollSpec, SurfaceFit, Tx, col, el, hairline, row, text,
+    text_input,
 };
 
 use crate::hf::cache;
 use crate::ui::widgets::tip;
 use crate::workspace::PreviewContent;
-use crate::{ContextMenuState, ContextMenuTarget, State};
+use crate::{ContextMenuState, ContextMenuTarget, LigmaDragItem, State};
 
 pub(crate) fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
@@ -55,41 +58,125 @@ pub(crate) fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
                 .as_ref()
                 .and_then(|h| h.project.output_record_by_path(rel_path))
                 .map(|r| r.id.clone());
+            let fname = Path::new(rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(rel_path)
+                .to_owned();
+            let drag_payload = if rec_ctx.is_some() || rel_path.starts_with("outputs/") {
+                LigmaDragItem::Output {
+                    output_id: rec_ctx.clone(),
+                    rel_path: rel_path.clone(),
+                }
+            } else {
+                LigmaDragItem::Asset {
+                    rel_path: rel_path.clone(),
+                }
+            };
+            let is_renaming = s.renaming_output_rel_path.as_deref() == Some(rel_path.as_str());
+
+            let mut body_col = col()
+                .key("preview-image-body")
+                .grow(1.0)
+                .w_full()
+                .min_h(0.0)
+                .padding(16.0)
+                .gap(8.0)
+                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                    s.open_dropdown = None;
+                    s.context_menu = Some(ContextMenuState {
+                        target: ContextMenuTarget::Output {
+                            rel_path: rel_ctx.clone(),
+                            output_record_id: rec_ctx.clone(),
+                            from_preview: true,
+                        },
+                        x: pos.x,
+                        y: pos.y,
+                    });
+                });
+
+            if is_renaming {
+                body_col = body_col.child(
+                    row()
+                        .key("preview-rename-bar")
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .padding(6.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, accent)
+                        .child(
+                            text("Rename:")
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        )
+                        .child(
+                            text_input(&s.rename_output_edit, type_::MONO_CAPTION)
+                                .key("preview-rename-input")
+                                .label("Rename output file")
+                                .grow(1.0)
+                                .min_w(100.0)
+                                .px(6.0)
+                                .py(3.0)
+                                .radius(4.0)
+                                .fill(t.bg)
+                                .border(1.0, t.card_border)
+                                .color(t.text)
+                                .on_edit(|s: &mut State| &mut s.rename_output_edit),
+                        )
+                        .child(
+                            el().key("preview-rename-save")
+                                .role("button")
+                                .label("Confirm rename")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(8.0)
+                                .py(3.0)
+                                .radius(4.0)
+                                .fill(accent)
+                                .on_press(|s: &mut State| s.commit_rename_output())
+                                .child(text("Save").font(type_::MONO_CAPTION).color(t.knob)),
+                        )
+                        .child(
+                            el().key("preview-rename-cancel")
+                                .role("button")
+                                .label("Cancel rename")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(3.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .on_press(|s: &mut State| s.cancel_rename_output())
+                                .child(
+                                    text("Esc")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                ),
+                        ),
+                );
+            }
+
             tip(
-                col()
-                    .key("preview-image-body")
-                    .grow(1.0)
-                    .w_full()
-                    .min_h(0.0)
-                    .padding(16.0)
-                    .gap(8.0)
-                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                        s.open_dropdown = None;
-                        s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: rel_ctx.clone(),
-                                output_record_id: rec_ctx.clone(),
-                                from_preview: true,
-                            },
-                            x: pos.x,
-                            y: pos.y,
-                        });
-                    })
-                    .child(
-                        el().key("preview-image-frame")
-                            .grow(1.0)
-                            .w_full()
-                            .min_h(0.0)
-                            .radius(radius::MD)
-                            .clip_rounded(radius::MD)
-                            .fill(t.card)
-                            .border(1.0, t.card_border)
-                            .role("img")
-                            .label(format!("Preview of {rel_path}"))
-                            .pixels_fit(image.pixels(), SurfaceFit::Fit),
-                    ),
+                body_col.child(
+                    el().key("preview-image-frame")
+                        .grow(1.0)
+                        .w_full()
+                        .min_h(0.0)
+                        .radius(radius::MD)
+                        .clip_rounded(radius::MD)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .cursor(Cursor::Grab)
+                        .role("img")
+                        .label(format!("Preview of {rel_path}"))
+                        .drag_payload(drag_payload)
+                        .drag_preview_label(format!("Image: {fname}"))
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit),
+                ),
                 tips,
-                "Right-click to show file in file browser, export to a chosen location, or restore the work item(s) that produced it",
+                "Drag image onto any work item to use as an input · Right-click to rename, show in file browser, export, or restore work item(s)",
             )
         }
         PreviewContent::Video {
