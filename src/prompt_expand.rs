@@ -597,7 +597,8 @@ where
         .iter()
         .enumerate()
         .filter(|(_, s)| {
-            s.item.expand_prompt
+            s.skip_unchanged_output.is_none()
+                && s.item.expand_prompt
                 && s.item.adapter.capabilities(&s.item.model_id).uses_prompt
                 && !s.item.prompt.trim().is_empty()
         })

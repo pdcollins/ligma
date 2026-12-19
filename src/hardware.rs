@@ -918,6 +918,7 @@ mod tests {
         let step_ok = PlannedStep {
             item: WorkItem::new_image("img-1", "Shot 1"),
             resolved_inputs: Vec::new(),
+            skip_unchanged_output: None,
         };
         assert!(evaluate_queue_compatibility(&hw, &sys, &[step_ok]).is_empty());
 
@@ -933,6 +934,7 @@ mod tests {
             &[PlannedStep {
                 item: ideo,
                 resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
             }],
         );
         assert!(

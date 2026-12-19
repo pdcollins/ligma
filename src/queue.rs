@@ -1,10 +1,11 @@
 //! Work item DAG validation, topological queue ordering, and output-to-input resolution.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::path::Path;
 
-use crate::project::{InputRole, WorkInput, WorkItem};
+use crate::project::{InputRole, OutputRecord, SystemConfig, WorkInput, WorkItem};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedInput {
@@ -17,6 +18,10 @@ pub struct ResolvedInput {
 pub struct PlannedStep {
     pub item: WorkItem,
     pub resolved_inputs: Vec<ResolvedInput>,
+    /// Populated when `skip_existing_outputs` is enabled and this work item (plus all its
+    /// upstream dependencies) matches the latest recorded output file still present on disk.
+    #[serde(default)]
+    pub skip_unchanged_output: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,10 +238,60 @@ pub fn plan_execution(
         steps.push(PlannedStep {
             item: item.clone(),
             resolved_inputs,
+            skip_unchanged_output: None,
         });
     }
 
     Ok(steps)
+}
+
+/// Evaluates `skip_existing_outputs` across a topologically sorted `steps` slice.
+/// A step is marked to skip **only** when:
+/// 1. `system.skip_existing_outputs` is `true`,
+/// 2. None of its upstream `WorkItemOutput` dependencies are being regenerated in this batch,
+/// 3. The latest `OutputRecord` for that work item matches its current prompt/model/inputs/tuning
+///    (`WorkItem::matches_prior_run`) and the output file still exists on disk.
+pub fn annotate_unchanged_steps(
+    project_root: &Path,
+    output_history: &[OutputRecord],
+    system: &SystemConfig,
+    steps: &mut [PlannedStep],
+) {
+    if !system.skip_existing_outputs {
+        for step in steps {
+            step.skip_unchanged_output = None;
+        }
+        return;
+    }
+
+    let mut regenerated_ids: HashSet<String> = HashSet::new();
+    for step in steps.iter_mut() {
+        let upstream_regenerated = step.resolved_inputs.iter().any(|inp| {
+            inp.from_work_item
+                .as_ref()
+                .is_some_and(|up| regenerated_ids.contains(up))
+        });
+
+        let reusable = if upstream_regenerated {
+            None
+        } else {
+            output_history
+                .iter()
+                .find(|r| r.work_item_id == step.item.id)
+                .filter(|r| {
+                    r.work_item_snapshot.matches_prior_run(&step.item)
+                        && project_root.join(&r.path).is_file()
+                })
+                .map(|r| r.path.clone())
+        };
+
+        if let Some(existing_path) = reusable {
+            step.skip_unchanged_output = Some(existing_path);
+        } else {
+            step.skip_unchanged_output = None;
+            regenerated_ids.insert(step.item.id.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -315,5 +370,58 @@ mod tests {
         });
         let err = plan_execution(&[c], &["c".to_owned()], true).unwrap_err();
         assert!(matches!(err, QueueError::MissingWorkItem { .. }));
+    }
+
+    #[test]
+    fn annotate_unchanged_steps_skips_only_identical_items_and_propagates_upstream_changes() {
+        let dir = std::env::temp_dir().join(format!("ligma-skip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("outputs")).unwrap();
+        std::fs::write(dir.join("outputs/img-1.png"), b"v1").unwrap();
+        std::fs::write(dir.join("outputs/vid-1.mp4"), b"v1").unwrap();
+
+        let mut proj = crate::project::Project::new("Skip Test");
+        proj.system.skip_existing_outputs = true;
+
+        let mut img = WorkItem::new_image("img-1", "Hero");
+        img.prompt = "original prompt".to_owned();
+        img.output_path = "outputs/img-1.png".to_owned();
+
+        let mut vid = WorkItem::new_video("vid-1", "Clip");
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        vid.output_path = "outputs/vid-1.mp4".to_owned();
+
+        proj.record_output("outputs/img-1.png".to_owned(), 2, img.clone(), Vec::new());
+        proj.record_output(
+            "outputs/vid-1.mp4".to_owned(),
+            2,
+            vid.clone(),
+            vec![img.clone()],
+        );
+        proj.work_items = vec![img, vid];
+
+        // Case 1: Both unchanged -> both skip cleanly.
+        let mut steps = plan_execution(&proj.work_items, &["vid-1".to_owned()], true).unwrap();
+        annotate_unchanged_steps(&dir, &proj.output_history, &proj.system, &mut steps);
+        assert_eq!(
+            steps[0].skip_unchanged_output.as_deref(),
+            Some("outputs/img-1.png")
+        );
+        assert_eq!(
+            steps[1].skip_unchanged_output.as_deref(),
+            Some("outputs/vid-1.mp4")
+        );
+
+        // Case 2: Updating upstream prompt invalidates BOTH upstream and downstream!
+        proj.work_items[0].prompt = "updated sunset prompt".to_owned();
+        let mut steps2 = plan_execution(&proj.work_items, &["vid-1".to_owned()], true).unwrap();
+        annotate_unchanged_steps(&dir, &proj.output_history, &proj.system, &mut steps2);
+        assert_eq!(steps2[0].skip_unchanged_output, None);
+        assert_eq!(steps2[1].skip_unchanged_output, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

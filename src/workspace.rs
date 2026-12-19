@@ -347,7 +347,10 @@ pub fn apply_editor_text(
                 .iter_mut()
                 .find(|w| w.id == *id)
                 .ok_or_else(|| format!("Work item `{id}` not found"))?;
-            item.prompt = text.to_owned();
+            if item.prompt != text {
+                item.prompt = text.to_owned();
+                item.expanded_prompt = None;
+            }
             Ok(())
         }
         TreeSelection::WorkItemExpandedPrompt(id) => {
@@ -370,7 +373,10 @@ pub fn apply_editor_text(
                 .iter_mut()
                 .find(|w| w.id == *id)
                 .ok_or_else(|| format!("Work item `{id}` not found"))?;
-            item.negative_prompt = text.to_owned();
+            if item.negative_prompt != text {
+                item.negative_prompt = text.to_owned();
+                item.expanded_negative_prompt = None;
+            }
             Ok(())
         }
         TreeSelection::WorkItemConfig(id) => {

@@ -2131,8 +2131,36 @@ impl State {
         }
     }
 
+    /// Flushes any in-progress edits from either Simple mode fields OR the bottom text editor
+    /// (prompts, negative prompts, expanded prompts, or Advanced JSON) into the active project
+    /// before queuing/running so unapplied prompt edits are never dropped.
+    pub(crate) fn flush_active_editor_into_project(&mut self) {
+        if self.tree_selection.supports_simple_mode()
+            && self.editor_config_mode == ConfigEditMode::Simple
+        {
+            let _ = self.flush_simple_edits_into_project(false);
+            return;
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let sel = self.tree_selection.clone();
+        if matches!(
+            sel,
+            TreeSelection::WorkItemPrompt(_)
+                | TreeSelection::WorkItemNegative(_)
+                | TreeSelection::WorkItemExpandedPrompt(_)
+                | TreeSelection::SystemConfig
+                | TreeSelection::WorkItemConfig(_)
+        ) && workspace::apply_editor_text(&mut handle.project, &sel, &self.editor_text.text)
+            .is_ok()
+        {
+            self.project_dirty = true;
+        }
+    }
+
     pub(crate) fn spawn_run_queue(&mut self) {
-        let _ = self.flush_simple_edits_into_project(false);
+        self.flush_active_editor_into_project();
         let Some(handle) = self.active_project.as_ref() else {
             self.status_text = "Open a project with work items first".to_owned();
             return;
@@ -2148,7 +2176,7 @@ impl State {
     }
 
     pub(crate) fn spawn_run_single_work_item(&mut self, work_item_id: String) {
-        let _ = self.flush_simple_edits_into_project(false);
+        self.flush_active_editor_into_project();
         self.context_menu = None;
         self.spawn_run_work_items(vec![work_item_id]);
     }
@@ -2163,13 +2191,19 @@ impl State {
             return;
         };
 
-        let steps = match queue::plan_execution(&handle.project.work_items, &target_ids, true) {
+        let mut steps = match queue::plan_execution(&handle.project.work_items, &target_ids, true) {
             Ok(s) => s,
             Err(err) => {
                 self.status_text = format!("Queue error: {err}");
                 return;
             }
         };
+        queue::annotate_unchanged_steps(
+            &handle.root,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps,
+        );
 
         let mut warnings = Vec::new();
         let mut missing_deps = false;
@@ -2283,13 +2317,19 @@ impl State {
             return;
         };
 
-        let steps = match queue::plan_execution(&handle.project.work_items, &target_ids, true) {
+        let mut steps = match queue::plan_execution(&handle.project.work_items, &target_ids, true) {
             Ok(s) => s,
             Err(err) => {
                 self.status_text = format!("Queue error: {err}");
                 return;
             }
         };
+        queue::annotate_unchanged_steps(
+            &handle.root,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps,
+        );
 
         for step in &steps {
             self.work_item_states

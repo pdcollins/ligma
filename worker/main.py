@@ -145,7 +145,7 @@ def execute_run_item(
 
     output_rel = str(item["output_path"])
     output_abs = project_root / output_rel
-    if system.get("skip_existing_outputs", True) and output_abs.is_file():
+    if system.get("skip_existing_outputs", False) and output_abs.is_file():
         emit_event(
             {
                 "id": job_id,

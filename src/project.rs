@@ -647,6 +647,22 @@ impl WorkItem {
             queued: true,
         }
     }
+    /// Returns `true` if `self` and `prior` have identical generation-affecting settings
+    /// (kind, adapter, model, prompts, prompt format/file, expansion toggle, inputs, and tuning).
+    /// Non-output metadata like display `name`, `description`, `queued`, and versioned `output_path`
+    /// are intentionally ignored.
+    pub fn matches_prior_run(&self, prior: &WorkItem) -> bool {
+        self.kind == prior.kind
+            && self.adapter == prior.adapter
+            && self.model_id == prior.model_id
+            && self.prompt == prior.prompt
+            && self.negative_prompt == prior.negative_prompt
+            && self.prompt_format == prior.prompt_format
+            && self.prompt_file == prior.prompt_file
+            && self.expand_prompt == prior.expand_prompt
+            && self.inputs == prior.inputs
+            && self.tuning == prior.tuning
+    }
 }
 
 fn sanitize_id_for_path(id: &str) -> String {

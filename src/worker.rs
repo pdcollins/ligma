@@ -405,11 +405,33 @@ pub fn run_queue_blocking<F>(
             })
             .collect();
 
-        let mut effective_item = step.item.clone();
-        if !system.skip_existing_outputs {
-            effective_item.output_path =
-                project::allocate_retained_output_path(project_root, &step.item.output_path);
+        // If `skip_existing_outputs` is enabled AND Rust verified this work item (plus all
+        // upstream inputs) is identical to a prior recorded run whose output file still exists
+        // on disk, skip it cleanly without touching the Python worker.
+        if let Some(existing_path) = &step.skip_unchanged_output {
+            let size_bytes = std::fs::metadata(project_root.join(existing_path))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mut skipped_item = step.item.clone();
+            skipped_item.output_path = existing_path.clone();
+            produced_outputs.insert(item_id.clone(), existing_path.clone());
+            produced_snapshots.insert(item_id.clone(), skipped_item.clone());
+            completed += 1;
+            on_event(QueueRunEvent::ItemDone {
+                work_item_id: item_id,
+                output_path: existing_path.clone(),
+                size_bytes,
+                skipped: true,
+                elapsed_ms: 0,
+                produced_item: Box::new(skipped_item),
+                upstream_items: Vec::new(),
+            });
+            continue;
         }
+
+        let mut effective_item = step.item.clone();
+        effective_item.output_path =
+            project::allocate_retained_output_path(project_root, &step.item.output_path);
 
         // Collect transitive upstream snapshots (in topological execution order) for OutputRecord restore.
         let mut upstream_items: Vec<WorkItem> = Vec::new();
@@ -489,11 +511,16 @@ pub fn run_queue_blocking<F>(
             work_item_id: item_id.clone(),
         });
 
+        let mut worker_system = system.clone();
+        // Skip decisions are already verified by Rust against `output_history` fingerprints
+        // (so modified prompts/tuning always regenerate into a new retained output path).
+        worker_system.skip_existing_outputs = false;
+
         let payload = RunItemCommand {
             id: job_id,
             op: "run_item",
             project_root: project_root.display().to_string(),
-            system,
+            system: &worker_system,
             item: &effective_item,
             resolved_inputs: &effective_inputs,
         };
@@ -901,6 +928,127 @@ mod tests {
                 failed: 3
             }
         )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_existing_skips_identical_run_but_regenerates_when_prompt_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("ligma-worker-skip-prompt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut handle = Project::create(&dir, "Skip Prompt Test".to_owned()).unwrap();
+        handle.project.system.python_bin = "python3".to_owned();
+        handle.project.system.skip_existing_outputs = true;
+
+        let mut wi = WorkItem::new_image("img-1", "Portrait");
+        wi.adapter = ModelAdapter::Mock;
+        wi.model_id = "mock/image".to_owned();
+        wi.prompt = "first prompt".to_owned();
+        wi.output_path = "outputs/img-1.png".to_owned();
+        handle.project.work_items = vec![wi];
+
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Run 1: generates outputs/img-1.png
+        let mut steps1 =
+            crate::queue::plan_execution(&handle.project.work_items, &["img-1".to_owned()], true)
+                .unwrap();
+        crate::queue::annotate_unchanged_steps(
+            &dir,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps1,
+        );
+        let mut events1 = Vec::new();
+        run_queue_blocking(
+            &dir,
+            &handle.project.system,
+            &steps1,
+            None,
+            None,
+            &cancel,
+            |ev| events1.push(ev),
+        );
+        let first_done = events1.iter().find_map(|e| match e {
+            QueueRunEvent::ItemDone {
+                output_path,
+                size_bytes,
+                skipped,
+                produced_item,
+                ..
+            } => Some((
+                output_path.clone(),
+                *size_bytes,
+                *skipped,
+                (**produced_item).clone(),
+            )),
+            _ => None,
+        });
+        let (path1, sz1, skipped1, snap1) = first_done.expect("first run done");
+        assert!(!skipped1);
+        assert_eq!(path1, "outputs/img-1.png");
+        handle.project.record_output(path1, sz1, snap1, Vec::new());
+
+        // Run 2: identical work item -> skipped!
+        let mut steps2 =
+            crate::queue::plan_execution(&handle.project.work_items, &["img-1".to_owned()], true)
+                .unwrap();
+        crate::queue::annotate_unchanged_steps(
+            &dir,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps2,
+        );
+        let mut events2 = Vec::new();
+        run_queue_blocking(
+            &dir,
+            &handle.project.system,
+            &steps2,
+            None,
+            None,
+            &cancel,
+            |ev| events2.push(ev),
+        );
+        let skipped2 = events2.iter().find_map(|e| match e {
+            QueueRunEvent::ItemDone { skipped, .. } => Some(*skipped),
+            _ => None,
+        });
+        assert_eq!(skipped2, Some(true));
+
+        // Run 3: update prompt and requeue -> MUST NOT skip and writes retained outputs/img-1_r2.png!
+        handle.project.work_items[0].prompt = "updated dramatic lighting prompt".to_owned();
+        let mut steps3 =
+            crate::queue::plan_execution(&handle.project.work_items, &["img-1".to_owned()], true)
+                .unwrap();
+        crate::queue::annotate_unchanged_steps(
+            &dir,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps3,
+        );
+        let mut events3 = Vec::new();
+        run_queue_blocking(
+            &dir,
+            &handle.project.system,
+            &steps3,
+            None,
+            None,
+            &cancel,
+            |ev| events3.push(ev),
+        );
+        let third_done = events3.iter().find_map(|e| match e {
+            QueueRunEvent::ItemDone {
+                output_path,
+                skipped,
+                ..
+            } => Some((output_path.clone(), *skipped)),
+            _ => None,
+        });
+        assert_eq!(third_done, Some(("outputs/img-1_r2.png".to_owned(), false)));
+        assert!(dir.join("outputs/img-1.png").is_file());
+        assert!(dir.join("outputs/img-1_r2.png").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }
