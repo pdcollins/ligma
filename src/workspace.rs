@@ -200,7 +200,7 @@ impl ProjectFilesSnapshot {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionReport {
     pub work_item_id: String,
     pub work_item_name: String,

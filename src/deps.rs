@@ -2,6 +2,8 @@
 //! PyTorch/diffusers packages, FFmpeg, and `llama-server`.
 //! Always invoke `check_dependencies` and `install_dependencies_blocking` off the Rune UI thread.
 
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,17 +12,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::hardware::{GpuBackend, HardwareProfile};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyItem {
-    pub id: &'static str,
-    pub name: &'static str,
+    pub id: Cow<'static, str>,
+    pub name: Cow<'static, str>,
     pub required: bool,
     pub installed: bool,
     pub detail: String,
-    pub tooltip: &'static str,
+    pub tooltip: Cow<'static, str>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DependencyReport {
     pub checked: bool,
     pub venv_exists: bool,
@@ -50,7 +53,7 @@ impl DependencyReport {
             return None;
         }
         let missing = self.missing_required();
-        let names: Vec<&str> = missing.iter().map(|d| d.name).collect();
+        let names: Vec<&str> = missing.iter().map(|d| d.name.as_ref()).collect();
         let short = if missing.len() == 1 {
             format!("Missing {}", missing[0].name)
         } else {
@@ -209,8 +212,8 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
 
     let items = vec![
         DependencyItem {
-            id: "venv",
-            name: "Python .venv",
+            id: Cow::Borrowed("venv"),
+            name: Cow::Borrowed("Python .venv"),
             required: true,
             installed: venv_exists || torch_ok,
             detail: if venv_exists {
@@ -220,51 +223,63 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             } else {
                 "missing .venv/ (click Install to create)".to_owned()
             },
-            tooltip: "Isolated repo-local Python virtual environment (.venv/) holding PyTorch and diffusers without polluting your system Python.",
+            tooltip: Cow::Borrowed(
+                "Isolated repo-local Python virtual environment (.venv/) holding PyTorch and diffusers without polluting your system Python.",
+            ),
         },
         DependencyItem {
-            id: "torch",
-            name: "PyTorch (torch)",
+            id: Cow::Borrowed("torch"),
+            name: Cow::Borrowed("PyTorch (torch)"),
             required: true,
             installed: torch_ok,
             detail: torch_det,
-            tooltip: "Core GPU tensor engine powering all local image and video diffusion models (CUDA on Linux, MPS on Apple Silicon).",
+            tooltip: Cow::Borrowed(
+                "Core GPU tensor engine powering all local image and video diffusion models (CUDA on Linux, MPS on Apple Silicon).",
+            ),
         },
         DependencyItem {
-            id: "diffusers",
-            name: "Diffusers",
+            id: Cow::Borrowed("diffusers"),
+            name: Cow::Borrowed("Diffusers"),
             required: true,
             installed: diffusers_ok,
             detail: diffusers_det,
-            tooltip: "Hugging Face diffusion pipeline library (Flux2KleinKVPipeline, Ideogram46Pipeline, QwenImageEditPlusPipeline, WanImageToVideoPipeline).",
+            tooltip: Cow::Borrowed(
+                "Hugging Face diffusion pipeline library (Flux2KleinKVPipeline, Ideogram46Pipeline, QwenImageEditPlusPipeline, WanImageToVideoPipeline).",
+            ),
         },
         DependencyItem {
-            id: "transformers",
-            name: "Transformers",
+            id: Cow::Borrowed("transformers"),
+            name: Cow::Borrowed("Transformers"),
             required: true,
             installed: transformers_ok,
             detail: transformers_det,
-            tooltip: "Text and Vision-Language encoders (Qwen3, Qwen3-VL, Qwen2.5-VL, UMT5-XXL) used inside diffusion pipelines.",
+            tooltip: Cow::Borrowed(
+                "Text and Vision-Language encoders (Qwen3, Qwen3-VL, Qwen2.5-VL, UMT5-XXL) used inside diffusion pipelines.",
+            ),
         },
         DependencyItem {
-            id: "accelerate",
-            name: "Accelerate",
+            id: Cow::Borrowed("accelerate"),
+            name: Cow::Borrowed("Accelerate"),
             required: true,
             installed: accel_ok,
             detail: accel_det,
-            tooltip: "Handles CPU/GPU offloading (Sequential, Group Leaf, Model CPU Offload) so large models fit on 12–16 GB GPUs.",
+            tooltip: Cow::Borrowed(
+                "Handles CPU/GPU offloading (Sequential, Group Leaf, Model CPU Offload) so large models fit on 12–16 GB GPUs.",
+            ),
         },
         DependencyItem {
-            id: "pillow",
-            name: "Pillow (PIL)",
+            id: Cow::Borrowed("pillow"),
+            name: Cow::Borrowed("Pillow (PIL)"),
             required: true,
             installed: pil_ok,
             detail: pil_det,
-            tooltip: "Loads, converts to RGB, resizes reference images to 16/32 px grids, and saves PNG outputs.",
+            tooltip: Cow::Borrowed(
+                "Loads, converts to RGB, resizes reference images to 16/32 px grids, and saves PNG outputs.",
+            ),
         },
         DependencyItem {
-            id: "ffmpeg",
-            name: "FFmpeg / Video I/O",
+            id: Cow::Borrowed("ffmpeg"),
+            name: Cow::Borrowed("FFmpeg / Video I/O"),
             required: true,
             installed: ffmpeg_ok && imageio_ok,
             detail: if !imageio_ok {
@@ -272,39 +287,49 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             } else {
                 ffmpeg_det
             },
-            tooltip: "Encodes Wan 2.2 frame sequences to MP4 (via imageio + imageio-ffmpeg) and performs lossless video concatenation.",
+            tooltip: Cow::Borrowed(
+                "Encodes Wan 2.2 frame sequences to MP4 (via imageio + imageio-ffmpeg) and performs lossless video concatenation.",
+            ),
         },
         DependencyItem {
-            id: "gguf",
-            name: "GGUF Loader",
+            id: Cow::Borrowed("gguf"),
+            name: Cow::Borrowed("GGUF Loader"),
             required: false,
             installed: gguf_ok,
             detail: gguf_det,
-            tooltip: "Required for quantized GGUF diffusion checkpoints such as Qwen-Image-Edit-2511-GGUF and Wan2.2-GGUF.",
+            tooltip: Cow::Borrowed(
+                "Required for quantized GGUF diffusion checkpoints such as Qwen-Image-Edit-2511-GGUF and Wan2.2-GGUF.",
+            ),
         },
         DependencyItem {
-            id: "opencv",
-            name: "OpenCV (cv2)",
+            id: Cow::Borrowed("opencv"),
+            name: Cow::Borrowed("OpenCV (cv2)"),
             required: false,
             installed: cv2_ok,
             detail: cv2_det,
-            tooltip: "Required by Ideogram 4.6 image preprocessing and video frame utilities.",
+            tooltip: Cow::Borrowed(
+                "Required by Ideogram 4.6 image preprocessing and video frame utilities.",
+            ),
         },
         DependencyItem {
-            id: "bitsandbytes",
-            name: "BitsAndBytes (NF4)",
+            id: Cow::Borrowed("bitsandbytes"),
+            name: Cow::Borrowed("BitsAndBytes (NF4)"),
             required: false,
             installed: bnb_ok,
             detail: bnb_det,
-            tooltip: "Optional 4-bit NF4 quantization library for fitting Ideogram 4.6 and FLUX.2 comfortably into 12–16 GB NVIDIA VRAM.",
+            tooltip: Cow::Borrowed(
+                "Optional 4-bit NF4 quantization library for fitting Ideogram 4.6 and FLUX.2 comfortably into 12–16 GB NVIDIA VRAM.",
+            ),
         },
         DependencyItem {
-            id: "llama_server",
-            name: "llama-server (llama.cpp)",
+            id: Cow::Borrowed("llama_server"),
+            name: Cow::Borrowed("llama-server (llama.cpp)"),
             required: false,
             installed: llama_ok,
             detail: llama_ver.unwrap_or_else(|| "not on PATH (optional)".to_owned()),
-            tooltip: "Optional local GGUF LLM server used for Phase 1 prompt expansion before image/video generation.",
+            tooltip: Cow::Borrowed(
+                "Optional local GGUF LLM server used for Phase 1 prompt expansion before image/video generation.",
+            ),
         },
     ];
 
@@ -603,20 +628,20 @@ mod tests {
             python_bin_used: "python3".to_owned(),
             items: vec![
                 DependencyItem {
-                    id: "torch",
-                    name: "PyTorch (torch)",
+                    id: Cow::Borrowed("torch"),
+                    name: Cow::Borrowed("PyTorch (torch)"),
                     required: true,
                     installed: false,
                     detail: "not installed".to_owned(),
-                    tooltip: "",
+                    tooltip: Cow::Borrowed(""),
                 },
                 DependencyItem {
-                    id: "llama_server",
-                    name: "llama-server",
+                    id: Cow::Borrowed("llama_server"),
+                    name: Cow::Borrowed("llama-server"),
                     required: false,
                     installed: false,
                     detail: "not installed".to_owned(),
-                    tooltip: "",
+                    tooltip: Cow::Borrowed(""),
                 },
             ],
         };

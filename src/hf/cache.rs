@@ -36,13 +36,15 @@ impl ModelCategory {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedModel {
     pub repo_id: String,
     pub category: ModelCategory,
     pub size_bytes: u64,
     pub snapshot_count: usize,
+    #[serde(default)]
     pub path: PathBuf,
+    #[serde(default)]
     pub gguf_files: Vec<String>,
 }
 

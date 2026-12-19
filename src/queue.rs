@@ -13,13 +13,14 @@ pub struct ResolvedInput {
     pub from_work_item: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlannedStep {
     pub item: WorkItem,
     pub resolved_inputs: Vec<ResolvedInput>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum WorkItemRunState {
     #[default]
     Idle,

@@ -189,10 +189,12 @@ impl Default for LocalLlmConfig {
     }
 }
 
-/// Project-level hardware, Python runtime, VRAM offload, and local LLM settings shared across work items.
+/// Project-level hardware, Python runtime, VRAM offload, remote execution target, and local LLM settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemConfig {
+    /// Optional ID of a remembered LAN `ligma` server to execute this project on (`None` = Local Machine).
+    pub execution_server_id: Option<String>,
     pub python_bin: String,
     pub device: DeviceMode,
     pub dtype: DTypeMode,
@@ -216,6 +218,7 @@ pub struct SystemConfig {
 impl Default for SystemConfig {
     fn default() -> Self {
         Self {
+            execution_server_id: None,
             python_bin: ".venv/bin/python".to_owned(),
             device: DeviceMode::Auto,
             dtype: DTypeMode::Bfloat16,

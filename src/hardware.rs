@@ -2,12 +2,14 @@
 //! common GPU capability catalog, and queue-time settings compatibility evaluator.
 //! Always invoke `detect_hardware()` off the Rune UI thread.
 
+use serde::{Deserialize, Serialize};
 use std::process::Command;
 
 use crate::project::{DTypeMode, ModelAdapter, OffloadMode, QuantizationMode, SystemConfig};
 use crate::queue::PlannedStep;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub enum GpuBackend {
     Cuda,
@@ -27,7 +29,8 @@ impl GpuBackend {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HardwareTier {
     Unsupported,
     LowVram,     // < 10 GB
@@ -48,7 +51,8 @@ impl HardwareTier {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HardwareProfile {
     pub backend: GpuBackend,
     pub gpu_name: Option<String>,

@@ -6,12 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+mod bundle;
 mod config;
 mod deps;
 mod docs_kb;
 mod hardware;
 mod hf;
 mod icons;
+mod network;
 mod project;
 mod prompt_expand;
 mod queue;
@@ -20,9 +22,9 @@ mod workspace;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rune::tok::{self, Theme, motion, radius, type_};
@@ -32,13 +34,17 @@ use rune::{
     Waker, col, el, hairline, icon, row, secret_input, text, text_input,
 };
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, RememberedServer};
 use crate::deps::{DepInstallEvent, DependencyReport};
 use crate::hardware::{HardwareProfile, PreflightWarning, WarningSeverity};
 use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadEvent, DownloadState, HubModelResult};
 use crate::icons::{ICON_APP_L, ICON_FOLDER, ICON_HELP, ICON_SETTINGS};
+use crate::network::{
+    DiscoveredServer, JobCoordinator, JobPhase, LanServerHandle, LanSetupReport, LocalNodeSnapshot,
+    QueuedJobSummary, ServerInfo,
+};
 use crate::project::{
     DTypeMode, DeviceMode, InputRole, ModelAdapter, OffloadMode, Project, ProjectHandle,
     PromptFormat, QuantizationMode, SystemConfig, WorkInput, WorkItem, WorkItemKind,
@@ -138,6 +144,25 @@ enum AppEvent {
     HfCacheScanned(Result<Vec<CachedModel>, String>),
     HfModelDeleted(Result<String, String>),
     HfDownload(DownloadEvent),
+    LanSetupChecked(LanSetupReport),
+    LanDiscoveryFinished(Vec<DiscoveredServer>),
+    RemoteServerProbed {
+        remembered_id: Option<String>,
+        host: String,
+        port: u16,
+        save_remembered: bool,
+        result: Result<ServerInfo, String>,
+    },
+    QueueCoordinatorUpdated(Vec<QueuedJobSummary>),
+    BundleExported(Result<(PathBuf, usize), String>),
+    BundleImported(Result<ProjectHandle, String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RemoteServerState {
+    Connecting,
+    Connected(Box<ServerInfo>),
+    Offline(String),
 }
 
 #[derive(Clone, Debug)]
@@ -444,6 +469,20 @@ struct State {
     kb_search: TextEdit,
     queue_running: bool,
     queue_cancel: Option<Arc<AtomicBool>>,
+    active_local_job_id: Option<String>,
+    node_snapshot: Arc<RwLock<LocalNodeSnapshot>>,
+    job_coordinator: Arc<JobCoordinator>,
+    coordinator_queue: Vec<QueuedJobSummary>,
+    lan_server: Option<LanServerHandle>,
+    lan_server_error: Option<String>,
+    lan_setup: LanSetupReport,
+    lan_initializing: bool,
+    settings_server_port_edit: TextEdit,
+    settings_server_name_edit: TextEdit,
+    client_manual_addr_edit: TextEdit,
+    lan_scanning: bool,
+    discovered_servers: Vec<DiscoveredServer>,
+    remote_server_states: BTreeMap<String, RemoteServerState>,
     image_cache: Option<ImageCache>,
     preview: PreviewContent,
     hf_auth: HfAuthState,
@@ -469,6 +508,15 @@ impl Default for State {
         let config = AppConfig::default();
         let settings_json = serde_json::to_string_pretty(&config).unwrap_or_default();
         let autosave_str = config.autosave_interval_secs.to_string();
+        let server_port_str = config.server.port.to_string();
+        let default_snap = LocalNodeSnapshot::default();
+        let server_name_str = if config.server.server_name.is_empty() {
+            default_snap.hostname.clone()
+        } else {
+            config.server.server_name.clone()
+        };
+        let node_snapshot = Arc::new(RwLock::new(default_snap));
+        let job_coordinator = JobCoordinator::new(Arc::clone(&node_snapshot));
         Self {
             active_project: None,
             status_text: "Ready".to_owned(),
@@ -521,6 +569,20 @@ impl Default for State {
             kb_search: TextEdit::default(),
             queue_running: false,
             queue_cancel: None,
+            active_local_job_id: None,
+            node_snapshot,
+            job_coordinator,
+            coordinator_queue: Vec::new(),
+            lan_server: None,
+            lan_server_error: None,
+            lan_setup: LanSetupReport::default(),
+            lan_initializing: false,
+            settings_server_port_edit: TextEdit::new(&server_port_str),
+            settings_server_name_edit: TextEdit::new(&server_name_str),
+            client_manual_addr_edit: TextEdit::default(),
+            lan_scanning: false,
+            discovered_servers: Vec::new(),
+            remote_server_states: BTreeMap::new(),
             image_cache: None,
             preview: PreviewContent::Empty,
             hf_auth: HfAuthState::SignedOut,
@@ -550,8 +612,13 @@ impl State {
             self.active_menu = Some(tab);
             if tab == MenuTab::HuggingFace && !self.hf_cache_loaded && !self.hf_cache_scanning {
                 self.spawn_scan_hf_cache();
-            } else if tab == MenuTab::Settings && !self.deps.checked {
-                self.spawn_check_dependencies();
+            } else if tab == MenuTab::Settings {
+                if !self.deps.checked {
+                    self.spawn_check_dependencies();
+                }
+                if !self.lan_setup.checked {
+                    self.spawn_check_lan_setup();
+                }
             } else if tab == MenuTab::Help && self.drawer_width < 380.0 {
                 self.drawer_width = 410.0;
             }
@@ -752,10 +819,440 @@ impl State {
         );
         self.settings_autosave_interval_edit =
             TextEdit::new(self.config.autosave_interval_secs.to_string());
+        self.settings_server_port_edit = TextEdit::new(self.config.server.port.to_string());
+        let srv_name = if self.config.server.server_name.trim().is_empty() {
+            self.node_snapshot
+                .read()
+                .map(|n| n.hostname.clone())
+                .unwrap_or_else(|_| "ligma-host".to_owned())
+        } else {
+            self.config.server.server_name.clone()
+        };
+        self.settings_server_name_edit = TextEdit::new(&srv_name);
         if let Ok(json) = serde_json::to_string_pretty(&self.config) {
             self.settings_json_edit = TextEdit::new(&json);
         }
         self.settings_json_error = None;
+    }
+
+    fn sync_node_snapshot(&self) {
+        if let Ok(mut snap) = self.node_snapshot.write() {
+            snap.port = self
+                .lan_server
+                .as_ref()
+                .map(|h| h.port)
+                .unwrap_or(self.config.server.port);
+            if !self.config.server.server_name.trim().is_empty() {
+                snap.server_name = self.config.server.server_name.trim().to_owned();
+            } else {
+                snap.server_name = snap.hostname.clone();
+            }
+            if let Some(hw) = &self.hardware {
+                snap.hardware = hw.clone();
+            }
+            snap.deps = self.deps.clone();
+            snap.cached_models = self.hf_cached_models.clone();
+            snap.hf_home = self
+                .config
+                .hf_cache_dir
+                .as_deref()
+                .map(|p| hub::resolve_hf_home(Some(p)));
+        }
+    }
+
+    fn spawn_sync_node_hf_token(&self) {
+        let node = Arc::clone(&self.node_snapshot);
+        let _ = rune::task::spawn("sync-node-hf-token", move || {
+            let store = rune::credentials::Credentials::system();
+            let token = auth::resolve_token(&store).map(|(t, _)| t);
+            if let Ok(mut snap) = node.write() {
+                snap.hf_token = token;
+            }
+        });
+    }
+
+    fn start_lan_server(&mut self) {
+        self.stop_lan_server();
+        self.sync_node_snapshot();
+        let port = self.config.server.port;
+        let disc_port = self.config.server.discovery_port;
+        match LanServerHandle::start(
+            port,
+            disc_port,
+            Arc::clone(&self.node_snapshot),
+            Arc::clone(&self.job_coordinator),
+        ) {
+            Ok(handle) => {
+                let bound_port = handle.port;
+                self.lan_server = Some(handle);
+                self.lan_server_error = None;
+                self.sync_node_snapshot();
+                self.status_text = format!("LAN server listening on port {bound_port}");
+                self.spawn_check_lan_setup();
+            }
+            Err(err) => {
+                self.lan_server = None;
+                self.lan_server_error = Some(err.clone());
+                self.status_text = err;
+            }
+        }
+    }
+
+    fn stop_lan_server(&mut self) {
+        if let Some(mut handle) = self.lan_server.take() {
+            handle.stop();
+        }
+        self.lan_server_error = None;
+    }
+
+    fn toggle_server_mode(&mut self) {
+        self.config.server.enabled = !self.config.server.enabled;
+        if self.config.server.enabled {
+            self.start_lan_server();
+        } else {
+            self.stop_lan_server();
+            self.status_text = "LAN server mode disabled".to_owned();
+        }
+        self.sync_settings_edits();
+        self.spawn_save_config();
+    }
+
+    fn apply_server_settings(&mut self) {
+        let port = match self.settings_server_port_edit.text.trim().parse::<u16>() {
+            Ok(p) if p >= 1024 => p,
+            _ => {
+                self.lan_server_error =
+                    Some("Server port must be between 1024 and 65535".to_owned());
+                return;
+            }
+        };
+        self.config.server.port = port;
+        self.config.server.server_name = self.settings_server_name_edit.text.trim().to_owned();
+        self.lan_server_error = None;
+        self.sync_node_snapshot();
+        self.sync_settings_edits();
+        self.spawn_save_config();
+        if self.config.server.enabled {
+            self.start_lan_server();
+        } else {
+            self.status_text = format!("Saved LAN server port {port} (server currently off)");
+            self.spawn_check_lan_setup();
+        }
+    }
+
+    fn spawn_check_lan_setup(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let port = self.config.server.port;
+        let disc = self.config.server.discovery_port;
+        let running_on_port = self.lan_server.as_ref().is_some_and(|h| h.port == port);
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("lan-setup-check", move || {
+            let report = network::check_lan_setup(port, disc, running_on_port);
+            let _ = tx.send(AppEvent::LanSetupChecked(report));
+            waker();
+        });
+    }
+
+    fn spawn_initialize_lan_access(&mut self) {
+        if self.lan_initializing {
+            return;
+        }
+        self.lan_initializing = true;
+        self.status_text = "Initializing LAN access & checking firewall...".to_owned();
+        let Some(waker) = self.waker.clone() else {
+            self.lan_initializing = false;
+            return;
+        };
+        let port = self.config.server.port;
+        let disc = self.config.server.discovery_port;
+        let running_on_port = self.lan_server.as_ref().is_some_and(|h| h.port == port);
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("lan-setup-init", move || {
+            let report = network::initialize_lan_access(port, disc, running_on_port);
+            let _ = tx.send(AppEvent::LanSetupChecked(report));
+            waker();
+        });
+    }
+
+    fn spawn_discover_lan_servers(&mut self) {
+        if self.lan_scanning {
+            return;
+        }
+        self.lan_scanning = true;
+        self.status_text = "Scanning local network for ligma servers...".to_owned();
+        let Some(waker) = self.waker.clone() else {
+            self.lan_scanning = false;
+            return;
+        };
+        let disc = self.config.server.discovery_port;
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("lan-discover", move || {
+            let found = network::discover_lan_servers(disc);
+            let _ = tx.send(AppEvent::LanDiscoveryFinished(found));
+            waker();
+        });
+    }
+
+    fn spawn_probe_remembered_server(&mut self, srv: RememberedServer) {
+        self.remote_server_states
+            .insert(srv.id.clone(), RemoteServerState::Connecting);
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("lan-probe-server", move || {
+            let res = network::fetch_server_info(&srv.host, srv.port);
+            let _ = tx.send(AppEvent::RemoteServerProbed {
+                remembered_id: Some(srv.id),
+                host: srv.host,
+                port: srv.port,
+                save_remembered: true,
+                result: res,
+            });
+            waker();
+        });
+    }
+
+    fn spawn_probe_all_remembered_servers(&mut self) {
+        let servers = self.config.remembered_servers.clone();
+        for srv in servers {
+            self.spawn_probe_remembered_server(srv);
+        }
+    }
+
+    fn spawn_connect_manual_server(&mut self) {
+        let raw = self.client_manual_addr_edit.text.clone();
+        let (host, port) = match network::parse_host_and_port(&raw, self.config.server.port) {
+            Ok(hp) => hp,
+            Err(err) => {
+                self.status_text = err;
+                return;
+            }
+        };
+        self.status_text = format!("Connecting to {host}:{port}...");
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("lan-connect-manual", move || {
+            let res = network::fetch_server_info(&host, port);
+            let _ = tx.send(AppEvent::RemoteServerProbed {
+                remembered_id: None,
+                host,
+                port,
+                save_remembered: true,
+                result: res,
+            });
+            waker();
+        });
+    }
+
+    fn connect_discovered_server(&mut self, discovered: DiscoveredServer) {
+        if let Some(info) = discovered.info {
+            let remembered = RememberedServer {
+                id: info.server_id.clone(),
+                name: info.server_name.clone(),
+                host: discovered.host,
+                port: info.port,
+                last_gpu_summary: info.hardware.summary(),
+            };
+            self.config.upsert_remembered_server(remembered.clone());
+            self.remote_server_states.insert(
+                remembered.id.clone(),
+                RemoteServerState::Connected(Box::new(info)),
+            );
+            self.sync_settings_edits();
+            self.spawn_save_config();
+            self.status_text = format!("Connected and saved server: {}", remembered.display_name());
+        } else {
+            let host = discovered.host;
+            let port = discovered.port;
+            self.status_text = format!("Connecting to {host}:{port}...");
+            let Some(waker) = self.waker.clone() else {
+                return;
+            };
+            let tx = self.event_tx.clone();
+            let _ = rune::task::spawn("lan-connect-discovered", move || {
+                let res = network::fetch_server_info(&host, port);
+                let _ = tx.send(AppEvent::RemoteServerProbed {
+                    remembered_id: None,
+                    host,
+                    port,
+                    save_remembered: true,
+                    result: res,
+                });
+                waker();
+            });
+        }
+    }
+
+    fn forget_remembered_server(&mut self, server_id: &str) {
+        self.config.forget_server(server_id);
+        self.remote_server_states.remove(server_id);
+        if let Some(handle) = self.active_project.as_mut()
+            && handle.project.system.execution_server_id.as_deref() == Some(server_id)
+        {
+            handle.project.system.execution_server_id = None;
+            self.sync_json_editor_from_selection();
+            self.mark_project_dirty();
+        }
+        self.sync_settings_edits();
+        self.spawn_save_config();
+        self.status_text = "Removed remembered server".to_owned();
+    }
+
+    /// Returns the remembered server selected by the active project's `SystemConfig`, if any.
+    fn selected_remote_server(&self) -> Option<(&RememberedServer, Option<&RemoteServerState>)> {
+        let server_id = self
+            .active_project
+            .as_ref()?
+            .project
+            .system
+            .execution_server_id
+            .as_deref()?;
+        let srv = self
+            .config
+            .remembered_servers
+            .iter()
+            .find(|s| s.id == server_id)?;
+        let st = self.remote_server_states.get(server_id);
+        Some((srv, st))
+    }
+
+    /// Returns the active project's selected remote server ONLY if it is currently connected.
+    fn connected_remote_info(&self) -> Option<(&RememberedServer, &ServerInfo)> {
+        let (srv, state) = self.selected_remote_server()?;
+        match state {
+            Some(RemoteServerState::Connected(info)) => Some((srv, info.as_ref())),
+            _ => None,
+        }
+    }
+
+    /// Hardware profile used for warnings & preflight: reflects connected remote server if
+    /// the active project targets one, otherwise local machine hardware.
+    fn effective_hardware(&self) -> Option<&HardwareProfile> {
+        if let Some((_, info)) = self.connected_remote_info() {
+            Some(&info.hardware)
+        } else {
+            self.hardware.as_ref()
+        }
+    }
+
+    /// Dependency report used for warnings & preflight: reflects connected remote server if
+    /// the active project targets one, otherwise local machine dependencies.
+    fn effective_deps(&self) -> &DependencyReport {
+        if let Some((_, info)) = self.connected_remote_info() {
+            &info.deps
+        } else {
+            &self.deps
+        }
+    }
+
+    /// Installed HF models list: reflects connected remote server's cached models if the active
+    /// project targets one, otherwise local machine cached models.
+    fn effective_cached_models(&self) -> &[CachedModel] {
+        if let Some((_, info)) = self.connected_remote_info() {
+            &info.cached_models
+        } else {
+            &self.hf_cached_models
+        }
+    }
+
+    fn open_export_project_bundle_dialog(&mut self, tx: &mut Tx) {
+        let Some(handle) = self.active_project.clone() else {
+            self.status_text = "Open a project before exporting a bundle".to_owned();
+            return;
+        };
+        let slug = slugify_folder_name(&handle.project.name);
+        let default_name = if slug.is_empty() {
+            "project.ligma-bundle".to_owned()
+        } else {
+            format!("{slug}.ligma-bundle")
+        };
+        let opts = FileDialogOptions {
+            title: "Export portable project bundle".to_owned(),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            file_name: Some(default_name),
+            filters: vec![("ligma Bundle".to_owned(), vec!["ligma-bundle".to_owned()])],
+            ..FileDialogOptions::default()
+        };
+        tx.save_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(dest)) => s.spawn_export_project_bundle(handle.clone(), dest),
+            Ok(None) => {}
+            Err(err) => {
+                s.status_text = format!("Export bundle dialog unavailable: {err}");
+            }
+        });
+    }
+
+    fn spawn_export_project_bundle(&mut self, handle: ProjectHandle, dest: PathBuf) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = format!("Exporting bundle to {}...", dest.display());
+        let _ = rune::task::spawn("bundle-export", move || {
+            let res = bundle::pack_project_bundle(&handle.root, &handle.project, &dest, true)
+                .map(|summary| (dest, summary.file_count))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::BundleExported(res));
+            waker();
+        });
+    }
+
+    fn open_import_project_bundle_dialog(&mut self, tx: &mut Tx) {
+        let opts = FileDialogOptions {
+            title: "Select .ligma-bundle file to import".to_owned(),
+            directory: std::env::var_os("HOME").map(PathBuf::from),
+            filters: vec![("ligma Bundle".to_owned(), vec!["ligma-bundle".to_owned()])],
+            ..FileDialogOptions::default()
+        };
+        tx.open_files::<State>(opts, |s, result, tx| match result {
+            Ok(Some(files)) if !files.is_empty() => {
+                let bundle_path = files[0].clone();
+                let start_dir = default_projects_parent_dir(s.active_project.as_ref());
+                let stem = bundle_path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("imported-project")
+                    .to_owned();
+                let dir_opts = FileDialogOptions {
+                    title: "Choose parent folder for imported project".to_owned(),
+                    directory: Some(start_dir),
+                    ..FileDialogOptions::default()
+                };
+                tx.open_folder::<State>(dir_opts, move |s, dir_res, _tx| match dir_res {
+                    Ok(Some(parent)) => {
+                        let dest = parent.join(slugify_folder_name(&stem));
+                        s.spawn_import_project_bundle(bundle_path.clone(), dest);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        s.status_text = format!("Folder dialog unavailable: {err}");
+                    }
+                });
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("Import bundle dialog unavailable: {err}");
+            }
+        });
+    }
+
+    fn spawn_import_project_bundle(&mut self, bundle_path: PathBuf, dest_dir: PathBuf) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = format!("Importing bundle into {}...", dest_dir.display());
+        let _ = rune::task::spawn("bundle-import", move || {
+            let res =
+                bundle::unpack_project_bundle(&bundle_path, &dest_dir).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::BundleImported(res));
+            waker();
+        });
     }
 
     fn apply_simple_settings(&mut self) {
@@ -800,11 +1297,21 @@ impl State {
         match serde_json::from_str::<AppConfig>(&self.settings_json_edit.text) {
             Ok(mut cfg) => {
                 cfg.autosave_interval_secs = cfg.autosave_interval_secs.clamp(5, 3600);
+                let prev_srv = self.config.server.clone();
                 self.config = cfg;
                 self.sync_settings_edits();
+                self.sync_node_snapshot();
+                if self.config.server.enabled {
+                    if self.lan_server.is_none() || prev_srv.port != self.config.server.port {
+                        self.start_lan_server();
+                    }
+                } else if self.lan_server.is_some() {
+                    self.stop_lan_server();
+                }
                 self.status_text = "Applied application config JSON".to_owned();
                 self.spawn_save_config();
                 self.spawn_scan_hf_cache();
+                self.spawn_probe_all_remembered_servers();
             }
             Err(err) => {
                 self.settings_json_error = Some(format!("Invalid AppConfig JSON: {err}"));
@@ -1669,41 +2176,74 @@ impl State {
             )
         });
 
-        if self.deps.checked && has_real_gpu_work && !self.deps.is_installed("torch") {
-            missing_deps = true;
-            warnings.push(PreflightWarning {
-                severity: WarningSeverity::Critical,
-                scope: "Dependencies".to_owned(),
-                title: "PyTorch (torch) is not installed in .venv".to_owned(),
-                suggestion: "Click 'Install Deps' below (or Settings -> Dependencies -> Install Required Dependencies) to create .venv with PyTorch and diffusers.".to_owned(),
-            });
-        } else if self.deps.checked && has_real_gpu_work && !self.deps.is_installed("diffusers") {
-            missing_deps = true;
-            warnings.push(PreflightWarning {
-                severity: WarningSeverity::Critical,
-                scope: "Dependencies".to_owned(),
-                title: "Hugging Face diffusers is not installed in .venv".to_owned(),
-                suggestion:
-                    "Click 'Install Deps' below to install diffusers, transformers, and accelerate."
-                        .to_owned(),
-            });
-        }
-        if self.deps.checked && has_video_work && !self.deps.is_installed("ffmpeg") {
-            missing_deps = true;
-            warnings.push(PreflightWarning {
-                severity: WarningSeverity::Warning,
-                scope: "Dependencies".to_owned(),
-                title: "FFmpeg / imageio-ffmpeg is not installed".to_owned(),
-                suggestion: "Video export and concatenation need ffmpeg or imageio-ffmpeg. Click 'Install Deps' to install it.".to_owned(),
-            });
-        }
+        let targeting_remote = handle.project.system.execution_server_id.is_some();
+        let remote_connected = self.connected_remote_info().is_some();
 
-        if let Some(hw) = &self.hardware {
-            warnings.extend(hardware::evaluate_queue_compatibility(
-                hw,
-                &handle.project.system,
-                &steps,
-            ));
+        if targeting_remote && !remote_connected {
+            let srv_label = self
+                .selected_remote_server()
+                .map(|(s, _)| s.display_name())
+                .unwrap_or_else(|| "selected LAN server".to_owned());
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Critical,
+                scope: "Remote Server".to_owned(),
+                title: format!("Server `{srv_label}` is currently offline or unreachable"),
+                suggestion: "Open Settings -> Client / Server Networking to refresh or reconnect the server, or switch Execution Target back to Local Machine in System Config.".to_owned(),
+            });
+        } else {
+            let eff_deps = self.effective_deps();
+            let target_noun = if let Some((srv, _)) = self.connected_remote_info() {
+                format!("remote server `{}`", srv.display_name())
+            } else {
+                ".venv".to_owned()
+            };
+
+            if eff_deps.checked && has_real_gpu_work && !eff_deps.is_installed("torch") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("PyTorch (torch) is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install PyTorch/diffusers on the remote server machine (Settings -> Dependencies on the server).".to_owned()
+                    } else {
+                        "Click 'Install Deps' below (or Settings -> Dependencies -> Install Required Dependencies) to create .venv with PyTorch and diffusers.".to_owned()
+                    },
+                });
+            } else if eff_deps.checked && has_real_gpu_work && !eff_deps.is_installed("diffusers") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("Hugging Face diffusers is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install diffusers on the remote server machine (Settings -> Dependencies on the server).".to_owned()
+                    } else {
+                        "Click 'Install Deps' below to install diffusers, transformers, and accelerate.".to_owned()
+                    },
+                });
+            }
+            if eff_deps.checked && has_video_work && !eff_deps.is_installed("ffmpeg") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("FFmpeg / imageio-ffmpeg is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install ffmpeg or imageio-ffmpeg on the remote server machine.".to_owned()
+                    } else {
+                        "Video export and concatenation need ffmpeg or imageio-ffmpeg. Click 'Install Deps' to install it.".to_owned()
+                    },
+                });
+            }
+
+            if let Some(hw) = self.effective_hardware() {
+                warnings.extend(hardware::evaluate_queue_compatibility(
+                    hw,
+                    &handle.project.system,
+                    &steps,
+                ));
+            }
         }
 
         if !warnings.is_empty() {
@@ -1746,45 +2286,82 @@ impl State {
                 .insert(step.item.id.clone(), WorkItemRunState::Queued);
             self.work_item_reports.remove(&step.item.id);
         }
-        let cancel = Arc::new(AtomicBool::new(false));
+
+        let remote_target = self.selected_remote_server().map(|(srv, _)| srv.clone());
+
+        if let Some(srv) = remote_target {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.queue_running = true;
+            self.queue_cancel = Some(cancel.clone());
+            self.active_local_job_id = None;
+            let srv_name = srv.display_name();
+            self.status_text = format!(
+                "Offloading {} work item(s) to server {}...",
+                steps.len(),
+                srv_name
+            );
+
+            let Some(waker) = self.waker.clone() else {
+                return;
+            };
+            let tx = self.event_tx.clone();
+            let _ = rune::task::spawn("remote-queue-runner", move || {
+                network::run_remote_queue_blocking(
+                    &srv.host,
+                    srv.port,
+                    &srv_name,
+                    &handle.root,
+                    &handle.project.name,
+                    &handle.project.system,
+                    &steps,
+                    &cancel,
+                    |ev| {
+                        let _ = tx.send(AppEvent::QueueEvent(ev));
+                        waker();
+                    },
+                );
+            });
+            return;
+        }
+
+        // Local execution goes through the shared `JobCoordinator` so local and incoming
+        // remote LAN client jobs never contend on the GPU and both appear in the Visual Queue.
+        self.sync_node_snapshot();
         self.queue_running = true;
-        self.queue_cancel = Some(cancel.clone());
-        self.status_text = format!("Running queue ({} work items)...", steps.len());
+        self.status_text = format!("Queued {} local work item(s)...", steps.len());
 
         let Some(waker) = self.waker.clone() else {
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.queue_cancel = Some(cancel);
             return;
         };
         let tx = self.event_tx.clone();
-        let hf_home = self
-            .config
-            .hf_cache_dir
-            .as_deref()
-            .map(|p| hub::resolve_hf_home(Some(p)));
-        let _ = rune::task::spawn("work-queue-runner", move || {
-            let store = rune::credentials::Credentials::system();
-            let token = auth::resolve_token(&store).map(|(t, _)| t);
-            worker::run_queue_blocking(
-                &handle.root,
-                &handle.project.system,
-                &steps,
-                token.as_deref(),
-                hf_home.as_deref(),
-                &cancel,
-                |ev| {
-                    let _ = tx.send(AppEvent::QueueEvent(ev));
-                    waker();
-                },
-            );
-        });
+        let (job_id, cancel) = self.job_coordinator.enqueue_local(
+            handle.root,
+            handle.project.name,
+            handle.project.system,
+            steps,
+            move |ev| {
+                let _ = tx.send(AppEvent::QueueEvent(ev));
+                waker();
+            },
+        );
+        self.queue_cancel = Some(cancel);
+        self.active_local_job_id = Some(job_id);
+        self.coordinator_queue = self.job_coordinator.snapshot_queue();
     }
 
     fn cancel_queue_run(&mut self) {
+        if let Some(job_id) = self.active_local_job_id.clone() {
+            self.job_coordinator.cancel_job(&job_id);
+        }
         if let Some(flag) = &self.queue_cancel {
             flag.store(true, Ordering::Relaxed);
             self.status_text = "Cancelling work queue...".to_owned();
             if self.waker.is_none() {
                 self.queue_running = false;
                 self.queue_cancel = None;
+                self.active_local_job_id = None;
                 self.status_text = "Queue cancelled".to_owned();
             }
         }
@@ -2011,16 +2588,24 @@ impl State {
         match event {
             AppEvent::ConfigLoaded(Ok(cfg)) => {
                 let last_path = cfg.last_project_path.clone();
+                let start_server = cfg.server.enabled;
                 self.config = cfg;
                 self.sync_settings_edits();
+                self.sync_node_snapshot();
                 self.status_text = "Ready".to_owned();
-                if let Some(path) = last_path
-                    && !rune::is_headless()
-                {
-                    self.spawn_open_project(path);
-                }
-                if !rune::is_headless() && !self.hf_cache_loaded && !self.hf_cache_scanning {
-                    self.spawn_scan_hf_cache();
+                if !rune::is_headless() {
+                    if start_server {
+                        self.start_lan_server();
+                    }
+                    if !self.config.remembered_servers.is_empty() {
+                        self.spawn_probe_all_remembered_servers();
+                    }
+                    if let Some(path) = last_path {
+                        self.spawn_open_project(path);
+                    }
+                    if !self.hf_cache_loaded && !self.hf_cache_scanning {
+                        self.spawn_scan_hf_cache();
+                    }
                 }
                 true
             }
@@ -2040,17 +2625,20 @@ impl State {
             }
             AppEvent::HardwareDetected(hw) => {
                 self.hardware = Some(hw);
+                self.sync_node_snapshot();
                 true
             }
             AppEvent::DepsChecked(report) => {
                 if let Some((short, _)) = report.title_bar_warning()
                     && self.status_text == "Ready"
+                    && self.connected_remote_info().is_none()
                 {
                     self.status_text = format!(
                         "{short} — open Settings -> Dependencies to install required packages"
                     );
                 }
                 self.deps = report;
+                self.sync_node_snapshot();
                 true
             }
             AppEvent::DepInstall(ev) => match ev {
@@ -2418,12 +3006,14 @@ impl State {
                 QueueRunEvent::QueueFinished { completed, failed } => {
                     self.queue_running = false;
                     self.queue_cancel = None;
+                    self.active_local_job_id = None;
                     self.status_text = format!("Queue finished: {completed} done, {failed} failed");
                     true
                 }
                 QueueRunEvent::QueueCancelled => {
                     self.queue_running = false;
                     self.queue_cancel = None;
+                    self.active_local_job_id = None;
                     self.status_text = "Queue cancelled".to_owned();
                     true
                 }
@@ -2432,6 +3022,7 @@ impl State {
                 match &next {
                     HfAuthState::SignedIn { username, .. } => {
                         self.status_text = format!("Hugging Face: signed in as {username}");
+                        self.spawn_sync_node_hf_token();
                     }
                     HfAuthState::Error(err) => {
                         self.status_text = format!("Hugging Face auth error: {err}");
@@ -2443,6 +3034,9 @@ impl State {
             }
             AppEvent::HfSignedOut(Ok(())) => {
                 self.hf_auth = HfAuthState::SignedOut;
+                if let Ok(mut snap) = self.node_snapshot.write() {
+                    snap.hf_token = None;
+                }
                 self.status_text = "Signed out of Hugging Face".to_owned();
                 true
             }
@@ -2456,6 +3050,7 @@ impl State {
                 self.hf_cached_models = models;
                 self.hf_cache_loaded = true;
                 self.hf_cache_scanning = false;
+                self.sync_node_snapshot();
                 self.status_text = format!("HF cache: {count} models found");
                 true
             }
@@ -2513,6 +3108,83 @@ impl State {
                     true
                 }
             },
+            AppEvent::LanSetupChecked(report) => {
+                self.lan_initializing = false;
+                self.status_text = report.summary.clone();
+                self.lan_setup = report;
+                true
+            }
+            AppEvent::LanDiscoveryFinished(found) => {
+                self.lan_scanning = false;
+                let count = found.len();
+                self.discovered_servers = found;
+                self.status_text = if count == 0 {
+                    "No LAN ligma servers discovered (ensure Server Mode is enabled or add host:port manually)".to_owned()
+                } else {
+                    format!("Discovered {count} LAN ligma server(s)")
+                };
+                true
+            }
+            AppEvent::RemoteServerProbed {
+                remembered_id,
+                host,
+                port,
+                save_remembered,
+                result,
+            } => match result {
+                Ok(info) => {
+                    let srv_id = info.server_id.clone();
+                    let remembered = RememberedServer {
+                        id: srv_id.clone(),
+                        name: info.server_name.clone(),
+                        host,
+                        port: info.port,
+                        last_gpu_summary: info.hardware.summary(),
+                    };
+                    if save_remembered {
+                        self.config.upsert_remembered_server(remembered.clone());
+                        self.sync_settings_edits();
+                        self.spawn_save_config();
+                    }
+                    self.remote_server_states
+                        .insert(srv_id, RemoteServerState::Connected(Box::new(info)));
+                    self.client_manual_addr_edit = TextEdit::default();
+                    self.status_text =
+                        format!("Connected to LAN server: {}", remembered.display_name());
+                    true
+                }
+                Err(err) => {
+                    if let Some(id) = remembered_id {
+                        self.remote_server_states
+                            .insert(id, RemoteServerState::Offline(err.clone()));
+                    }
+                    self.status_text = format!("Server {host}:{port} unreachable: {err}");
+                    true
+                }
+            },
+            AppEvent::QueueCoordinatorUpdated(snapshot) => {
+                self.coordinator_queue = snapshot;
+                true
+            }
+            AppEvent::BundleExported(Ok((dest, file_count))) => {
+                self.status_text = format!(
+                    "Exported project bundle ({file_count} asset/file(s)) to {}",
+                    dest.display()
+                );
+                true
+            }
+            AppEvent::BundleExported(Err(err)) => {
+                self.status_text = format!("Export bundle failed: {err}");
+                true
+            }
+            AppEvent::BundleImported(Ok(handle)) => {
+                self.activate_project(handle, "Imported bundle");
+                true
+            }
+            AppEvent::BundleImported(Err(err)) => {
+                self.status_text = format!("Import bundle failed: {err}");
+                true
+            }
         }
     }
 }
@@ -2618,6 +3290,14 @@ fn slugify_folder_name(name: &str) -> String {
 fn setup(s: &mut State, waker: Waker) {
     s.image_cache = Some(ImageCache::new(waker.clone()));
     s.hf_search_latest = Some(Latest::new(waker.clone()).debounce(Duration::from_millis(250)));
+    let coord_ref = Arc::clone(&s.job_coordinator);
+    let tx_coord = s.event_tx.clone();
+    let waker_coord = waker.clone();
+    s.job_coordinator.set_notifier(move || {
+        let snap = coord_ref.snapshot_queue();
+        let _ = tx_coord.send(AppEvent::QueueCoordinatorUpdated(snap));
+        waker_coord();
+    });
     s.waker = Some(waker);
     if !rune::is_headless() {
         icons::install_app_icon();
@@ -2707,58 +3387,198 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     let danger_color = tok::accent(2, dark);
 
     let mut warning_pills = row().items_center().gap(6.0);
-    if let Some((badge, badge_tip)) = s
-        .hardware
-        .as_ref()
-        .and_then(HardwareProfile::title_bar_warning)
-    {
+
+    // Local LAN server indicator pill when Server Mode is active.
+    if let Some(srv_handle) = &s.lan_server {
+        let active_remote = s
+            .coordinator_queue
+            .iter()
+            .filter(|j| j.owner.is_remote() && j.phase.is_active())
+            .count();
+        let ok_color = tok::accent(4, dark);
+        let pill_label = if active_remote > 0 {
+            format!("LAN :{} · {} remote", srv_handle.port, active_remote)
+        } else {
+            format!("LAN :{}", srv_handle.port)
+        };
+        let lan_url = s
+            .lan_setup
+            .lan_ips
+            .first()
+            .map(|ip| format!("http://{ip}:{}", srv_handle.port))
+            .unwrap_or_else(|| format!("0.0.0.0:{}", srv_handle.port));
         warning_pills = warning_pills.child(tip(
-            el().key("title-hw-warning")
+            el().key("title-lan-server-badge")
                 .role("button")
-                .label(badge.clone())
+                .label(pill_label.clone())
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .px(8.0)
                 .py(2.0)
                 .radius(4.0)
-                .fill(danger_color.alpha(0.18))
-                .hover_fill(danger_color.alpha(0.30))
-                .border(1.0, danger_color.alpha(0.45))
-                .on_press(|s: &mut State| s.open_kb_article("hardware"))
-                .child(
-                    text(format!("! {badge}"))
-                        .font(type_::MONO_CAPTION)
-                        .color(danger_color),
-                ),
-            tips,
-            badge_tip,
-        ));
-    }
-    if let Some((badge, badge_tip)) = s.deps.title_bar_warning() {
-        warning_pills = warning_pills.child(tip(
-            el().key("title-deps-warning")
-                .role("button")
-                .label(badge.clone())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(warn_color.alpha(0.18))
-                .hover_fill(warn_color.alpha(0.30))
-                .border(1.0, warn_color.alpha(0.45))
+                .fill(ok_color.alpha(0.18))
+                .hover_fill(ok_color.alpha(0.30))
+                .border(1.0, ok_color.alpha(0.45))
                 .on_press(|s: &mut State| {
                     s.active_menu = Some(MenuTab::Settings);
                     s.settings_edit_mode = ConfigEditMode::Simple;
                 })
-                .child(
-                    text(format!("! {badge}"))
-                        .font(type_::MONO_CAPTION)
-                        .color(warn_color),
-                ),
+                .child(text(pill_label).font(type_::MONO_CAPTION).color(ok_color)),
             tips,
-            badge_tip,
+            format!("Server Mode active at {lan_url} — accepting LAN client jobs alongside local runs. Click to open Settings."),
         ));
+    }
+
+    // Remote execution target badge + target-aware hardware & dependency warnings.
+    let mut skip_hw_deps_warnings = false;
+    if let Some((srv, st)) = s.selected_remote_server() {
+        match st {
+            Some(RemoteServerState::Connected(info)) => {
+                let badge = format!("Server: {}", srv.display_name());
+                let badge_tip = format!(
+                    "Project runs remotely on {} ({}:{}) — {}. Title bar warnings and preflight checks reflect this server.",
+                    srv.display_name(),
+                    srv.host,
+                    srv.port,
+                    info.hardware.summary()
+                );
+                warning_pills = warning_pills.child(tip(
+                    el().key("title-remote-target-badge")
+                        .role("button")
+                        .label(badge.clone())
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(8.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(accent.alpha(0.18))
+                        .hover_fill(accent.alpha(0.30))
+                        .border(1.0, accent.alpha(0.45))
+                        .on_press(|s: &mut State| {
+                            s.active_menu = Some(MenuTab::Settings);
+                            s.settings_edit_mode = ConfigEditMode::Simple;
+                        })
+                        .child(text(badge).font(type_::MONO_CAPTION).color(accent)),
+                    tips,
+                    badge_tip,
+                ));
+            }
+            Some(RemoteServerState::Connecting) => {
+                skip_hw_deps_warnings = true;
+                warning_pills = warning_pills.child(tip(
+                    el().key("title-remote-connecting")
+                        .px(8.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(warn_color.alpha(0.18))
+                        .border(1.0, warn_color.alpha(0.45))
+                        .child(
+                            text(format!("Connecting: {}...", srv.display_name()))
+                                .font(type_::MONO_CAPTION)
+                                .color(warn_color),
+                        ),
+                    tips,
+                    format!("Probing remote server {}:{}...", srv.host, srv.port),
+                ));
+            }
+            _ => {
+                skip_hw_deps_warnings = true;
+                let badge = format!("Server Offline: {}", srv.display_name());
+                let err_detail = match st {
+                    Some(RemoteServerState::Offline(e)) => e.clone(),
+                    _ => "not connected yet".to_owned(),
+                };
+                warning_pills = warning_pills.child(tip(
+                    el().key("title-remote-offline-warning")
+                        .role("button")
+                        .label(badge.clone())
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(8.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(danger_color.alpha(0.18))
+                        .hover_fill(danger_color.alpha(0.30))
+                        .border(1.0, danger_color.alpha(0.45))
+                        .on_press(|s: &mut State| {
+                            s.active_menu = Some(MenuTab::Settings);
+                            s.settings_edit_mode = ConfigEditMode::Simple;
+                        })
+                        .child(
+                            text(format!("! {badge}"))
+                                .font(type_::MONO_CAPTION)
+                                .color(danger_color),
+                        ),
+                    tips,
+                    format!(
+                        "Selected execution server {} ({}:{}) is offline ({err_detail}). Click to reconnect in Settings.",
+                        srv.display_name(),
+                        srv.host,
+                        srv.port
+                    ),
+                ));
+            }
+        }
+    }
+
+    if !skip_hw_deps_warnings {
+        let remote_prefix = s
+            .connected_remote_info()
+            .map(|(srv, _)| format!("[{}] ", srv.display_name()))
+            .unwrap_or_default();
+
+        if let Some((badge, badge_tip)) = s
+            .effective_hardware()
+            .and_then(HardwareProfile::title_bar_warning)
+        {
+            warning_pills = warning_pills.child(tip(
+                el().key("title-hw-warning")
+                    .role("button")
+                    .label(badge.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(danger_color.alpha(0.18))
+                    .hover_fill(danger_color.alpha(0.30))
+                    .border(1.0, danger_color.alpha(0.45))
+                    .on_press(|s: &mut State| s.open_kb_article("hardware"))
+                    .child(
+                        text(format!("! {remote_prefix}{badge}"))
+                            .font(type_::MONO_CAPTION)
+                            .color(danger_color),
+                    ),
+                tips,
+                format!("{remote_prefix}{badge_tip}"),
+            ));
+        }
+        if let Some((badge, badge_tip)) = s.effective_deps().title_bar_warning() {
+            warning_pills = warning_pills.child(tip(
+                el().key("title-deps-warning")
+                    .role("button")
+                    .label(badge.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(warn_color.alpha(0.18))
+                    .hover_fill(warn_color.alpha(0.30))
+                    .border(1.0, warn_color.alpha(0.45))
+                    .on_press(|s: &mut State| {
+                        s.active_menu = Some(MenuTab::Settings);
+                        s.settings_edit_mode = ConfigEditMode::Simple;
+                    })
+                    .child(
+                        text(format!("! {remote_prefix}{badge}"))
+                            .font(type_::MONO_CAPTION)
+                            .color(warn_color),
+                    ),
+                tips,
+                format!("{remote_prefix}{badge_tip}"),
+            ));
+        }
     }
 
     let title_bar = row()
@@ -3026,7 +3846,7 @@ fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
         .as_ref()
         .map(|_| cache::format_bytes(s.project_files.project_total_bytes));
 
-    col()
+    let mut panel = col()
         .key("workspace-panel")
         .grow(s.workspace_split_frac)
         .h_full()
@@ -3042,17 +3862,229 @@ fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
         .child(panel_header_with_meta("Workspace", workspace_size_label, t))
         .child(hairline(t.separator))
         .child(toolbar)
-        .child(hairline(t.separator))
+        .child(hairline(t.separator));
+
+    if !s.coordinator_queue.is_empty() || s.lan_server.is_some() {
+        panel = panel
+            .child(working_queue_bar_view(s, t, accent))
+            .child(hairline(t.separator));
+    }
+
+    panel.child(
+        col()
+            .key("workspace-vertical-split")
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .child(tree_pane)
+            .child(workspace_horizontal_handle(t, accent))
+            .child(editor_pane),
+    )
+}
+
+fn working_queue_bar_view(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let ok_color = tok::accent(4, s.config.dark_mode);
+    let warn_color = tok::accent(3, s.config.dark_mode);
+    let danger_color = tok::accent(2, s.config.dark_mode);
+
+    let active_count = s
+        .coordinator_queue
+        .iter()
+        .filter(|j| j.phase.is_active())
+        .count();
+    let has_finished = s.coordinator_queue.iter().any(|j| !j.phase.is_active());
+
+    let header_title = if active_count > 0 {
+        format!("WORKING QUEUE ({active_count} active)")
+    } else if let Some(srv) = &s.lan_server {
+        format!("WORKING QUEUE · LAN Server :{}", srv.port)
+    } else {
+        format!("WORKING QUEUE ({})", s.coordinator_queue.len())
+    };
+
+    let mut header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(6.0)
         .child(
-            col()
-                .key("workspace-vertical-split")
-                .grow(1.0)
+            text(header_title)
+                .font(type_::SECTION)
+                .color(if active_count > 0 {
+                    accent
+                } else {
+                    t.text_secondary
+                }),
+        );
+    if has_finished {
+        header = header.child(tip(
+            el().key("working-queue-clear-btn")
+                .role("button")
+                .label("Clear finished queue entries")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(t.control_track)
+                .hover_fill(t.hover)
+                .on_press(|s: &mut State| {
+                    s.job_coordinator.clear_finished();
+                    s.coordinator_queue = s.job_coordinator.snapshot_queue();
+                })
+                .child(
+                    text("Clear Done")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+            tips,
+            "Clear completed, failed, or cancelled jobs from the queue monitor",
+        ));
+    }
+
+    let mut bar = col()
+        .key("working-queue-bar")
+        .w_full()
+        .max_h(135.0)
+        .scroll(ScrollSpec::default())
+        .px(12.0)
+        .py(6.0)
+        .gap(5.0)
+        .fill(t.card.alpha(0.65))
+        .child(header);
+
+    if s.coordinator_queue.is_empty() {
+        let port = s
+            .lan_server
+            .as_ref()
+            .map(|h| h.port)
+            .unwrap_or(s.config.server.port);
+        bar = bar.child(
+            text(format!(
+                "Listening for LAN clients on :{port} — both local runs and incoming remote jobs appear here."
+            ))
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary)
+            .wrap(),
+        );
+    } else {
+        for (idx, job) in s.coordinator_queue.iter().rev().enumerate() {
+            let owner_color = if job.owner.is_remote() {
+                warn_color
+            } else {
+                accent
+            };
+            let phase_color = match job.phase {
+                JobPhase::Running => accent,
+                JobPhase::Queued => t.text_secondary,
+                JobPhase::Completed => ok_color,
+                JobPhase::Failed => danger_color,
+                JobPhase::Cancelled => warn_color,
+            };
+            let progress_str = if job.phase == JobPhase::Running {
+                let item_part = job
+                    .active_item_name
+                    .as_deref()
+                    .map(|n| format!("{n}: "))
+                    .unwrap_or_default();
+                let step_part = if job.active_total > 0 {
+                    format!(" ({}/{})", job.active_step, job.active_total)
+                } else {
+                    String::new()
+                };
+                format!("{item_part}{}{step_part}", job.active_message)
+            } else {
+                format!(
+                    "{} · {}/{} items",
+                    job.phase.label(),
+                    job.completed_items,
+                    job.total_items
+                )
+            };
+
+            let mut top_row = row()
                 .w_full()
-                .min_h(0.0)
-                .child(tree_pane)
-                .child(workspace_horizontal_handle(t, accent))
-                .child(editor_pane),
-        )
+                .items_center()
+                .justify_between()
+                .gap(6.0)
+                .child(
+                    row()
+                        .shrink()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .fill(owner_color.alpha(0.18))
+                                .child(
+                                    text(job.owner.badge())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(owner_color),
+                                ),
+                        )
+                        .child(
+                            text(job.project_name.clone())
+                                .shrink()
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                );
+
+            if job.phase.is_active() {
+                let job_id_cancel = job.job_id.clone();
+                top_row = top_row.child(tip(
+                    el().key(format!("working-queue-cancel-{idx}"))
+                        .role("button")
+                        .label(format!("Cancel job {}", job.job_id))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(danger_color.alpha(0.16))
+                        .hover_fill(danger_color.alpha(0.32))
+                        .on_press(move |s: &mut State| {
+                            s.job_coordinator.cancel_job(&job_id_cancel);
+                            s.coordinator_queue = s.job_coordinator.snapshot_queue();
+                        })
+                        .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
+                    tips,
+                    "Cancel this queued or running job",
+                ));
+            }
+
+            let job_card = col()
+                .key(format!("working-queue-job-{idx}"))
+                .w_full()
+                .gap(2.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(radius::SM)
+                .fill(t.bg)
+                .border(
+                    1.0,
+                    if job.phase == JobPhase::Running {
+                        owner_color.alpha(0.55)
+                    } else {
+                        t.card_border
+                    },
+                )
+                .child(top_row)
+                .child(
+                    text(progress_str)
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(phase_color)
+                        .truncate(),
+                );
+            bar = bar.child(job_card);
+        }
+    }
+
+    bar
 }
 
 fn workspace_horizontal_handle(t: Theme, accent: Color) -> El {
@@ -4409,9 +5441,62 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
         ),
     ];
 
-    // Installed local LLM models from HF cache for llama-server.
-    let mut llm_model_opts: Vec<(String, String, String)> = s
-        .hf_cached_models
+    // Execution Target dropdown options: Local Machine + all remembered LAN servers.
+    let mut target_opts: Vec<(String, String, String)> = vec![(
+        String::new(),
+        "Local Machine".to_owned(),
+        "Run work items locally on this computer using local GPU/CPU and local .venv.".to_owned(),
+    )];
+    for srv in &s.config.remembered_servers {
+        let (status_tag, detail_tip) = match s.remote_server_states.get(&srv.id) {
+            Some(RemoteServerState::Connected(info)) => (
+                "Online",
+                format!(
+                    "Connected LAN server at {}:{} — {}. Hardware warnings, installed models, and execution run on this server.",
+                    srv.host,
+                    srv.port,
+                    info.hardware.summary()
+                ),
+            ),
+            Some(RemoteServerState::Connecting) => (
+                "Connecting...",
+                format!("Probing LAN server at {}:{}...", srv.host, srv.port),
+            ),
+            _ => (
+                "Offline",
+                format!(
+                    "Remembered LAN server at {}:{} ({}). Currently offline — reconnect in Settings -> Client / Server Networking.",
+                    srv.host, srv.port, srv.last_gpu_summary
+                ),
+            ),
+        };
+        target_opts.push((
+            srv.id.clone(),
+            format!("{} ({status_tag})", srv.display_name()),
+            detail_tip,
+        ));
+    }
+    let current_target_label = match sys.execution_server_id.as_deref() {
+        None => "Local Machine".to_owned(),
+        Some(id) => s
+            .config
+            .remembered_servers
+            .iter()
+            .find(|srv| srv.id == id)
+            .map(|srv| {
+                let tag = match s.remote_server_states.get(&srv.id) {
+                    Some(RemoteServerState::Connected(_)) => "Online",
+                    Some(RemoteServerState::Connecting) => "Connecting...",
+                    _ => "Offline",
+                };
+                format!("{} ({tag})", srv.display_name())
+            })
+            .unwrap_or_else(|| format!("Unknown Server ({id})")),
+    };
+
+    // Installed local LLM models from active target's HF cache (server or local) for llama-server.
+    let eff_models = s.effective_cached_models();
+    let mut llm_model_opts: Vec<(String, String, String)> = eff_models
         .iter()
         .filter(|m| m.category == ModelCategory::LocalInference)
         .map(|m| {
@@ -4431,8 +5516,7 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
         ));
     }
 
-    let selected_llm_ggufs: Vec<(String, String, String)> = s
-        .hf_cached_models
+    let selected_llm_ggufs: Vec<(String, String, String)> = eff_models
         .iter()
         .find(|m| m.repo_id == sys.local_llm.model_id)
         .map(|m| {
@@ -4460,6 +5544,33 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
         .scroll(ScrollSpec::default())
         .padding(12.0)
         .gap(10.0)
+        .child(section_header_with_help(
+            "EXECUTION TARGET",
+            "networking",
+            "Open Knowledge Base: Client / Server LAN Execution Mode & Bundling",
+            tips,
+            t,
+            accent,
+        ))
+        .child(simple_dropdown(
+            "sys-exec-target",
+            "Run On",
+            "Choose whether this project runs on this local computer or offloads bundled work items to a connected LAN ligma server (configure servers in Settings)",
+            current_target_label,
+            target_opts,
+            s.open_dropdown.as_deref() == Some("sys-exec-target"),
+            tips,
+            t,
+            accent,
+            |s, val| {
+                if let Some(h) = s.active_project.as_mut() {
+                    h.project.system.execution_server_id = if val.is_empty() { None } else { Some(val) };
+                    s.sync_json_editor_from_selection();
+                    s.mark_project_dirty();
+                }
+            },
+        ))
+        .child(hairline(t.separator))
         .child(section_header_with_help(
             "COMPUTE & VRAM OFFLOAD",
             "system-config",
@@ -4856,9 +5967,10 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         WorkItemKind::VideoConcat => None,
     };
 
+    let eff_models = s.effective_cached_models();
     let mut model_opts: Vec<(String, String, String)> = Vec::new();
     if let Some(cat) = target_cat {
-        for m in s.hf_cached_models.iter().filter(|m| m.category == cat) {
+        for m in eff_models.iter().filter(|m| m.category == cat) {
             model_opts.push((
                 m.repo_id.clone(),
                 format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
@@ -4947,8 +6059,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         ));
 
         if caps.uses_gguf_file {
-            let gguf_opts: Vec<(String, String, String)> = s
-                .hf_cached_models
+            let gguf_opts: Vec<(String, String, String)> = eff_models
                 .iter()
                 .find(|m| m.repo_id == item.model_id)
                 .map(|m| {
@@ -6868,39 +7979,510 @@ fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
             );
     }
 
-    root.child(
-        col()
-            .key("settings-config-info")
-            .w_full()
-            .padding(10.0)
-            .gap(6.0)
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .child(text("Config file").font(type_::LABEL).color(t.text))
-            .child(
-                text(cfg_path_str)
-                    .key("settings-config-path")
-                    .w_full()
+    root.child(settings_networking_section(s, t, accent))
+        .child(
+            col()
+                .key("settings-config-info")
+                .w_full()
+                .padding(10.0)
+                .gap(6.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(text("Config file").font(type_::LABEL).color(t.text))
+                .child(
+                    text(cfg_path_str)
+                        .key("settings-config-path")
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(hairline(t.separator))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(text("Projects").font(type_::LABEL).color(t.text))
+                        .child(
+                            text(linked_count)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                ),
+        )
+        .child(settings_hardware_and_deps_section(s, t, accent))
+}
+
+fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let ok_color = tok::accent(4, s.config.dark_mode);
+    let warn_color = tok::accent(3, s.config.dark_mode);
+    let danger_color = tok::accent(2, s.config.dark_mode);
+
+    // --- 1. Server Mode Card ---
+    let mut server_card = col()
+        .key("settings-server-card")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(simple_toggle_row(
+            "server-mode-switch",
+            "server-mode-knob",
+            "Enable LAN Server",
+            "Exposes ligma's execution API on your local network so another computer (like a laptop) can offload jobs here. Persisted across restarts.",
+            s.config.server.enabled,
+            tips,
+            t,
+            accent,
+            |s: &mut State| s.toggle_server_mode(),
+        ))
+        .child(simple_field_row(
+            "settings-server-name",
+            "Server Name",
+            "Friendly name broadcast on the local network (defaults to machine hostname)",
+            &s.settings_server_name_edit,
+            "Desktop GPU",
+            tips,
+            t,
+            |s| &mut s.settings_server_name_edit,
+        ))
+        .child(simple_field_row(
+            "settings-server-port",
+            "LAN Port",
+            "TCP port for the LAN HTTP API (default 47820; UDP discovery uses 47821)",
+            &s.settings_server_port_edit,
+            "47820",
+            tips,
+            t,
+            |s| &mut s.settings_server_port_edit,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    tip(
+                        secondary_button(
+                            "server-apply-btn",
+                            "Apply Port/Name",
+                            t,
+                            accent,
+                            |s: &mut State| s.apply_server_settings(),
+                        ),
+                        tips,
+                        "Save server name and port (restarts LAN listener if Server Mode is enabled)",
+                    )
+                    .grow(1.0),
+                )
+                .child(
+                    tip(
+                        primary_button(
+                            "server-init-lan-btn",
+                            if s.lan_initializing {
+                                "Initializing..."
+                            } else {
+                                "Initialize LAN"
+                            },
+                            accent,
+                            t.knob,
+                            |s: &mut State| s.spawn_initialize_lan_access(),
+                        ),
+                        tips,
+                        "Checks local LAN IP, verifies port availability, and configures OS firewall rules (ufw/firewalld) for LAN API & discovery",
+                    )
+                    .grow(1.0),
+                ),
+        );
+
+    if let Some(err) = &s.lan_server_error {
+        server_card = server_card.child(
+            text(err.clone())
+                .key("server-error-text")
+                .font(type_::MONO_CAPTION)
+                .color(danger_color)
+                .wrap(),
+        );
+    } else if let Some(srv) = &s.lan_server {
+        let lan_url = s
+            .lan_setup
+            .lan_ips
+            .first()
+            .map(|ip| format!("http://{ip}:{}", srv.port))
+            .unwrap_or_else(|| format!("http://0.0.0.0:{}", srv.port));
+        let disc_note = if srv.discovery_active {
+            format!("UDP discovery :{}", srv.discovery_port)
+        } else {
+            "manual IP connect".to_owned()
+        };
+        server_card = server_card.child(
+            text(format!("Listening at {lan_url} ({disc_note})"))
+                .key("server-listening-text")
+                .font(type_::MONO_CAPTION)
+                .color(ok_color)
+                .wrap(),
+        );
+    } else if s.config.server.enabled {
+        server_card = server_card.child(
+            text(format!(
+                "Server mode enabled on port {} (starts automatically on launch).",
+                s.config.server.port
+            ))
+            .font(type_::MONO_CAPTION)
+            .color(ok_color)
+            .wrap(),
+        );
+    } else {
+        server_card = server_card.child(
+            text("Server mode is off (toggle on to accept LAN jobs).")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+
+    if s.lan_setup.checked {
+        let setup_color = if s.lan_setup.port_bindable && s.lan_setup.firewall_ready {
+            t.text_secondary
+        } else {
+            warn_color
+        };
+        server_card = server_card.child(
+            text(s.lan_setup.summary.clone())
+                .key("server-lan-setup-summary")
+                .font(type_::MONO_CAPTION)
+                .color(setup_color)
+                .wrap(),
+        );
+        if let Some(cmd) = &s.lan_setup.manual_command {
+            server_card = server_card.child(
+                text(cmd.clone())
                     .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary)
-                    .truncate(),
-            )
-            .child(hairline(t.separator))
-            .child(
+                    .color(warn_color)
+                    .wrap(),
+            );
+        }
+    }
+
+    // --- 2. Remote Servers (Client Offloading) Card ---
+    let mut client_card = col()
+        .key("settings-client-servers-card")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    tip(
+                        primary_button(
+                            "lan-scan-btn",
+                            if s.lan_scanning {
+                                "Scanning LAN..."
+                            } else {
+                                "Scan Local Network"
+                            },
+                            accent,
+                            t.knob,
+                            |s: &mut State| s.spawn_discover_lan_servers(),
+                        ),
+                        tips,
+                        "Broadcasts a LAN discovery probe to find computers running ligma in Server Mode",
+                    )
+                    .grow(1.0),
+                )
+                .child(tip(
+                    secondary_button(
+                        "lan-refresh-all-btn",
+                        "Refresh",
+                        t,
+                        accent,
+                        |s: &mut State| s.spawn_probe_all_remembered_servers(),
+                    ),
+                    tips,
+                    "Re-check status, GPU info, dependencies, and installed models on all remembered servers",
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    tip(
+                        field_input(
+                            "lan-manual-addr",
+                            &s.client_manual_addr_edit,
+                            "host:port (e.g. 192.168.1.50:47820)",
+                            t,
+                        )
+                        .grow(1.0)
+                        .on_edit(|s: &mut State| &mut s.client_manual_addr_edit),
+                        tips,
+                        "Manually enter a LAN server's IP/hostname and port (useful across VLANs, VPNs, or Tailscale)",
+                    ),
+                )
+                .child(tip(
+                    secondary_button(
+                        "lan-manual-connect-btn",
+                        "Connect",
+                        t,
+                        accent,
+                        |s: &mut State| s.spawn_connect_manual_server(),
+                    ),
+                    tips,
+                    "Connect to the entered server address and save it to remembered servers",
+                )),
+        );
+
+    // Discovered servers from the last LAN scan.
+    if !s.discovered_servers.is_empty() {
+        client_card = client_card.child(hairline(t.separator)).child(
+            text(format!(
+                "DISCOVERED ON LAN ({})",
+                s.discovered_servers.len()
+            ))
+            .font(type_::SECTION)
+            .color(t.text_secondary),
+        );
+        for (idx, disc) in s.discovered_servers.iter().enumerate() {
+            let already_saved = s
+                .config
+                .remembered_servers
+                .iter()
+                .any(|r| r.id == disc.beacon.server_id);
+            let disc_clone = disc.clone();
+            client_card = client_card.child(
                 row()
+                    .key(format!("lan-discovered-{idx}"))
                     .w_full()
                     .justify_between()
                     .items_center()
-                    .child(text("Projects").font(type_::LABEL).color(t.text))
+                    .gap(6.0)
+                    .padding(6.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
                     .child(
-                        text(linked_count)
+                        col()
+                            .shrink()
+                            .gap(1.0)
+                            .child(
+                                text(format!(
+                                    "{} ({}:{})",
+                                    disc.beacon.server_name, disc.host, disc.port
+                                ))
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                            )
+                            .child(
+                                text(disc.beacon.gpu_summary.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(tip(
+                        el().key(format!("lan-disc-save-{idx}"))
+                            .role("button")
+                            .label(format!("Save server {}", disc.beacon.server_name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(4.0)
+                            .fill(accent)
+                            .hover_fill(accent.mix(Color::WHITE, 0.14))
+                            .on_press(move |s: &mut State| {
+                                s.connect_discovered_server(disc_clone.clone());
+                            })
+                            .child(
+                                text(if already_saved { "Update" } else { "Save" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.knob),
+                            ),
+                        tips,
+                        "Connect and save this LAN server so projects can select it in System Config",
+                    )),
+            );
+        }
+    }
+
+    // Remembered servers list.
+    client_card = client_card.child(hairline(t.separator)).child(
+        text(format!(
+            "REMEMBERED SERVERS ({})",
+            s.config.remembered_servers.len()
+        ))
+        .font(type_::SECTION)
+        .color(t.text_secondary),
+    );
+
+    if s.config.remembered_servers.is_empty() {
+        client_card = client_card.child(
+            text("No remembered servers yet. Scan your LAN or enter a host:port above.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        for (idx, srv) in s.config.remembered_servers.iter().enumerate() {
+            let (status_badge, badge_color, gpu_line) = match s.remote_server_states.get(&srv.id) {
+                Some(RemoteServerState::Connected(info)) => {
+                    let q_active = info.queue.iter().filter(|j| j.phase.is_active()).count();
+                    let extra = if q_active > 0 {
+                        format!(" · {q_active} running")
+                    } else {
+                        String::new()
+                    };
+                    (
+                        "ONLINE",
+                        ok_color,
+                        format!("{}{extra}", info.hardware.summary()),
+                    )
+                }
+                Some(RemoteServerState::Connecting) => {
+                    ("...", warn_color, "Connecting...".to_owned())
+                }
+                Some(RemoteServerState::Offline(_)) => (
+                    "OFFLINE",
+                    danger_color,
+                    if srv.last_gpu_summary.is_empty() {
+                        "Unreachable".to_owned()
+                    } else {
+                        format!("Offline · {}", srv.last_gpu_summary)
+                    },
+                ),
+                None => (
+                    "SAVED",
+                    t.text_secondary,
+                    if srv.last_gpu_summary.is_empty() {
+                        srv.address()
+                    } else {
+                        srv.last_gpu_summary.clone()
+                    },
+                ),
+            };
+            let srv_probe = srv.clone();
+            let srv_forget_id = srv.id.clone();
+
+            client_card = client_card.child(
+                col()
+                    .key(format!("remembered-server-{idx}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(format!("{} ({})", srv.display_name(), srv.address()))
+                                    .shrink()
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                el().px(5.0)
+                                    .py(1.0)
+                                    .radius(3.0)
+                                    .fill(badge_color.alpha(0.18))
+                                    .child(
+                                        text(status_badge)
+                                            .font(type_::MONO_CAPTION)
+                                            .color(badge_color),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        text(gpu_line)
                             .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary),
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(tip(
+                                el().key(format!("remembered-server-refresh-{idx}"))
+                                    .role("button")
+                                    .label(format!("Reconnect {}", srv.display_name()))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(t.control_track)
+                                    .hover_fill(t.hover)
+                                    .on_press(move |s: &mut State| {
+                                        s.spawn_probe_remembered_server(srv_probe.clone());
+                                    })
+                                    .child(
+                                        text("Reconnect / Refresh")
+                                            .font(type_::MONO_CAPTION)
+                                            .color(accent),
+                                    ),
+                                tips,
+                                "Fetch live GPU, dependencies, installed models, and queue status from this server",
+                            ))
+                            .child(tip(
+                                el().key(format!("remembered-server-forget-{idx}"))
+                                    .role("button")
+                                    .label(format!("Forget {}", srv.display_name()))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(danger_color.alpha(0.14))
+                                    .hover_fill(danger_color.alpha(0.28))
+                                    .on_press(move |s: &mut State| {
+                                        s.forget_remembered_server(&srv_forget_id);
+                                    })
+                                    .child(
+                                        text("Forget")
+                                            .font(type_::MONO_CAPTION)
+                                            .color(danger_color),
+                                    ),
+                                tips,
+                                "Remove this server from remembered servers (projects using it will switch back to Local Machine)",
+                            )),
                     ),
-            ),
-    )
-    .child(settings_hardware_and_deps_section(s, t, accent))
+            );
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(section_header_with_help(
+            "CLIENT / SERVER NETWORKING",
+            "networking",
+            "Open Knowledge Base: Client / Server LAN Mode, Firewall & Bundling",
+            tips,
+            t,
+            accent,
+        ))
+        .child(server_card)
+        .child(client_card)
 }
 
 fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El {
@@ -7066,7 +8648,12 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
                         col()
                             .shrink()
                             .gap(1.0)
-                            .child(text(dep.name).font(type_::LABEL).color(t.text).truncate())
+                            .child(
+                                text(dep.name.as_ref())
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
                             .child(
                                 text(dep.detail.clone())
                                     .font(type_::MONO_CAPTION)
@@ -7082,7 +8669,7 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
                             .child(text(badge).font(type_::MONO_CAPTION).color(badge_color)),
                     ),
                 tips,
-                dep.tooltip,
+                dep.tooltip.as_ref(),
             ));
         }
     }
@@ -7573,11 +9160,49 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                         tips,
                         "Write project.json to disk now",
                     )),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        tip(
+                            secondary_button_tx(
+                                "project-export-bundle-btn",
+                                "Export Bundle...",
+                                t,
+                                accent,
+                                |s: &mut State, tx: &mut Tx| {
+                                    s.open_export_project_bundle_dialog(tx);
+                                },
+                            ),
+                            tips,
+                            "Package project.json, assets/, prompts/, and outputs/ into a single portable .ligma-bundle file",
+                        )
+                        .grow(1.0),
+                    )
+                    .child(
+                        tip(
+                            secondary_button_tx(
+                                "project-import-bundle-btn",
+                                "Import Bundle...",
+                                t,
+                                accent,
+                                |s: &mut State, tx: &mut Tx| {
+                                    s.open_import_project_bundle_dialog(tx);
+                                },
+                            ),
+                            tips,
+                            "Unpack a portable .ligma-bundle archive into a project folder and open it",
+                        )
+                        .grow(1.0),
+                    ),
             ),
         None => col()
             .key("active-project-card")
             .w_full()
             .padding(10.0)
+            .gap(8.0)
             .radius(radius::MD)
             .fill(t.bg)
             .border(1.0, t.card_border)
@@ -7585,7 +9210,21 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                 text("No project open")
                     .font(type_::BODY)
                     .color(t.text_secondary),
-            ),
+            )
+            .child(tip(
+                secondary_button_tx(
+                    "project-import-bundle-btn",
+                    "Import Project Bundle...",
+                    t,
+                    accent,
+                    |s: &mut State, tx: &mut Tx| {
+                        s.open_import_project_bundle_dialog(tx);
+                    },
+                )
+                .w_full(),
+                tips,
+                "Unpack a portable .ligma-bundle archive exported from another machine",
+            )),
     };
 
     let mut linked_list = col().key("linked-projects-list").w_full().gap(6.0);
@@ -8928,12 +10567,12 @@ fn main() {
                     venv_exists: false,
                     python_bin_used: "python3".to_owned(),
                     items: vec![deps::DependencyItem {
-                        id: "torch",
-                        name: "PyTorch (torch)",
+                        id: std::borrow::Cow::Borrowed("torch"),
+                        name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
                         required: true,
                         installed: false,
                         detail: "not installed".to_owned(),
-                        tooltip: "PyTorch",
+                        tooltip: std::borrow::Cow::Borrowed("PyTorch"),
                     }],
                 };
                 s.preflight_modal = Some(PreflightPromptState {
@@ -8969,28 +10608,28 @@ fn main() {
                     python_bin_used: "python3".to_owned(),
                     items: vec![
                         deps::DependencyItem {
-                            id: "venv",
-                            name: "Python .venv",
+                            id: std::borrow::Cow::Borrowed("venv"),
+                            name: std::borrow::Cow::Borrowed("Python .venv"),
                             required: true,
                             installed: false,
                             detail: "missing .venv/".to_owned(),
-                            tooltip: "Python venv",
+                            tooltip: std::borrow::Cow::Borrowed("Python venv"),
                         },
                         deps::DependencyItem {
-                            id: "torch",
-                            name: "PyTorch (torch)",
+                            id: std::borrow::Cow::Borrowed("torch"),
+                            name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
                             required: true,
                             installed: false,
                             detail: "not installed".to_owned(),
-                            tooltip: "PyTorch",
+                            tooltip: std::borrow::Cow::Borrowed("PyTorch"),
                         },
                         deps::DependencyItem {
-                            id: "ffmpeg",
-                            name: "FFmpeg / Video I/O",
+                            id: std::borrow::Cow::Borrowed("ffmpeg"),
+                            name: std::borrow::Cow::Borrowed("FFmpeg / Video I/O"),
                             required: true,
                             installed: true,
                             detail: "ffmpeg version 7.1".to_owned(),
-                            tooltip: "FFmpeg",
+                            tooltip: std::borrow::Cow::Borrowed("FFmpeg"),
                         },
                     ],
                 };
@@ -9051,6 +10690,98 @@ fn main() {
                     expected_path: "outputs/img-001_r2.png".to_owned(),
                 };
                 s.status_text = "Retained 2 prior outputs (5.0 MB)".to_owned();
+            }),
+            ("networking", |s| {
+                let desktop_hw = hardware::parse_nvidia_smi_csv(
+                    "NVIDIA GeForce RTX 3080 Ti, 12288, 8.6",
+                    65_536,
+                )
+                .unwrap_or_default();
+                let srv = RememberedServer {
+                    id: "srv-desktop-gpu".to_owned(),
+                    name: "Desktop RTX".to_owned(),
+                    host: "192.168.1.42".to_owned(),
+                    port: 47820,
+                    last_gpu_summary: desktop_hw.summary(),
+                };
+                s.config.server.enabled = true;
+                s.config.server.server_name = "Desktop RTX".to_owned();
+                s.config.upsert_remembered_server(srv.clone());
+                s.sync_settings_edits();
+                s.lan_setup = LanSetupReport {
+                    checked: true,
+                    lan_ips: vec!["192.168.1.42".to_owned()],
+                    port: 47820,
+                    discovery_port: 47821,
+                    port_bindable: true,
+                    firewall_tool: "ufw (active)".to_owned(),
+                    firewall_ready: true,
+                    summary: "LAN ready at http://192.168.1.42:47820 (ufw (active)).".to_owned(),
+                    manual_command: None,
+                };
+                s.remote_server_states.insert(
+                    srv.id.clone(),
+                    RemoteServerState::Connected(Box::new(ServerInfo {
+                        server_id: srv.id.clone(),
+                        server_name: srv.name.clone(),
+                        hostname: "arch-desktop".to_owned(),
+                        app_version: "0.1.0".to_owned(),
+                        port: 47820,
+                        hardware: desktop_hw,
+                        deps: DependencyReport {
+                            checked: true,
+                            venv_exists: true,
+                            python_bin_used: ".venv/bin/python".to_owned(),
+                            items: Vec::new(),
+                        },
+                        cached_models: Vec::new(),
+                        queue: Vec::new(),
+                    })),
+                );
+                // Simulate laptop with no local GPU targeting the healthy Desktop RTX server.
+                s.hardware = Some(HardwareProfile::default());
+                let mut proj = Project::new("Laptop Offload Demo");
+                proj.system.execution_server_id = Some(srv.id);
+                proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
+                s.active_project = Some(ProjectHandle {
+                    root: PathBuf::from("/projects/laptop-offload"),
+                    project: proj,
+                });
+                s.select_tree_node(TreeSelection::SystemConfig);
+                s.coordinator_queue = vec![
+                    QueuedJobSummary {
+                        job_id: "local-0001".to_owned(),
+                        owner: network::JobOwner::Local,
+                        project_name: "Studio Pack".to_owned(),
+                        phase: JobPhase::Completed,
+                        total_items: 2,
+                        completed_items: 2,
+                        failed_items: 0,
+                        active_item_name: None,
+                        active_message: "2 done, 0 failed".to_owned(),
+                        active_step: 0,
+                        active_total: 0,
+                    },
+                    QueuedJobSummary {
+                        job_id: "remote-0002".to_owned(),
+                        owner: network::JobOwner::Remote {
+                            client_name: "patrick-macbook".to_owned(),
+                            client_addr: "192.168.1.77".to_owned(),
+                        },
+                        project_name: "Laptop Offload Demo".to_owned(),
+                        phase: JobPhase::Running,
+                        total_items: 3,
+                        completed_items: 1,
+                        failed_items: 0,
+                        active_item_name: Some("Hero Portrait".to_owned()),
+                        active_message: "Denoising".to_owned(),
+                        active_step: 4,
+                        active_total: 8,
+                    },
+                ];
+                s.active_menu = Some(MenuTab::Settings);
+                s.drawer_width = 370.0;
+                s.status_text = "Connected to LAN server: Desktop RTX".to_owned();
             }),
         ],
         ..AppSpec::new("ligma", (1120.0, 720.0), State::default, view)
@@ -9627,12 +11358,12 @@ mod tests {
             venv_exists: false,
             python_bin_used: "python3".to_owned(),
             items: vec![deps::DependencyItem {
-                id: "torch",
-                name: "PyTorch (torch)",
+                id: std::borrow::Cow::Borrowed("torch"),
+                name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
                 required: true,
                 installed: false,
                 detail: "not installed".to_owned(),
-                tooltip: "PyTorch",
+                tooltip: std::borrow::Cow::Borrowed("PyTorch"),
             }],
         }));
         init_state.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
@@ -9783,8 +11514,158 @@ mod tests {
         rt.click("clear-outputs-cancel");
         assert!(rt.find("clear-outputs-modal").is_none());
 
-        // Projects drawer shows active project disk size.
+        // Projects drawer shows active project disk size and bundle export/import buttons.
         rt.click("menu-projects");
         assert!(rt.find("active-project-size").is_some());
+        assert!(rt.find("project-export-bundle-btn").is_some());
+        assert!(rt.find("project-import-bundle-btn").is_some());
+    }
+
+    #[test]
+    fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue() {
+        let mut proj = Project::new("Laptop Project");
+        proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
+
+        let mut init_state = State::default();
+        init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+            root: PathBuf::from("/tmp/ligma-laptop-ui"),
+            project: proj,
+        })));
+        // Simulate laptop with NO GPU and missing local PyTorch.
+        init_state.apply_event(AppEvent::HardwareDetected(HardwareProfile::default()));
+        init_state.apply_event(AppEvent::DepsChecked(DependencyReport {
+            checked: true,
+            venv_exists: false,
+            python_bin_used: "python3".to_owned(),
+            items: vec![deps::DependencyItem {
+                id: std::borrow::Cow::Borrowed("torch"),
+                name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
+                required: true,
+                installed: false,
+                detail: "not installed".to_owned(),
+                tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+            }],
+        }));
+
+        // Register a connected desktop GPU server with RTX 3080 Ti and installed deps/models.
+        let desktop_hw =
+            hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536)
+                .unwrap();
+        let desktop_info = ServerInfo {
+            server_id: "srv-desktop".to_owned(),
+            server_name: "Desktop RTX".to_owned(),
+            hostname: "arch-desktop".to_owned(),
+            app_version: "0.1.0".to_owned(),
+            port: 47820,
+            hardware: desktop_hw.clone(),
+            deps: DependencyReport {
+                checked: true,
+                venv_exists: true,
+                python_bin_used: ".venv/bin/python".to_owned(),
+                items: vec![
+                    deps::DependencyItem {
+                        id: std::borrow::Cow::Borrowed("torch"),
+                        name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
+                        required: true,
+                        installed: true,
+                        detail: "2.6.0 (cuda)".to_owned(),
+                        tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+                    },
+                    deps::DependencyItem {
+                        id: std::borrow::Cow::Borrowed("diffusers"),
+                        name: std::borrow::Cow::Borrowed("Diffusers"),
+                        required: true,
+                        installed: true,
+                        detail: "0.33.0".to_owned(),
+                        tooltip: std::borrow::Cow::Borrowed("Diffusers"),
+                    },
+                ],
+            },
+            cached_models: vec![CachedModel {
+                repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 18_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::new(),
+                gguf_files: Vec::new(),
+            }],
+            queue: Vec::new(),
+        };
+        init_state.apply_event(AppEvent::RemoteServerProbed {
+            remembered_id: None,
+            host: "192.168.1.42".to_owned(),
+            port: 47820,
+            save_remembered: true,
+            result: Ok(desktop_info),
+        });
+        init_state.select_tree_node(TreeSelection::SystemConfig);
+
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+        rt.frame(1.0 / 60.0);
+
+        // Targeting Local Machine: laptop shows both local No GPU & Missing PyTorch warnings.
+        assert!(rt.find("title-hw-warning").is_some());
+        assert!(rt.find("title-deps-warning").is_some());
+        assert!(rt.find("title-remote-target-badge").is_none());
+
+        // Switch Execution Target in System Config dropdown to "Desktop RTX (Online)".
+        rt.click("dd-sys-exec-target");
+        rt.click("dd-opt-sys-exec-target-1");
+        assert_eq!(
+            rt.state
+                .active_project
+                .as_ref()
+                .unwrap()
+                .project
+                .system
+                .execution_server_id
+                .as_deref(),
+            Some("srv-desktop")
+        );
+
+        // Local laptop warnings disappear, replaced by Server: Desktop RTX badge,
+        // and effective cached models now reflect the desktop server's FLUX.2 model!
+        assert!(rt.find("title-hw-warning").is_none());
+        assert!(rt.find("title-deps-warning").is_none());
+        assert!(rt.find("title-remote-target-badge").is_some());
+        assert_eq!(rt.state.effective_cached_models().len(), 1);
+        assert_eq!(
+            rt.state.effective_cached_models()[0].repo_id,
+            "black-forest-labs/FLUX.2-klein-9b-kv"
+        );
+
+        // Verify visual Working Queue displays both local and remote jobs clearly.
+        rt.state
+            .apply_event(AppEvent::QueueCoordinatorUpdated(vec![QueuedJobSummary {
+                job_id: "remote-0001".to_owned(),
+                owner: network::JobOwner::Remote {
+                    client_name: "patrick-macbook".to_owned(),
+                    client_addr: "192.168.1.77".to_owned(),
+                },
+                project_name: "Laptop Project".to_owned(),
+                phase: JobPhase::Running,
+                total_items: 1,
+                completed_items: 0,
+                failed_items: 0,
+                active_item_name: Some("Hero Portrait".to_owned()),
+                active_message: "Denoising".to_owned(),
+                active_step: 2,
+                active_total: 8,
+            }]));
+        rt.click("menu-settings");
+        assert!(rt.find("working-queue-bar").is_some());
+        assert!(rt.find("working-queue-job-0").is_some());
+        assert!(rt.find("working-queue-cancel-0").is_some());
+
+        // Settings drawer shows Client / Server Networking controls & remembered server.
+        assert!(rt.find("settings-server-card").is_some());
+        assert!(rt.find("server-mode-switch").is_some());
+        assert!(rt.find("server-init-lan-btn").is_some());
+        assert!(rt.find("lan-scan-btn").is_some());
+        assert!(rt.find("remembered-server-0").is_some());
     }
 }

@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::hf::cache::ModelCategory;
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_SERVER_PORT: u16 = 47820;
+pub const DEFAULT_DISCOVERY_PORT: u16 = 47821;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -19,6 +21,75 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct LinkedProject {
     pub name: String,
     pub path: PathBuf,
+}
+
+fn default_server_port() -> u16 {
+    DEFAULT_SERVER_PORT
+}
+
+fn default_discovery_port() -> u16 {
+    DEFAULT_DISCOVERY_PORT
+}
+
+/// Persisted LAN execution server configuration (off by default; retained across restarts).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub enabled: bool,
+    #[serde(default = "default_server_port")]
+    pub port: u16,
+    #[serde(default = "default_discovery_port")]
+    pub discovery_port: u16,
+    pub server_name: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_SERVER_PORT,
+            discovery_port: DEFAULT_DISCOVERY_PORT,
+            server_name: String::new(),
+        }
+    }
+}
+
+/// A LAN `ligma` server saved by the user for remote project execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RememberedServer {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    #[serde(default = "default_server_port")]
+    pub port: u16,
+    pub last_gpu_summary: String,
+}
+
+impl Default for RememberedServer {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            host: String::new(),
+            port: DEFAULT_SERVER_PORT,
+            last_gpu_summary: String::new(),
+        }
+    }
+}
+
+impl RememberedServer {
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.name.trim().is_empty() {
+            self.name.clone()
+        } else {
+            self.address()
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -44,6 +115,8 @@ pub struct AppConfig {
     pub last_project_path: Option<PathBuf>,
     pub hf_cache_dir: Option<PathBuf>,
     pub model_categories: BTreeMap<String, ModelCategory>,
+    pub server: ServerConfig,
+    pub remembered_servers: Vec<RememberedServer>,
 }
 
 impl Default for AppConfig {
@@ -58,11 +131,30 @@ impl Default for AppConfig {
             last_project_path: None,
             hf_cache_dir: None,
             model_categories: BTreeMap::new(),
+            server: ServerConfig::default(),
+            remembered_servers: Vec::new(),
         }
     }
 }
 
 impl AppConfig {
+    /// Adds or updates a remembered LAN server (matched by `id` or `host:port`).
+    pub fn upsert_remembered_server(&mut self, server: RememberedServer) {
+        if let Some(existing) = self.remembered_servers.iter_mut().find(|s| {
+            (!server.id.is_empty() && s.id == server.id)
+                || (s.host.eq_ignore_ascii_case(&server.host) && s.port == server.port)
+        }) {
+            *existing = server;
+        } else {
+            self.remembered_servers.push(server);
+        }
+    }
+
+    /// Removes a remembered server by `id`.
+    pub fn forget_server(&mut self, id: &str) {
+        self.remembered_servers.retain(|s| s.id != id);
+    }
+
     /// Adds or promotes `path` to the front of `linked_projects` (deduplicated by path).
     pub fn link_project(&mut self, name: String, path: PathBuf) {
         self.linked_projects.retain(|p| p.path != path);

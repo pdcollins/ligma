@@ -1,0 +1,605 @@
+//! Portable, pure-Rust project & execution job bundle format (`.ligma-bundle`).
+//!
+//! Wire format:
+//! - 16-byte magic header: `LIGMA_BUNDLE_V1\n`
+//! - 8-byte little-endian `u64`: UTF-8 JSON `BundleManifest` byte length
+//! - `BundleManifest` JSON bytes
+//! - Concatenated raw file payloads in exact `manifest.files` order (verified by size + FNV-1a 64)
+//!
+//! Used both for exporting/importing self-contained projects across machines and for
+//! streaming minimal work-item job payloads (config + referenced assets) between LAN client and server.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use crate::project::{Project, ProjectHandle, SystemConfig};
+use crate::queue::PlannedStep;
+
+pub const BUNDLE_MAGIC: &[u8; 16] = b"LIGMA_BUNDLE_V1\n";
+pub const BUNDLE_VERSION: u32 = 1;
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety ceiling for manifest JSON
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleKind {
+    Project,
+    Job,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleFileEntry {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub fnv1a_64: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobBundleSpec {
+    pub project_name: String,
+    pub client_name: String,
+    pub system: SystemConfig,
+    pub steps: Vec<PlannedStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BundleManifest {
+    pub version: u32,
+    pub kind: BundleKind,
+    pub project_name: String,
+    #[serde(default)]
+    pub project: Option<Project>,
+    #[serde(default)]
+    pub job: Option<JobBundleSpec>,
+    #[serde(default)]
+    pub files: Vec<BundleFileEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleSummary {
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug)]
+pub enum BundleError {
+    Io(io::Error),
+    Json(serde_json::Error),
+    InvalidMagic,
+    UnsupportedVersion(u32),
+    UnexpectedKind {
+        expected: BundleKind,
+        got: BundleKind,
+    },
+    ManifestTooLarge(u64),
+    MissingPayload(&'static str),
+    UnsafePath(String),
+    ChecksumMismatch {
+        rel_path: String,
+        expected: u64,
+        actual: u64,
+    },
+    Project(String),
+}
+
+impl fmt::Display for BundleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BundleError::Io(e) => write!(f, "bundle I/O error: {e}"),
+            BundleError::Json(e) => write!(f, "bundle manifest JSON error: {e}"),
+            BundleError::InvalidMagic => write!(f, "not a valid ligma bundle (invalid magic)"),
+            BundleError::UnsupportedVersion(v) => write!(f, "unsupported bundle version {v}"),
+            BundleError::UnexpectedKind { expected, got } => {
+                write!(f, "expected {expected:?} bundle, got {got:?}")
+            }
+            BundleError::ManifestTooLarge(n) => write!(f, "bundle manifest too large ({n} bytes)"),
+            BundleError::MissingPayload(field) => {
+                write!(f, "bundle manifest missing required `{field}` payload")
+            }
+            BundleError::UnsafePath(p) => write!(f, "unsafe relative path in bundle: `{p}`"),
+            BundleError::ChecksumMismatch {
+                rel_path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "checksum mismatch for `{rel_path}` (expected {expected:#018x}, got {actual:#018x})"
+            ),
+            BundleError::Project(e) => write!(f, "project error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BundleError {}
+
+impl From<io::Error> for BundleError {
+    fn from(e: io::Error) -> Self {
+        BundleError::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for BundleError {
+    fn from(e: serde_json::Error) -> Self {
+        BundleError::Json(e)
+    }
+}
+
+/// Validates that a bundle entry path is strictly relative, normalized, and cannot escape `dest_dir`.
+pub fn validate_bundle_rel_path(rel: &str) -> Result<PathBuf, BundleError> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return Err(BundleError::UnsafePath(rel.to_owned()));
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return Err(BundleError::UnsafePath(rel.to_owned()));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(BundleError::UnsafePath(rel.to_owned()));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(BundleError::UnsafePath(rel.to_owned()));
+    }
+    Ok(clean)
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn hash_and_size_file(path: &Path) -> io::Result<(u64, u64)> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    let mut hash = FNV_OFFSET_BASIS;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size = size.saturating_add(n as u64);
+        hash = fnv1a_update(hash, &buf[..n]);
+    }
+    Ok((size, hash))
+}
+
+fn write_bundle<W: Write>(
+    mut writer: W,
+    manifest: &BundleManifest,
+    file_sources: &[PathBuf],
+) -> Result<BundleSummary, BundleError> {
+    let manifest_bytes = serde_json::to_vec(manifest)?;
+    writer.write_all(BUNDLE_MAGIC)?;
+    writer.write_all(&(manifest_bytes.len() as u64).to_le_bytes())?;
+    writer.write_all(&manifest_bytes)?;
+
+    let mut total_bytes = (BUNDLE_MAGIC.len() + 8 + manifest_bytes.len()) as u64;
+    let mut buf = [0u8; 64 * 1024];
+
+    for (entry, src_path) in manifest.files.iter().zip(file_sources.iter()) {
+        let mut src = File::open(src_path)?;
+        let mut copied = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            copied = copied.saturating_add(n as u64);
+        }
+        if copied != entry.size_bytes {
+            return Err(BundleError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "file `{}` changed size during bundling (expected {}, wrote {copied})",
+                    entry.rel_path, entry.size_bytes
+                ),
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(copied);
+    }
+    writer.flush()?;
+
+    Ok(BundleSummary {
+        file_count: manifest.files.len(),
+        total_bytes,
+    })
+}
+
+fn read_bundle_manifest_and_extract<R: Read>(
+    mut reader: R,
+    dest_dir: &Path,
+    expected_kind: BundleKind,
+) -> Result<BundleManifest, BundleError> {
+    let mut magic = [0u8; 16];
+    reader.read_exact(&mut magic)?;
+    if &magic != BUNDLE_MAGIC {
+        return Err(BundleError::InvalidMagic);
+    }
+
+    let mut len_buf = [0u8; 8];
+    reader.read_exact(&mut len_buf)?;
+    let manifest_len = u64::from_le_bytes(len_buf);
+    if manifest_len > MAX_MANIFEST_BYTES {
+        return Err(BundleError::ManifestTooLarge(manifest_len));
+    }
+
+    let mut manifest_bytes = vec![0u8; manifest_len as usize];
+    reader.read_exact(&mut manifest_bytes)?;
+    let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes)?;
+
+    if manifest.version != BUNDLE_VERSION {
+        return Err(BundleError::UnsupportedVersion(manifest.version));
+    }
+    if manifest.kind != expected_kind {
+        return Err(BundleError::UnexpectedKind {
+            expected: expected_kind,
+            got: manifest.kind,
+        });
+    }
+
+    fs::create_dir_all(dest_dir)?;
+
+    let mut buf = [0u8; 64 * 1024];
+    for entry in &manifest.files {
+        let safe_rel = validate_bundle_rel_path(&entry.rel_path)?;
+        let out_path = dest_dir.join(&safe_rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut out_file = BufWriter::new(File::create(&out_path)?);
+        let mut remaining = entry.size_bytes;
+        let mut hash = FNV_OFFSET_BASIS;
+
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            reader.read_exact(&mut buf[..to_read])?;
+            hash = fnv1a_update(hash, &buf[..to_read]);
+            out_file.write_all(&buf[..to_read])?;
+            remaining -= to_read as u64;
+        }
+        out_file.flush()?;
+
+        if hash != entry.fnv1a_64 {
+            let _ = fs::remove_file(&out_path);
+            return Err(BundleError::ChecksumMismatch {
+                rel_path: entry.rel_path.clone(),
+                expected: entry.fnv1a_64,
+                actual: hash,
+            });
+        }
+    }
+
+    Ok(manifest)
+}
+
+fn collect_relative_files_in_dir(project_root: &Path, sub_dir: &str, out: &mut BTreeSet<String>) {
+    let entries = crate::project::list_relative_files_with_sizes(project_root, sub_dir);
+    for (rel, _) in entries {
+        out.insert(rel);
+    }
+}
+
+/// Packs an entire `Project` (`project.json` + `assets/` + `prompts/`, and optionally `outputs/`)
+/// into a portable `.ligma-bundle` archive at `output_path`.
+pub fn pack_project_bundle(
+    project_root: &Path,
+    project: &Project,
+    output_path: &Path,
+    include_outputs: bool,
+) -> Result<BundleSummary, BundleError> {
+    let mut rel_paths = BTreeSet::new();
+    collect_relative_files_in_dir(project_root, &project.assets_dir, &mut rel_paths);
+    collect_relative_files_in_dir(project_root, &project.prompts_dir, &mut rel_paths);
+    if include_outputs {
+        collect_relative_files_in_dir(project_root, &project.output_dir, &mut rel_paths);
+    }
+
+    let mut entries = Vec::with_capacity(rel_paths.len());
+    let mut sources = Vec::with_capacity(rel_paths.len());
+    for rel in rel_paths {
+        let safe = validate_bundle_rel_path(&rel)?;
+        let abs = project_root.join(&safe);
+        if abs.is_file() {
+            let (size_bytes, fnv1a_64) = hash_and_size_file(&abs)?;
+            entries.push(BundleFileEntry {
+                rel_path: rel,
+                size_bytes,
+                fnv1a_64,
+            });
+            sources.push(abs);
+        }
+    }
+
+    let manifest = BundleManifest {
+        version: BUNDLE_VERSION,
+        kind: BundleKind::Project,
+        project_name: project.name.clone(),
+        project: Some(project.clone()),
+        job: None,
+        files: entries,
+    };
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(output_path)?;
+    write_bundle(BufWriter::new(file), &manifest, &sources)
+}
+
+/// Unpacks a portable `.ligma-bundle` project archive into `dest_dir` and saves a validated
+/// `project.json`, returning the loaded `ProjectHandle`.
+pub fn unpack_project_bundle(
+    bundle_path: &Path,
+    dest_dir: &Path,
+) -> Result<ProjectHandle, BundleError> {
+    let file = File::open(bundle_path)?;
+    let manifest =
+        read_bundle_manifest_and_extract(BufReader::new(file), dest_dir, BundleKind::Project)?;
+    let project = manifest
+        .project
+        .ok_or(BundleError::MissingPayload("project"))?;
+
+    fs::create_dir_all(dest_dir.join(&project.output_dir))?;
+    fs::create_dir_all(dest_dir.join(&project.assets_dir))?;
+    fs::create_dir_all(dest_dir.join(&project.prompts_dir))?;
+
+    let handle = ProjectHandle {
+        root: dest_dir.to_path_buf(),
+        project,
+    };
+    handle
+        .project
+        .save(&handle.root)
+        .map_err(|e| BundleError::Project(e.to_string()))?;
+    Ok(handle)
+}
+
+/// Packs a minimal execution job bundle (`SystemConfig` + `PlannedStep`s + only the referenced
+/// asset files, prompt files, and existing upstream outputs required by the planned steps).
+pub fn pack_job_bundle_to_writer<W: Write>(
+    project_root: &Path,
+    spec: &JobBundleSpec,
+    writer: W,
+) -> Result<BundleSummary, BundleError> {
+    let mut rel_paths = BTreeSet::new();
+    let planned_ids: BTreeSet<&str> = spec.steps.iter().map(|s| s.item.id.as_str()).collect();
+
+    for step in &spec.steps {
+        if let Some(pf) = &step.item.prompt_file
+            && !pf.trim().is_empty()
+        {
+            rel_paths.insert(pf.trim().to_owned());
+        }
+        for inp in &step.resolved_inputs {
+            // Include every referenced asset file, plus any upstream output that already exists
+            // on disk (either not being regenerated in this batch, or usable when skip_existing is on).
+            let include = match &inp.from_work_item {
+                None => true,
+                Some(upstream_id) => {
+                    !planned_ids.contains(upstream_id.as_str()) || spec.system.skip_existing_outputs
+                }
+            };
+            if include && !inp.path.trim().is_empty() {
+                rel_paths.insert(inp.path.trim().to_owned());
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(rel_paths.len());
+    let mut sources = Vec::with_capacity(rel_paths.len());
+    for rel in rel_paths {
+        let safe = validate_bundle_rel_path(&rel)?;
+        let abs = project_root.join(&safe);
+        if abs.is_file() {
+            let (size_bytes, fnv1a_64) = hash_and_size_file(&abs)?;
+            entries.push(BundleFileEntry {
+                rel_path: rel,
+                size_bytes,
+                fnv1a_64,
+            });
+            sources.push(abs);
+        }
+    }
+
+    let manifest = BundleManifest {
+        version: BUNDLE_VERSION,
+        kind: BundleKind::Job,
+        project_name: spec.project_name.clone(),
+        project: None,
+        job: Some(spec.clone()),
+        files: entries,
+    };
+
+    write_bundle(writer, &manifest, &sources)
+}
+
+/// Convenience helper that packs a job bundle to a temporary file on disk (streaming-safe for
+/// large multi-megabyte reference images or video clips without doubling memory).
+pub fn pack_job_bundle_to_file(
+    project_root: &Path,
+    spec: &JobBundleSpec,
+    out_file_path: &Path,
+) -> Result<BundleSummary, BundleError> {
+    if let Some(parent) = out_file_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(out_file_path)?;
+    pack_job_bundle_to_writer(project_root, spec, BufWriter::new(file))
+}
+
+/// Unpacks a streamed job bundle into `dest_dir` and returns the validated `JobBundleSpec`.
+pub fn unpack_job_bundle_from_reader<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+) -> Result<JobBundleSpec, BundleError> {
+    let manifest = read_bundle_manifest_and_extract(reader, dest_dir, BundleKind::Job)?;
+    let job = manifest.job.ok_or(BundleError::MissingPayload("job"))?;
+    fs::create_dir_all(dest_dir.join("outputs"))?;
+    Ok(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{InputRole, ModelAdapter, WorkInput, WorkItem};
+    use crate::queue::plan_execution;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ligma-bundle-test-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn project_bundle_round_trip_preserves_assets_prompts_and_outputs() {
+        let src = temp_dir("proj-src");
+        let dst = temp_dir("proj-dst");
+        let bundle_file = src.join("export.ligma-bundle");
+
+        let mut handle = Project::create(&src.join("proj"), "Bundle Demo".to_owned()).unwrap();
+        fs::write(handle.root.join("assets/ref.png"), b"PNGDATA-1234").unwrap();
+        fs::write(handle.root.join("prompts/style.txt"), b"editorial lighting").unwrap();
+        fs::write(handle.root.join("outputs/img-001.png"), b"OUTDATA-5678").unwrap();
+
+        let mut wi = WorkItem::new_image("img-001", "Hero");
+        wi.inputs.push(WorkInput::AssetFile {
+            path: "assets/ref.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        handle.project.work_items = vec![wi];
+        handle.project.save(&handle.root).unwrap();
+
+        let summary =
+            pack_project_bundle(&handle.root, &handle.project, &bundle_file, true).unwrap();
+        assert_eq!(summary.file_count, 3);
+        assert!(bundle_file.is_file());
+
+        let imported = unpack_project_bundle(&bundle_file, &dst.join("imported")).unwrap();
+        assert_eq!(imported.project.name, "Bundle Demo");
+        assert_eq!(imported.project.work_items.len(), 1);
+        assert_eq!(
+            fs::read(imported.root.join("assets/ref.png")).unwrap(),
+            b"PNGDATA-1234"
+        );
+        assert_eq!(
+            fs::read(imported.root.join("prompts/style.txt")).unwrap(),
+            b"editorial lighting"
+        );
+        assert_eq!(
+            fs::read(imported.root.join("outputs/img-001.png")).unwrap(),
+            b"OUTDATA-5678"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn job_bundle_includes_only_referenced_inputs_and_unpacks_cleanly() {
+        let src = temp_dir("job-src");
+        let dst = temp_dir("job-dst");
+
+        let mut handle = Project::create(&src.join("proj"), "LAN Job".to_owned()).unwrap();
+        fs::write(handle.root.join("assets/used.png"), b"USED-ASSET").unwrap();
+        fs::write(handle.root.join("assets/unused.png"), b"UNUSED-ASSET").unwrap();
+
+        let mut wi = WorkItem::new_image("img-1", "Shot 1");
+        wi.adapter = ModelAdapter::Mock;
+        wi.inputs.push(WorkInput::AssetFile {
+            path: "assets/used.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        handle.project.work_items = vec![wi];
+        let steps =
+            plan_execution(&handle.project.work_items, &["img-1".to_owned()], true).unwrap();
+
+        let spec = JobBundleSpec {
+            project_name: handle.project.name.clone(),
+            client_name: "laptop".to_owned(),
+            system: handle.project.system.clone(),
+            steps,
+        };
+
+        let mut bytes = Vec::new();
+        let summary = pack_job_bundle_to_writer(&handle.root, &spec, &mut bytes).unwrap();
+        assert_eq!(summary.file_count, 1);
+
+        let unpacked = unpack_job_bundle_from_reader(bytes.as_slice(), &dst).unwrap();
+        assert_eq!(unpacked.project_name, "LAN Job");
+        assert_eq!(unpacked.client_name, "laptop");
+        assert_eq!(unpacked.steps.len(), 1);
+        assert_eq!(
+            fs::read(dst.join("assets/used.png")).unwrap(),
+            b"USED-ASSET"
+        );
+        assert!(!dst.join("assets/unused.png").exists());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_corrupted_checksum() {
+        assert!(matches!(
+            validate_bundle_rel_path("../etc/passwd"),
+            Err(BundleError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            validate_bundle_rel_path("/abs/path.png"),
+            Err(BundleError::UnsafePath(_))
+        ));
+        assert!(matches!(
+            validate_bundle_rel_path("assets\\bad.png"),
+            Err(BundleError::UnsafePath(_))
+        ));
+
+        // Corrupt a single payload byte and verify FNV-1a checksum catches it.
+        let src = temp_dir("corrupt-src");
+        let dst = temp_dir("corrupt-dst");
+        let handle = Project::create(&src.join("proj"), "Corrupt Test".to_owned()).unwrap();
+        fs::write(handle.root.join("assets/a.bin"), b"ABCDEFGH").unwrap();
+        let bundle_path = src.join("test.ligma-bundle");
+        pack_project_bundle(&handle.root, &handle.project, &bundle_path, false).unwrap();
+
+        let mut raw = fs::read(&bundle_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        fs::write(&bundle_path, &raw).unwrap();
+
+        let err = unpack_project_bundle(&bundle_path, &dst).unwrap_err();
+        assert!(matches!(err, BundleError::ChecksumMismatch { .. }));
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+}

@@ -62,7 +62,7 @@ rustup component add clippy rustfmt
 | `rune` | `git = "https://github.com/anomalyco/rune"`, `rev = "477074258972d2fed0321a2c11b7a625d91f47d7"`, `default-features = true`, `features = ["native-file-dialog"]` | Required | GPU UI framework, layout, text, OS native folder/file dialogs (`NSOpenPanel` / XDG FileChooser portal), app icon, headless CLI (`--snap`/`--tree`). No `[patch.crates-io]` needed. |
 | `serde` | `1` (`features = ["derive"]`) | Required | Serialization/deserialization for `AppConfig` and portable `project.json` manifests. |
 | `serde_json` | `1` | Required | JSON reading/writing for `AppConfig`, `Project`, and Hugging Face API payloads. |
-| `ureq` | `3` | Required | Blocking pure-Rust HTTP/TLS client (run off UI thread) for Hugging Face Hub `whoami`, model search, and downloads. |
+| `ureq` | `3` | Required | Blocking pure-Rust HTTP/TLS client (run off UI thread) for Hugging Face Hub `whoami`, model search, downloads, and LAN client↔server job streaming. |
 
 Verify:
 ```sh
@@ -145,6 +145,18 @@ Keep weights outside Git (e.g., default `~/.cache/huggingface` or custom `HF_HOM
 | `HF_CLIENT_ID` | Planned (OAuth PKCE) | Public OAuth app Client ID if browser sign-in is added (no client secret) |
 | `LLAMA_SERVER_BIN` | Optional | Override path to `llama-server` binary if not on `PATH` |
 | `PYTORCH_CUDA_ALLOC_CONF` | Planned (CUDA) | Set `expandable_segments:True` before `import torch` to reduce VRAM fragmentation across changing resolutions/ref counts |
+
+---
+
+## 6. LAN Client / Server Networking (Built-in, Pure Rust)
+
+No extra crates or daemons are required for LAN Server Mode or `.ligma-bundle` project/job bundling.
+
+| Port / Tool | Protocol | Default | Purpose |
+| --- | --- | --- | --- |
+| LAN Execution API | TCP | `47820` (configurable) | HTTP/1.1 API (`0.0.0.0:<port>`) for `/api/v1/info`, `/api/v1/queue`, job bundle upload, status polling, and output download. |
+| LAN Auto-Discovery | UDP | `47821` | Broadcast discovery beacon (`LIGMA_DISCOVER_V1`) so laptops automatically find desktop servers on the local network. |
+| `ufw` / `firewalld` + `pkexec` | Optional (Linux) | — | Used by Settings → **Initialize LAN** to open TCP `47820` & UDP `47821` if a local Linux firewall is active. |
 
 ---
 

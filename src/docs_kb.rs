@@ -245,7 +245,34 @@ Fix: Open the Settings menu (top-left gear icon) → scroll to Dependencies → 
 • `llama.cpp` (`llama-server`): Optional fast C++ server for local GGUF LLM prompt expansion.",
             },
         ],
-        related: &["overview", "hardware", "local-llm"],
+        related: &["overview", "hardware", "local-llm", "networking"],
+    },
+    KbArticle {
+        id: "networking",
+        category: "Networking",
+        title: "Client / Server LAN Mode & Bundling",
+        summary: "Run ligma on a GPU desktop and offload work seamlessly from a laptop on your local network.",
+        sections: &[
+            KbSection {
+                heading: "How Client / Server Mode Works",
+                body: "ligma lets you turn a GPU desktop into a local network execution server while working on projects from a laptop (even one with no GPU):\n\
+• On your GPU Desktop: Open Settings → Client / Server Networking → toggle 'Enable LAN Server' ON (default TCP port 47820, UDP discovery port 47821). This setting persists across restarts so the server starts automatically next time.\n\
+• Click 'Initialize LAN' on the desktop to verify your LAN IP, test port binding, and open OS firewall ports (`ufw` or `firewalld` on Linux; allow prompt on macOS).\n\
+• On your Laptop Client: Open Settings → Client / Server Networking → click 'Scan Local Network' (or enter `<desktop-ip>:47820` manually) and click 'Save'.\n\
+• In your Project's System Config: set 'Run On' to your saved server.",
+            },
+            KbSection {
+                heading: "Server-Driven Status, Warnings & Models",
+                body: "When a project targets a connected LAN server, ligma evaluates title-bar hardware warnings, dependency warnings, preflight checks, and installed model dropdowns against the SERVER's GPU, packages, and Hugging Face cache — not your laptop's. A laptop with no GPU clears its local 'No GPU' warning as soon as the project targets a healthy GPU server.",
+            },
+            KbSection {
+                heading: "Streaming Bundles & Shared Visual Queue",
+                body: "• Job Bundling: When you click 'Run Queue' on a client, ligma packs only the planned work items, System Config, and required reference assets into a checksummed `.ligma-bundle` stream, uploads it to the server, streams live progress/expanded-prompt/error reports back, and downloads generated outputs into your laptop's retained `outputs/` history.\n\
+• Unified Server Queue: A desktop running in Server Mode can still queue local projects normally. Both local and incoming remote LAN jobs share one serialized GPU queue visible in the Workspace's Working Queue bar (`[LOCAL]` vs `[REMOTE: <client>]`) with per-job Cancel controls.\n\
+• Manual Export/Import Bundles: You can also export an entire project (including `project.json`, `assets/`, `prompts/`, and `outputs/`) to a portable `.ligma-bundle` file from the Projects drawer and import it on another machine.",
+            },
+        ],
+        related: &["overview", "hardware", "system-config", "dependencies"],
     },
 ];
 
