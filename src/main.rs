@@ -37,10 +37,12 @@ const MENU_RAIL_W: f32 = 48.0;
 const DEFAULT_DRAWER_W: f32 = 304.0;
 const MIN_DRAWER_W: f32 = 256.0;
 const MAX_DRAWER_W: f32 = 580.0;
-const DEFAULT_MODEL_COL_W: f32 = 178.0;
-const MIN_MODEL_COL_W: f32 = 110.0;
-const MAX_MODEL_COL_W: f32 = 460.0;
-const SIZE_COL_W: f32 = 66.0;
+const DEFAULT_SIZE_COL_W: f32 = 66.0;
+const MIN_SIZE_COL_W: f32 = 52.0;
+const MAX_SIZE_COL_W: f32 = 160.0;
+const DELETE_COL_W: f32 = 24.0;
+const MIN_SPLIT_FRAC: f32 = 0.22;
+const MAX_SPLIT_FRAC: f32 = 0.78;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuTab {
@@ -86,6 +88,7 @@ enum AppEvent {
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
     HfCacheScanned(Result<Vec<CachedModel>, String>),
+    HfModelDeleted(Result<String, String>),
     HfDownload(DownloadEvent),
 }
 
@@ -96,7 +99,9 @@ struct State {
     status_text: String,
     active_menu: Option<MenuTab>,
     drawer_width: f32,
-    hf_model_col_w: f32,
+    workspace_split_frac: f32,
+    main_split_w: f32,
+    hf_size_col_w: f32,
     config: AppConfig,
     config_path: PathBuf,
     new_project_modal_open: bool,
@@ -109,6 +114,7 @@ struct State {
     hf_cached_models: Vec<CachedModel>,
     hf_cache_loaded: bool,
     hf_cache_scanning: bool,
+    hf_confirm_delete: Option<CachedModel>,
     hf_search_input: TextEdit,
     hf_search_filter: Option<ModelCategory>,
     hf_search_results: Vec<HubModelResult>,
@@ -128,7 +134,9 @@ impl Default for State {
             status_text: "Ready".to_owned(),
             active_menu: None,
             drawer_width: DEFAULT_DRAWER_W,
-            hf_model_col_w: DEFAULT_MODEL_COL_W,
+            workspace_split_frac: 0.5,
+            main_split_w: 800.0,
+            hf_size_col_w: DEFAULT_SIZE_COL_W,
             config: AppConfig::default(),
             config_path: config::default_config_path(),
             new_project_modal_open: false,
@@ -141,6 +149,7 @@ impl Default for State {
             hf_cached_models: Vec::new(),
             hf_cache_loaded: false,
             hf_cache_scanning: false,
+            hf_confirm_delete: None,
             hf_search_input: TextEdit::default(),
             hf_search_filter: None,
             hf_search_results: Vec::new(),
@@ -438,6 +447,27 @@ impl State {
         false
     }
 
+    fn spawn_delete_hf_model(&mut self, model: CachedModel) {
+        self.hf_confirm_delete = None;
+        let repo_id = model.repo_id.clone();
+        self.status_text = format!("Deleting cached model {repo_id}...");
+        let Some(waker) = self.waker.clone() else {
+            self.hf_cached_models.retain(|m| m.repo_id != repo_id);
+            self.status_text = format!("Deleted cached model: {repo_id}");
+            return;
+        };
+        let hub_dir = cache::resolve_hf_hub_dir(self.config.hf_cache_dir.as_deref());
+        let model_path = model.path;
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("hf-cache-delete", move || {
+            let res = cache::delete_cached_model(&hub_dir, &model_path)
+                .map(|()| repo_id)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::HfModelDeleted(res));
+            waker();
+        });
+    }
+
     fn spawn_hf_download(&mut self, repo_id: String) {
         if self.hf_download.is_downloading() {
             self.status_text = "A model download is already in progress".to_owned();
@@ -449,6 +479,7 @@ impl State {
         self.hf_download = DownloadState::Downloading {
             repo_id: repo_id.clone(),
             detail,
+            progress: Some(0.0),
             cancel: cancel.clone(),
         };
 
@@ -469,10 +500,11 @@ impl State {
                 override_dir.as_deref(),
                 token.as_deref(),
                 &cancel,
-                move |msg| {
+                move |msg, progress| {
                     let _ = progress_tx.send(AppEvent::HfDownload(DownloadEvent::Progress {
                         repo_id: progress_repo.clone(),
                         detail: msg,
+                        progress,
                     }));
                     progress_waker();
                 },
@@ -598,16 +630,34 @@ impl State {
                 self.status_text = format!("HF cache scan failed: {err}");
                 true
             }
+            AppEvent::HfModelDeleted(Ok(repo_id)) => {
+                self.hf_cached_models.retain(|m| m.repo_id != repo_id);
+                self.status_text = format!("Deleted cached model: {repo_id}");
+                self.spawn_scan_hf_cache();
+                true
+            }
+            AppEvent::HfModelDeleted(Err(err)) => {
+                self.status_text = format!("Delete model failed: {err}");
+                true
+            }
             AppEvent::HfDownload(ev) => match ev {
-                DownloadEvent::Progress { repo_id, detail } => {
+                DownloadEvent::Progress {
+                    repo_id,
+                    detail,
+                    progress,
+                } => {
                     if let DownloadState::Downloading {
                         repo_id: active,
                         detail: cur,
+                        progress: cur_prog,
                         ..
                     } = &mut self.hf_download
                         && active == &repo_id
                     {
                         *cur = detail.clone();
+                        if progress.is_some() {
+                            *cur_prog = progress;
+                        }
                     }
                     self.status_text = detail;
                     true
@@ -702,9 +752,15 @@ fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    if ev.key == Key::Escape && s.new_project_modal_open {
-        s.close_new_project_modal();
-        return true;
+    if ev.key == Key::Escape {
+        if s.hf_confirm_delete.is_some() {
+            s.hf_confirm_delete = None;
+            return true;
+        }
+        if s.new_project_modal_open {
+            s.close_new_project_modal();
+            return true;
+        }
     }
     false
 }
@@ -747,9 +803,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
     let workspace_panel = col()
         .key("workspace-panel")
-        .grow(1.0)
+        .grow(s.workspace_split_frac)
         .h_full()
-        .min_w(0.0)
+        .min_w(160.0)
         .min_h(0.0)
         .fill(t.bg)
         .child(panel_header("Workspace", t))
@@ -776,9 +832,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
     let preview_panel = col()
         .key("preview-panel")
-        .grow(1.0)
+        .grow(1.0 - s.workspace_split_frac)
         .h_full()
-        .min_w(0.0)
+        .min_w(160.0)
         .min_h(0.0)
         .fill(t.bg)
         .child(panel_header("Preview", t))
@@ -810,8 +866,14 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
+        .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+            tx.live_only();
+            if rect[2] > 1.0 {
+                s.main_split_w = rect[2];
+            }
+        })
         .child(workspace_panel)
-        .child(vertical_divider(t.separator))
+        .child(workspace_split_handle(t, accent))
         .child(preview_panel);
 
     let mut body = row()
@@ -858,9 +920,118 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
     if s.new_project_modal_open {
         root = root.child(new_project_modal(s, t, accent));
+    } else if let Some(model) = &s.hf_confirm_delete {
+        root = root.child(hf_delete_confirm_modal(
+            model,
+            s.config.dark_mode,
+            t,
+            accent,
+        ));
     }
 
     root
+}
+
+fn workspace_split_handle(t: Theme, accent: Color) -> El {
+    el().key("workspace-split-handle")
+        .label("Resize workspace and preview panels")
+        .w(5.0)
+        .h_full()
+        .center()
+        .cursor(Cursor::ResizeColumn)
+        .fill(t.bg.alpha(0.0))
+        .hover_fill(accent.alpha(0.28))
+        .press_fill(accent.alpha(0.45))
+        .on_drag(
+            |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
+                Phase::Down => drag.data = s.workspace_split_frac,
+                Phase::Move | Phase::Up => {
+                    let denom = s.main_split_w.max(200.0);
+                    s.workspace_split_frac =
+                        (drag.data + drag.dx / denom).clamp(MIN_SPLIT_FRAC, MAX_SPLIT_FRAC);
+                }
+            },
+        )
+        .child(el().w(1.0).h_full().fill(t.separator))
+}
+
+fn hf_delete_confirm_modal(model: &CachedModel, dark: bool, t: Theme, accent: Color) -> El {
+    let danger = tok::accent(2, dark);
+    let model_to_delete = model.clone();
+    let size_label = cache::format_bytes(model.size_bytes);
+
+    let dialog = col()
+        .key("hf-delete-modal")
+        .w(420.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            text("Delete cached model?")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "This removes {} ({}) from your local Hugging Face cache. You can re-download it later.",
+                model.repo_id, size_label
+            ))
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Esc to cancel")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(secondary_button(
+                            "hf-delete-cancel",
+                            "Cancel",
+                            t,
+                            accent,
+                            |s: &mut State| s.hf_confirm_delete = None,
+                        ))
+                        .child(
+                            el().key("hf-delete-confirm")
+                                .role("button")
+                                .label("Confirm delete model")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(radius::SM)
+                                .center()
+                                .fill(danger)
+                                .hover_fill(danger.mix(Color::WHITE, 0.14))
+                                .press_fill(danger.mix(Color::BLACK, 0.14))
+                                .motion(motion::SNAPPY)
+                                .on_press(move |s: &mut State| {
+                                    s.spawn_delete_hf_model(model_to_delete.clone());
+                                })
+                                .child(text("Delete").font(type_::LABEL).color(t.knob)),
+                        ),
+                ),
+        );
+
+    el().key("hf-delete-modal-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 145))
+        .child(dialog)
 }
 
 fn drawer_resize_handle(t: Theme, accent: Color) -> El {
@@ -1596,7 +1767,7 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         cache_section = cache_section.child(hf_category_group(
             category,
             &s.hf_cached_models,
-            s.hf_model_col_w,
+            s.hf_size_col_w,
             t,
             accent,
         ));
@@ -1608,7 +1779,7 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         cache_section = cache_section.child(hf_category_group(
             ModelCategory::Other,
             &s.hf_cached_models,
-            s.hf_model_col_w,
+            s.hf_size_col_w,
             t,
             accent,
         ));
@@ -1692,32 +1863,71 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
         .child(search_box)
         .child(filter_bar);
 
-    if let DownloadState::Downloading { detail, .. } = &s.hf_download {
+    if let DownloadState::Downloading {
+        detail, progress, ..
+    } = &s.hf_download
+    {
+        let frac = progress.unwrap_or(0.0).clamp(0.0, 1.0);
+        let pct_label = match progress {
+            Some(p) => format!("{}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32),
+            None => "...".to_owned(),
+        };
+        let fill_grow = frac.max(0.001);
+        let rem_grow = (1.0 - frac).max(0.001);
+
         section = section.child(
-            row()
+            col()
                 .key("hf-download-banner")
                 .w_full()
-                .justify_between()
-                .items_center()
-                .gap(8.0)
+                .gap(6.0)
                 .padding(8.0)
                 .radius(radius::SM)
                 .fill(t.bg)
                 .border(1.0, accent)
                 .child(
-                    text(detail.clone())
-                        .shrink()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text)
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(detail.clone())
+                                .shrink()
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(pct_label)
+                                .key("hf-download-pct")
+                                .font(type_::MONO_CAPTION)
+                                .color(accent),
+                        )
+                        .child(secondary_button(
+                            "hf-download-cancel",
+                            "Cancel",
+                            t,
+                            accent,
+                            |s: &mut State| s.cancel_hf_download(),
+                        )),
                 )
-                .child(secondary_button(
-                    "hf-download-cancel",
-                    "Cancel",
-                    t,
-                    accent,
-                    |s: &mut State| s.cancel_hf_download(),
-                )),
+                .child(
+                    row()
+                        .key("hf-download-progress-bar")
+                        .w_full()
+                        .h(6.0)
+                        .radius(3.0)
+                        .clip_rounded(3.0)
+                        .fill(t.control_track)
+                        .child(
+                            el().key("hf-download-progress-fill")
+                                .h_full()
+                                .grow(fill_grow)
+                                .fill(accent)
+                                .motion(motion::SNAPPY),
+                        )
+                        .child(el().h_full().grow(rem_grow)),
+                ),
         );
     }
 
@@ -1846,7 +2056,7 @@ fn hf_filter_pill(
 fn hf_category_group(
     category: ModelCategory,
     models: &[CachedModel],
-    model_col_w: f32,
+    size_col_w: f32,
     t: Theme,
     accent: Color,
 ) -> El {
@@ -1888,7 +2098,7 @@ fn hf_category_group(
     } else {
         let col_splitter = el()
             .key(format!("hf-col-resize-{group_key}"))
-            .label("Resize model name column")
+            .label("Resize model and size columns")
             .w(8.0)
             .h(18.0)
             .center()
@@ -1897,49 +2107,55 @@ fn hf_category_group(
             .press_fill(accent.alpha(0.45))
             .on_drag(
                 |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
-                    Phase::Down => drag.data = s.hf_model_col_w,
+                    Phase::Down => drag.data = s.hf_size_col_w,
                     Phase::Move | Phase::Up => {
-                        s.hf_model_col_w =
-                            (drag.data + drag.dx).clamp(MIN_MODEL_COL_W, MAX_MODEL_COL_W);
+                        s.hf_size_col_w =
+                            (drag.data - drag.dx).clamp(MIN_SIZE_COL_W, MAX_SIZE_COL_W);
                     }
                 },
             )
             .child(el().w(1.0).h_full().fill(t.separator));
 
         let header_row = row()
+            .w_full()
             .items_center()
             .pb(4.0)
             .child(
                 text("Model")
-                    .w(model_col_w)
+                    .grow(1.0)
+                    .min_w(0.0)
                     .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
+                    .color(t.text_secondary)
+                    .truncate(),
             )
             .child(col_splitter)
             .child(
                 text("Size")
-                    .w(SIZE_COL_W)
+                    .w(size_col_w)
                     .align(Align::End)
                     .font(type_::MONO_CAPTION)
                     .color(t.text_secondary),
-            );
+            )
+            .child(el().w(DELETE_COL_W).h(1.0));
 
-        let table_w = model_col_w + 8.0 + SIZE_COL_W;
+        let danger = tok::accent(2, true);
         let mut table = col()
-            .w(table_w)
+            .w_full()
             .gap(4.0)
             .child(header_row)
             .child(hairline(t.separator));
 
-        for model in items {
+        for (idx, model) in items.into_iter().enumerate() {
+            let model_for_del = model.clone();
             table = table.child(
                 row()
-                    .w(table_w)
+                    .w_full()
                     .items_center()
                     .py(2.0)
                     .child(
                         text(model.repo_id.clone())
-                            .w(model_col_w)
+                            .grow(1.0)
+                            .min_w(0.0)
                             .pr(4.0)
                             .font(type_::MONO_CAPTION)
                             .color(t.text)
@@ -1953,15 +2169,33 @@ fn hf_category_group(
                     )
                     .child(
                         text(cache::format_bytes(model.size_bytes))
-                            .w(SIZE_COL_W)
+                            .w(size_col_w)
                             .align(Align::End)
                             .font(type_::MONO_CAPTION)
                             .color(t.text_secondary),
+                    )
+                    .child(
+                        row().w(DELETE_COL_W).h(20.0).center().child(
+                            el().key(format!("hf-delete-{group_key}-{idx}"))
+                                .role("button")
+                                .label(format!("Delete {}", model.repo_id))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(20.0, 20.0)
+                                .radius(radius::SM)
+                                .center()
+                                .hover_fill(danger.alpha(0.25))
+                                .press_fill(danger.alpha(0.45))
+                                .on_press(move |s: &mut State| {
+                                    s.hf_confirm_delete = Some(model_for_del.clone());
+                                })
+                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        ),
                     ),
             );
         }
 
-        card = card.child(row().w_full().min_w(0.0).scroll_x().child(table));
+        card = card.child(table);
     }
 
     card
@@ -2191,7 +2425,6 @@ fn main() {
                 s.active_menu = Some(MenuTab::HuggingFace);
                 s.hf_cache_scanning = true;
                 s.drawer_width = 400.0;
-                s.hf_model_col_w = 270.0;
                 s.hf_cached_models = vec![CachedModel {
                     repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
                     category: ModelCategory::ImageGeneration,
@@ -2199,7 +2432,13 @@ fn main() {
                     snapshot_count: 1,
                     path: PathBuf::from("/cache/flux2"),
                 }];
-                s.status_text = "Scanning Hugging Face cache...".to_owned();
+                s.hf_download = DownloadState::Downloading {
+                    repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
+                    detail: "Downloading ideogram-ai/Ideogram-4.6-dev (4/12)".to_owned(),
+                    progress: Some(0.62),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                };
+                s.status_text = "Downloading ideogram-ai/Ideogram-4.6-dev (62%)".to_owned();
             }),
             ("light", |s| {
                 s.config.dark_mode = false;
@@ -2245,6 +2484,7 @@ mod tests {
         let (rail_r, _) = rt.presented("menu-bar").unwrap();
         let (ws_r, _) = rt.presented("workspace-panel").unwrap();
         let (pv_r, _) = rt.presented("preview-panel").unwrap();
+        assert!(rt.find("workspace-split-handle").is_some());
         assert!(rail_r[0] < ws_r[0]);
         assert!(ws_r[0] + ws_r[2] <= pv_r[0] + 2.0);
         assert!((ws_r[2] - pv_r[2]).abs() <= 2.0);
@@ -2438,8 +2678,22 @@ mod tests {
         rt.pointer_up(hx, hy);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("hf-col-resize-hf-cat-image").is_some());
+        assert!(rt.find("hf-delete-hf-cat-image-0").is_some());
         assert_eq!(rt.state.hf_cached_models.len(), 1);
         assert_eq!(rt.state.status_text, "HF cache: 1 models found");
+
+        // Clicking delete opens confirmation modal; confirming removes the entry.
+        let (dx, dy) = rt.find("hf-delete-hf-cat-image-0").unwrap();
+        rt.pointer_down(dx, dy);
+        rt.pointer_up(dx, dy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("hf-delete-modal").is_some());
+        let (cx, cy) = rt.find("hf-delete-confirm").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("hf-delete-modal").is_none());
+        assert!(rt.state.hf_cached_models.is_empty());
     }
 
     #[test]
