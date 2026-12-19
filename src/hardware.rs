@@ -1027,10 +1027,13 @@ pub struct SystemUsageSnapshot {
 
 #[derive(Clone, Copy, Debug)]
 pub struct CpuSample {
+    #[cfg(target_os = "linux")]
     pub total: u64,
+    #[cfg(target_os = "linux")]
     pub idle: u64,
 }
 
+#[cfg(target_os = "linux")]
 pub fn parse_proc_meminfo(raw: &str) -> (u64, u64) {
     let mut total_kb = 0u64;
     let mut avail_kb = 0u64;

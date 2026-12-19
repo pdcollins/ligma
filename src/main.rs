@@ -5138,7 +5138,7 @@ fn reveal_path_in_os_file_manager(abs_path: &Path) -> Result<String, String> {
         if status.success() {
             return Ok(format!("Revealed {} in Finder", target.display()));
         }
-        return Err(format!("`open` exited with status {status}"));
+        Err(format!("`open` exited with status {status}"))
     }
 
     #[cfg(target_os = "linux")]
