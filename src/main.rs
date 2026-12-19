@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod hf;
 mod project;
 
 use std::path::PathBuf;
@@ -14,11 +15,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
-    AppSpec, Color, Cx, El, Icon, ScrollSpec, TextEdit, Tx, Waker, col, el, hairline, icon, row,
-    text, text_input,
+    AppSpec, Color, Cx, El, Icon, ScrollSpec, SecretInput, TextEdit, Tx, Waker, col, el, hairline,
+    icon, row, secret_input, text, text_input,
 };
 
 use crate::config::AppConfig;
+use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::project::{Project, ProjectHandle};
 
 const TITLE_BAR_H: f32 = 36.0;
@@ -42,15 +44,17 @@ const ICON_FOLDER: Icon = Icon {
 enum MenuTab {
     Settings,
     Projects,
+    HuggingFace,
 }
 
 impl MenuTab {
-    const ALL: [MenuTab; 2] = [MenuTab::Settings, MenuTab::Projects];
+    const ALL: [MenuTab; 3] = [MenuTab::Settings, MenuTab::Projects, MenuTab::HuggingFace];
 
     fn key(self) -> &'static str {
         match self {
             MenuTab::Settings => "menu-settings",
             MenuTab::Projects => "menu-projects",
+            MenuTab::HuggingFace => "menu-hf",
         }
     }
 
@@ -58,13 +62,15 @@ impl MenuTab {
         match self {
             MenuTab::Settings => "Settings",
             MenuTab::Projects => "Projects",
+            MenuTab::HuggingFace => "Hugging Face",
         }
     }
 
-    fn icon(self) -> &'static Icon {
+    fn icon(self) -> Option<&'static Icon> {
         match self {
-            MenuTab::Settings => &ICON_SETTINGS,
-            MenuTab::Projects => &ICON_FOLDER,
+            MenuTab::Settings => Some(&ICON_SETTINGS),
+            MenuTab::Projects => Some(&ICON_FOLDER),
+            MenuTab::HuggingFace => None,
         }
     }
 }
@@ -75,6 +81,8 @@ enum AppEvent {
     ProjectOpened(Result<ProjectHandle, String>),
     ProjectCreated(Result<ProjectHandle, String>),
     ProjectSaved(Result<String, String>),
+    HfAuthUpdated(HfAuthState),
+    HfSignedOut(Result<(), String>),
 }
 
 struct State {
@@ -86,6 +94,8 @@ struct State {
     project_new_name: TextEdit,
     project_new_dir: TextEdit,
     project_open_path: TextEdit,
+    hf_auth: HfAuthState,
+    hf_token_input: SecretInput,
     waker: Option<Waker>,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
@@ -103,6 +113,8 @@ impl Default for State {
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),
             project_open_path: TextEdit::default(),
+            hf_auth: HfAuthState::SignedOut,
+            hf_token_input: SecretInput::empty().single_line(),
             waker: None,
             event_tx,
             event_rx,
@@ -229,6 +241,75 @@ impl State {
         self.spawn_save_config();
     }
 
+    fn spawn_check_hf_auth(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.hf_auth = HfAuthState::Verifying;
+        let _ = rune::task::spawn("hf-auth-check", move || {
+            let store = rune::credentials::Credentials::system();
+            let next = match auth::resolve_token(&store) {
+                Some((token, source)) => match auth::verify_token(&token) {
+                    Ok(username) => HfAuthState::SignedIn { username, source },
+                    Err(err) => HfAuthState::Error(err.to_string()),
+                },
+                None => HfAuthState::SignedOut,
+            };
+            let _ = tx.send(AppEvent::HfAuthUpdated(next));
+            waker();
+        });
+    }
+
+    fn submit_hf_login(&mut self) {
+        let token = self.hf_token_input.expose_secret(|s| s.trim().to_owned());
+        self.hf_token_input.clear_and_hide();
+        if token.is_empty() {
+            self.hf_auth = HfAuthState::Error("Enter a Hugging Face access token".to_owned());
+            self.status_text = "Hugging Face: enter an access token".to_owned();
+            return;
+        }
+        self.hf_auth = HfAuthState::Verifying;
+        self.status_text = "Verifying Hugging Face token...".to_owned();
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("hf-auth-login", move || {
+            let next = match auth::verify_token(&token) {
+                Ok(username) => {
+                    let store = rune::credentials::Credentials::system();
+                    match auth::save_token(&store, &token) {
+                        Ok(()) => HfAuthState::SignedIn {
+                            username,
+                            source: TokenSource::Keychain,
+                        },
+                        Err(err) => HfAuthState::Error(err.to_string()),
+                    }
+                }
+                Err(err) => HfAuthState::Error(err.to_string()),
+            };
+            let _ = tx.send(AppEvent::HfAuthUpdated(next));
+            waker();
+        });
+    }
+
+    fn spawn_hf_logout(&mut self) {
+        self.hf_auth = HfAuthState::SignedOut;
+        self.status_text = "Signing out of Hugging Face...".to_owned();
+        let Some(waker) = self.waker.clone() else {
+            self.status_text = "Signed out of Hugging Face".to_owned();
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("hf-auth-logout", move || {
+            let store = rune::credentials::Credentials::system();
+            let res = auth::clear_token(&store).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::HfSignedOut(res));
+            waker();
+        });
+    }
+
     fn apply_event(&mut self, event: AppEvent) -> bool {
         match event {
             AppEvent::ConfigLoaded(Ok(cfg)) => {
@@ -283,6 +364,29 @@ impl State {
                 self.status_text = format!("Save project failed: {err}");
                 true
             }
+            AppEvent::HfAuthUpdated(next) => {
+                match &next {
+                    HfAuthState::SignedIn { username, .. } => {
+                        self.status_text = format!("Hugging Face: signed in as {username}");
+                    }
+                    HfAuthState::Error(err) => {
+                        self.status_text = format!("Hugging Face auth error: {err}");
+                    }
+                    HfAuthState::SignedOut | HfAuthState::Verifying => {}
+                }
+                self.hf_auth = next;
+                true
+            }
+            AppEvent::HfSignedOut(Ok(())) => {
+                self.hf_auth = HfAuthState::SignedOut;
+                self.status_text = "Signed out of Hugging Face".to_owned();
+                true
+            }
+            AppEvent::HfSignedOut(Err(err)) => {
+                self.hf_auth = HfAuthState::Error(err.clone());
+                self.status_text = format!("Hugging Face sign-out failed: {err}");
+                true
+            }
         }
     }
 }
@@ -291,6 +395,7 @@ fn setup(s: &mut State, waker: Waker) {
     s.waker = Some(waker);
     if !rune::is_headless() {
         s.spawn_load_config();
+        s.spawn_check_hf_auth();
     }
 }
 
@@ -452,6 +557,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
 fn menu_rail_button(tab: MenuTab, active: bool, t: Theme, accent: Color) -> El {
     let icon_color = if active { accent } else { t.text_secondary };
+    let glyph = match tab.icon() {
+        Some(ic) => icon(ic, 18.0).color(icon_color),
+        None => text("HF").font(type_::SECTION).color(icon_color),
+    };
     let mut btn = el()
         .key(tab.key())
         .role("tab")
@@ -465,7 +574,7 @@ fn menu_rail_button(tab: MenuTab, active: bool, t: Theme, accent: Color) -> El {
         .hover_fill(t.hover)
         .motion(motion::SNAPPY)
         .on_press(move |s: &mut State| s.toggle_menu(tab))
-        .child(icon(tab.icon(), 18.0).color(icon_color));
+        .child(glyph);
 
     if active {
         btn = btn.child(
@@ -484,6 +593,7 @@ fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
     let content = match tab {
         MenuTab::Settings => settings_drawer_content(s, t, accent),
         MenuTab::Projects => projects_drawer_content(s, t, accent),
+        MenuTab::HuggingFace => hf_drawer_content(s, t, accent),
     };
 
     col()
@@ -825,6 +935,119 @@ fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         .child(open_form)
 }
 
+fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let auth_card = match &s.hf_auth {
+        HfAuthState::SignedIn { username, source } => col()
+            .key("hf-auth-card")
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(format!("Signed in as {username}"))
+                                    .key("hf-auth-status")
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!("Source: {}", source.label()))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    )
+                    .child(action_button(
+                        "hf-logout-btn",
+                        "Sign Out",
+                        t.control_track,
+                        t.text,
+                        |s: &mut State| s.spawn_hf_logout(),
+                    )),
+            ),
+        HfAuthState::Verifying => col()
+            .key("hf-auth-card")
+            .w_full()
+            .padding(10.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                text("Verifying Hugging Face token...")
+                    .key("hf-auth-status")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            ),
+        HfAuthState::SignedOut | HfAuthState::Error(_) => {
+            let mut card = col()
+                .key("hf-auth-card")
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(
+                    text("Not signed in")
+                        .key("hf-auth-status")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                );
+            if let HfAuthState::Error(err) = &s.hf_auth {
+                card = card.child(
+                    text(err.clone())
+                        .font(type_::MONO_CAPTION)
+                        .color(tok::accent(2, s.config.dark_mode))
+                        .wrap(),
+                );
+            }
+            card.child(
+                secret_input(&s.hf_token_input, type_::BODY)
+                    .key("hf-token-input")
+                    .label("Hugging Face access token")
+                    .placeholder("hf_... (read token)", t.text_secondary)
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .color(t.text)
+                    .on_secret_edit(|s: &mut State| &mut s.hf_token_input),
+            )
+            .child(action_button(
+                "hf-login-btn",
+                "Sign In",
+                accent,
+                t.knob,
+                |s: &mut State| s.submit_hf_login(),
+            ))
+        }
+    };
+
+    col()
+        .key("hf-drawer")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("AUTHENTICATION")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(auth_card)
+}
+
 fn field_input(key: &'static str, edit: &TextEdit, placeholder: &'static str, t: Theme) -> El {
     text_input(edit, type_::BODY)
         .key(key)
@@ -923,6 +1146,10 @@ fn main() {
                 });
                 s.active_menu = Some(MenuTab::Projects);
                 s.status_text = "Opened project: Winter Poster".to_owned();
+            }),
+            ("hf", |s| {
+                s.active_menu = Some(MenuTab::HuggingFace);
+                s.status_text = "Hugging Face settings".to_owned();
             }),
             ("light", |s| {
                 s.config.dark_mode = false;
@@ -1046,6 +1273,48 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.config.dark_mode);
         assert_eq!(rt.state.status_text, "Theme: Light");
+    }
+
+    #[test]
+    fn hf_menu_toggles_and_clears_token_on_submit() {
+        let mut rt = new_runtime();
+        let (proj_r, _) = rt.presented("menu-projects").unwrap();
+        let (hf_r, _) = rt.presented("menu-hf").unwrap();
+        assert!(proj_r[1] < hf_r[1], "HF menu sits below Projects");
+
+        let (hx, hy) = rt.find("menu-hf").unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_menu, Some(MenuTab::HuggingFace));
+        assert!(rt.find("hf-drawer").is_some());
+        assert!(rt.find("hf-token-input").is_some());
+        assert!(rt.find("hf-login-btn").is_some());
+
+        rt.state.hf_token_input.replace_str("hf_secret_123");
+        let (lx, ly) = rt.find("hf-login-btn").unwrap();
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.hf_token_input.is_empty());
+        assert_eq!(rt.state.hf_auth, HfAuthState::Verifying);
+
+        assert!(
+            rt.state
+                .apply_event(AppEvent::HfAuthUpdated(HfAuthState::SignedIn {
+                    username: "patrick".to_owned(),
+                    source: TokenSource::Keychain,
+                }))
+        );
+        let (hx, hy) = rt.find("menu-hf").unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        let (hx, hy) = rt.find("menu-hf").unwrap();
+        rt.pointer_down(hx, hy);
+        rt.pointer_up(hx, hy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("hf-logout-btn").is_some());
     }
 
     #[test]
