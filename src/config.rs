@@ -42,14 +42,12 @@ impl Default for AppConfig {
 
 impl AppConfig {
     /// Adds or promotes `path` to the front of `linked_projects` (deduplicated by path).
-    #[allow(dead_code)]
     pub fn link_project(&mut self, name: String, path: PathBuf) {
         self.linked_projects.retain(|p| p.path != path);
         self.linked_projects.insert(0, LinkedProject { name, path });
     }
 
     /// Removes `path` from `linked_projects` and clears `last_project_path` if it matches.
-    #[allow(dead_code)]
     pub fn unlink_project(&mut self, path: &Path) {
         self.linked_projects.retain(|p| p.path != path);
         if self.last_project_path.as_deref() == Some(path) {

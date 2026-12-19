@@ -13,14 +13,18 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use rune::tok::{self, Theme, motion, radius, type_};
-use rune::{AppSpec, Color, Cx, El, Icon, Tx, Waker, col, el, hairline, icon, row, text};
+use rune::{
+    AppSpec, Color, Cx, El, Icon, ScrollSpec, TextEdit, Tx, Waker, col, el, hairline, icon, row,
+    text, text_input,
+};
 
 use crate::config::AppConfig;
+use crate::project::{Project, ProjectHandle};
 
 const TITLE_BAR_H: f32 = 36.0;
 const STATUS_BAR_H: f32 = 26.0;
 const MENU_RAIL_W: f32 = 48.0;
-const MENU_DRAWER_W: f32 = 264.0;
+const MENU_DRAWER_W: f32 = 280.0;
 
 const ICON_SETTINGS: Icon = Icon {
     name: "settings",
@@ -28,27 +32,39 @@ const ICON_SETTINGS: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>"#,
 };
 
+const ICON_FOLDER: Icon = Icon {
+    name: "folder",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>"#,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuTab {
     Settings,
+    Projects,
 }
 
 impl MenuTab {
+    const ALL: [MenuTab; 2] = [MenuTab::Settings, MenuTab::Projects];
+
     fn key(self) -> &'static str {
         match self {
             MenuTab::Settings => "menu-settings",
+            MenuTab::Projects => "menu-projects",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             MenuTab::Settings => "Settings",
+            MenuTab::Projects => "Projects",
         }
     }
 
     fn icon(self) -> &'static Icon {
         match self {
             MenuTab::Settings => &ICON_SETTINGS,
+            MenuTab::Projects => &ICON_FOLDER,
         }
     }
 }
@@ -56,14 +72,20 @@ impl MenuTab {
 enum AppEvent {
     ConfigLoaded(Result<AppConfig, String>),
     ConfigSaved(Result<(), String>),
+    ProjectOpened(Result<ProjectHandle, String>),
+    ProjectCreated(Result<ProjectHandle, String>),
+    ProjectSaved(Result<String, String>),
 }
 
 struct State {
-    project_name: String,
+    active_project: Option<ProjectHandle>,
     status_text: String,
     active_menu: Option<MenuTab>,
     config: AppConfig,
     config_path: PathBuf,
+    project_new_name: TextEdit,
+    project_new_dir: TextEdit,
+    project_open_path: TextEdit,
     waker: Option<Waker>,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
@@ -73,11 +95,14 @@ impl Default for State {
     fn default() -> Self {
         let (event_tx, event_rx) = mpsc::channel();
         Self {
-            project_name: "Untitled".to_owned(),
+            active_project: None,
             status_text: "Ready".to_owned(),
             active_menu: None,
             config: AppConfig::default(),
             config_path: config::default_config_path(),
+            project_new_name: TextEdit::default(),
+            project_new_dir: TextEdit::default(),
+            project_open_path: TextEdit::default(),
             waker: None,
             event_tx,
             event_rx,
@@ -95,7 +120,10 @@ impl State {
     }
 
     fn title_text(&self) -> String {
-        format!("ligma - {}", self.project_name)
+        match &self.active_project {
+            Some(handle) => format!("ligma - {}", handle.project.name),
+            None => "ligma - Untitled".to_owned(),
+        }
     }
 
     fn spawn_load_config(&mut self) {
@@ -126,11 +154,92 @@ impl State {
         });
     }
 
+    fn spawn_open_project(&mut self, path: PathBuf) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = format!("Opening project {}...", path.display());
+        let _ = rune::task::spawn("project-open", move || {
+            let res = Project::load(&path).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ProjectOpened(res));
+            waker();
+        });
+    }
+
+    fn spawn_create_project(&mut self, name: String, dir: PathBuf) {
+        if name.trim().is_empty() || dir.as_os_str().is_empty() {
+            self.status_text = "Enter both a project name and directory path".to_owned();
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = format!("Creating project '{name}'...");
+        let _ = rune::task::spawn("project-create", move || {
+            let res = Project::create(&dir, name).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ProjectCreated(res));
+            waker();
+        });
+    }
+
+    fn spawn_save_project(&mut self) {
+        let Some(handle) = self.active_project.clone() else {
+            self.status_text = "No active project to save".to_owned();
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let name = handle.project.name.clone();
+        self.status_text = format!("Saving project '{name}'...");
+        let _ = rune::task::spawn("project-save", move || {
+            let res = handle
+                .project
+                .save(&handle.root)
+                .map(|()| name)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ProjectSaved(res));
+            waker();
+        });
+    }
+
+    fn activate_project(&mut self, handle: ProjectHandle, action: &str) {
+        let name = handle.project.name.clone();
+        let root = handle.root.clone();
+        self.config.link_project(name.clone(), root.clone());
+        self.config.last_project_path = Some(root);
+        self.active_project = Some(handle);
+        self.status_text = format!("{action} project: {name}");
+        self.spawn_save_config();
+    }
+
+    fn unlink_project(&mut self, path: &std::path::Path) {
+        self.config.unlink_project(path);
+        if self
+            .active_project
+            .as_ref()
+            .is_some_and(|h| h.root.as_path() == path)
+        {
+            self.active_project = None;
+        }
+        self.status_text = format!("Unlinked project: {}", path.display());
+        self.spawn_save_config();
+    }
+
     fn apply_event(&mut self, event: AppEvent) -> bool {
         match event {
             AppEvent::ConfigLoaded(Ok(cfg)) => {
+                let last_path = cfg.last_project_path.clone();
                 self.config = cfg;
                 self.status_text = "Ready".to_owned();
+                if let Some(path) = last_path
+                    && !rune::is_headless()
+                {
+                    self.spawn_open_project(path);
+                }
                 true
             }
             AppEvent::ConfigLoaded(Err(err)) => {
@@ -138,11 +247,40 @@ impl State {
                 true
             }
             AppEvent::ConfigSaved(Ok(())) => {
-                self.status_text = "Settings saved".to_owned();
+                if self.status_text == "Theme: Dark" || self.status_text == "Theme: Light" {
+                    self.status_text = "Settings saved".to_owned();
+                }
                 true
             }
             AppEvent::ConfigSaved(Err(err)) => {
                 self.status_text = format!("Config save failed: {err}");
+                true
+            }
+            AppEvent::ProjectOpened(Ok(handle)) => {
+                self.project_open_path = TextEdit::default();
+                self.activate_project(handle, "Opened");
+                true
+            }
+            AppEvent::ProjectOpened(Err(err)) => {
+                self.status_text = format!("Open project failed: {err}");
+                true
+            }
+            AppEvent::ProjectCreated(Ok(handle)) => {
+                self.project_new_name = TextEdit::default();
+                self.project_new_dir = TextEdit::default();
+                self.activate_project(handle, "Created");
+                true
+            }
+            AppEvent::ProjectCreated(Err(err)) => {
+                self.status_text = format!("Create project failed: {err}");
+                true
+            }
+            AppEvent::ProjectSaved(Ok(name)) => {
+                self.status_text = format!("Saved project: {name}");
+                true
+            }
+            AppEvent::ProjectSaved(Err(err)) => {
+                self.status_text = format!("Save project failed: {err}");
                 true
             }
         }
@@ -186,7 +324,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .truncate(),
         );
 
-    let menu_bar = col()
+    let mut menu_bar = col()
         .key("menu-bar")
         .role("tablist")
         .w(MENU_RAIL_W)
@@ -194,13 +332,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .py(8.0)
         .gap(6.0)
         .items_center()
-        .fill(t.card)
-        .child(menu_rail_button(
-            MenuTab::Settings,
-            s.active_menu == Some(MenuTab::Settings),
-            t,
-            accent,
-        ));
+        .fill(t.card);
+
+    for tab in MenuTab::ALL {
+        menu_bar = menu_bar.child(menu_rail_button(tab, s.active_menu == Some(tab), t, accent));
+    }
 
     let workspace_panel = col()
         .key("workspace-panel")
@@ -347,6 +483,7 @@ fn menu_rail_button(tab: MenuTab, active: bool, t: Theme, accent: Color) -> El {
 fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
     let content = match tab {
         MenuTab::Settings => settings_drawer_content(s, t, accent),
+        MenuTab::Projects => projects_drawer_content(s, t, accent),
     };
 
     col()
@@ -362,6 +499,7 @@ fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
                 .grow(1.0)
                 .w_full()
                 .min_h(0.0)
+                .scroll(ScrollSpec::default())
                 .padding(14.0)
                 .gap(12.0)
                 .child(content),
@@ -459,6 +597,269 @@ fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         )
 }
 
+fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let active_card = match &s.active_project {
+        Some(handle) => col()
+            .key("active-project-card")
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(handle.project.name.clone())
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(handle.root.display().to_string())
+                                    .w_full()
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(action_button(
+                        "project-save-btn",
+                        "Save",
+                        accent,
+                        t.knob,
+                        |s: &mut State| s.spawn_save_project(),
+                    )),
+            ),
+        None => col()
+            .key("active-project-card")
+            .w_full()
+            .padding(10.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                text("No project open")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            ),
+    };
+
+    let mut linked_list = col().key("linked-projects-list").w_full().gap(6.0);
+    if s.config.linked_projects.is_empty() {
+        linked_list = linked_list.child(
+            text("No linked projects yet.")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        );
+    } else {
+        let active_root = s.active_project.as_ref().map(|h| h.root.as_path());
+        for (idx, item) in s.config.linked_projects.iter().enumerate() {
+            let is_active = active_root == Some(item.path.as_path());
+            let open_path = item.path.clone();
+            let unlink_path = item.path.clone();
+            linked_list = linked_list.child(
+                row()
+                    .key(format!("linked-project-{idx}"))
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(6.0)
+                    .padding(8.0)
+                    .radius(radius::SM)
+                    .fill(if is_active { t.hover } else { t.bg })
+                    .border(1.0, if is_active { accent } else { t.card_border })
+                    .child(
+                        col()
+                            .key(format!("project-open-linked-{idx}"))
+                            .role("button")
+                            .label(format!("Open {}", item.name))
+                            .focusable(true)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .on_press(move |s: &mut State| {
+                                s.spawn_open_project(open_path.clone());
+                            })
+                            .child(
+                                text(item.name.clone())
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(item.path.display().to_string())
+                                    .w_full()
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("project-unlink-{idx}"))
+                            .role("button")
+                            .label(format!("Unlink {}", item.name))
+                            .focusable(true)
+                            .size(22.0, 22.0)
+                            .radius(radius::SM)
+                            .center()
+                            .hover_fill(t.hover)
+                            .on_press(move |s: &mut State| s.unlink_project(&unlink_path))
+                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                    ),
+            );
+        }
+    }
+
+    let create_form = col()
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            field_input("project-new-name", &s.project_new_name, "Project name", t)
+                .on_edit(|s: &mut State| &mut s.project_new_name),
+        )
+        .child(
+            field_input("project-new-dir", &s.project_new_dir, "Directory path", t)
+                .on_edit(|s: &mut State| &mut s.project_new_dir),
+        )
+        .child(action_button(
+            "project-create-btn",
+            "Create project",
+            accent,
+            t.knob,
+            |s: &mut State| {
+                let name = s.project_new_name.text.clone();
+                let dir = PathBuf::from(s.project_new_dir.text.trim());
+                s.spawn_create_project(name, dir);
+            },
+        ));
+
+    let open_form = col()
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            field_input(
+                "project-open-path",
+                &s.project_open_path,
+                "Folder or project.json path",
+                t,
+            )
+            .on_edit(|s: &mut State| &mut s.project_open_path),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("Or drop folder here")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(action_button(
+                    "project-open-btn",
+                    "Open",
+                    t.control_track,
+                    t.text,
+                    |s: &mut State| {
+                        let raw = s.project_open_path.text.trim();
+                        if raw.is_empty() {
+                            s.status_text = "Enter a project path to open".to_owned();
+                        } else {
+                            s.spawn_open_project(PathBuf::from(raw));
+                        }
+                    },
+                )),
+        );
+
+    col()
+        .key("projects-drawer")
+        .w_full()
+        .gap(12.0)
+        .on_drop_files(|s: &mut State, files: &[PathBuf], _tx| {
+            if let Some(first) = files.first() {
+                s.spawn_open_project(first.clone());
+            }
+        })
+        .child(
+            text("ACTIVE PROJECT")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(active_card)
+        .child(
+            text("LINKED PROJECTS")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(linked_list)
+        .child(
+            text("NEW PROJECT")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(create_form)
+        .child(
+            text("OPEN FROM DISK")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(open_form)
+}
+
+fn field_input(key: &'static str, edit: &TextEdit, placeholder: &'static str, t: Theme) -> El {
+    text_input(edit, type_::BODY)
+        .key(key)
+        .label(placeholder)
+        .single_line()
+        .placeholder(placeholder, t.text_secondary)
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .radius(radius::SM)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .color(t.text)
+}
+
+fn action_button(
+    key: &'static str,
+    label: &'static str,
+    fill: Color,
+    fg: Color,
+    on_press: fn(&mut State),
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .px(10.0)
+        .py(6.0)
+        .radius(radius::SM)
+        .center()
+        .fill(fill)
+        .on_press(on_press)
+        .child(text(label).font(type_::LABEL).color(fg))
+}
+
 fn panel_header(title: &'static str, t: Theme) -> El {
     row()
         .w_full()
@@ -510,6 +911,19 @@ fn main() {
             ("settings", |s| {
                 s.active_menu = Some(MenuTab::Settings);
             }),
+            ("projects", |s| {
+                let p1 = PathBuf::from("/workspace/winter-poster");
+                let p2 = PathBuf::from("/workspace/studio-portraits");
+                s.config.link_project("Studio Portraits".to_owned(), p2);
+                s.config
+                    .link_project("Winter Poster".to_owned(), p1.clone());
+                s.active_project = Some(ProjectHandle {
+                    root: p1,
+                    project: Project::new("Winter Poster"),
+                });
+                s.active_menu = Some(MenuTab::Projects);
+                s.status_text = "Opened project: Winter Poster".to_owned();
+            }),
             ("light", |s| {
                 s.config.dark_mode = false;
                 s.active_menu = Some(MenuTab::Settings);
@@ -560,25 +974,61 @@ mod tests {
     }
 
     #[test]
-    fn menu_settings_toggles_drawer_open_and_closed() {
+    fn menu_rail_pins_settings_above_projects_and_switches_tabs() {
         let mut rt = new_runtime();
-        assert_eq!(rt.state.active_menu, None);
-        assert!(rt.find("menu-drawer").is_none());
+        let (set_r, _) = rt.presented("menu-settings").unwrap();
+        let (proj_r, _) = rt.presented("menu-projects").unwrap();
+        assert!(
+            set_r[1] < proj_r[1],
+            "Settings gear must stay above Projects"
+        );
 
-        let (x, y) = rt.find("menu-settings").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        let (px, py) = rt.find("menu-projects").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_menu, Some(MenuTab::Projects));
+        assert!(rt.find("projects-drawer").is_some());
+
+        let (sx, sy) = rt.find("menu-settings").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.active_menu, Some(MenuTab::Settings));
-        assert!(rt.find("menu-drawer").is_some());
-        assert!(rt.find("settings-config-info").is_some());
+        assert!(rt.find("settings-drawer").is_some());
 
-        let (x, y) = rt.find("menu-settings").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        let (sx, sy) = rt.find("menu-settings").unwrap();
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.active_menu, None);
         assert!(rt.find("menu-drawer").is_none());
+    }
+
+    #[test]
+    fn project_events_update_title_linked_list_and_unlink() {
+        let mut rt = new_runtime();
+        let handle = ProjectHandle {
+            root: PathBuf::from("/tmp/demo-project"),
+            project: Project::new("Demo Project"),
+        };
+        assert!(rt.state.apply_event(AppEvent::ProjectOpened(Ok(handle))));
+        let (px, py) = rt.find("menu-projects").unwrap();
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.title_text(), "ligma - Demo Project");
+        assert_eq!(rt.state.config.linked_projects.len(), 1);
+        assert!(rt.find("linked-project-0").is_some());
+        assert!(rt.find("project-save-btn").is_some());
+
+        let (ux, uy) = rt.find("project-unlink-0").unwrap();
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.config.linked_projects.is_empty());
+        assert_eq!(rt.state.title_text(), "ligma - Untitled");
     }
 
     #[test]
@@ -609,6 +1059,7 @@ mod tests {
         assert!(!s.config.dark_mode);
         assert_eq!(s.status_text, "Ready");
 
+        s.status_text = "Theme: Light".to_owned();
         assert!(s.apply_event(AppEvent::ConfigSaved(Ok(()))));
         assert_eq!(s.status_text, "Settings saved");
 
