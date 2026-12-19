@@ -158,7 +158,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
             },
             KbSection {
                 heading: "Packaged Prompt Guides & Preservation",
-                body: "ligma compiles its model-specific prompting guides directly into the application binary. When you enable Expand Prompt on a work item, Phase 1 boots `llama-server`, injects the exact guide for that item's target model (e.g., FLUX prose rules, Ideogram 4.6 0–1000 bbox JSON schema, or Wan 2.2's 4-layer motion formula), strips any `<think>...</think>` reasoning tags, saves the enhanced prompt to a separate `Expanded Prompt` field (never overwriting your original prompt!), and immediately shuts down `llama-server` before Phase 2 diffusion loads.",
+                body: "ligma compiles its model-specific prompting guides directly into the application binary. Toggle Local LLM directly in the Work Items bar or System Config (toggling automatically flags affected items to re-run). When you enable Expand / Autotune Prompt on a work item, Phase 1 boots `llama-server` (default 8192 context / 2048 max tokens), injects the exact guide for that item's target model (FLUX prose, Ideogram 4.6 0–1000 bbox JSON, Qwen-Image-Edit, or Wan 2.2's 4-layer motion formula), optionally auto-generates a tailored Negative Prompt for models that support it, extracts answers cleanly from `<think>` / `reasoning_content`, saves them into the separate `Expanded Prompt` / `Expanded Negative Prompt` fields (always visible in the tree and greyed out when disabled/unsupported), and shuts down `llama-server` before Phase 2 diffusion loads.",
             },
         ],
         related: &["system-config", "models", "dependencies"],
@@ -187,10 +187,10 @@ pub const KB_ARTICLES: &[KbArticle] = &[
             },
             KbSection {
                 heading: "Memory & Workflow Toggles",
-                body: "• Max Ref Dim (default 768): Downscales reference images before encoding so multi-ref attention doesn't blow up VRAM.\n\
-• VAE Tiling / VAE Slicing: Splits final image/video decode into chunks to eliminate end-of-generation OOM spikes.\n\
+                body: "• VAE Tiling / VAE Slicing: Splits final image/video decode into chunks to eliminate end-of-generation OOM spikes.\n\
 • Reuse Pipeline: Keeps the loaded model resident across consecutive queued items using the same checkpoint.\n\
-• Skip Existing Outputs: Lets you resume a multi-item batch without regenerating finished clips/frames.",
+• Skip Existing Outputs: Lets you resume a multi-item batch without regenerating finished clips/frames (automatically re-queues if prompts, tuning, or Local LLM expansion state change).\n\
+• Per-Item Max Ref Dim: Configured per work item in Tuning (Small 512px / Medium 768px / Large 1024px) for reference-capable image models.",
             },
         ],
         related: &["hardware", "work-items", "local-llm"],
@@ -210,14 +210,16 @@ pub const KB_ARTICLES: &[KbArticle] = &[
 When you run the queue, ligma automatically sorts dependencies in topological order and checks for cycles.",
             },
             KbSection {
-                heading: "Editing, Renaming & Context Menu",
-                body: "• Double-click any work item name in the tree to rename it inline (`Enter` confirms, `Esc` cancels).\n\
-• Right-click a work item for Rename, Run This Item, Queue/Unqueue, Edit Tuning, Duplicate, Chain Previous Output, View Error Report, or Delete.\n\
-• Periodic autosave persists changes to `project.json` in the background (configurable in Settings).",
+                heading: "Editing, Renaming, Assets & Restore",
+                body: "• Double-click any work item or output (in Outputs or inside a work item) to rename inline (`Enter` applies & saves, `Esc` cancels; duplicate names are prevented with a conflict dialog).\n\
+• Drag previews, Outputs, or Assets onto any work item (or its References row) to attach them—dragging an active work item's output auto-links it just like `+In`.\n\
+• Use Assets → `+ Add Reference` to copy external reference files into `assets/`, preview/drag them, export copies via right-click, or delete project copies with `x` (originals are never touched).\n\
+• Simple Tuning autosaves immediately on edit, with Aspect Ratio/Size presets, Seed randomizer, and snapped sliders with `Use Default`.\n\
+• Restoring an Output lets you choose **Restore Entire Chain** vs **Restore Single Work Item** (and optionally save your default in Settings).",
             },
             KbSection {
-                heading: "Error Resilience & Failure Reports",
-                body: "If a work item fails (e.g., CUDA OOM, missing library, or worker crash), ligma captures the full Python traceback, stderr logs, and exit code into a read-only Error Report shown in the Preview panel (with a one-click Copy Log button). Downstream items that depend on the failed output are cleanly marked skipped, while independent items continue running.",
+                heading: "Working Queue, Preview Toggle & Error Reports",
+                body: "The bottom-right Working Queue (below the resizable Preview pane) hosts Run Queue, live progress, and any failed item Error Reports (cleared automatically by Clear Done). Error Reports are selectable/copyable in the Preview pane and exportable to text files. You can also toggle media previews On/Off persistently from the Preview footer bar, right-click menu, or Settings.",
             },
         ],
         related: &["models", "diffusion", "system-config"],

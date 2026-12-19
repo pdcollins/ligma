@@ -297,7 +297,11 @@ pub fn annotate_unchanged_steps(
         let reusable = if upstream_regenerated {
             None
         } else {
-            let uses_prompt = step.item.adapter.capabilities(&step.item.model_id).uses_prompt;
+            let uses_prompt = step
+                .item
+                .adapter
+                .capabilities(&step.item.model_id)
+                .uses_prompt;
             output_history
                 .iter()
                 .find(|r| r.work_item_id == step.item.id)

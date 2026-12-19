@@ -306,11 +306,7 @@ pub(crate) fn delete_asset_confirm_modal(
         .child(dialog)
 }
 
-pub(crate) fn restore_output_modal(
-    modal: &RestoreOutputModalState,
-    t: Theme,
-    accent: Color,
-) -> El {
+pub(crate) fn restore_output_modal(modal: &RestoreOutputModalState, t: Theme, accent: Color) -> El {
     let make_default = modal.make_default;
 
     let dialog = col()
@@ -434,20 +430,15 @@ pub(crate) fn notice_modal(title: &str, message: &str, t: Theme, accent: Color) 
                 .color(t.text_secondary)
                 .wrap(),
         )
-        .child(
-            row()
-                .w_full()
-                .justify_end()
-                .child(primary_button(
-                    "notice-ok",
-                    "OK",
-                    accent,
-                    Color::WHITE,
-                    |s: &mut State| {
-                        s.notice_modal = None;
-                    },
-                )),
-        );
+        .child(row().w_full().justify_end().child(primary_button(
+            "notice-ok",
+            "OK",
+            accent,
+            Color::WHITE,
+            |s: &mut State| {
+                s.notice_modal = None;
+            },
+        )));
 
     col()
         .key("notice-modal-backdrop")
@@ -1202,7 +1193,7 @@ pub(crate) fn preflight_warning_modal(
         );
     }
 
-    let mut action_row = row().gap(8.0).items_center();
+    let mut action_row = row().flex_wrap().gap(8.0).items_center();
     action_row = action_row.child(tip(
         secondary_button("preflight-cancel", "Cancel & Adjust", t, accent, |s| {
             s.preflight_modal = None;
@@ -1275,7 +1266,7 @@ pub(crate) fn preflight_warning_modal(
 
     let dialog = col()
         .key("preflight-modal")
-        .w(540.0)
+        .w(620.0)
         .padding(18.0)
         .gap(12.0)
         .radius(radius::LG)

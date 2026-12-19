@@ -895,8 +895,7 @@ pub fn auto_adjust_project_for_preflight(
         changes.push("Precision: bfloat16 -> float16".to_owned());
     }
 
-    let targets: std::collections::HashSet<&str> =
-        target_ids.iter().map(String::as_str).collect();
+    let targets: std::collections::HashSet<&str> = target_ids.iter().map(String::as_str).collect();
     let any_expand = project
         .work_items
         .iter()

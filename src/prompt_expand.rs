@@ -260,10 +260,9 @@ pub fn parse_expansion_response(
     match item.adapter {
         ModelAdapter::Ideogram46 if item.prompt_format == PromptFormat::IdeogramJson => {
             let json_candidate = extract_first_json_object(&cleaned).unwrap_or(&cleaned);
-            let parsed: serde_json::Value =
-                serde_json::from_str(json_candidate).map_err(|e| {
-                    format!("LLM returned invalid Ideogram 4.6 JSON: {e}\nOutput:\n{cleaned}")
-                })?;
+            let parsed: serde_json::Value = serde_json::from_str(json_candidate).map_err(|e| {
+                format!("LLM returned invalid Ideogram 4.6 JSON: {e}\nOutput:\n{cleaned}")
+            })?;
             if !parsed.is_object() {
                 return Err("LLM returned JSON that is not an object for Ideogram 4.6".to_owned());
             }
@@ -911,7 +910,10 @@ mod tests {
             }]
         }"#;
         let parsed = parse_chat_completion_body(&wan, body).unwrap();
-        assert_eq!(parsed.prompt, "Gentle breeze moves hair, locked-off tripod.");
+        assert_eq!(
+            parsed.prompt,
+            "Gentle breeze moves hair, locked-off tripod."
+        );
         assert_eq!(parsed.negative_prompt.as_deref(), Some("pan, zoom, jitter"));
 
         // Thinking model puts JSON in `reasoning_content` with empty `content`.

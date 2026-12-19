@@ -366,9 +366,15 @@ fn restore_behavior_pill(
     accent: Color,
 ) -> El {
     let help = match behavior {
-        RestoreBehavior::Ask => "Show a dialog asking whether to restore the entire chain or a single work item",
-        RestoreBehavior::EntireChain => "Always restore the target work item plus all upstream work items in its chain",
-        RestoreBehavior::SingleItem => "Always restore only the single work item wired to its original input files",
+        RestoreBehavior::Ask => {
+            "Show a dialog asking whether to restore the entire chain or a single work item"
+        }
+        RestoreBehavior::EntireChain => {
+            "Always restore the target work item plus all upstream work items in its chain"
+        }
+        RestoreBehavior::SingleItem => {
+            "Always restore only the single work item wired to its original input files"
+        }
     };
     tip(
         el().key(key)

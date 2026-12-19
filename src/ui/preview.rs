@@ -131,10 +131,12 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                     .color(t.text_secondary),
             )
             .child(
-                text("Use the Preview toggle below or right-click here to re-enable media previews.")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary)
-                    .wrap(),
+                text(
+                    "Use the Preview toggle below or right-click here to re-enable media previews.",
+                )
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
             )
     } else {
         match &s.preview {
@@ -718,8 +720,8 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         .iter()
         .filter(|j| j.phase.is_active())
         .count();
-    let has_finished = s.coordinator_queue.iter().any(|j| !j.phase.is_active())
-        || !s.work_item_reports.is_empty();
+    let has_finished =
+        s.coordinator_queue.iter().any(|j| !j.phase.is_active()) || !s.work_item_reports.is_empty();
 
     let header_title = if active_count > 0 {
         format!("WORKING QUEUE ({active_count} active)")

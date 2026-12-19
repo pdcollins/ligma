@@ -27,12 +27,12 @@
 
 Most local AI tools are browser-hosted wrappers that lose your prompt history, require manual Python environment wrangling, and tie your workflow to a single machine. **ligma** is a native 60 FPS desktop studio built in Rust with [Rune](https://github.com/anomalyco/rune) that orchestrates PyTorch & Hugging Face `diffusers` behind an isolated, orphan-safe Python worker:
 
-- **Composable Work Item DAGs** — Chain image generation, image editing, Wan 2.2 video generation, and lossless FFmpeg clip concatenation inside portable, self-contained projects (`project.json` + `assets/` + `prompts/` + `outputs/`).
-- **Simple & Advanced Editing Everywhere** — Model-aware Simple mode shows only the controls each model actually supports (auto-selecting the matching Python pipeline from your chosen model) with hover tooltips throughout; flip to Advanced JSON at any time.
-- **Retained Output History & One-Click Restore** — Re-running a modified work item never overwrites prior outputs (`img-001_r2.png`). Every output stores a complete snapshot of the work item and upstream chain that produced it so you can restore any prior run in one click.
+- **Composable Work Item DAGs & Bounded Workspace** — Chain image generation, image editing, Wan 2.2 video generation, and lossless FFmpeg clip concatenation inside portable, self-contained projects (`project.json` + `assets/` + `prompts/` + `outputs/`). Collapsible, visually bounded sections (`System Config`, `Work Items`, `Assets`, `Outputs`) support drag-and-drop preview/asset linking, inline `Enter`-to-rename with naming-conflict protection, and cascade-delete confirmation.
+- **Guided Simple & Advanced Editing Everywhere** — Model-aware Simple Tuning autosaves on edit with iconized Aspect Ratio (`16:9`, `9:16`, `1:1`) & Size (`Small`/`Medium`/`Large`) presets for every supported model, Seed randomizer, snapped Steps/Guidance/Flow-Shift/True-CFG sliders with `Use Default` and Advanced-override detection, per-work-item `Max Ref Dim`, and hover tooltips throughout; flip to Advanced JSON at any time.
+- **Retained Output History & Flexible Restore** — Re-running a modified work item never overwrites prior outputs (`img-001_r2.png`). Every output stores an immutable UUID provenance bundle so you can choose **Restore Entire Chain** or **Restore Single Work Item** (with optional default preference in Settings), plus persistent **Preview On/Off** and a bottom-right split **Working Queue** with selectable, exportable Error Reports.
 - **LAN Client / Server Offloading** — Turn a GPU desktop into a local network execution server and work seamlessly from a laptop (even one with no GPU). Projects stream checksummed `.ligma-bundle` job payloads over LAN, reflect the **server's** hardware/dependencies/models in the client UI, and display a shared `[LOCAL]` + `[REMOTE]` Visual Working Queue.
-- **Local LLM Prompt Expansion** — Optionally spin up `llama-server` before a batch to expand prompts using model-specific guides embedded in the binary, save expanded prompts separately to preserve your originals, and shut `llama-server` down completely before diffusion loads so VRAM is never shared.
-- **Hardware Preflight & One-Click Dependencies** — Detects your GPU, VRAM, BF16/FP8 support, and Python/PyTorch/Diffusers/FFmpeg status, warns before OOM-prone runs, and offers one-click `.venv` installation plus a searchable in-app Knowledge Base wiki.
+- **Local LLM Prompt Expansion** — Toggle Local LLM directly in the Work Items bar or System Config to spin up `llama-server` before a batch, autotune positive & optional negative prompts using model-specific guides embedded in the binary (with `reasoning_content` / `<think>` handling and automatic re-queue invalidation), and shut `llama-server` down completely before diffusion loads so VRAM is never shared.
+- **Hardware Preflight Auto-Adjust & One-Click Dependencies** — Detects your GPU, VRAM, BF16/FP8 support, and Python/PyTorch/Diffusers/FFmpeg/`ftfy` status, offers **Auto-Adjust & Run** on preflight warnings, and provides one-click `.venv` installation plus a searchable in-app Knowledge Base wiki.
 
 ---
 
@@ -108,7 +108,7 @@ cargo run
 ### 3. Install Python ML Dependencies (One Click)
 
 Open **Settings (gear icon) → Runtime Dependencies → Install Required Dependencies**.
-ligma creates an isolated `.venv/`, detects CUDA / ROCm / Apple Silicon MPS, and installs PyTorch, `diffusers`, `transformers`, `accelerate`, Pillow, `gguf`, OpenCV, and `imageio-ffmpeg` automatically.
+ligma creates an isolated `.venv/`, detects CUDA / ROCm / Apple Silicon MPS, and installs PyTorch, `diffusers`, `transformers`, `accelerate`, Pillow, `gguf`, OpenCV, `imageio-ffmpeg`, and `ftfy` automatically.
 
 ---
 

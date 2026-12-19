@@ -692,7 +692,9 @@ where
             "Disabled because this value ({display_val}) was overridden outside Simple mode's range ({min}–{max}) in Advanced mode. Click Use Default to re-enable Simple control."
         )
     } else if use_default {
-        format!("Using model default ({default_label}). Turn off Use Default to adjust manually. {help}")
+        format!(
+            "Using model default ({default_label}). Turn off Use Default to adjust manually. {help}"
+        )
     } else {
         help.to_owned()
     };
@@ -744,16 +746,17 @@ where
         );
 
     if !disabled {
-        track = track.on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
-            match drag.phase {
-                Phase::Down => drag.data = frac,
-                Phase::Move | Phase::Up => {
-                    let next_frac = (drag.data + drag.dx / track_w).clamp(0.0, 1.0);
-                    let next_val = snap_val(min + next_frac * span);
-                    on_drag_cb(s, next_val);
-                }
-            }
-        });
+        track =
+            track.on_drag(
+                move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
+                    Phase::Down => drag.data = frac,
+                    Phase::Move | Phase::Up => {
+                        let next_frac = (drag.data + drag.dx / track_w).clamp(0.0, 1.0);
+                        let next_val = snap_val(min + next_frac * span);
+                        on_drag_cb(s, next_val);
+                    }
+                },
+            );
     }
 
     let mut dec_btn = el()
@@ -846,7 +849,11 @@ where
                 .child(
                     text("Use Default")
                         .font(type_::MONO_CAPTION)
-                        .color(if use_default { accent } else { t.text_secondary }),
+                        .color(if use_default {
+                            accent
+                        } else {
+                            t.text_secondary
+                        }),
                 ),
         );
     }

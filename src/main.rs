@@ -2138,9 +2138,9 @@ impl State {
         }
         // Remove stale AssetFile references to the deleted copy.
         for wi in &mut handle.project.work_items {
-            wi.inputs.retain(|inp| {
-                !matches!(inp, WorkInput::AssetFile { path, .. } if path == &rel_path)
-            });
+            wi.inputs.retain(
+                |inp| !matches!(inp, WorkInput::AssetFile { path, .. } if path == &rel_path),
+            );
         }
         self.preview_image_lru.retain(|e| e.abs_path != abs);
         if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
@@ -2194,10 +2194,7 @@ impl State {
             return;
         }
         if let Some(handle) = self.active_project.as_mut() {
-            if let Some(conflict) = handle
-                .project
-                .check_work_item_name_conflict(&id, &new_name)
-            {
+            if let Some(conflict) = handle.project.check_work_item_name_conflict(&id, &new_name) {
                 self.notice_modal = Some(("Naming Conflict".to_owned(), conflict.clone()));
                 self.status_text = conflict;
                 return;
@@ -2314,10 +2311,7 @@ impl State {
 
     pub(crate) fn execute_delete_project(&mut self, path: PathBuf) {
         self.delete_project_confirm = None;
-        let is_active = self
-            .active_project
-            .as_ref()
-            .is_some_and(|h| h.root == path);
+        let is_active = self.active_project.as_ref().is_some_and(|h| h.root == path);
         if path.exists()
             && let Err(err) = std::fs::remove_dir_all(&path)
         {
@@ -2359,24 +2353,24 @@ impl State {
         };
         tx.save_file::<State>(opts, move |s, result, _tx| match result {
             Ok(Some(dest)) => match project::Project::load(&path) {
-                Ok(handle) => match bundle::pack_project_bundle(&handle.root, &handle.project, &dest, true) {
-                    Ok(summary) => {
-                        s.execute_delete_project(path.clone());
-                        s.status_text = format!(
-                            "Exported backup bundle ({} files) to {} and deleted project",
-                            summary.file_count,
-                            dest.display()
-                        );
+                Ok(handle) => {
+                    match bundle::pack_project_bundle(&handle.root, &handle.project, &dest, true) {
+                        Ok(summary) => {
+                            s.execute_delete_project(path.clone());
+                            s.status_text = format!(
+                                "Exported backup bundle ({} files) to {} and deleted project",
+                                summary.file_count,
+                                dest.display()
+                            );
+                        }
+                        Err(err) => {
+                            s.notice_modal = Some((
+                                "Bundle Export Failed".to_owned(),
+                                format!("Backup export failed ({err}); project was NOT deleted."),
+                            ));
+                        }
                     }
-                    Err(err) => {
-                        s.notice_modal = Some((
-                            "Bundle Export Failed".to_owned(),
-                            format!(
-                                "Backup export failed ({err}); project was NOT deleted."
-                            ),
-                        ));
-                    }
-                },
+                }
                 Err(err) => {
                     s.notice_modal = Some((
                         "Bundle Export Failed".to_owned(),
@@ -2488,7 +2482,10 @@ impl State {
             title: "Export Error Report".to_owned(),
             directory: std::env::var_os("HOME").map(PathBuf::from),
             file_name: Some(default_name),
-            filters: vec![("Text files".to_owned(), vec!["txt".to_owned(), "log".to_owned()])],
+            filters: vec![(
+                "Text files".to_owned(),
+                vec!["txt".to_owned(), "log".to_owned()],
+            )],
             ..FileDialogOptions::default()
         };
         tx.save_file::<State>(opts, move |s, result, _tx| match result {
@@ -5009,8 +5006,7 @@ mod tests {
         // With default RestoreBehavior::Ask, restoring opens the restore mode dialog.
         rt.state.restore_work_item_from_output(rec.id.clone());
         assert!(rt.state.restore_output_modal.is_some());
-        rt.state
-            .execute_restore_from_output(rec.id, false, false);
+        rt.state.execute_restore_from_output(rec.id, false, false);
         let after = rt
             .state
             .active_project

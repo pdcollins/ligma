@@ -333,20 +333,14 @@ pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         .truncate(),
                 )
                 .child(tip(
-                    secondary_button(
-                        "project-open-btn",
-                        "Open",
-                        t,
-                        accent,
-                        |s: &mut State| {
-                            let raw = s.project_open_path.text.trim();
-                            if raw.is_empty() {
-                                s.status_text = "Enter a project path to open".to_owned();
-                            } else {
-                                s.spawn_open_project(PathBuf::from(raw));
-                            }
-                        },
-                    ),
+                    secondary_button("project-open-btn", "Open", t, accent, |s: &mut State| {
+                        let raw = s.project_open_path.text.trim();
+                        if raw.is_empty() {
+                            s.status_text = "Enter a project path to open".to_owned();
+                        } else {
+                            s.spawn_open_project(PathBuf::from(raw));
+                        }
+                    }),
                     tips,
                     "Open the project directory or project.json path entered above",
                 )),

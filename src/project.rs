@@ -1350,10 +1350,9 @@ impl Project {
                 .output_history
                 .iter()
                 .any(|r| r.path.eq_ignore_ascii_case(&new_rel) && r.path != old_rel_path)
-            || self
-                .work_items
-                .iter()
-                .any(|w| w.output_path.eq_ignore_ascii_case(&new_rel) && w.output_path != old_rel_path)
+            || self.work_items.iter().any(|w| {
+                w.output_path.eq_ignore_ascii_case(&new_rel) && w.output_path != old_rel_path
+            })
         {
             return Err(format!(
                 "An output named `{new_rel}` already exists. Please choose a unique name."
@@ -1891,9 +1890,10 @@ mod tests {
 
         // Simulate a stale output file on disk even when work_items is empty.
         fs::write(dir.join("outputs/image-1.png"), b"old-png").unwrap();
-        let (name, path) = handle
-            .project
-            .next_unique_work_item_name_and_path(Some(&dir), "Image", "png");
+        let (name, path) =
+            handle
+                .project
+                .next_unique_work_item_name_and_path(Some(&dir), "Image", "png");
         assert_eq!(name, "Image 2");
         assert_eq!(path, "outputs/image-2.png");
 
@@ -1940,9 +1940,12 @@ mod tests {
         assert!(handle.project.dependent_work_items("cat-1").is_empty());
 
         // Record outputs and test single-item restore (resolves upstream to OutputRef).
-        let img_rec = handle
-            .project
-            .record_output("outputs/hero.png".to_owned(), 100, img.clone(), Vec::new());
+        let img_rec = handle.project.record_output(
+            "outputs/hero.png".to_owned(),
+            100,
+            img.clone(),
+            Vec::new(),
+        );
         let vid_rec = handle.project.record_output(
             "outputs/motion.mp4".to_owned(),
             200,

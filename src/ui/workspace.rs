@@ -301,7 +301,14 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
             } else {
                 t.bg.alpha(0.6)
             })
-            .border(1.0, if llm_on { accent.alpha(0.4) } else { t.card_border })
+            .border(
+                1.0,
+                if llm_on {
+                    accent.alpha(0.4)
+                } else {
+                    t.card_border
+                },
+            )
             .child(
                 row()
                     .items_center()
@@ -364,232 +371,234 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     .wrap(),
             );
         } else {
-        let danger = tok::accent(2, s.config.dark_mode);
-        let ok_color = tok::accent(4, s.config.dark_mode);
+            let danger = tok::accent(2, s.config.dark_mode);
+            let ok_color = tok::accent(4, s.config.dark_mode);
 
-        for (idx, item) in handle.project.work_items.iter().enumerate() {
-            let expanded = s.expanded_items.contains(&item.id);
-            let is_renaming = s.renaming_work_item_id.as_deref() == Some(item.id.as_str());
-            let run_state = s.work_item_states.get(&item.id);
-            let has_report = s.work_item_reports.contains_key(&item.id);
-            let status_tag = run_state
-                .map(WorkItemRunState::short_label)
-                .unwrap_or_default();
-            let status_color = match run_state {
-                Some(WorkItemRunState::Completed) => ok_color,
-                Some(WorkItemRunState::Failed(_)) => danger,
-                Some(WorkItemRunState::Running { .. }) => accent,
-                _ => t.text_secondary,
-            };
+            for (idx, item) in handle.project.work_items.iter().enumerate() {
+                let expanded = s.expanded_items.contains(&item.id);
+                let is_renaming = s.renaming_work_item_id.as_deref() == Some(item.id.as_str());
+                let run_state = s.work_item_states.get(&item.id);
+                let has_report = s.work_item_reports.contains_key(&item.id);
+                let status_tag = run_state
+                    .map(WorkItemRunState::short_label)
+                    .unwrap_or_default();
+                let status_color = match run_state {
+                    Some(WorkItemRunState::Completed) => ok_color,
+                    Some(WorkItemRunState::Failed(_)) => danger,
+                    Some(WorkItemRunState::Running { .. }) => accent,
+                    _ => t.text_secondary,
+                };
 
-            let item_id_toggle = item.id.clone();
-            let item_id_select = item.id.clone();
-            let item_id_rename = item.id.clone();
-            let item_id_ctx = item.id.clone();
-            let item_id_report = item.id.clone();
-            let item_id_drop_in = item.id.clone();
-            let item_id_drop_os = item.id.clone();
-            let drop_key = format!("wi-drop-{}", item.id);
-            let drop_key_p = drop_key.clone();
-            let drop_key_f = drop_key.clone();
-            let is_drop_hovered = s.drag_hover_target.as_deref() == Some(drop_key.as_str());
-            let caps = item.adapter.capabilities(&item.model_id);
+                let item_id_toggle = item.id.clone();
+                let item_id_select = item.id.clone();
+                let item_id_rename = item.id.clone();
+                let item_id_ctx = item.id.clone();
+                let item_id_report = item.id.clone();
+                let item_id_drop_in = item.id.clone();
+                let item_id_drop_os = item.id.clone();
+                let drop_key = format!("wi-drop-{}", item.id);
+                let drop_key_p = drop_key.clone();
+                let drop_key_f = drop_key.clone();
+                let is_drop_hovered = s.drag_hover_target.as_deref() == Some(drop_key.as_str());
+                let caps = item.adapter.capabilities(&item.model_id);
 
-            let mut header_row = row()
-                .key(format!("tree-wi-{idx}"))
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(6.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(radius::SM)
-                .fill(if is_drop_hovered {
-                    accent.alpha(0.22)
-                } else if s.tree_selection.work_item_id() == Some(item.id.as_str()) {
-                    t.hover
-                } else {
-                    t.card
-                })
-                .border(
-                    1.0,
-                    if is_drop_hovered {
-                        accent
+                let mut header_row = row()
+                    .key(format!("tree-wi-{idx}"))
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(6.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(radius::SM)
+                    .fill(if is_drop_hovered {
+                        accent.alpha(0.22)
+                    } else if s.tree_selection.work_item_id() == Some(item.id.as_str()) {
+                        t.hover
                     } else {
-                        t.card_border
-                    },
-                )
-                .drag_payload(LigmaDragItem::WorkItem {
-                    work_item_id: item.id.clone(),
-                })
-                .drag_preview_label(format!("Chain: {}", item.name))
-                .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
-                    if hover.phase() == PayloadHoverPhase::Leave {
-                        if s.drag_hover_target.as_deref() == Some(drop_key_p.as_str()) {
+                        t.card
+                    })
+                    .border(
+                        1.0,
+                        if is_drop_hovered {
+                            accent
+                        } else {
+                            t.card_border
+                        },
+                    )
+                    .drag_payload(LigmaDragItem::WorkItem {
+                        work_item_id: item.id.clone(),
+                    })
+                    .drag_preview_label(format!("Chain: {}", item.name))
+                    .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
+                        if hover.phase() == PayloadHoverPhase::Leave {
+                            if s.drag_hover_target.as_deref() == Some(drop_key_p.as_str()) {
+                                s.drag_hover_target = None;
+                            }
+                        } else {
+                            s.drag_hover_target = Some(drop_key_p.clone());
+                        }
+                    })
+                    .on_payload_drop_as(
+                        move |s: &mut State, dragged: &LigmaDragItem, _pt, _tx: &mut Tx| {
+                            s.attach_dropped_item_to_work_item(&item_id_drop_in, dragged);
+                        },
+                    )
+                    .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+                        if hovered {
+                            s.drag_hover_target = Some(drop_key_f.clone());
+                        } else if s.drag_hover_target.as_deref() == Some(drop_key_f.as_str()) {
                             s.drag_hover_target = None;
                         }
-                    } else {
-                        s.drag_hover_target = Some(drop_key_p.clone());
-                    }
-                })
-                .on_payload_drop_as(
-                    move |s: &mut State, dragged: &LigmaDragItem, _pt, _tx: &mut Tx| {
-                        s.attach_dropped_item_to_work_item(&item_id_drop_in, dragged);
-                    },
-                )
-                .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
-                    if hovered {
-                        s.drag_hover_target = Some(drop_key_f.clone());
-                    } else if s.drag_hover_target.as_deref() == Some(drop_key_f.as_str()) {
+                    })
+                    .on_drop_files(move |s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
                         s.drag_hover_target = None;
-                    }
-                })
-                .on_drop_files(move |s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
-                    s.drag_hover_target = None;
-                    if !files.is_empty() {
-                        s.spawn_import_reference_files(item_id_drop_os.clone(), files.to_vec());
-                    }
-                })
-                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                    s.open_dropdown = None;
-                    s.context_menu = Some(ContextMenuState {
-                        target: ContextMenuTarget::WorkItem {
-                            work_item_id: item_id_ctx.clone(),
-                        },
-                        x: pos.x,
-                        y: pos.y,
+                        if !files.is_empty() {
+                            s.spawn_import_reference_files(item_id_drop_os.clone(), files.to_vec());
+                        }
+                    })
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::WorkItem {
+                                work_item_id: item_id_ctx.clone(),
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
                     });
-                });
 
-            let name_widget = if is_renaming {
-                row()
+                let name_widget = if is_renaming {
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text_input(&s.rename_edit, type_::LABEL)
+                                .key(format!("tree-wi-rename-input-{idx}"))
+                                .label("Rename work item")
+                                .autofocus()
+                                .grow(1.0)
+                                .min_w(40.0)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.bg)
+                                .border(1.0, accent)
+                                .color(t.text)
+                                .on_edit(|s: &mut State| &mut s.rename_edit)
+                                .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                    s.commit_rename_work_item()
+                                }),
+                        )
+                        .child(tip(
+                            el().key(format!("tree-wi-rename-ok-{idx}"))
+                                .role("button")
+                                .label("Save name")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(accent)
+                                .on_press(|s: &mut State| s.commit_rename_work_item())
+                                .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                            tips,
+                            "Confirm new name (Enter)",
+                        ))
+                        .child(tip(
+                            el().key(format!("tree-wi-rename-cancel-{idx}"))
+                                .role("button")
+                                .label("Cancel rename")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .on_press(|s: &mut State| s.cancel_rename_work_item())
+                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                            tips,
+                            "Cancel rename (Esc)",
+                        ))
+                } else {
+                    let default_sel = if caps.uses_prompt {
+                        TreeSelection::WorkItemPrompt(item_id_select.clone())
+                    } else {
+                        TreeSelection::WorkItemConfig(item_id_select.clone())
+                    };
+                    tip(
+                        el().key(format!("tree-wi-select-{idx}"))
+                            .role("button")
+                            .label(format!("Select {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_press(move |s: &mut State| {
+                                s.expanded_items.insert(item_id_select.clone());
+                                s.select_tree_node(default_sel.clone());
+                            })
+                            .on_double_press(move |s: &mut State| {
+                                s.begin_rename_work_item(item_id_rename.clone());
+                            })
+                            .child(
+                                text(item.name.clone())
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            ),
+                        tips,
+                        "Click to select · Double-click to rename · Right-click for actions",
+                    )
+                };
+
+                let left_part = row()
                     .grow(1.0)
                     .min_w(0.0)
                     .items_center()
-                    .gap(4.0)
-                    .child(
-                        text_input(&s.rename_edit, type_::LABEL)
-                            .key(format!("tree-wi-rename-input-{idx}"))
-                            .label("Rename work item")
-                            .autofocus()
-                            .grow(1.0)
-                            .min_w(40.0)
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(t.bg)
-                            .border(1.0, accent)
-                            .color(t.text)
-                            .on_edit(|s: &mut State| &mut s.rename_edit)
-                            .on_submit(|s: &mut State, _tx: &mut Tx| s.commit_rename_work_item()),
-                    )
+                    .gap(6.0)
                     .child(tip(
-                        el().key(format!("tree-wi-rename-ok-{idx}"))
+                        el().key(format!("tree-wi-expand-{idx}"))
                             .role("button")
-                            .label("Save name")
+                            .label(format!("Toggle {}", item.name))
                             .focusable(true)
                             .cursor(Cursor::Pointer)
-                            .px(5.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(accent)
-                            .on_press(|s: &mut State| s.commit_rename_work_item())
-                            .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                            .size(18.0, 18.0)
+                            .radius(radius::SM)
+                            .center()
+                            .hover_fill(t.control_track)
+                            .on_press(move |s: &mut State| {
+                                if !s.expanded_items.remove(&item_id_toggle) {
+                                    s.expanded_items.insert(item_id_toggle.clone());
+                                }
+                            })
+                            .child(
+                                text(if expanded { "v" } else { ">" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
                         tips,
-                        "Confirm new name (Enter)",
+                        "Expand or collapse work item details",
                     ))
-                    .child(tip(
-                        el().key(format!("tree-wi-rename-cancel-{idx}"))
-                            .role("button")
-                            .label("Cancel rename")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(5.0)
-                            .py(2.0)
+                    .child(
+                        el().px(5.0)
+                            .py(1.0)
                             .radius(4.0)
                             .fill(t.control_track)
-                            .on_press(|s: &mut State| s.cancel_rename_work_item())
-                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                        tips,
-                        "Cancel rename (Esc)",
-                    ))
-            } else {
-                let default_sel = if caps.uses_prompt {
-                    TreeSelection::WorkItemPrompt(item_id_select.clone())
-                } else {
-                    TreeSelection::WorkItemConfig(item_id_select.clone())
-                };
-                tip(
-                    el().key(format!("tree-wi-select-{idx}"))
-                        .role("button")
-                        .label(format!("Select {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .on_press(move |s: &mut State| {
-                            s.expanded_items.insert(item_id_select.clone());
-                            s.select_tree_node(default_sel.clone());
-                        })
-                        .on_double_press(move |s: &mut State| {
-                            s.begin_rename_work_item(item_id_rename.clone());
-                        })
-                        .child(
-                            text(item.name.clone())
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                        ),
-                    tips,
-                    "Click to select · Double-click to rename · Right-click for actions",
-                )
-            };
+                            .child(
+                                text(item.kind.badge())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                    )
+                    .child(name_widget);
 
-            let left_part = row()
-                .grow(1.0)
-                .min_w(0.0)
-                .items_center()
-                .gap(6.0)
-                .child(tip(
-                    el().key(format!("tree-wi-expand-{idx}"))
-                        .role("button")
-                        .label(format!("Toggle {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .size(18.0, 18.0)
-                        .radius(radius::SM)
-                        .center()
-                        .hover_fill(t.control_track)
-                        .on_press(move |s: &mut State| {
-                            if !s.expanded_items.remove(&item_id_toggle) {
-                                s.expanded_items.insert(item_id_toggle.clone());
-                            }
-                        })
-                        .child(
-                            text(if expanded { "v" } else { ">" })
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                    tips,
-                    "Expand or collapse work item details",
-                ))
-                .child(
-                    el().px(5.0)
-                        .py(1.0)
-                        .radius(4.0)
-                        .fill(t.control_track)
-                        .child(
-                            text(item.kind.badge())
-                                .font(type_::MONO_CAPTION)
-                                .color(accent),
-                        ),
-                )
-                .child(name_widget);
-
-            let mut actions = row().items_center().gap(4.0);
-            if !status_tag.is_empty() {
-                if has_report {
-                    actions = actions.child(tip(
+                let mut actions = row().items_center().gap(4.0);
+                if !status_tag.is_empty() {
+                    if has_report {
+                        actions = actions.child(tip(
                         el().key(format!("wi-failed-badge-{idx}"))
                             .role("button")
                             .label(format!("View error report for {}", item.name))
@@ -607,138 +616,139 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         tips,
                         "Failed — click to open the full error report & logs in the Preview panel",
                     ));
-                } else {
-                    actions = actions.child(
-                        text(status_tag)
-                            .font(type_::MONO_CAPTION)
-                            .color(status_color),
-                    );
-                }
-            }
-
-            actions = actions.child(tip(
-                el().key(format!("wi-toggle-queue-{idx}"))
-                    .role("button")
-                    .label(format!("Toggle queue for {}", item.name))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .fill(if item.queued { accent } else { t.control_track })
-                    .hover_fill(if item.queued {
-                        accent.mix(Color::WHITE, 0.14)
                     } else {
-                        t.hover
-                    })
-                    .on_press(move |s: &mut State| s.toggle_work_item_queued(idx))
-                    .child(
-                        text(if item.queued { "Q" } else { "-" })
-                            .font(type_::MONO_CAPTION)
-                            .color(if item.queued {
-                                t.knob
-                            } else {
-                                t.text_secondary
-                            }),
-                    ),
-                tips,
-                if item.queued {
-                    "Queued for batch run — click to exclude"
-                } else {
-                    "Not queued — click to include in batch run"
-                },
-            ));
+                        actions = actions.child(
+                            text(status_tag)
+                                .font(type_::MONO_CAPTION)
+                                .color(status_color),
+                        );
+                    }
+                }
 
-            if idx > 0 {
                 actions = actions.child(tip(
-                    el().key(format!("wi-chain-prev-{idx}"))
+                    el().key(format!("wi-toggle-queue-{idx}"))
                         .role("button")
-                        .label(format!("Chain previous output into {}", item.name))
+                        .label(format!("Toggle queue for {}", item.name))
                         .focusable(true)
                         .cursor(Cursor::Pointer)
-                        .px(5.0)
+                        .px(6.0)
                         .py(2.0)
                         .radius(4.0)
-                        .fill(t.control_track)
-                        .hover_fill(t.hover)
-                        .on_press(move |s: &mut State| s.chain_previous_work_item(idx))
+                        .fill(if item.queued { accent } else { t.control_track })
+                        .hover_fill(if item.queued {
+                            accent.mix(Color::WHITE, 0.14)
+                        } else {
+                            t.hover
+                        })
+                        .on_press(move |s: &mut State| s.toggle_work_item_queued(idx))
                         .child(
-                            text("+In")
+                            text(if item.queued { "Q" } else { "-" })
                                 .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
+                                .color(if item.queued {
+                                    t.knob
+                                } else {
+                                    t.text_secondary
+                                }),
                         ),
                     tips,
-                    "Chain the previous work item's output as an input to this work item",
-                ));
-            }
-
-            actions = actions
-                .child(tip(
-                    el().key(format!("wi-dup-{idx}"))
-                        .role("button")
-                        .label(format!("Duplicate {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(5.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(t.control_track)
-                        .hover_fill(t.hover)
-                        .on_press(move |s: &mut State| s.duplicate_work_item(idx))
-                        .child(
-                            text("Dup")
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                    tips,
-                    "Duplicate this work item with a new output path",
-                ))
-                .child(tip(
-                    el().key(format!("wi-del-{idx}"))
-                        .role("button")
-                        .label(format!("Delete {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .size(20.0, 20.0)
-                        .radius(4.0)
-                        .center()
-                        .hover_fill(danger.alpha(0.25))
-                        .press_fill(danger.alpha(0.45))
-                        .on_press(move |s: &mut State| s.delete_work_item(idx))
-                        .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                    tips,
-                    "Delete this work item from the project",
+                    if item.queued {
+                        "Queued for batch run — click to exclude"
+                    } else {
+                        "Not queued — click to include in batch run"
+                    },
                 ));
 
-            header_row = header_row.child(left_part).child(actions);
-            wi_section = wi_section.child(header_row);
+                if idx > 0 {
+                    actions = actions.child(tip(
+                        el().key(format!("wi-chain-prev-{idx}"))
+                            .role("button")
+                            .label(format!("Chain previous output into {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .hover_fill(t.hover)
+                            .on_press(move |s: &mut State| s.chain_previous_work_item(idx))
+                            .child(
+                                text("+In")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                        tips,
+                        "Chain the previous work item's output as an input to this work item",
+                    ));
+                }
 
-            if expanded {
-                let id_p = item.id.clone();
-                let id_exp = item.id.clone();
-                let id_n = item.id.clone();
-                let id_c = item.id.clone();
-                let id_browse = item.id.clone();
-                let latest_rec = handle.project.latest_output_for_work_item(&item.id);
-                let out_rel = latest_rec
-                    .map(|r| r.path.clone())
-                    .unwrap_or_else(|| item.output_path.clone());
-                let out_rec_id = latest_rec.map(|r| r.id.clone());
-                let out_rel_ctx = out_rel.clone();
-                let out_size_meta = s
-                    .project_files
-                    .work_item_bytes
-                    .get(&item.id)
-                    .copied()
-                    .or_else(|| s.project_files.file_sizes.get(&out_rel).copied())
-                    .filter(|&b| b > 0)
-                    .map(cache::format_bytes);
-                let inputs_meta = format!("{} in · {}", item.inputs.len(), item.adapter.label());
+                actions = actions
+                    .child(tip(
+                        el().key(format!("wi-dup-{idx}"))
+                            .role("button")
+                            .label(format!("Duplicate {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .hover_fill(t.hover)
+                            .on_press(move |s: &mut State| s.duplicate_work_item(idx))
+                            .child(
+                                text("Dup")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                        tips,
+                        "Duplicate this work item with a new output path",
+                    ))
+                    .child(tip(
+                        el().key(format!("wi-del-{idx}"))
+                            .role("button")
+                            .label(format!("Delete {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .size(20.0, 20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover_fill(danger.alpha(0.25))
+                            .press_fill(danger.alpha(0.45))
+                            .on_press(move |s: &mut State| s.delete_work_item(idx))
+                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        tips,
+                        "Delete this work item from the project",
+                    ));
 
-                if caps.uses_prompt {
-                    let id_exp_neg = item.id.clone();
-                    // 1. User-authored Prompt first (#26)
-                    wi_section = wi_section.child(tip(
+                header_row = header_row.child(left_part).child(actions);
+                wi_section = wi_section.child(header_row);
+
+                if expanded {
+                    let id_p = item.id.clone();
+                    let id_exp = item.id.clone();
+                    let id_n = item.id.clone();
+                    let id_c = item.id.clone();
+                    let id_browse = item.id.clone();
+                    let latest_rec = handle.project.latest_output_for_work_item(&item.id);
+                    let out_rel = latest_rec
+                        .map(|r| r.path.clone())
+                        .unwrap_or_else(|| item.output_path.clone());
+                    let out_rec_id = latest_rec.map(|r| r.id.clone());
+                    let out_rel_ctx = out_rel.clone();
+                    let out_size_meta = s
+                        .project_files
+                        .work_item_bytes
+                        .get(&item.id)
+                        .copied()
+                        .or_else(|| s.project_files.file_sizes.get(&out_rel).copied())
+                        .filter(|&b| b > 0)
+                        .map(cache::format_bytes);
+                    let inputs_meta =
+                        format!("{} in · {}", item.inputs.len(), item.adapter.label());
+
+                    if caps.uses_prompt {
+                        let id_exp_neg = item.id.clone();
+                        // 1. User-authored Prompt first (#26)
+                        wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-prompt"),
                             "Prompt".to_owned(),
@@ -755,9 +765,9 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         "Primary prompt describing what to generate or edit (always preserved verbatim)",
                     ));
 
-                    // 2. User-authored Negative Prompt (when model supports negative prompts)
-                    if caps.uses_negative_prompt {
-                        wi_section = wi_section.child(tip(
+                        // 2. User-authored Negative Prompt (when model supports negative prompts)
+                        if caps.uses_negative_prompt {
+                            wi_section = wi_section.child(tip(
                             tree_row_owned(
                                 format!("tree-wi-{idx}-neg"),
                                 "Negative Prompt".to_owned(),
@@ -776,79 +786,83 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             tips,
                             "Negative prompt: artifacts, styles, or motion to discourage during generation (used by Qwen-Image-Edit and Wan 2.2)",
                         ));
-                    }
+                        }
 
-                    // 3. Expanded Prompt (always shown; disabled/greyed when Local LLM is off or expansion disabled) (#26)
-                    let exp_active = llm_on && item.expand_prompt;
-                    let exp_meta = if item.expanded_prompt.is_some() {
-                        Some("LLM".to_owned())
-                    } else if exp_active {
-                        Some("pending".to_owned())
-                    } else {
-                        Some("disabled".to_owned())
-                    };
-                    let exp_tip = if !llm_on {
-                        "Expanded Prompt (disabled): Enable Local LLM above or in System Config to autotune prompts for this model."
-                    } else if !item.expand_prompt {
-                        "Expanded Prompt (disabled): Enable 'Expand / Autotune Prompt' in this work item's Tuning panel to generate an expanded prompt."
-                    } else {
-                        "Prompt autotuned by the local LLM for this model at run time; saved separately so your original prompt is never overwritten."
-                    };
-                    let exp_row = if exp_active || item.expanded_prompt.is_some() {
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-expanded"),
-                            "Expanded Prompt".to_owned(),
-                            exp_meta,
-                            s.tree_selection
-                                == TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
-                            18.0,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::WorkItemExpandedPrompt(
-                                    id_exp.clone(),
-                                ));
-                            },
-                        )
-                    } else {
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-expanded"),
-                            "Expanded Prompt".to_owned(),
-                            exp_meta,
-                            false,
-                            18.0,
-                            t,
-                            t.text_secondary,
-                            |_| {},
-                        )
-                        .opacity(0.48)
-                        .aria_disabled(true)
-                    };
-                    wi_section = wi_section.child(tip(exp_row, tips, exp_tip));
+                        // 3. Expanded Prompt (always shown; disabled/greyed when Local LLM is off or expansion disabled) (#26)
+                        let exp_active = llm_on && item.expand_prompt;
+                        let exp_meta = if item.expanded_prompt.is_some() {
+                            Some("LLM".to_owned())
+                        } else if exp_active {
+                            Some("pending".to_owned())
+                        } else {
+                            Some("disabled".to_owned())
+                        };
+                        let exp_tip = if !llm_on {
+                            "Expanded Prompt (disabled): Enable Local LLM above or in System Config to autotune prompts for this model."
+                        } else if !item.expand_prompt {
+                            "Expanded Prompt (disabled): Enable 'Expand / Autotune Prompt' in this work item's Tuning panel to generate an expanded prompt."
+                        } else {
+                            "Prompt autotuned by the local LLM for this model at run time; saved separately so your original prompt is never overwritten."
+                        };
+                        let exp_row = if exp_active || item.expanded_prompt.is_some() {
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-expanded"),
+                                "Expanded Prompt".to_owned(),
+                                exp_meta,
+                                s.tree_selection
+                                    == TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
+                                18.0,
+                                t,
+                                accent,
+                                move |s: &mut State| {
+                                    s.select_tree_node(TreeSelection::WorkItemExpandedPrompt(
+                                        id_exp.clone(),
+                                    ));
+                                },
+                            )
+                        } else {
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-expanded"),
+                                "Expanded Prompt".to_owned(),
+                                exp_meta,
+                                false,
+                                18.0,
+                                t,
+                                t.text_secondary,
+                                |_| {},
+                            )
+                            .opacity(0.48)
+                            .aria_disabled(true)
+                        };
+                        wi_section = wi_section.child(tip(exp_row, tips, exp_tip));
 
-                    // 4. Expanded Negative Prompt (always shown; disabled if model lacks negative prompt support or Local LLM/expansion off) (#26)
-                    let exp_neg_active =
-                        caps.uses_negative_prompt && llm_on && item.expand_prompt && item.expand_negative_prompt;
-                    let exp_neg_meta = if !caps.uses_negative_prompt {
-                        Some("n/a".to_owned())
-                    } else if item.expanded_negative_prompt.is_some() {
-                        Some("LLM".to_owned())
-                    } else if exp_neg_active {
-                        Some("pending".to_owned())
-                    } else {
-                        Some("disabled".to_owned())
-                    };
-                    let exp_neg_tip = if !caps.uses_negative_prompt {
-                        "Expanded Negative Prompt (not supported): The selected model does not use negative prompts."
-                    } else if !llm_on {
-                        "Expanded Negative Prompt (disabled): Enable Local LLM to auto-generate negative prompts."
-                    } else if !item.expand_prompt || !item.expand_negative_prompt {
-                        "Expanded Negative Prompt (disabled): Enable 'Expand / Autotune Prompt' and 'Auto-generate Negative Prompt' in Tuning."
-                    } else {
-                        "Negative prompt auto-generated by the local LLM tailored to your positive prompt."
-                    };
-                    let exp_neg_row =
-                        if exp_neg_active || (caps.uses_negative_prompt && item.expanded_negative_prompt.is_some()) {
+                        // 4. Expanded Negative Prompt (always shown; disabled if model lacks negative prompt support or Local LLM/expansion off) (#26)
+                        let exp_neg_active = caps.uses_negative_prompt
+                            && llm_on
+                            && item.expand_prompt
+                            && item.expand_negative_prompt;
+                        let exp_neg_meta = if !caps.uses_negative_prompt {
+                            Some("n/a".to_owned())
+                        } else if item.expanded_negative_prompt.is_some() {
+                            Some("LLM".to_owned())
+                        } else if exp_neg_active {
+                            Some("pending".to_owned())
+                        } else {
+                            Some("disabled".to_owned())
+                        };
+                        let exp_neg_tip = if !caps.uses_negative_prompt {
+                            "Expanded Negative Prompt (not supported): The selected model does not use negative prompts."
+                        } else if !llm_on {
+                            "Expanded Negative Prompt (disabled): Enable Local LLM to auto-generate negative prompts."
+                        } else if !item.expand_prompt || !item.expand_negative_prompt {
+                            "Expanded Negative Prompt (disabled): Enable 'Expand / Autotune Prompt' and 'Auto-generate Negative Prompt' in Tuning."
+                        } else {
+                            "Negative prompt auto-generated by the local LLM tailored to your positive prompt."
+                        };
+                        let exp_neg_row = if exp_neg_active
+                            || (caps.uses_negative_prompt
+                                && item.expanded_negative_prompt.is_some())
+                        {
                             tree_row_owned(
                                 format!("tree-wi-{idx}-expanded-neg"),
                                 "Expanded Negative Prompt".to_owned(),
@@ -882,10 +896,10 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             .opacity(0.45)
                             .aria_disabled(true)
                         };
-                    wi_section = wi_section.child(tip(exp_neg_row, tips, exp_neg_tip));
-                }
+                        wi_section = wi_section.child(tip(exp_neg_row, tips, exp_neg_tip));
+                    }
 
-                wi_section = wi_section.child(tip(
+                    wi_section = wi_section.child(tip(
                     tree_row_owned(
                         format!("tree-wi-{idx}-config"),
                         "Tuning".to_owned(),
@@ -902,15 +916,16 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     "Model selection, chained inputs, resolution, seed, steps, and model-specific tuning parameters",
                 ));
 
-                // Reference images / inputs directly inside the work item dropdown (also a drop target).
-                let ref_drop_key = format!("wi-refs-drop-{}", item.id);
-                let ref_drop_key_p = ref_drop_key.clone();
-                let ref_drop_key_f = ref_drop_key.clone();
-                let ref_drop_id_p = item.id.clone();
-                let ref_drop_id_f = item.id.clone();
-                let ref_drop_hovered = s.drag_hover_target.as_deref() == Some(ref_drop_key.as_str());
+                    // Reference images / inputs directly inside the work item dropdown (also a drop target).
+                    let ref_drop_key = format!("wi-refs-drop-{}", item.id);
+                    let ref_drop_key_p = ref_drop_key.clone();
+                    let ref_drop_key_f = ref_drop_key.clone();
+                    let ref_drop_id_p = item.id.clone();
+                    let ref_drop_id_f = item.id.clone();
+                    let ref_drop_hovered =
+                        s.drag_hover_target.as_deref() == Some(ref_drop_key.as_str());
 
-                wi_section = wi_section.child(
+                    wi_section = wi_section.child(
                     row()
                         .key(format!("tree-wi-{idx}-refs-header"))
                         .w_full()
@@ -982,205 +997,209 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         )),
                 );
 
-                for (inp_idx, inp) in item.inputs.iter().enumerate() {
-                    let (ref_label, ref_meta, ref_rel_path, ref_tip) = match inp {
-                        WorkInput::AssetFile { path, role } => {
-                            let fname = Path::new(path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(path);
-                            let sz = s
-                                .project_files
-                                .file_sizes
-                                .get(path)
-                                .map(|&b| format!("{} · {}", role.label(), cache::format_bytes(b)))
-                                .unwrap_or_else(|| role.label().to_owned());
-                            (
-                                fname.to_owned(),
-                                Some(sz),
-                                Some(path.clone()),
-                                "Click to preview reference image · Right-click to show in file browser or remove",
-                            )
-                        }
-                        WorkInput::OutputRef { output_id, role } => {
-                            let rec = handle.project.output_record_by_id(output_id);
-                            let rel = rec.map(|r| r.path.clone());
-                            let fname = rel
-                                .as_deref()
-                                .and_then(|p| Path::new(p).file_name())
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("missing output")
-                                .to_owned();
-                            let sz = rel
-                                .as_deref()
-                                .and_then(|p| s.project_files.file_sizes.get(p).copied())
-                                .map(|b| format!("{} · {}", role.label(), cache::format_bytes(b)))
-                                .unwrap_or_else(|| format!("{} · output", role.label()));
-                            (
-                                fname,
-                                Some(sz),
-                                rel,
-                                "Linked historical output (stays connected even if renamed) · Click to preview · Right-click to reveal or remove",
-                            )
-                        }
-                        WorkInput::WorkItemOutput {
-                            work_item_id: up_id,
-                            role,
-                        } => {
-                            let up_name = handle
-                                .project
-                                .work_items
-                                .iter()
-                                .find(|w| w.id == *up_id)
-                                .map(|w| w.name.clone())
-                                .unwrap_or_else(|| up_id.clone());
-                            let up_path = handle
-                                .project
-                                .latest_output_for_work_item(up_id)
-                                .map(|r| r.path.clone())
-                                .or_else(|| {
-                                    handle
-                                        .project
-                                        .work_items
-                                        .iter()
-                                        .find(|w| w.id == *up_id)
-                                        .map(|w| w.output_path.clone())
-                                });
-                            let exists = up_path
-                                .as_ref()
-                                .is_some_and(|p| s.project_files.file_sizes.contains_key(p));
-                            let meta = if exists {
-                                format!("{} · ready", role.label())
-                            } else {
-                                format!("{} · pending", role.label())
-                            };
-                            (
-                                format!("From: {up_name}"),
-                                Some(meta),
-                                if exists { up_path } else { None },
-                                "Chained upstream output — previews once generated (pending upstream outputs are allowed before running)",
-                            )
-                        }
-                    };
-
-                    let id_sel_ref = item.id.clone();
-                    let id_ctx_ref = item.id.clone();
-                    let selected_ref = s.tree_selection
-                        == TreeSelection::WorkItemInput {
-                            work_item_id: item.id.clone(),
-                            input_idx: inp_idx,
+                    for (inp_idx, inp) in item.inputs.iter().enumerate() {
+                        let (ref_label, ref_meta, ref_rel_path, ref_tip) = match inp {
+                            WorkInput::AssetFile { path, role } => {
+                                let fname = Path::new(path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(path);
+                                let sz = s
+                                    .project_files
+                                    .file_sizes
+                                    .get(path)
+                                    .map(|&b| {
+                                        format!("{} · {}", role.label(), cache::format_bytes(b))
+                                    })
+                                    .unwrap_or_else(|| role.label().to_owned());
+                                (
+                                    fname.to_owned(),
+                                    Some(sz),
+                                    Some(path.clone()),
+                                    "Click to preview reference image · Right-click to show in file browser or remove",
+                                )
+                            }
+                            WorkInput::OutputRef { output_id, role } => {
+                                let rec = handle.project.output_record_by_id(output_id);
+                                let rel = rec.map(|r| r.path.clone());
+                                let fname = rel
+                                    .as_deref()
+                                    .and_then(|p| Path::new(p).file_name())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("missing output")
+                                    .to_owned();
+                                let sz = rel
+                                    .as_deref()
+                                    .and_then(|p| s.project_files.file_sizes.get(p).copied())
+                                    .map(|b| {
+                                        format!("{} · {}", role.label(), cache::format_bytes(b))
+                                    })
+                                    .unwrap_or_else(|| format!("{} · output", role.label()));
+                                (
+                                    fname,
+                                    Some(sz),
+                                    rel,
+                                    "Linked historical output (stays connected even if renamed) · Click to preview · Right-click to reveal or remove",
+                                )
+                            }
+                            WorkInput::WorkItemOutput {
+                                work_item_id: up_id,
+                                role,
+                            } => {
+                                let up_name = handle
+                                    .project
+                                    .work_items
+                                    .iter()
+                                    .find(|w| w.id == *up_id)
+                                    .map(|w| w.name.clone())
+                                    .unwrap_or_else(|| up_id.clone());
+                                let up_path = handle
+                                    .project
+                                    .latest_output_for_work_item(up_id)
+                                    .map(|r| r.path.clone())
+                                    .or_else(|| {
+                                        handle
+                                            .project
+                                            .work_items
+                                            .iter()
+                                            .find(|w| w.id == *up_id)
+                                            .map(|w| w.output_path.clone())
+                                    });
+                                let exists = up_path
+                                    .as_ref()
+                                    .is_some_and(|p| s.project_files.file_sizes.contains_key(p));
+                                let meta = if exists {
+                                    format!("{} · ready", role.label())
+                                } else {
+                                    format!("{} · pending", role.label())
+                                };
+                                (
+                                    format!("From: {up_name}"),
+                                    Some(meta),
+                                    if exists { up_path } else { None },
+                                    "Chained upstream output — previews once generated (pending upstream outputs are allowed before running)",
+                                )
+                            }
                         };
-                    wi_section = wi_section.child(tip(
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-ref-{inp_idx}"),
-                            ref_label,
-                            ref_meta,
-                            selected_ref,
-                            28.0,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::WorkItemInput {
-                                    work_item_id: id_sel_ref.clone(),
-                                    input_idx: inp_idx,
-                                });
-                            },
-                        )
-                        .on_secondary_press(
-                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                                s.open_dropdown = None;
-                                s.context_menu = Some(ContextMenuState {
-                                    target: ContextMenuTarget::ReferenceInput {
-                                        work_item_id: id_ctx_ref.clone(),
-                                        input_idx: inp_idx,
-                                        rel_path: ref_rel_path.clone(),
-                                    },
-                                    x: pos.x,
-                                    y: pos.y,
-                                });
-                            },
-                        ),
-                        tips,
-                        ref_tip,
-                    ));
-                }
 
-                let out_drag_name = Path::new(&out_rel)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&out_rel)
-                    .to_owned();
-                let is_renaming_wi_out =
-                    s.renaming_output_rel_path.as_deref() == Some(out_rel.as_str());
-                if is_renaming_wi_out {
-                    wi_section = wi_section.child(
-                        row()
-                            .key(format!("tree-wi-{idx}-output-rename"))
-                            .w_full()
-                            .items_center()
-                            .gap(4.0)
-                            .pl(18.0)
-                            .pr(4.0)
-                            .py(3.0)
-                            .radius(radius::SM)
-                            .fill(t.card)
-                            .border(1.0, accent)
-                            .child(
-                                text_input(&s.rename_output_edit, type_::MONO_CAPTION)
-                                    .key(format!("tree-wi-{idx}-output-rename-input"))
-                                    .label("Rename output file")
-                                    .autofocus()
-                                    .grow(1.0)
-                                    .min_w(60.0)
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(t.bg)
-                                    .border(1.0, t.card_border)
-                                    .color(t.text)
-                                    .on_edit(|s: &mut State| &mut s.rename_output_edit)
-                                    .on_submit(|s: &mut State, _tx: &mut Tx| {
-                                        s.commit_rename_output()
-                                    }),
+                        let id_sel_ref = item.id.clone();
+                        let id_ctx_ref = item.id.clone();
+                        let selected_ref = s.tree_selection
+                            == TreeSelection::WorkItemInput {
+                                work_item_id: item.id.clone(),
+                                input_idx: inp_idx,
+                            };
+                        wi_section = wi_section.child(tip(
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-ref-{inp_idx}"),
+                                ref_label,
+                                ref_meta,
+                                selected_ref,
+                                28.0,
+                                t,
+                                accent,
+                                move |s: &mut State| {
+                                    s.select_tree_node(TreeSelection::WorkItemInput {
+                                        work_item_id: id_sel_ref.clone(),
+                                        input_idx: inp_idx,
+                                    });
+                                },
                             )
-                            .child(tip(
-                                el().key(format!("tree-wi-{idx}-output-rename-ok"))
-                                    .role("button")
-                                    .label("Save output filename")
-                                    .focusable(true)
-                                    .cursor(Cursor::Pointer)
-                                    .px(5.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(accent)
-                                    .on_press(|s: &mut State| s.commit_rename_output())
-                                    .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
-                                tips,
-                                "Confirm output filename (Enter)",
-                            ))
-                            .child(tip(
-                                el().key(format!("tree-wi-{idx}-output-rename-cancel"))
-                                    .role("button")
-                                    .label("Cancel rename")
-                                    .focusable(true)
-                                    .cursor(Cursor::Pointer)
-                                    .px(5.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(t.control_track)
-                                    .on_press(|s: &mut State| s.cancel_rename_output())
-                                    .child(
-                                        text("x")
-                                            .font(type_::MONO_CAPTION)
-                                            .color(t.text_secondary),
-                                    ),
-                                tips,
-                                "Cancel rename (Esc)",
-                            )),
-                    );
-                } else {
-                    let out_rel_dbl = out_rel.clone();
-                    wi_section = wi_section.child(tip(
+                            .on_secondary_press(
+                                move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                    s.open_dropdown = None;
+                                    s.context_menu = Some(ContextMenuState {
+                                        target: ContextMenuTarget::ReferenceInput {
+                                            work_item_id: id_ctx_ref.clone(),
+                                            input_idx: inp_idx,
+                                            rel_path: ref_rel_path.clone(),
+                                        },
+                                        x: pos.x,
+                                        y: pos.y,
+                                    });
+                                },
+                            ),
+                            tips,
+                            ref_tip,
+                        ));
+                    }
+
+                    let out_drag_name = Path::new(&out_rel)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&out_rel)
+                        .to_owned();
+                    let is_renaming_wi_out =
+                        s.renaming_output_rel_path.as_deref() == Some(out_rel.as_str());
+                    if is_renaming_wi_out {
+                        wi_section = wi_section.child(
+                            row()
+                                .key(format!("tree-wi-{idx}-output-rename"))
+                                .w_full()
+                                .items_center()
+                                .gap(4.0)
+                                .pl(18.0)
+                                .pr(4.0)
+                                .py(3.0)
+                                .radius(radius::SM)
+                                .fill(t.card)
+                                .border(1.0, accent)
+                                .child(
+                                    text_input(&s.rename_output_edit, type_::MONO_CAPTION)
+                                        .key(format!("tree-wi-{idx}-output-rename-input"))
+                                        .label("Rename output file")
+                                        .autofocus()
+                                        .grow(1.0)
+                                        .min_w(60.0)
+                                        .px(6.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(t.bg)
+                                        .border(1.0, t.card_border)
+                                        .color(t.text)
+                                        .on_edit(|s: &mut State| &mut s.rename_output_edit)
+                                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                            s.commit_rename_output()
+                                        }),
+                                )
+                                .child(tip(
+                                    el().key(format!("tree-wi-{idx}-output-rename-ok"))
+                                        .role("button")
+                                        .label("Save output filename")
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .px(5.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(accent)
+                                        .on_press(|s: &mut State| s.commit_rename_output())
+                                        .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                                    tips,
+                                    "Confirm output filename (Enter)",
+                                ))
+                                .child(tip(
+                                    el().key(format!("tree-wi-{idx}-output-rename-cancel"))
+                                        .role("button")
+                                        .label("Cancel rename")
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .px(5.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(t.control_track)
+                                        .on_press(|s: &mut State| s.cancel_rename_output())
+                                        .child(
+                                            text("x")
+                                                .font(type_::MONO_CAPTION)
+                                                .color(t.text_secondary),
+                                        ),
+                                    tips,
+                                    "Cancel rename (Esc)",
+                                )),
+                        );
+                    } else {
+                        let out_rel_dbl = out_rel.clone();
+                        wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-output"),
                             format!("Output: {out_rel}"),
@@ -1218,9 +1237,9 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         tips,
                         "Click to preview · Double-click to rename · Drag onto any work item to use as input · Right-click to rename, show in file browser, export, or restore",
                     ));
+                    }
                 }
             }
-        }
         }
     }
     tree = tree.child(wi_section);
@@ -1615,7 +1634,9 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     .radius(4.0)
                                     .fill(t.control_track)
                                     .on_press(|s: &mut State| s.cancel_rename_output())
-                                    .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                                    .child(
+                                        text("x").font(type_::MONO_CAPTION).color(t.text_secondary),
+                                    ),
                             ),
                     );
                     continue;
@@ -2262,11 +2283,11 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
                             s.spawn_save_project();
                         }
                     })
-                    .child(
-                        text(label)
-                            .font(type_::MONO_CAPTION)
-                            .color(if active { Color::WHITE } else { t.text }),
-                    ),
+                    .child(text(label).font(type_::MONO_CAPTION).color(if active {
+                        Color::WHITE
+                    } else {
+                        t.text
+                    })),
             );
         }
 
@@ -2705,11 +2726,12 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         let mut size_row = row().items_center().flex_wrap().gap(5.0);
         for sz in SizePreset::ALL {
             let selected = active_size == Some(sz);
-            let target_aspect = active_aspect.unwrap_or(if item.kind == WorkItemKind::VideoGenerate {
-                AspectPreset::Portrait9x16
-            } else {
-                AspectPreset::Square1x1
-            });
+            let target_aspect =
+                active_aspect.unwrap_or(if item.kind == WorkItemKind::VideoGenerate {
+                    AspectPreset::Portrait9x16
+                } else {
+                    AspectPreset::Square1x1
+                });
             let (pw, ph) = workspace::dimensions_for_preset(adapter, target_aspect, sz);
             let id_sz = id_for_cb.clone();
             let key_name = match sz {
@@ -2754,7 +2776,12 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
             .w_full()
             .items_center()
             .gap(8.0)
-            .child(text("Width × Height").w(120.0).font(type_::LABEL).color(t.text))
+            .child(
+                text("Width × Height")
+                    .w(120.0)
+                    .font(type_::LABEL)
+                    .color(t.text),
+            )
             .child(
                 text_input(&s.simple_tuning.width, type_::MONO_CAPTION)
                     .key("wi-width")
@@ -2848,11 +2875,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                                 .items_center()
                                 .gap(4.0)
                                 .child(icon(&ICON_REFRESH, 13.0).color(accent))
-                                .child(
-                                    text("Random")
-                                        .font(type_::MONO_CAPTION)
-                                        .color(t.text),
-                                ),
+                                .child(text("Random").font(type_::MONO_CAPTION).color(t.text)),
                         ),
                     tips,
                     "Pick a random valid seed (1 to 2,147,483,647) and save immediately",

@@ -205,8 +205,8 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
 
 fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
-    let actively_searching = !s.hf_search_input.text.trim().is_empty()
-        || !s.hf_search_results.is_empty();
+    let actively_searching =
+        !s.hf_search_input.text.trim().is_empty() || !s.hf_search_results.is_empty();
 
     let mut search_row = row().w_full().items_center().gap(4.0).child(
         field_input(
@@ -454,7 +454,10 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                     )
                     .child(right_control),
                 tips,
-                format!("Right-click `{}` to open on Hugging Face in your browser", item.repo_id),
+                format!(
+                    "Right-click `{}` to open on Hugging Face in your browser",
+                    item.repo_id
+                ),
             ));
         }
         section = section.child(results_col);
