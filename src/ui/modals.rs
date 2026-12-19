@@ -14,9 +14,9 @@ use crate::project;
 use crate::ui::widgets::{field_input, primary_button, secondary_button, secondary_button_tx, tip};
 use crate::workspace::TreeSelection;
 use crate::{
-    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteProjectConfirmState,
-    DeleteWorkItemConfirmState, PreflightPromptState, RestoreOutputModalState, State,
-    default_projects_parent_dir,
+    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteOutputConfirmState,
+    DeleteProjectConfirmState, DeleteWorkItemConfirmState, PreflightPromptState,
+    RenameOutputSource, RestoreOutputModalState, State, default_projects_parent_dir,
 };
 
 pub(crate) fn delete_project_confirm_modal(
@@ -196,6 +196,112 @@ pub(crate) fn delete_work_item_confirm_modal(
 
     col()
         .key("delete-wi-confirm-backdrop")
+        .w_full()
+        .h_full()
+        .center()
+        .absolute(0.0, 0.0)
+        .fill(Color::srgba(0x00000073))
+        .child(dialog)
+}
+
+pub(crate) fn delete_output_confirm_modal(
+    confirm: &DeleteOutputConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let dont_ask = confirm.dont_ask_again;
+
+    let dialog = col()
+        .key("delete-output-confirm-modal")
+        .w(440.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, danger.alpha(0.5))
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            text("Delete Generated Output?")
+                .font(type_::TITLE)
+                .color(danger),
+        )
+        .child(
+            text(format!(
+                "Permanently delete `{}` from disk and remove it from Outputs history?",
+                confirm.rel_path
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        )
+        .child(
+            text("Any work item currently pointing to this output will show Output: n/a until regenerated.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("delete-output-dont-ask-row")
+                .items_center()
+                .gap(8.0)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    if let Some(c) = s.delete_output_confirm.as_mut() {
+                        c.dont_ask_again = !c.dont_ask_again;
+                    }
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(if dont_ask { accent } else { t.control_off })
+                        .border(1.0, t.card_border)
+                        .child(
+                            text(if dont_ask { "✓" } else { "" })
+                                .font(type_::MONO_CAPTION)
+                                .color(Color::WHITE),
+                        ),
+                )
+                .child(
+                    text("Don't ask again (can be re-enabled in Settings)")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(secondary_button(
+                    "delete-output-cancel",
+                    "Cancel",
+                    t,
+                    accent,
+                    |s: &mut State| s.delete_output_confirm = None,
+                ))
+                .child(primary_button(
+                    "delete-output-confirm",
+                    "Delete Output",
+                    danger,
+                    Color::WHITE,
+                    |s: &mut State| {
+                        if let Some(c) = s.delete_output_confirm.clone() {
+                            s.execute_delete_output(
+                                c.rel_path,
+                                c.output_record_id,
+                                c.dont_ask_again,
+                            );
+                        }
+                    },
+                )),
+        );
+
+    col()
+        .key("delete-output-confirm-backdrop")
         .w_full()
         .h_full()
         .center()
@@ -619,13 +725,20 @@ pub(crate) fn context_menu_overlay(
                 ));
             }
 
+            let rel_del = rel_path.clone();
+            let rec_del = output_record_id.clone();
+            let rename_src = if *from_preview {
+                RenameOutputSource::PreviewBar
+            } else {
+                RenameOutputSource::OutputsList
+            };
             c = c
                 .child(context_menu_item(
                     "ctx-output-rename",
                     "Rename Output...",
                     t.text,
                     t.hover,
-                    move |s| s.begin_rename_output(rel_rename.clone()),
+                    move |s| s.begin_rename_output_from(rel_rename.clone(), rename_src.clone()),
                 ))
                 .child(context_menu_item(
                     "ctx-output-reveal",
@@ -640,6 +753,13 @@ pub(crate) fn context_menu_overlay(
                     accent,
                     t.hover,
                     move |s, tx| s.open_export_file_dialog(rel_export.clone(), tx),
+                ))
+                .child(context_menu_item(
+                    "ctx-output-delete",
+                    "Delete Output...",
+                    danger,
+                    danger.alpha(0.18),
+                    move |s| s.request_delete_output(rel_del.clone(), rec_del.clone()),
                 ));
 
             if let Some(rec_id) = output_record_id.clone() {

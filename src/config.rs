@@ -131,6 +131,8 @@ pub struct AppConfig {
     pub preview_enabled: bool,
     #[serde(default = "default_true")]
     pub confirm_delete_asset: bool,
+    #[serde(default = "default_true")]
+    pub confirm_delete_output: bool,
     #[serde(default)]
     pub restore_behavior: RestoreBehavior,
     #[serde(default = "default_true")]
@@ -153,6 +155,7 @@ impl Default for AppConfig {
             enable_tooltips: true,
             preview_enabled: true,
             confirm_delete_asset: true,
+            confirm_delete_output: true,
             restore_behavior: RestoreBehavior::Ask,
             autosave_enabled: true,
             autosave_interval_secs: default_autosave_interval_secs(),

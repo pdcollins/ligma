@@ -15,7 +15,7 @@ use crate::icons::{ICON_EYE, ICON_EYE_OFF};
 use crate::network::JobPhase;
 use crate::ui::widgets::{secondary_button, tip};
 use crate::workspace::PreviewContent;
-use crate::{ContextMenuState, ContextMenuTarget, LigmaDragItem, State};
+use crate::{ContextMenuState, ContextMenuTarget, LigmaDragItem, RenameOutputSource, State};
 
 const MIN_PREVIEW_FRAC: f32 = 0.25;
 const MAX_PREVIEW_FRAC: f32 = 0.86;
@@ -165,7 +165,8 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                     }
                 };
                 let is_renaming =
-                    s.renaming_output_rel_path.as_deref() == Some(rel_path.as_str());
+                    s.renaming_output_rel_path.as_deref() == Some(rel_path.as_str())
+                        && s.renaming_output_source == Some(RenameOutputSource::PreviewBar);
 
                 let mut body_col = col()
                     .key("preview-image-body")

@@ -237,6 +237,22 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         },
                     ))
                     .child(hairline(t.separator))
+                    .child(simple_toggle_row(
+                        "settings-confirm-output-del",
+                        "settings-confirm-output-del-knob",
+                        "Confirm Output Delete",
+                        "Ask for confirmation before permanently deleting a generated output file from disk",
+                        s.config.confirm_delete_output,
+                        tips,
+                        t,
+                        accent,
+                        |s: &mut State| {
+                            s.config.confirm_delete_output = !s.config.confirm_delete_output;
+                            s.sync_settings_edits();
+                            s.spawn_save_config();
+                        },
+                    ))
+                    .child(hairline(t.separator))
                     .child(
                         col()
                             .w_full()

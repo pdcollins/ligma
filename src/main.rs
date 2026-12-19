@@ -339,6 +339,20 @@ pub(crate) struct DeleteWorkItemConfirmState {
     pub(crate) dependent_names: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RenameOutputSource {
+    WorkItemRow(String),
+    OutputsList,
+    PreviewBar,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteOutputConfirmState {
+    pub(crate) rel_path: String,
+    pub(crate) output_record_id: Option<String>,
+    pub(crate) dont_ask_again: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DeleteAssetConfirmState {
     pub(crate) rel_path: String,
@@ -417,6 +431,7 @@ pub(crate) struct State {
     pub(crate) notice_modal: Option<(String, String)>,
     pub(crate) delete_work_item_confirm: Option<DeleteWorkItemConfirmState>,
     pub(crate) delete_asset_confirm: Option<DeleteAssetConfirmState>,
+    pub(crate) delete_output_confirm: Option<DeleteOutputConfirmState>,
     pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
     pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
     pub(crate) project_new_name: TextEdit,
@@ -437,6 +452,7 @@ pub(crate) struct State {
     pub(crate) renaming_work_item_id: Option<String>,
     pub(crate) rename_edit: TextEdit,
     pub(crate) renaming_output_rel_path: Option<String>,
+    pub(crate) renaming_output_source: Option<RenameOutputSource>,
     pub(crate) rename_output_edit: TextEdit,
     pub(crate) drag_hover_target: Option<String>,
     pub(crate) context_menu: Option<ContextMenuState>,
@@ -532,6 +548,7 @@ impl Default for State {
             notice_modal: None,
             delete_work_item_confirm: None,
             delete_asset_confirm: None,
+            delete_output_confirm: None,
             delete_project_confirm: None,
             restore_output_modal: None,
             project_new_name: TextEdit::default(),
@@ -552,6 +569,7 @@ impl Default for State {
             renaming_work_item_id: None,
             rename_edit: TextEdit::default(),
             renaming_output_rel_path: None,
+            renaming_output_source: None,
             rename_output_edit: TextEdit::default(),
             drag_hover_target: None,
             context_menu: None,
@@ -2019,6 +2037,73 @@ impl State {
         });
     }
 
+    pub(crate) fn request_delete_output(
+        &mut self,
+        rel_path: String,
+        output_record_id: Option<String>,
+    ) {
+        self.context_menu = None;
+        if self.config.confirm_delete_output {
+            self.delete_output_confirm = Some(DeleteOutputConfirmState {
+                rel_path,
+                output_record_id,
+                dont_ask_again: false,
+            });
+        } else {
+            self.execute_delete_output(rel_path, output_record_id, false);
+        }
+    }
+
+    pub(crate) fn execute_delete_output(
+        &mut self,
+        rel_path: String,
+        output_record_id: Option<String>,
+        disable_confirm: bool,
+    ) {
+        self.delete_output_confirm = None;
+        if disable_confirm && self.config.confirm_delete_output {
+            self.config.confirm_delete_output = false;
+            self.spawn_save_config();
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let abs = handle.root.join(&rel_path);
+        if abs.is_file()
+            && let Err(err) = std::fs::remove_file(&abs)
+        {
+            self.status_text = format!("Failed to delete output {rel_path}: {err}");
+            return;
+        }
+        // Remove matching OutputRecord(s) from history.
+        handle.project.output_history.retain(|r| {
+            r.path != rel_path
+                && output_record_id
+                    .as_deref()
+                    .is_none_or(|oid| r.id != oid)
+        });
+        self.preview_image_lru.retain(|e| e.abs_path != abs);
+        if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
+            self.tree_selection = TreeSelection::SystemConfig;
+            self.preview = PreviewContent::Empty;
+        }
+        match &self.preview {
+            PreviewContent::Image { rel_path: p, .. }
+            | PreviewContent::Video { rel_path: p, .. }
+            | PreviewContent::Missing(p)
+                if *p == rel_path =>
+            {
+                self.preview = PreviewContent::Empty;
+            }
+            _ => {}
+        }
+        self.status_text = format!("Deleted output: {rel_path}");
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+        self.spawn_scan_project_files();
+    }
+
     pub(crate) fn request_delete_asset(&mut self, rel_path: String) {
         self.context_menu = None;
         if self.config.confirm_delete_asset {
@@ -2124,7 +2209,16 @@ impl State {
         self.renaming_work_item_id = None;
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_rename_output(&mut self, rel_path: String) {
+        self.begin_rename_output_from(rel_path, RenameOutputSource::OutputsList);
+    }
+
+    pub(crate) fn begin_rename_output_from(
+        &mut self,
+        rel_path: String,
+        source: RenameOutputSource,
+    ) {
         self.context_menu = None;
         self.renaming_work_item_id = None;
         let stem_or_name = Path::new(&rel_path)
@@ -2134,12 +2228,14 @@ impl State {
             .to_owned();
         self.rename_output_edit = TextEdit::new(&stem_or_name);
         self.renaming_output_rel_path = Some(rel_path);
+        self.renaming_output_source = Some(source);
     }
 
     pub(crate) fn commit_rename_output(&mut self) {
         let Some(old_rel) = self.renaming_output_rel_path.take() else {
             return;
         };
+        self.renaming_output_source = None;
         let requested = self.rename_output_edit.text.trim().to_owned();
         if requested.is_empty() {
             return;
@@ -2186,6 +2282,7 @@ impl State {
 
     pub(crate) fn cancel_rename_output(&mut self) {
         self.renaming_output_rel_path = None;
+        self.renaming_output_source = None;
     }
 
     pub(crate) fn show_work_item_report(&mut self, work_item_id: &str) {
@@ -4262,6 +4359,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         if s.delete_work_item_confirm.is_some() {
             s.delete_work_item_confirm = None;
+            return true;
+        }
+        if s.delete_output_confirm.is_some() {
+            s.delete_output_confirm = None;
             return true;
         }
         if s.delete_asset_confirm.is_some() {

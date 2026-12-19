@@ -24,7 +24,7 @@ use crate::ui::widgets::{
 use crate::workspace::{self, AspectPreset, ConfigEditMode, SizePreset, TreeSelection};
 use crate::{
     ContextMenuState, ContextMenuTarget, LigmaDragItem, MAX_SPLIT_FRAC, MIN_SPLIT_FRAC,
-    RemoteServerState, State,
+    RemoteServerState, RenameOutputSource, State,
 };
 
 pub(crate) fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
@@ -1072,44 +1072,88 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
 
                         let id_sel_ref = item.id.clone();
                         let id_ctx_ref = item.id.clone();
+                        let id_rm_ref = item.id.clone();
+                        let has_desc = !item.input_description(inp_idx).trim().is_empty();
+                        let ref_meta_display = match (ref_meta, has_desc) {
+                            (Some(m), true) => Some(format!("{m} · desc")),
+                            (Some(m), false) => Some(m),
+                            (None, true) => Some("desc".to_owned()),
+                            (None, false) => None,
+                        };
                         let selected_ref = s.tree_selection
                             == TreeSelection::WorkItemInput {
                                 work_item_id: item.id.clone(),
                                 input_idx: inp_idx,
                             };
-                        wi_section = wi_section.child(tip(
-                            tree_row_owned(
-                                format!("tree-wi-{idx}-ref-{inp_idx}"),
-                                ref_label,
-                                ref_meta,
-                                selected_ref,
-                                28.0,
-                                t,
-                                accent,
-                                move |s: &mut State| {
-                                    s.select_tree_node(TreeSelection::WorkItemInput {
-                                        work_item_id: id_sel_ref.clone(),
-                                        input_idx: inp_idx,
-                                    });
-                                },
-                            )
-                            .on_secondary_press(
-                                move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                                    s.open_dropdown = None;
-                                    s.context_menu = Some(ContextMenuState {
-                                        target: ContextMenuTarget::ReferenceInput {
-                                            work_item_id: id_ctx_ref.clone(),
-                                            input_idx: inp_idx,
-                                            rel_path: ref_rel_path.clone(),
-                                        },
-                                        x: pos.x,
-                                        y: pos.y,
-                                    });
-                                },
-                            ),
-                            tips,
-                            ref_tip,
-                        ));
+                        wi_section = wi_section.child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(4.0)
+                                .child(
+                                    tip(
+                                        tree_row_owned(
+                                            format!("tree-wi-{idx}-ref-{inp_idx}"),
+                                            ref_label,
+                                            ref_meta_display,
+                                            selected_ref,
+                                            28.0,
+                                            t,
+                                            accent,
+                                            move |s: &mut State| {
+                                                s.select_tree_node(TreeSelection::WorkItemInput {
+                                                    work_item_id: id_sel_ref.clone(),
+                                                    input_idx: inp_idx,
+                                                });
+                                            },
+                                        )
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .on_secondary_press(
+                                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                                s.open_dropdown = None;
+                                                s.context_menu = Some(ContextMenuState {
+                                                    target: ContextMenuTarget::ReferenceInput {
+                                                        work_item_id: id_ctx_ref.clone(),
+                                                        input_idx: inp_idx,
+                                                        rel_path: ref_rel_path.clone(),
+                                                    },
+                                                    x: pos.x,
+                                                    y: pos.y,
+                                                });
+                                            },
+                                        ),
+                                        tips,
+                                        ref_tip,
+                                    )
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                                )
+                                .child(tip(
+                                    el().key(format!("tree-wi-{idx}-ref-del-{inp_idx}"))
+                                        .role("button")
+                                        .label(format!("Remove reference {}", inp_idx + 1))
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .px(5.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(t.control_track)
+                                        .hover_fill(danger.alpha(0.24))
+                                        .on_press(move |s: &mut State| {
+                                            s.mutate_work_item_autosave(&id_rm_ref, |wi| {
+                                                wi.remove_input(inp_idx);
+                                            });
+                                        })
+                                        .child(
+                                            text("x")
+                                                .font(type_::MONO_CAPTION)
+                                                .color(t.text_secondary),
+                                        ),
+                                    tips,
+                                    "Remove this reference input from the work item",
+                                )),
+                        );
                     }
 
                     let out_drag_name = Path::new(&out_rel)
@@ -1117,9 +1161,31 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         .and_then(|n| n.to_str())
                         .unwrap_or(&out_rel)
                         .to_owned();
-                    let is_renaming_wi_out =
-                        s.renaming_output_rel_path.as_deref() == Some(out_rel.as_str());
-                    if is_renaming_wi_out {
+                    let out_exists = s.project_files.file_sizes.contains_key(&out_rel)
+                        || handle.root.join(&out_rel).is_file()
+                        || out_rec_id.is_some();
+                    let is_renaming_wi_out = out_exists
+                        && s.renaming_output_rel_path.as_deref() == Some(out_rel.as_str())
+                        && s.renaming_output_source
+                            == Some(RenameOutputSource::WorkItemRow(item.id.clone()));
+                    if !out_exists {
+                        wi_section = wi_section.child(tip(
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-output"),
+                                "Output: n/a".to_owned(),
+                                Some("not generated".to_owned()),
+                                false,
+                                18.0,
+                                t,
+                                t.text_secondary,
+                                |_| {},
+                            )
+                            .opacity(0.46)
+                            .aria_disabled(true),
+                            tips,
+                            "No output file exists yet (or it was deleted). Run the queue to generate this output.",
+                        ));
+                    } else if is_renaming_wi_out {
                         wi_section = wi_section.child(
                             row()
                                 .key(format!("tree-wi-{idx}-output-rename"))
@@ -1187,6 +1253,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         );
                     } else {
                         let out_rel_dbl = out_rel.clone();
+                        let wi_id_dbl = item.id.clone();
                         wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-output"),
@@ -1201,7 +1268,10 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             },
                         )
                         .on_double_press(move |s: &mut State| {
-                            s.begin_rename_output(out_rel_dbl.clone());
+                            s.begin_rename_output_from(
+                                out_rel_dbl.clone(),
+                                RenameOutputSource::WorkItemRow(wi_id_dbl.clone()),
+                            );
                         })
                         .drag_payload(LigmaDragItem::Output {
                             output_id: out_rec_id.clone(),
@@ -1566,7 +1636,8 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
             );
         } else {
             for (idx, (rel, label, rec_id, sz)) in output_entries.into_iter().enumerate() {
-                let is_renaming_out = s.renaming_output_rel_path.as_deref() == Some(rel.as_str());
+                let is_renaming_out = s.renaming_output_rel_path.as_deref() == Some(rel.as_str())
+                    && s.renaming_output_source == Some(RenameOutputSource::OutputsList);
                 if is_renaming_out {
                     outputs_section = outputs_section.child(
                         row()
@@ -1648,44 +1719,85 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 } else {
                     "Click to preview · Double-click to rename · Drag onto any work item as input · Right-click to export"
                 };
-                outputs_section = outputs_section.child(tip(
-                    tree_row_owned(
-                        format!("tree-output-{idx}"),
-                        label,
-                        meta,
-                        s.tree_selection == TreeSelection::OutputFile(rel),
-                        8.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::OutputFile(rel_sel.clone()))
-                        },
-                    )
-                    .on_double_press(move |s: &mut State| {
-                        s.begin_rename_output(rel_dbl.clone());
-                    })
-                    .drag_payload(LigmaDragItem::Output {
-                        output_id: rec_id,
-                        rel_path: rel_ctx.clone(),
-                    })
-                    .drag_preview_label(format!("Output: {fname}"))
-                    .on_secondary_press(
-                        move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                            s.open_dropdown = None;
-                            s.context_menu = Some(ContextMenuState {
-                                target: ContextMenuTarget::Output {
+                let rel_del = rel.clone();
+                let rec_del = rec_id.clone();
+                outputs_section = outputs_section.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            tip(
+                                tree_row_owned(
+                                    format!("tree-output-{idx}"),
+                                    label,
+                                    meta,
+                                    s.tree_selection == TreeSelection::OutputFile(rel),
+                                    8.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(TreeSelection::OutputFile(
+                                            rel_sel.clone(),
+                                        ))
+                                    },
+                                )
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .on_double_press(move |s: &mut State| {
+                                    s.begin_rename_output_from(
+                                        rel_dbl.clone(),
+                                        RenameOutputSource::OutputsList,
+                                    );
+                                })
+                                .drag_payload(LigmaDragItem::Output {
+                                    output_id: rec_id,
                                     rel_path: rel_ctx.clone(),
-                                    output_record_id: rec_ctx.clone(),
-                                    from_preview: false,
-                                },
-                                x: pos.x,
-                                y: pos.y,
-                            });
-                        },
-                    ),
-                    tips,
-                    tip_str,
-                ));
+                                })
+                                .drag_preview_label(format!("Output: {fname}"))
+                                .on_secondary_press(
+                                    move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                        s.open_dropdown = None;
+                                        s.context_menu = Some(ContextMenuState {
+                                            target: ContextMenuTarget::Output {
+                                                rel_path: rel_ctx.clone(),
+                                                output_record_id: rec_ctx.clone(),
+                                                from_preview: false,
+                                            },
+                                            x: pos.x,
+                                            y: pos.y,
+                                        });
+                                    },
+                                ),
+                                tips,
+                                tip_str,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .child(tip(
+                            el().key(format!("tree-output-del-{idx}"))
+                                .role("button")
+                                .label(format!("Delete output {fname}"))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(danger.alpha(0.24))
+                                .on_press(move |s: &mut State| {
+                                    s.request_delete_output(rel_del.clone(), rec_del.clone());
+                                })
+                                .child(
+                                    text("x")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                ),
+                            tips,
+                            "Permanently delete this generated output from disk and Outputs history",
+                        )),
+                );
             }
         }
     }

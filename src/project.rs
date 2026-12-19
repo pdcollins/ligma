@@ -1054,8 +1054,9 @@ impl Project {
             if existing_names.contains(&candidate.to_ascii_lowercase()) {
                 continue;
             }
-            let slug = sanitize_name_for_output(&candidate, &format!("item-{n}"));
-            let rel_path = format!("{}/{slug}.{ext}", self.output_dir);
+            // Use consistent UUID-based output filenames for new work items (#13).
+            let out_uuid = new_uuid_v4();
+            let rel_path = format!("{}/{out_uuid}.{ext}", self.output_dir);
             if existing_paths.contains(&rel_path.to_ascii_lowercase()) {
                 continue;
             }
@@ -1945,13 +1946,17 @@ mod tests {
         let mut handle = Project::create(&dir, "Naming Demo").unwrap();
 
         // Simulate a stale output file on disk even when work_items is empty.
+        // Consistent UUID output paths never collide with stale slugged outputs (#13).
         fs::write(dir.join("outputs/image-1.png"), b"old-png").unwrap();
         let (name, path) =
             handle
                 .project
                 .next_unique_work_item_name_and_path(Some(&dir), "Image", "png");
-        assert_eq!(name, "Image 2");
-        assert_eq!(path, "outputs/image-2.png");
+        assert_eq!(name, "Image 1");
+        assert!(path.starts_with("outputs/"));
+        assert!(path.ends_with(".png"));
+        assert_ne!(path, "outputs/image-1.png");
+        assert_eq!(path.len(), "outputs/".len() + 36 + ".png".len());
 
         // Build a 3-item chain: img -> vid -> cat.
         let mut img = WorkItem::new_image("img-1", "Hero");
