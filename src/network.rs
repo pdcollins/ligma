@@ -279,6 +279,7 @@ pub fn initialize_lan_access(
     discovery_port: u16,
     server_running_on_port: bool,
 ) -> LanSetupReport {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut report = check_lan_setup(port, discovery_port, server_running_on_port);
 
     #[cfg(target_os = "linux")]

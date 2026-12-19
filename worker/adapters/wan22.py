@@ -18,6 +18,16 @@ from ..common import (
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
+    try:
+        import ftfy as _ftfy  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "Wan 2.2 requires the 'ftfy' Python package for prompt preprocessing, "
+            "but it is not installed in the active Python environment. "
+            "Install it via Settings -> Runtime Dependencies -> Install Required Dependencies "
+            "(or run `.venv/bin/pip install ftfy`)."
+        ) from exc
+
     import torch
     from diffusers import AutoencoderKLWan, WanImageToVideoPipeline
     from diffusers.hooks import apply_group_offloading

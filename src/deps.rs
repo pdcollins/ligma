@@ -121,7 +121,7 @@ import importlib.util, json
 mods = [
     "torch", "diffusers", "transformers", "accelerate",
     "PIL", "gguf", "cv2", "imageio", "imageio_ffmpeg",
-    "huggingface_hub", "bitsandbytes"
+    "huggingface_hub", "bitsandbytes", "ftfy"
 ]
 out = {}
 for m in mods:
@@ -197,6 +197,7 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
     let (imageio_ok, _imageio_det) = mod_status("imageio");
     let (imageio_ff_ok, imageio_ff_det) = mod_status("imageio_ffmpeg");
     let (bnb_ok, bnb_det) = mod_status("bitsandbytes");
+    let (ftfy_ok, ftfy_det) = mod_status("ftfy");
 
     let sys_ffmpeg = command_version("ffmpeg", &["-version"])
         .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
@@ -289,6 +290,16 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             },
             tooltip: Cow::Borrowed(
                 "Encodes Wan 2.2 frame sequences to MP4 (via imageio + imageio-ffmpeg) and performs lossless video concatenation.",
+            ),
+        },
+        DependencyItem {
+            id: Cow::Borrowed("ftfy"),
+            name: Cow::Borrowed("ftfy (Prompt Cleaner)"),
+            required: true,
+            installed: ftfy_ok,
+            detail: ftfy_det,
+            tooltip: Cow::Borrowed(
+                "Unicode text cleaner required by Diffusers Wan 2.2 / Wan 2.1 video pipelines (avoids NameError: name 'ftfy' is not defined).",
             ),
         },
         DependencyItem {
@@ -564,6 +575,7 @@ pub fn install_dependencies_blocking<F>(
         "safetensors",
         "sentencepiece",
         "protobuf",
+        "ftfy",
     ];
     if hw.backend == GpuBackend::Cuda && cfg!(target_os = "linux") {
         pkg_args.push("bitsandbytes");

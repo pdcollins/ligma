@@ -175,6 +175,50 @@ pub fn clean_llm_output(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Finds the first balanced `{ ... }` JSON object substring inside `text`,
+/// respecting JSON string literals and backslash escapes.
+pub fn extract_first_json_object(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escape = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return Some(&text[start..=j]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Parses and validates the cleaned LLM response for a work item.
 pub fn parse_expansion_response(
     item: &WorkItem,
@@ -187,9 +231,11 @@ pub fn parse_expansion_response(
 
     match item.adapter {
         ModelAdapter::Ideogram46 if item.prompt_format == PromptFormat::IdeogramJson => {
-            let parsed: serde_json::Value = serde_json::from_str(&cleaned).map_err(|e| {
-                format!("LLM returned invalid Ideogram 4.6 JSON: {e}\nOutput:\n{cleaned}")
-            })?;
+            let json_candidate = extract_first_json_object(&cleaned).unwrap_or(&cleaned);
+            let parsed: serde_json::Value =
+                serde_json::from_str(json_candidate).map_err(|e| {
+                    format!("LLM returned invalid Ideogram 4.6 JSON: {e}\nOutput:\n{cleaned}")
+                })?;
             if !parsed.is_object() {
                 return Err("LLM returned JSON that is not an object for Ideogram 4.6".to_owned());
             }
@@ -200,7 +246,8 @@ pub fn parse_expansion_response(
             })
         }
         ModelAdapter::Wan22 => {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned)
+            let json_candidate = extract_first_json_object(&cleaned).unwrap_or(&cleaned);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate)
                 && let Some(obj) = val.as_object()
                 && let Some(p) = obj.get("prompt").and_then(|v| v.as_str())
                 && !p.trim().is_empty()
@@ -474,11 +521,68 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatChoiceMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
+    #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+}
+
+/// Parses an OpenAI-compatible `/v1/chat/completions` JSON response from `llama-server`,
+/// handling thinking models that emit `reasoning_content` alongside or instead of `content`.
+pub fn parse_chat_completion_body(
+    item: &WorkItem,
+    resp_text: &str,
+) -> Result<ExpandedPromptResult, String> {
+    let parsed: ChatResponse = serde_json::from_str(resp_text)
+        .map_err(|e| format!("Failed parsing llama-server JSON response: {e}"))?;
+
+    let Some(choice) = parsed.choices.into_iter().next() else {
+        return Err("llama-server returned no completion choices".to_owned());
+    };
+
+    let finish_reason = choice.finish_reason.as_deref().unwrap_or("");
+    let content = choice.message.content.unwrap_or_default();
+    let reasoning = choice.message.reasoning_content.unwrap_or_default();
+
+    if !clean_llm_output(&content).is_empty() {
+        return parse_expansion_response(item, &content);
+    }
+
+    // Some thinking models (e.g. Qwen3/Qwen4 on llama-server) emit their JSON or answer
+    // inside `reasoning_content` or exhaust `max_tokens` before closing reasoning.
+    if !reasoning.trim().is_empty() {
+        if let Some(json_obj) = extract_first_json_object(&reasoning)
+            && let Ok(res) = parse_expansion_response(item, json_obj)
+        {
+            return Ok(res);
+        }
+        if finish_reason == "length" {
+            return Err(
+                "local LLM exhausted max_tokens during reasoning before producing a final prompt. \
+                 Increase Local LLM Max Tokens (e.g. 2048–4096) or Context Size in System Config."
+                    .to_owned(),
+            );
+        }
+        if let Ok(res) = parse_expansion_response(item, &reasoning) {
+            return Ok(res);
+        }
+    }
+
+    if finish_reason == "length" {
+        Err(
+            "local LLM hit max_tokens limit and returned an empty response. \
+             Increase Local LLM Max Tokens or Context Size in System Config."
+                .to_owned(),
+        )
+    } else {
+        Err("local LLM returned an empty prompt expansion".to_owned())
+    }
 }
 
 fn request_chat_expansion(
@@ -535,26 +639,10 @@ fn request_chat_expansion(
             exit_code: None,
         })?;
 
-    let parsed: ChatResponse = serde_json::from_str(&resp_text).map_err(|e| ExpansionFailure {
-        summary: format!("Failed parsing llama-server JSON response: {e}"),
-        details: format!(
-            "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
-            server.stderr_tail()
-        ),
-        exit_code: None,
-    })?;
-
-    let content = parsed
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|c| c.message.content)
-        .unwrap_or_default();
-
-    parse_expansion_response(item, &content).map_err(|msg| ExpansionFailure {
+    parse_chat_completion_body(item, &resp_text).map_err(|msg| ExpansionFailure {
         summary: msg,
         details: format!(
-            "Raw LLM output:\n{content}\n\nllama-server stderr:\n{}",
+            "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
             server.stderr_tail()
         ),
         exit_code: None,
@@ -774,5 +862,55 @@ mod tests {
         assert!(parse_expansion_response(&ideo, "not valid json").is_err());
         let ok = parse_expansion_response(&ideo, r#"{"scene": "neon diner"}"#).unwrap();
         assert!(ok.prompt.contains("\"scene\""));
+
+        // JSON embedded inside prose should also extract cleanly.
+        let prose = "Here is the JSON:\n{\"scene\": \"neon diner\"}\nEnjoy!";
+        let ok2 = parse_expansion_response(&ideo, prose).unwrap();
+        assert!(ok2.prompt.contains("\"scene\""));
+    }
+
+    #[test]
+    fn extracts_wan22_json_from_prose_and_reasoning_content() {
+        let wan = WorkItem::new_video("wi-wan", "Wan");
+
+        // Prose-wrapped JSON in normal content.
+        let body = r#"{
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "Sure! Here is your Wan 2.2 prompt:\n{\"prompt\": \"Gentle breeze moves hair, locked-off tripod.\", \"negative_prompt\": \"pan, zoom, jitter\"}\n"
+                }
+            }]
+        }"#;
+        let parsed = parse_chat_completion_body(&wan, body).unwrap();
+        assert_eq!(parsed.prompt, "Gentle breeze moves hair, locked-off tripod.");
+        assert_eq!(parsed.negative_prompt.as_deref(), Some("pan, zoom, jitter"));
+
+        // Thinking model puts JSON in `reasoning_content` with empty `content`.
+        let reasoning_body = r#"{
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "",
+                    "reasoning_content": "Let me craft the JSON: {\"prompt\": \"Ocean waves crash slowly\", \"negative_prompt\": \"blurry, warp\"}"
+                }
+            }]
+        }"#;
+        let parsed2 = parse_chat_completion_body(&wan, reasoning_body).unwrap();
+        assert_eq!(parsed2.prompt, "Ocean waves crash slowly");
+        assert_eq!(parsed2.negative_prompt.as_deref(), Some("blurry, warp"));
+
+        // Truncated thinking without final output reports actionable max_tokens error.
+        let truncated_body = r#"{
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "content": "",
+                    "reasoning_content": "Thinking about camera motion and physics..."
+                }
+            }]
+        }"#;
+        let err = parse_chat_completion_body(&wan, truncated_body).unwrap_err();
+        assert!(err.contains("max_tokens"));
     }
 }

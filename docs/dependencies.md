@@ -99,7 +99,8 @@ pip install --upgrade pip
 | `gguf` | Planned (Qwen-Image-Edit) | Loading GGUF-quantized transformers via `GGUFQuantizationConfig` |
 | `opencv-python` | Planned (Ideogram 4.6) | Image preprocessing required by `Ideogram46Pipeline` |
 | `bitsandbytes` | Optional (≤16 GB VRAM) | 4-bit NF4 quantization (`BitsAndBytesConfig`) for `Ideogram-4.6-dev` / `FLUX.2-klein` on 12–16 GB GPUs |
-| `imageio` + `imageio-ffmpeg` | Planned (video) | Exporting WAN frames to MP4 via `export_to_video` |
+| `imageio` + `imageio-ffmpeg` | Required (video) | Exporting WAN frames to MP4 via `export_to_video` |
+| `ftfy` | Required (video) | Unicode prompt text normalization required by Diffusers `WanImageToVideoPipeline` / `WanPipeline` |
 | `mlx-lm` *(alternative)* | Optional (macOS only) | Apple Silicon-only prompt-expansion alternative |
 
 ### Platform GPU check
