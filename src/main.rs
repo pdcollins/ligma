@@ -706,9 +706,9 @@ impl State {
                 let snap = hardware::sample_system_usage(&mut prev_cpu);
                 let key = (
                     snap.cpu_pct.round() as u32,
-                    snap.ram_used_mb / 128,
+                    snap.ram_used_mb / 32,
                     snap.gpu_util_pct.map(|v| v.round() as u32),
-                    snap.vram_used_mb.map(|v| v / 64),
+                    snap.vram_used_mb.map(|v| v / 32),
                 );
                 if last_key != Some(key) {
                     last_key = Some(key);
@@ -717,7 +717,7 @@ impl State {
                     }
                     waker();
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(500));
             }
         });
     }

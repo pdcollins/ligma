@@ -677,7 +677,9 @@ where
     let span = (max - min).max(0.0001);
     let clamped = value.clamp(min, max);
     let frac = ((clamped - min) / span).clamp(0.0, 1.0);
-    let disabled = use_default || out_of_range_override;
+    // Keep sliders unlocked even when currently at the model default so users can drag
+    // directly at any time; only lock if Advanced mode set an out-of-range value (#3).
+    let disabled = out_of_range_override;
 
     let display_val = if use_default {
         format!("{default_label} (def)")
@@ -689,11 +691,11 @@ where
 
     let effective_tip = if out_of_range_override {
         format!(
-            "Disabled because this value ({display_val}) was overridden outside Simple mode's range ({min}–{max}) in Advanced mode. Click Use Default to re-enable Simple control."
+            "Disabled because this value ({display_val}) was overridden outside Simple mode's range ({min}–{max}) in Advanced mode. Click Use Default to reset and re-enable."
         )
     } else if use_default {
         format!(
-            "Using model default ({default_label}). Turn off Use Default to adjust manually. {help}"
+            "At model default ({default_label}). Drag the slider or click −/+ to customize, or click Use Default anytime to reset. {help}"
         )
     } else {
         help.to_owned()

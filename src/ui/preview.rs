@@ -1198,22 +1198,13 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
     let mut header_actions = row().items_center().gap(6.0);
     if has_finished {
         header_actions = header_actions.child(tip(
-            el().key("working-queue-clear-btn")
-                .role("button")
-                .label("Clear finished queue entries and error reports")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(7.0)
-                .py(3.0)
-                .radius(4.0)
-                .fill(t.control_track)
-                .hover_fill(t.hover)
-                .on_press(|s: &mut State| s.clear_finished_queue_and_reports())
-                .child(
-                    text("Clear Done")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                ),
+            secondary_button(
+                "working-queue-clear-btn",
+                "Clear Done",
+                t,
+                accent,
+                |s: &mut State| s.clear_finished_queue_and_reports(),
+            ),
             tips,
             "Clear completed, failed, or cancelled jobs and any error reports from the queue monitor",
         ));
@@ -1302,63 +1293,48 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 )
             };
 
-            let mut top_row = row()
+            let top_row = row()
                 .w_full()
                 .items_center()
-                .justify_between()
                 .gap(6.0)
                 .child(
-                    row()
-                        .shrink()
-                        .items_center()
-                        .gap(6.0)
+                    el().px(5.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(owner_color.alpha(0.18))
                         .child(
-                            el().px(5.0)
-                                .py(1.0)
-                                .radius(3.0)
-                                .fill(owner_color.alpha(0.18))
-                                .child(
-                                    text(job.owner.badge())
-                                        .font(type_::MONO_CAPTION)
-                                        .color(owner_color),
-                                ),
-                        )
-                        .child(
-                            text(job.project_name.clone())
-                                .shrink()
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
+                            text(job.owner.badge())
+                                .font(type_::MONO_CAPTION)
+                                .color(owner_color),
                         ),
+                )
+                .child(
+                    text(job.project_name.clone())
+                        .shrink()
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .truncate(),
                 );
 
-            if job.phase.is_active() {
-                let job_id_cancel = job.job_id.clone();
-                top_row = top_row.child(tip(
-                    el().key(format!("working-queue-cancel-{idx}"))
-                        .role("button")
-                        .label(format!("Cancel job {}", job.job_id))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(6.0)
-                        .py(1.0)
-                        .radius(4.0)
-                        .fill(danger_color.alpha(0.16))
-                        .hover_fill(danger_color.alpha(0.32))
-                        .on_press(move |s: &mut State| {
-                            s.job_coordinator.cancel_job(&job_id_cancel);
-                            s.coordinator_queue = s.job_coordinator.snapshot_queue();
-                        })
-                        .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
-                    tips,
-                    "Cancel this queued or running job",
-                ));
-            }
+            let info_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(top_row)
+                .child(
+                    text(progress_str)
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(phase_color)
+                        .truncate(),
+                );
 
-            let job_card = col()
+            let mut job_card = row()
                 .key(format!("working-queue-job-{idx}"))
                 .w_full()
-                .gap(2.0)
+                .justify_between()
+                .items_center()
+                .gap(8.0)
                 .px(8.0)
                 .py(5.0)
                 .radius(radius::SM)
@@ -1373,14 +1349,30 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         t.card_border
                     },
                 )
-                .child(top_row)
-                .child(
-                    text(progress_str)
-                        .w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(phase_color)
-                        .truncate(),
-                );
+                .child(info_col);
+
+            if job.phase.is_active() {
+                let job_id_cancel = job.job_id.clone();
+                job_card = job_card.child(tip(
+                    el().key(format!("working-queue-cancel-{idx}"))
+                        .role("button")
+                        .label(format!("Cancel job {}", job.job_id))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(7.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .fill(danger_color.alpha(0.16))
+                        .hover_fill(danger_color.alpha(0.32))
+                        .on_press(move |s: &mut State| {
+                            s.job_coordinator.cancel_job(&job_id_cancel);
+                            s.coordinator_queue = s.job_coordinator.snapshot_queue();
+                        })
+                        .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
+                    tips,
+                    "Cancel this queued or running job",
+                ));
+            }
             list = list.child(job_card);
         }
 

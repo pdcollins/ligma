@@ -2863,62 +2863,71 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
             ));
         }
 
-        // Exact Width / Height row (manual edits automatically deselect preset radios & autosave)
+        // Exact Width / Height row (right-aligned to match all other controls; manual edits deselect preset radios & autosave)
         let wh_row = row()
             .w_full()
+            .justify_between()
             .items_center()
             .gap(8.0)
             .child(
                 text("Width × Height")
-                    .w(120.0)
                     .font(type_::LABEL)
                     .color(t.text),
             )
             .child(
-                text_input(&s.simple_tuning.width, type_::MONO_CAPTION)
-                    .key("wi-width")
-                    .label("Output width in pixels")
-                    .w(78.0)
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .color(t.text)
-                    .on_edit(|s: &mut State| &mut s.simple_tuning.width)
-                    .on_submit(|s: &mut State, _tx: &mut Tx| s.autosave_simple_tuning_from_edits()),
-            )
-            .child(text("×").font(type_::LABEL).color(t.text_secondary))
-            .child(
-                text_input(&s.simple_tuning.height, type_::MONO_CAPTION)
-                    .key("wi-height")
-                    .label("Output height in pixels")
-                    .w(78.0)
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .color(t.text)
-                    .on_edit(|s: &mut State| &mut s.simple_tuning.height)
-                    .on_submit(|s: &mut State, _tx: &mut Tx| s.autosave_simple_tuning_from_edits()),
-            )
-            .child(tip(
-                el().key("wi-wh-apply")
-                    .role("button")
-                    .label("Apply custom dimensions")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(7.0)
-                    .py(4.0)
-                    .radius(4.0)
-                    .fill(t.control_track)
-                    .hover_fill(t.hover)
-                    .on_press(|s: &mut State| s.autosave_simple_tuning_from_edits())
-                    .child(text("Set").font(type_::MONO_CAPTION).color(t.text)),
-                tips,
-                "Apply custom width/height (press Enter in either field or click Set)",
-            ));
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text_input(&s.simple_tuning.width, type_::MONO_CAPTION)
+                            .key("wi-width")
+                            .label("Output width in pixels")
+                            .w(78.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .fill(t.card)
+                            .border(1.0, t.card_border)
+                            .color(t.text)
+                            .on_edit(|s: &mut State| &mut s.simple_tuning.width)
+                            .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                s.autosave_simple_tuning_from_edits()
+                            }),
+                    )
+                    .child(text("×").font(type_::LABEL).color(t.text_secondary))
+                    .child(
+                        text_input(&s.simple_tuning.height, type_::MONO_CAPTION)
+                            .key("wi-height")
+                            .label("Output height in pixels")
+                            .w(78.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .fill(t.card)
+                            .border(1.0, t.card_border)
+                            .color(t.text)
+                            .on_edit(|s: &mut State| &mut s.simple_tuning.height)
+                            .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                s.autosave_simple_tuning_from_edits()
+                            }),
+                    )
+                    .child(tip(
+                        el().key("wi-wh-apply")
+                            .role("button")
+                            .label("Apply custom dimensions")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(7.0)
+                            .py(4.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .hover_fill(t.hover)
+                            .on_press(|s: &mut State| s.autosave_simple_tuning_from_edits())
+                            .child(text("Set").font(type_::MONO_CAPTION).color(t.text)),
+                        tips,
+                        "Apply custom width/height (press Enter in either field or click Set)",
+                    )),
+            );
 
         // Seed row with Refresh randomizer button (#14)
         let id_seed = id_for_cb.clone();
