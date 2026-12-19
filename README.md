@@ -45,6 +45,7 @@ docs/
     rust.md
     python-worker.md
     flux-wan.md
+  tasks/                   # Git-native task queue & single-worker loop (INBOX.md, ready/, done/)
 ```
 
 ## Roadmap

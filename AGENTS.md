@@ -12,7 +12,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/python-worker.md`](docs/context/python-worker.md) — Planned Python venv & JSONL stdio IPC.
 - [`docs/context/flux-wan.md`](docs/context/flux-wan.md) — Planned `FluxPipeline`, `WanPipeline`, and prompt expansion notes.
 
-Overview: [`docs/architecture.md`](docs/architecture.md).
+Overview: [`docs/architecture.md`](docs/architecture.md). Task queue & worker loop: [`docs/tasks/README.md`](docs/tasks/README.md).
 
 ## Commands
 

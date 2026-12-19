@@ -2,6 +2,7 @@
 
 - [architecture.md](architecture.md) — Minimal outline of the UI, IPC boundary, Python worker, and planned milestones.
 - [context/](context/README.md) — Distilled, short-context Markdown references for local LLMs (e.g., Qwen4).
+- [tasks/](tasks/README.md) — Minimal Git-native task queue (`INBOX.md`, `ready/`, `done/`) and worker loop protocol.
 
 ## Conventions
 
