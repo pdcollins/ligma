@@ -21,6 +21,7 @@ use rune::{
 
 use crate::config::AppConfig;
 use crate::hf::auth::{self, HfAuthState, TokenSource};
+use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::project::{Project, ProjectHandle};
 
 const TITLE_BAR_H: f32 = 36.0;
@@ -83,6 +84,7 @@ enum AppEvent {
     ProjectSaved(Result<String, String>),
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
+    HfCacheScanned(Result<Vec<CachedModel>, String>),
 }
 
 struct State {
@@ -96,6 +98,9 @@ struct State {
     project_open_path: TextEdit,
     hf_auth: HfAuthState,
     hf_token_input: SecretInput,
+    hf_cached_models: Vec<CachedModel>,
+    hf_cache_loaded: bool,
+    hf_cache_scanning: bool,
     waker: Option<Waker>,
     event_tx: Sender<AppEvent>,
     event_rx: Receiver<AppEvent>,
@@ -115,6 +120,9 @@ impl Default for State {
             project_open_path: TextEdit::default(),
             hf_auth: HfAuthState::SignedOut,
             hf_token_input: SecretInput::empty().single_line(),
+            hf_cached_models: Vec::new(),
+            hf_cache_loaded: false,
+            hf_cache_scanning: false,
             waker: None,
             event_tx,
             event_rx,
@@ -128,6 +136,9 @@ impl State {
             self.active_menu = None;
         } else {
             self.active_menu = Some(tab);
+            if tab == MenuTab::HuggingFace && !self.hf_cache_loaded && !self.hf_cache_scanning {
+                self.spawn_scan_hf_cache();
+            }
         }
     }
 
@@ -310,6 +321,22 @@ impl State {
         });
     }
 
+    fn spawn_scan_hf_cache(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        self.hf_cache_scanning = true;
+        self.status_text = "Scanning Hugging Face cache...".to_owned();
+        let hub_dir = cache::resolve_hf_hub_dir(self.config.hf_cache_dir.as_deref());
+        let overrides = self.config.model_categories.clone();
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("hf-cache-scan", move || {
+            let res = cache::scan_hf_cache(&hub_dir, &overrides).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::HfCacheScanned(res));
+            waker();
+        });
+    }
+
     fn apply_event(&mut self, event: AppEvent) -> bool {
         match event {
             AppEvent::ConfigLoaded(Ok(cfg)) => {
@@ -385,6 +412,19 @@ impl State {
             AppEvent::HfSignedOut(Err(err)) => {
                 self.hf_auth = HfAuthState::Error(err.clone());
                 self.status_text = format!("Hugging Face sign-out failed: {err}");
+                true
+            }
+            AppEvent::HfCacheScanned(Ok(models)) => {
+                let count = models.len();
+                self.hf_cached_models = models;
+                self.hf_cache_loaded = true;
+                self.hf_cache_scanning = false;
+                self.status_text = format!("HF cache: {count} models found");
+                true
+            }
+            AppEvent::HfCacheScanned(Err(err)) => {
+                self.hf_cache_scanning = false;
+                self.status_text = format!("HF cache scan failed: {err}");
                 true
             }
         }
@@ -1036,6 +1076,43 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         }
     };
 
+    let mut cache_section = col().key("hf-cache-section").w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(
+                text("DOWNLOADED MODELS")
+                    .font(type_::SECTION)
+                    .color(t.text_secondary),
+            )
+            .child(action_button(
+                "hf-cache-refresh",
+                if s.hf_cache_scanning {
+                    "Scanning..."
+                } else {
+                    "Refresh"
+                },
+                t.control_track,
+                t.text,
+                |s: &mut State| s.spawn_scan_hf_cache(),
+            )),
+    );
+
+    for category in ModelCategory::PRIMARY {
+        cache_section = cache_section.child(hf_category_group(category, &s.hf_cached_models, t));
+    }
+    if s.hf_cached_models
+        .iter()
+        .any(|m| m.category == ModelCategory::Other)
+    {
+        cache_section = cache_section.child(hf_category_group(
+            ModelCategory::Other,
+            &s.hf_cached_models,
+            t,
+        ));
+    }
+
     col()
         .key("hf-drawer")
         .w_full()
@@ -1046,6 +1123,70 @@ fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                 .color(t.text_secondary),
         )
         .child(auth_card)
+        .child(cache_section)
+}
+
+fn hf_category_group(category: ModelCategory, models: &[CachedModel], t: Theme) -> El {
+    let items: Vec<&CachedModel> = models.iter().filter(|m| m.category == category).collect();
+    let group_key = match category {
+        ModelCategory::LocalInference => "hf-cat-local",
+        ModelCategory::ImageGeneration => "hf-cat-image",
+        ModelCategory::VideoGeneration => "hf-cat-video",
+        ModelCategory::Other => "hf-cat-other",
+    };
+
+    let mut card = col()
+        .key(group_key)
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(text(category.label()).font(type_::LABEL).color(t.text))
+                .child(
+                    text(items.len().to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        );
+
+    if items.is_empty() {
+        card = card.child(
+            text("No cached models")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    } else {
+        for model in items {
+            card = card.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(model.repo_id.clone())
+                            .shrink()
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(cache::format_bytes(model.size_bytes))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    ),
+            );
+        }
+    }
+
+    card
 }
 
 fn field_input(key: &'static str, edit: &TextEdit, placeholder: &'static str, t: Theme) -> El {
@@ -1149,7 +1290,35 @@ fn main() {
             }),
             ("hf", |s| {
                 s.active_menu = Some(MenuTab::HuggingFace);
-                s.status_text = "Hugging Face settings".to_owned();
+                s.hf_auth = HfAuthState::SignedIn {
+                    username: "patrick".to_owned(),
+                    source: TokenSource::CachedFile,
+                };
+                s.hf_cache_loaded = true;
+                s.hf_cached_models = vec![
+                    CachedModel {
+                        repo_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
+                        category: ModelCategory::LocalInference,
+                        size_bytes: 5_368_709_120,
+                        snapshot_count: 1,
+                        path: PathBuf::from("/cache/qwen3"),
+                    },
+                    CachedModel {
+                        repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                        category: ModelCategory::ImageGeneration,
+                        size_bytes: 29_527_900_160,
+                        snapshot_count: 1,
+                        path: PathBuf::from("/cache/flux2"),
+                    },
+                    CachedModel {
+                        repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+                        category: ModelCategory::VideoGeneration,
+                        size_bytes: 14_495_514_624,
+                        snapshot_count: 1,
+                        path: PathBuf::from("/cache/wan22"),
+                    },
+                ];
+                s.status_text = "HF cache: 3 models found".to_owned();
             }),
             ("light", |s| {
                 s.config.dark_mode = false;
@@ -1315,6 +1484,23 @@ mod tests {
         rt.pointer_up(hx, hy);
         rt.frame(1.0 / 60.0);
         assert!(rt.find("hf-logout-btn").is_some());
+        assert!(rt.find("hf-cat-local").is_some());
+        assert!(rt.find("hf-cat-image").is_some());
+        assert!(rt.find("hf-cat-video").is_some());
+        assert!(rt.find("hf-cache-refresh").is_some());
+
+        assert!(
+            rt.state
+                .apply_event(AppEvent::HfCacheScanned(Ok(vec![CachedModel {
+                    repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                    category: ModelCategory::ImageGeneration,
+                    size_bytes: 1024,
+                    snapshot_count: 1,
+                    path: PathBuf::from("/tmp/flux"),
+                }])))
+        );
+        assert_eq!(rt.state.hf_cached_models.len(), 1);
+        assert_eq!(rt.state.status_text, "HF cache: 1 models found");
     }
 
     #[test]
