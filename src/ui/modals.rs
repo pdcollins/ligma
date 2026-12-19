@@ -1,0 +1,839 @@
+//! Modal dialogs and right-click context menu overlays.
+
+use std::path::PathBuf;
+
+use rune::tok::{self, Theme, motion, radius, type_};
+use rune::{
+    Color, Cursor, El, FileDialogOptions, ScrollSpec, Tx, col, el, hairline, icon, row, text,
+};
+
+use crate::hardware::WarningSeverity;
+use crate::hf::cache::{self, CachedModel};
+use crate::icons::ICON_FOLDER;
+use crate::project;
+use crate::ui::widgets::{field_input, primary_button, secondary_button, secondary_button_tx, tip};
+use crate::workspace::TreeSelection;
+use crate::{
+    ContextMenuState, ContextMenuTarget, PreflightPromptState, State, default_projects_parent_dir,
+};
+
+pub(crate) fn context_menu_overlay(
+    s: &State,
+    menu: &ContextMenuState,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let Some(handle) = &s.active_project else {
+        return el();
+    };
+    let menu_w = 216.0;
+    let menu_h = 230.0;
+    let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
+    let top = menu.y.clamp(8.0, (s.window_size.1 - menu_h - 8.0).max(8.0));
+    let danger = tok::accent(2, s.config.dark_mode);
+
+    let card = match &menu.target {
+        ContextMenuTarget::WorkItem { work_item_id } => {
+            let Some((idx, item)) = handle
+                .project
+                .work_items
+                .iter()
+                .enumerate()
+                .find(|(_, w)| w.id == *work_item_id)
+            else {
+                return el();
+            };
+            let has_report = s.work_item_reports.contains_key(&item.id);
+            let id_rename = item.id.clone();
+            let id_run = item.id.clone();
+            let id_tuning = item.id.clone();
+            let id_browse = item.id.clone();
+            let id_report = item.id.clone();
+
+            let mut c = col()
+                .key("work-item-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item(
+                    "ctx-rename",
+                    "Rename",
+                    t.text,
+                    t.hover,
+                    move |s| s.begin_rename_work_item(id_rename.clone()),
+                ))
+                .child(context_menu_item(
+                    "ctx-run-one",
+                    "Run This Item",
+                    accent,
+                    t.hover,
+                    move |s| s.spawn_run_single_work_item(id_run.clone()),
+                ))
+                .child(context_menu_item(
+                    "ctx-toggle-queue",
+                    if item.queued {
+                        "Remove from Queue"
+                    } else {
+                        "Add to Queue"
+                    },
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.toggle_work_item_queued(idx);
+                    },
+                ))
+                .child(context_menu_item_tx(
+                    "ctx-add-ref-file",
+                    "Add Reference File...",
+                    t.text,
+                    t.hover,
+                    move |s, tx| {
+                        s.context_menu = None;
+                        s.open_reference_file_picker(id_browse.clone(), tx);
+                    },
+                ))
+                .child(context_menu_item(
+                    "ctx-open-tuning",
+                    "Edit Tuning",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.expanded_items.insert(id_tuning.clone());
+                        s.select_tree_node(TreeSelection::WorkItemConfig(id_tuning.clone()));
+                    },
+                ))
+                .child(context_menu_item(
+                    "ctx-duplicate",
+                    "Duplicate",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.duplicate_work_item(idx);
+                    },
+                ));
+
+            if idx > 0 {
+                c = c.child(context_menu_item(
+                    "ctx-chain-prev",
+                    "Chain Previous Output",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.chain_previous_work_item(idx);
+                    },
+                ));
+            }
+            if has_report {
+                c = c.child(context_menu_item(
+                    "ctx-view-report",
+                    "View Error Report",
+                    danger,
+                    t.hover,
+                    move |s| s.show_work_item_report(&id_report),
+                ));
+            }
+            c.child(hairline(t.separator)).child(context_menu_item(
+                "ctx-delete",
+                "Delete Work Item",
+                danger,
+                danger.alpha(0.18),
+                move |s| {
+                    s.context_menu = None;
+                    s.delete_work_item(idx);
+                },
+            ))
+        }
+        ContextMenuTarget::Output {
+            rel_path,
+            output_record_id,
+            from_preview,
+        } => {
+            let rel_show = rel_path.clone();
+            let rel_export = rel_path.clone();
+            let rel_preview = rel_path.clone();
+
+            let mut c = col()
+                .key("output-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top);
+
+            if !from_preview {
+                c = c.child(context_menu_item(
+                    "ctx-output-preview",
+                    "Preview Output",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.select_tree_node(TreeSelection::OutputFile(rel_preview.clone()));
+                    },
+                ));
+            }
+
+            c = c
+                .child(context_menu_item(
+                    "ctx-output-reveal",
+                    "Show in File Browser",
+                    t.text,
+                    t.hover,
+                    move |s| s.spawn_reveal_in_file_browser(rel_show.clone()),
+                ))
+                .child(context_menu_item_tx(
+                    "ctx-output-export",
+                    "Export to Location...",
+                    accent,
+                    t.hover,
+                    move |s, tx| s.open_export_file_dialog(rel_export.clone(), tx),
+                ));
+
+            if let Some(rec_id) = output_record_id.clone() {
+                c = c.child(hairline(t.separator)).child(context_menu_item(
+                    "ctx-output-restore",
+                    "Restore Work Item(s)",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s| s.restore_work_item_from_output(rec_id.clone()),
+                ));
+            }
+            c
+        }
+        ContextMenuTarget::ReferenceInput {
+            work_item_id,
+            input_idx,
+            rel_path,
+        } => {
+            let id_prev = work_item_id.clone();
+            let id_rm = work_item_id.clone();
+            let idx_copy = *input_idx;
+
+            let mut c = col()
+                .key("ref-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item(
+                    "ctx-ref-preview",
+                    "Preview Reference",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        s.select_tree_node(TreeSelection::WorkItemInput {
+                            work_item_id: id_prev.clone(),
+                            input_idx: idx_copy,
+                        });
+                    },
+                ));
+
+            if let Some(rel) = rel_path.clone() {
+                c = c.child(context_menu_item(
+                    "ctx-ref-reveal",
+                    "Show in File Browser",
+                    t.text,
+                    t.hover,
+                    move |s| s.spawn_reveal_in_file_browser(rel.clone()),
+                ));
+            }
+
+            c.child(hairline(t.separator)).child(context_menu_item(
+                "ctx-ref-remove",
+                "Remove Reference",
+                danger,
+                danger.alpha(0.18),
+                move |s| {
+                    s.context_menu = None;
+                    if let Some(h) = s.active_project.as_mut()
+                        && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_rm)
+                        && idx_copy < wi.inputs.len()
+                    {
+                        wi.inputs.remove(idx_copy);
+                        s.sync_json_editor_from_selection();
+                        s.mark_project_dirty();
+                        s.spawn_save_project();
+                    }
+                },
+            ))
+        }
+    };
+
+    el().key("context-menu-backdrop")
+        .w_full()
+        .h_full()
+        .absolute(0.0, 0.0)
+        .on_press(|s: &mut State| s.context_menu = None)
+        .child(card)
+}
+
+fn context_menu_item<F>(
+    key: &'static str,
+    label_text: &'static str,
+    text_color: Color,
+    hover_bg: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(label_text)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(4.0)
+        .hover_fill(hover_bg)
+        .on_press(on_press)
+        .child(text(label_text).font(type_::LABEL).color(text_color))
+}
+
+fn context_menu_item_tx<F>(
+    key: &'static str,
+    label_text: &'static str,
+    text_color: Color,
+    hover_bg: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State, &mut Tx) + 'static,
+{
+    el().key(key)
+        .role("button")
+        .label(label_text)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .radius(4.0)
+        .hover_fill(hover_bg)
+        .on_press(on_press)
+        .child(text(label_text).font(type_::LABEL).color(text_color))
+}
+
+pub(crate) fn clear_outputs_confirm_modal(s: &State, t: Theme, accent: Color) -> El {
+    let danger = tok::accent(2, s.config.dark_mode);
+    let file_count = s.project_files.outputs.len();
+    let hist_count = s
+        .active_project
+        .as_ref()
+        .map(|h| h.project.output_history.len())
+        .unwrap_or(0);
+    let total_size = cache::format_bytes(s.project_files.outputs_bytes);
+
+    let dialog = col()
+        .key("clear-outputs-modal")
+        .w(430.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            text("Clear All Outputs?")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "This will permanently delete {file_count} output file(s) ({total_size}) from outputs/ and clear {hist_count} saved output snapshot(s). Your work items and reference assets will not be affected."
+            ))
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Esc to cancel")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(secondary_button(
+                            "clear-outputs-cancel",
+                            "Cancel",
+                            t,
+                            accent,
+                            |s: &mut State| s.clear_outputs_modal_open = false,
+                        ))
+                        .child(
+                            el().key("clear-outputs-confirm")
+                                .role("button")
+                                .label("Confirm clear all outputs")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(radius::SM)
+                                .fill(danger)
+                                .hover_fill(danger.mix(Color::WHITE, 0.14))
+                                .press_fill(danger.mix(Color::BLACK, 0.14))
+                                .on_press(|s: &mut State| s.spawn_clear_all_outputs())
+                                .child(
+                                    text("Clear All Outputs")
+                                        .font(type_::LABEL)
+                                        .color(t.knob),
+                                ),
+                        ),
+                ),
+        );
+
+    el().key("clear-outputs-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 150))
+        .child(dialog)
+}
+
+pub(crate) fn hf_delete_confirm_modal(
+    model: &CachedModel,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let model_to_delete = model.clone();
+    let size_label = cache::format_bytes(model.size_bytes);
+
+    let dialog = col()
+        .key("hf-delete-modal")
+        .w(420.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            text("Delete cached model?")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "This removes {} ({}) from your local Hugging Face cache. You can re-download it later.",
+                model.repo_id, size_label
+            ))
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Esc to cancel")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(secondary_button(
+                            "hf-delete-cancel",
+                            "Cancel",
+                            t,
+                            accent,
+                            |s: &mut State| s.hf_confirm_delete = None,
+                        ))
+                        .child(
+                            el().key("hf-delete-confirm")
+                                .role("button")
+                                .label("Confirm delete model")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(radius::SM)
+                                .center()
+                                .fill(danger)
+                                .hover_fill(danger.mix(Color::WHITE, 0.14))
+                                .press_fill(danger.mix(Color::BLACK, 0.14))
+                                .motion(motion::SNAPPY)
+                                .on_press(move |s: &mut State| {
+                                    s.spawn_delete_hf_model(model_to_delete.clone());
+                                })
+                                .child(text("Delete").font(type_::LABEL).color(t.knob)),
+                        ),
+                ),
+        );
+
+    el().key("hf-delete-modal-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 145))
+        .child(dialog)
+}
+
+pub(crate) fn preflight_warning_modal(
+    pf: &PreflightPromptState,
+    dark: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let warn_color = tok::accent(3, dark);
+    let ids_for_run = pf.target_ids.clone();
+
+    let mut list = col()
+        .w_full()
+        .max_h(280.0)
+        .scroll(ScrollSpec::default())
+        .gap(8.0);
+
+    for (idx, w) in pf.warnings.iter().enumerate() {
+        let (tag, col_c) = match w.severity {
+            WarningSeverity::Critical => ("CRITICAL", danger),
+            WarningSeverity::Warning => ("WARNING", warn_color),
+        };
+        list = list.child(
+            col()
+                .key(format!("preflight-warn-{idx}"))
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(radius::SM)
+                .fill(col_c.alpha(0.11))
+                .border(1.0, col_c.alpha(0.4))
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .fill(col_c.alpha(0.22))
+                                .child(text(tag).font(type_::MONO_CAPTION).color(col_c)),
+                        )
+                        .child(
+                            text(format!("[{}] {}", w.scope, w.title))
+                                .shrink()
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    text(w.suggestion.clone())
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+
+    let mut action_row = row().gap(8.0).items_center();
+    action_row = action_row.child(tip(
+        secondary_button("preflight-cancel", "Cancel & Adjust", t, accent, |s| {
+            s.preflight_modal = None;
+        }),
+        tips,
+        "Close this dialog so you can adjust System Config or Tuning settings first",
+    ));
+    if pf.missing_deps {
+        action_row = action_row.child(tip(
+            primary_button(
+                "preflight-install-deps",
+                "Install Missing Deps",
+                accent,
+                t.knob,
+                |s| s.spawn_install_dependencies(),
+            ),
+            tips,
+            "Open Settings and automatically create .venv with PyTorch, Diffusers, and FFmpeg",
+        ));
+    }
+    action_row = action_row.child(tip(
+        el().key("preflight-run-anyway")
+            .role("button")
+            .label("Run Anyway")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(12.0)
+            .py(6.0)
+            .radius(radius::SM)
+            .fill(if pf.missing_deps { t.card } else { warn_color })
+            .hover_fill(if pf.missing_deps {
+                t.hover
+            } else {
+                warn_color.mix(Color::WHITE, 0.14)
+            })
+            .border(
+                1.0,
+                if pf.missing_deps {
+                    t.card_border
+                } else {
+                    warn_color
+                },
+            )
+            .on_press(move |s: &mut State| s.execute_planned_queue(ids_for_run.clone()))
+            .child(
+                text("Run Anyway")
+                    .font(type_::LABEL)
+                    .color(if pf.missing_deps { t.text } else { t.knob }),
+            ),
+        tips,
+        "Ignore warnings and start queue execution anyway",
+    ));
+
+    let dialog = col()
+        .key("preflight-modal")
+        .w(540.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Queue Preflight Warnings")
+                        .font(type_::TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    text(format!("{} issue(s)", pf.warnings.len()))
+                        .font(type_::MONO_CAPTION)
+                        .color(warn_color),
+                ),
+        )
+        .child(
+            text("One or more queued settings or dependencies may fail on your detected hardware:")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(list)
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Esc to cancel")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                )
+                .child(action_row),
+        );
+
+    el().key("preflight-modal-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 150))
+        .child(dialog)
+}
+
+pub(crate) fn new_project_modal(s: &State, t: Theme, accent: Color) -> El {
+    let preview_path = s
+        .resolved_new_project_dir()
+        .map(|p| p.join(project::PROJECT_FILE).display().to_string())
+        .unwrap_or_else(|| "Select a directory...".to_owned());
+
+    let mut dialog = col()
+        .key("new-project-modal")
+        .w(460.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(icon(&ICON_FOLDER, 16.0).color(accent))
+                        .child(text("New Project").font(type_::TITLE).color(t.text)),
+                )
+                .child(
+                    el().key("new-project-modal-close")
+                        .role("button")
+                        .label("Close New Project dialog")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(26.0, 26.0)
+                        .radius(radius::SM)
+                        .center()
+                        .hover_fill(t.hover)
+                        .press_fill(t.press)
+                        .on_press(|s: &mut State| s.close_new_project_modal())
+                        .child(text("x").font(type_::LABEL).color(t.text_secondary)),
+                ),
+        )
+        .child(hairline(t.separator))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("Project name").font(type_::LABEL).color(t.text))
+                .child(
+                    field_input(
+                        "modal-project-name",
+                        &s.project_new_name,
+                        "e.g. Winter Poster",
+                        t,
+                    )
+                    .on_edit(|s: &mut State| &mut s.project_new_name)
+                    .on_submit(|s: &mut State, _tx| s.submit_new_project_modal()),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(text("Location").font(type_::LABEL).color(t.text))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            field_input(
+                                "modal-project-dir",
+                                &s.project_new_dir,
+                                "Choose parent folder...",
+                                t,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_edit(|s: &mut State| &mut s.project_new_dir),
+                        )
+                        .child(secondary_button_tx(
+                            "modal-project-browse",
+                            "Browse...",
+                            t,
+                            accent,
+                            |s, tx| {
+                                let current = s.project_new_dir.text.trim();
+                                let start_dir = if !current.is_empty() {
+                                    Some(PathBuf::from(current))
+                                } else {
+                                    Some(default_projects_parent_dir(s.active_project.as_ref()))
+                                };
+                                let opts = FileDialogOptions {
+                                    title: "Choose parent directory for new project".to_owned(),
+                                    directory: start_dir,
+                                    ..FileDialogOptions::default()
+                                };
+                                tx.open_folder::<State>(opts, |s, result, _tx| match result {
+                                    Ok(Some(path)) => {
+                                        s.project_new_dir.text = path.display().to_string();
+                                        s.new_project_error = None;
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        s.new_project_error =
+                                            Some(format!("Folder browser error: {err}"));
+                                    }
+                                });
+                            },
+                        )),
+                )
+                .child(
+                    text(format!("Will create: {preview_path}"))
+                        .key("modal-project-preview")
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                ),
+        );
+
+    if let Some(err) = &s.new_project_error {
+        dialog = dialog.child(
+            text(err.clone())
+                .key("modal-project-error")
+                .font(type_::MONO_CAPTION)
+                .color(tok::accent(2, s.config.dark_mode))
+                .wrap(),
+        );
+    }
+
+    dialog = dialog.child(hairline(t.separator)).child(
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(
+                text("Esc to cancel")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(secondary_button(
+                        "modal-project-cancel",
+                        "Cancel",
+                        t,
+                        accent,
+                        |s: &mut State| s.close_new_project_modal(),
+                    ))
+                    .child(primary_button(
+                        "modal-project-create",
+                        "Create Project",
+                        accent,
+                        t.knob,
+                        |s: &mut State| s.submit_new_project_modal(),
+                    )),
+            ),
+    );
+
+    el().key("new-project-modal-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 145))
+        .child(dialog)
+}

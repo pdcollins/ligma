@@ -2,8 +2,6 @@
 //! Separates project-level hardware/offload `SystemConfig` from per-`WorkItem` creative
 //! prompts, inputs (including output-to-input chaining), models, and tuning parameters.
 
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -62,13 +60,6 @@ pub enum DeviceMode {
 }
 
 impl DeviceMode {
-    pub const ALL: [DeviceMode; 4] = [
-        DeviceMode::Auto,
-        DeviceMode::Cuda,
-        DeviceMode::Mps,
-        DeviceMode::Cpu,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             DeviceMode::Auto => "Auto",
@@ -89,8 +80,6 @@ pub enum DTypeMode {
 }
 
 impl DTypeMode {
-    pub const ALL: [DTypeMode; 3] = [DTypeMode::Bfloat16, DTypeMode::Float16, DTypeMode::Float32];
-
     pub fn label(self) -> &'static str {
         match self {
             DTypeMode::Bfloat16 => "bfloat16",
@@ -111,13 +100,6 @@ pub enum OffloadMode {
 }
 
 impl OffloadMode {
-    pub const ALL: [OffloadMode; 4] = [
-        OffloadMode::SequentialCpu,
-        OffloadMode::GroupLeaf,
-        OffloadMode::ModelCpu,
-        OffloadMode::None,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             OffloadMode::None => "None (Full GPU)",
@@ -138,12 +120,6 @@ pub enum QuantizationMode {
 }
 
 impl QuantizationMode {
-    pub const ALL: [QuantizationMode; 3] = [
-        QuantizationMode::None,
-        QuantizationMode::BnbNf4,
-        QuantizationMode::Gguf,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             QuantizationMode::None => "None",
@@ -310,19 +286,6 @@ impl ModelAdapter {
             ModelAdapter::Wan22 => "Wan 2.2 / 2.1 Video",
             ModelAdapter::VideoConcat => "Video Concat (ffmpeg)",
             ModelAdapter::Mock => "Mock (Test)",
-        }
-    }
-
-    pub fn for_kind(kind: WorkItemKind) -> &'static [ModelAdapter] {
-        match kind {
-            WorkItemKind::ImageGenerate => &[
-                ModelAdapter::Flux2KleinKv,
-                ModelAdapter::Ideogram46,
-                ModelAdapter::QwenImageEdit,
-                ModelAdapter::Mock,
-            ],
-            WorkItemKind::VideoGenerate => &[ModelAdapter::Wan22, ModelAdapter::Mock],
-            WorkItemKind::VideoConcat => &[ModelAdapter::VideoConcat],
         }
     }
 
@@ -1098,14 +1061,6 @@ impl Project {
         self.validate()?;
         Ok(serde_json::to_string_pretty(self)?)
     }
-}
-
-/// Lists relative file paths inside a project subdirectory (`prompts`, `assets`, `outputs`).
-pub fn list_relative_files(project_root: &Path, sub_dir: &str) -> Vec<String> {
-    list_relative_files_with_sizes(project_root, sub_dir)
-        .into_iter()
-        .map(|(p, _)| p)
-        .collect()
 }
 
 /// Lists `(relative_path, size_bytes)` pairs inside a project subdirectory.

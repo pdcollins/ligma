@@ -17,6 +17,8 @@ mod network;
 mod project;
 mod prompt_expand;
 mod queue;
+mod scenes;
+mod ui;
 mod worker;
 mod workspace;
 
@@ -27,11 +29,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
-    Align, AppSpec, Color, Cursor, Cx, Drag, El, FileDialogOptions, Icon, ImageCache, Key,
-    KeyEvent, Latest, Phase, PointerPress, ScrollSpec, SecretInput, SurfaceFit, TextEdit, Tx,
-    Waker, col, el, hairline, icon, row, secret_input, text, text_input,
+    AppSpec, FileDialogOptions, Icon, ImageCache, Key, KeyEvent, Latest, SecretInput, TextEdit, Tx,
+    Waker,
 };
 
 use crate::config::{AppConfig, RememberedServer};
@@ -40,14 +40,14 @@ use crate::hardware::{HardwareProfile, PreflightWarning, WarningSeverity};
 use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadEvent, DownloadState, HubModelResult};
-use crate::icons::{ICON_APP_L, ICON_FOLDER, ICON_HELP, ICON_SETTINGS};
+use crate::icons::{ICON_FOLDER, ICON_HELP, ICON_SETTINGS};
 use crate::network::{
-    DiscoveredServer, JobCoordinator, JobPhase, LanServerHandle, LanSetupReport, LocalNodeSnapshot,
+    DiscoveredServer, JobCoordinator, LanServerHandle, LanSetupReport, LocalNodeSnapshot,
     QueuedJobSummary, ServerInfo,
 };
 use crate::project::{
-    DTypeMode, DeviceMode, InputRole, ModelAdapter, OffloadMode, Project, ProjectHandle,
-    PromptFormat, QuantizationMode, SystemConfig, WorkInput, WorkItem, WorkItemKind,
+    InputRole, ModelAdapter, Project, ProjectHandle, SystemConfig, WorkInput, WorkItem,
+    WorkItemKind,
 };
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
@@ -56,21 +56,21 @@ use crate::workspace::{
     TreeSelection,
 };
 
-const TITLE_BAR_H: f32 = 36.0;
-const STATUS_BAR_H: f32 = 26.0;
-const MENU_RAIL_W: f32 = 48.0;
+pub(crate) const TITLE_BAR_H: f32 = 36.0;
+pub(crate) const STATUS_BAR_H: f32 = 26.0;
+pub(crate) const MENU_RAIL_W: f32 = 48.0;
 const DEFAULT_DRAWER_W: f32 = 304.0;
-const MIN_DRAWER_W: f32 = 256.0;
-const MAX_DRAWER_W: f32 = 580.0;
+pub(crate) const MIN_DRAWER_W: f32 = 256.0;
+pub(crate) const MAX_DRAWER_W: f32 = 580.0;
 const DEFAULT_SIZE_COL_W: f32 = 66.0;
-const MIN_SIZE_COL_W: f32 = 52.0;
-const MAX_SIZE_COL_W: f32 = 160.0;
-const DELETE_COL_W: f32 = 24.0;
-const MIN_SPLIT_FRAC: f32 = 0.22;
-const MAX_SPLIT_FRAC: f32 = 0.78;
+pub(crate) const MIN_SIZE_COL_W: f32 = 52.0;
+pub(crate) const MAX_SIZE_COL_W: f32 = 160.0;
+pub(crate) const DELETE_COL_W: f32 = 24.0;
+pub(crate) const MIN_SPLIT_FRAC: f32 = 0.22;
+pub(crate) const MAX_SPLIT_FRAC: f32 = 0.78;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MenuTab {
+pub(crate) enum MenuTab {
     Settings,
     Projects,
     HuggingFace,
@@ -78,9 +78,10 @@ enum MenuTab {
 }
 
 impl MenuTab {
-    const TOP: [MenuTab; 3] = [MenuTab::Settings, MenuTab::Projects, MenuTab::HuggingFace];
+    pub(crate) const TOP: [MenuTab; 3] =
+        [MenuTab::Settings, MenuTab::Projects, MenuTab::HuggingFace];
 
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             MenuTab::Settings => "menu-settings",
             MenuTab::Projects => "menu-projects",
@@ -89,7 +90,7 @@ impl MenuTab {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             MenuTab::Settings => "Settings",
             MenuTab::Projects => "Projects",
@@ -98,7 +99,7 @@ impl MenuTab {
         }
     }
 
-    fn icon(self) -> Option<&'static Icon> {
+    pub(crate) fn icon(self) -> Option<&'static Icon> {
         match self {
             MenuTab::Settings => Some(&ICON_SETTINGS),
             MenuTab::Projects => Some(&ICON_FOLDER),
@@ -108,7 +109,7 @@ impl MenuTab {
     }
 }
 
-enum AppEvent {
+pub(crate) enum AppEvent {
     ConfigLoaded(Result<AppConfig, String>),
     ConfigSaved(Result<(), String>),
     HardwareDetected(HardwareProfile),
@@ -159,33 +160,33 @@ enum AppEvent {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum RemoteServerState {
+pub(crate) enum RemoteServerState {
     Connecting,
     Connected(Box<ServerInfo>),
     Offline(String),
 }
 
 #[derive(Clone, Debug)]
-struct PreflightPromptState {
-    target_ids: Vec<String>,
-    warnings: Vec<PreflightWarning>,
-    missing_deps: bool,
+pub(crate) struct PreflightPromptState {
+    pub(crate) target_ids: Vec<String>,
+    pub(crate) warnings: Vec<PreflightWarning>,
+    pub(crate) missing_deps: bool,
 }
 
 #[derive(Default)]
-struct SimpleSystemEdits {
-    python_bin: TextEdit,
-    max_reference_dim: TextEdit,
-    llm_server_bin: TextEdit,
-    llm_model_id: TextEdit,
-    llm_ctx_size: TextEdit,
-    llm_gpu_layers: TextEdit,
-    llm_temperature: TextEdit,
-    llm_max_tokens: TextEdit,
+pub(crate) struct SimpleSystemEdits {
+    pub(crate) python_bin: TextEdit,
+    pub(crate) max_reference_dim: TextEdit,
+    pub(crate) llm_server_bin: TextEdit,
+    pub(crate) llm_model_id: TextEdit,
+    pub(crate) llm_ctx_size: TextEdit,
+    pub(crate) llm_gpu_layers: TextEdit,
+    pub(crate) llm_temperature: TextEdit,
+    pub(crate) llm_max_tokens: TextEdit,
 }
 
 impl SimpleSystemEdits {
-    fn from_system(sys: &SystemConfig) -> Self {
+    pub(crate) fn from_system(sys: &SystemConfig) -> Self {
         Self {
             python_bin: TextEdit::new(&sys.python_bin),
             max_reference_dim: TextEdit::new(sys.max_reference_dim.to_string()),
@@ -198,7 +199,7 @@ impl SimpleSystemEdits {
         }
     }
 
-    fn apply_to(&self, sys: &mut SystemConfig) -> Result<(), String> {
+    pub(crate) fn apply_to(&self, sys: &mut SystemConfig) -> Result<(), String> {
         let py = self.python_bin.text.trim();
         if !py.is_empty() {
             sys.python_bin = py.to_owned();
@@ -250,25 +251,25 @@ impl SimpleSystemEdits {
 }
 
 #[derive(Default)]
-struct SimpleTuningEdits {
-    model_id: TextEdit,
-    seed: TextEdit,
-    steps: TextEdit,
-    width: TextEdit,
-    height: TextEdit,
-    guidance_scale: TextEdit,
-    guidance_scale_2: TextEdit,
-    true_cfg_scale: TextEdit,
-    flow_shift: TextEdit,
-    num_frames: TextEdit,
-    fps: TextEdit,
-    num_images: TextEdit,
-    lora_weights: TextEdit,
-    output_path: TextEdit,
+pub(crate) struct SimpleTuningEdits {
+    pub(crate) model_id: TextEdit,
+    pub(crate) seed: TextEdit,
+    pub(crate) steps: TextEdit,
+    pub(crate) width: TextEdit,
+    pub(crate) height: TextEdit,
+    pub(crate) guidance_scale: TextEdit,
+    pub(crate) guidance_scale_2: TextEdit,
+    pub(crate) true_cfg_scale: TextEdit,
+    pub(crate) flow_shift: TextEdit,
+    pub(crate) num_frames: TextEdit,
+    pub(crate) fps: TextEdit,
+    pub(crate) num_images: TextEdit,
+    pub(crate) lora_weights: TextEdit,
+    pub(crate) output_path: TextEdit,
 }
 
 impl SimpleTuningEdits {
-    fn from_item(item: &WorkItem) -> Self {
+    pub(crate) fn from_item(item: &WorkItem) -> Self {
         let opt_f32 = |v: Option<f32>| v.map(|n| format!("{n}")).unwrap_or_default();
         let opt_u32 = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_default();
         Self {
@@ -289,7 +290,7 @@ impl SimpleTuningEdits {
         }
     }
 
-    fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
+    pub(crate) fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
         let caps = item.adapter.capabilities(&item.model_id);
 
         let mid = self.model_id.text.trim();
@@ -392,7 +393,7 @@ impl SimpleTuningEdits {
 }
 
 #[derive(Clone, Debug)]
-enum ContextMenuTarget {
+pub(crate) enum ContextMenuTarget {
     WorkItem {
         work_item_id: String,
     },
@@ -409,97 +410,97 @@ enum ContextMenuTarget {
 }
 
 #[derive(Clone, Debug)]
-struct ContextMenuState {
-    target: ContextMenuTarget,
-    x: f32,
-    y: f32,
+pub(crate) struct ContextMenuState {
+    pub(crate) target: ContextMenuTarget,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
 }
 
 type SearchReply = Result<(String, Vec<HubModelResult>), String>;
 
-struct State {
-    active_project: Option<ProjectHandle>,
-    status_text: String,
-    active_menu: Option<MenuTab>,
-    window_size: (f32, f32),
-    drawer_width: f32,
-    workspace_split_frac: f32,
-    main_split_w: f32,
-    workspace_editor_split_frac: f32,
-    workspace_panel_h: f32,
-    hf_size_col_w: f32,
-    config: AppConfig,
-    config_path: PathBuf,
-    settings_edit_mode: ConfigEditMode,
-    settings_json_edit: TextEdit,
-    settings_json_error: Option<String>,
-    settings_hf_cache_edit: TextEdit,
-    settings_autosave_interval_edit: TextEdit,
-    new_project_modal_open: bool,
-    new_project_error: Option<String>,
-    clear_outputs_modal_open: bool,
-    project_new_name: TextEdit,
-    project_new_dir: TextEdit,
-    project_open_path: TextEdit,
-    project_files: ProjectFilesSnapshot,
-    project_dirty: bool,
-    autosave_gen: u64,
-    autosave_in_flight: bool,
-    tree_selection: TreeSelection,
-    expanded_items: ExpandedWorkItems,
-    editor_config_mode: ConfigEditMode,
-    open_dropdown: Option<String>,
-    editor_text: TextEdit,
-    editor_error: Option<String>,
-    simple_sys: SimpleSystemEdits,
-    simple_tuning: SimpleTuningEdits,
-    renaming_work_item_id: Option<String>,
-    rename_edit: TextEdit,
-    context_menu: Option<ContextMenuState>,
-    work_item_states: BTreeMap<String, WorkItemRunState>,
-    work_item_reports: BTreeMap<String, ExecutionReport>,
-    hardware: Option<HardwareProfile>,
-    deps: DependencyReport,
-    dep_installing: bool,
-    dep_install_cancel: Option<Arc<AtomicBool>>,
-    dep_install_status: String,
-    dep_install_logs: Vec<String>,
-    preflight_modal: Option<PreflightPromptState>,
-    kb_article_id: String,
-    kb_search: TextEdit,
-    queue_running: bool,
-    queue_cancel: Option<Arc<AtomicBool>>,
-    active_local_job_id: Option<String>,
-    node_snapshot: Arc<RwLock<LocalNodeSnapshot>>,
-    job_coordinator: Arc<JobCoordinator>,
-    coordinator_queue: Vec<QueuedJobSummary>,
-    lan_server: Option<LanServerHandle>,
-    lan_server_error: Option<String>,
-    lan_setup: LanSetupReport,
-    lan_initializing: bool,
-    settings_server_port_edit: TextEdit,
-    settings_server_name_edit: TextEdit,
-    client_manual_addr_edit: TextEdit,
-    lan_scanning: bool,
-    discovered_servers: Vec<DiscoveredServer>,
-    remote_server_states: BTreeMap<String, RemoteServerState>,
-    image_cache: Option<ImageCache>,
-    preview: PreviewContent,
-    hf_auth: HfAuthState,
-    hf_token_input: SecretInput,
-    hf_cached_models: Vec<CachedModel>,
-    hf_cache_loaded: bool,
-    hf_cache_scanning: bool,
-    hf_confirm_delete: Option<CachedModel>,
-    hf_search_input: TextEdit,
-    hf_search_filter: Option<ModelCategory>,
-    hf_search_results: Vec<HubModelResult>,
-    hf_search_error: Option<String>,
-    hf_search_latest: Option<Latest<SearchReply>>,
-    hf_download: DownloadState,
-    waker: Option<Waker>,
-    event_tx: Sender<AppEvent>,
-    event_rx: Receiver<AppEvent>,
+pub(crate) struct State {
+    pub(crate) active_project: Option<ProjectHandle>,
+    pub(crate) status_text: String,
+    pub(crate) active_menu: Option<MenuTab>,
+    pub(crate) window_size: (f32, f32),
+    pub(crate) drawer_width: f32,
+    pub(crate) workspace_split_frac: f32,
+    pub(crate) main_split_w: f32,
+    pub(crate) workspace_editor_split_frac: f32,
+    pub(crate) workspace_panel_h: f32,
+    pub(crate) hf_size_col_w: f32,
+    pub(crate) config: AppConfig,
+    pub(crate) config_path: PathBuf,
+    pub(crate) settings_edit_mode: ConfigEditMode,
+    pub(crate) settings_json_edit: TextEdit,
+    pub(crate) settings_json_error: Option<String>,
+    pub(crate) settings_hf_cache_edit: TextEdit,
+    pub(crate) settings_autosave_interval_edit: TextEdit,
+    pub(crate) new_project_modal_open: bool,
+    pub(crate) new_project_error: Option<String>,
+    pub(crate) clear_outputs_modal_open: bool,
+    pub(crate) project_new_name: TextEdit,
+    pub(crate) project_new_dir: TextEdit,
+    pub(crate) project_open_path: TextEdit,
+    pub(crate) project_files: ProjectFilesSnapshot,
+    pub(crate) project_dirty: bool,
+    pub(crate) autosave_gen: u64,
+    pub(crate) autosave_in_flight: bool,
+    pub(crate) tree_selection: TreeSelection,
+    pub(crate) expanded_items: ExpandedWorkItems,
+    pub(crate) editor_config_mode: ConfigEditMode,
+    pub(crate) open_dropdown: Option<String>,
+    pub(crate) editor_text: TextEdit,
+    pub(crate) editor_error: Option<String>,
+    pub(crate) simple_sys: SimpleSystemEdits,
+    pub(crate) simple_tuning: SimpleTuningEdits,
+    pub(crate) renaming_work_item_id: Option<String>,
+    pub(crate) rename_edit: TextEdit,
+    pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) work_item_states: BTreeMap<String, WorkItemRunState>,
+    pub(crate) work_item_reports: BTreeMap<String, ExecutionReport>,
+    pub(crate) hardware: Option<HardwareProfile>,
+    pub(crate) deps: DependencyReport,
+    pub(crate) dep_installing: bool,
+    pub(crate) dep_install_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) dep_install_status: String,
+    pub(crate) dep_install_logs: Vec<String>,
+    pub(crate) preflight_modal: Option<PreflightPromptState>,
+    pub(crate) kb_article_id: String,
+    pub(crate) kb_search: TextEdit,
+    pub(crate) queue_running: bool,
+    pub(crate) queue_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) active_local_job_id: Option<String>,
+    pub(crate) node_snapshot: Arc<RwLock<LocalNodeSnapshot>>,
+    pub(crate) job_coordinator: Arc<JobCoordinator>,
+    pub(crate) coordinator_queue: Vec<QueuedJobSummary>,
+    pub(crate) lan_server: Option<LanServerHandle>,
+    pub(crate) lan_server_error: Option<String>,
+    pub(crate) lan_setup: LanSetupReport,
+    pub(crate) lan_initializing: bool,
+    pub(crate) settings_server_port_edit: TextEdit,
+    pub(crate) settings_server_name_edit: TextEdit,
+    pub(crate) client_manual_addr_edit: TextEdit,
+    pub(crate) lan_scanning: bool,
+    pub(crate) discovered_servers: Vec<DiscoveredServer>,
+    pub(crate) remote_server_states: BTreeMap<String, RemoteServerState>,
+    pub(crate) image_cache: Option<ImageCache>,
+    pub(crate) preview: PreviewContent,
+    pub(crate) hf_auth: HfAuthState,
+    pub(crate) hf_token_input: SecretInput,
+    pub(crate) hf_cached_models: Vec<CachedModel>,
+    pub(crate) hf_cache_loaded: bool,
+    pub(crate) hf_cache_scanning: bool,
+    pub(crate) hf_confirm_delete: Option<CachedModel>,
+    pub(crate) hf_search_input: TextEdit,
+    pub(crate) hf_search_filter: Option<ModelCategory>,
+    pub(crate) hf_search_results: Vec<HubModelResult>,
+    pub(crate) hf_search_error: Option<String>,
+    pub(crate) hf_search_latest: Option<Latest<SearchReply>>,
+    pub(crate) hf_download: DownloadState,
+    pub(crate) waker: Option<Waker>,
+    pub(crate) event_tx: Sender<AppEvent>,
+    pub(crate) event_rx: Receiver<AppEvent>,
 }
 
 impl Default for State {
@@ -605,7 +606,7 @@ impl Default for State {
 }
 
 impl State {
-    fn toggle_menu(&mut self, tab: MenuTab) {
+    pub(crate) fn toggle_menu(&mut self, tab: MenuTab) {
         if self.active_menu == Some(tab) {
             self.active_menu = None;
         } else {
@@ -625,7 +626,7 @@ impl State {
         }
     }
 
-    fn open_kb_article(&mut self, article_id: &str) {
+    pub(crate) fn open_kb_article(&mut self, article_id: &str) {
         self.kb_article_id = article_id.to_owned();
         self.active_menu = Some(MenuTab::Help);
         if self.drawer_width < 380.0 {
@@ -633,7 +634,7 @@ impl State {
         }
     }
 
-    fn spawn_detect_hardware(&mut self) {
+    pub(crate) fn spawn_detect_hardware(&mut self) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -645,7 +646,7 @@ impl State {
         });
     }
 
-    fn spawn_check_dependencies(&mut self) {
+    pub(crate) fn spawn_check_dependencies(&mut self) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -662,7 +663,7 @@ impl State {
         });
     }
 
-    fn spawn_install_dependencies(&mut self) {
+    pub(crate) fn spawn_install_dependencies(&mut self) {
         if self.dep_installing {
             return;
         }
@@ -687,21 +688,21 @@ impl State {
         });
     }
 
-    fn cancel_install_dependencies(&mut self) {
+    pub(crate) fn cancel_install_dependencies(&mut self) {
         if let Some(flag) = &self.dep_install_cancel {
             flag.store(true, Ordering::Relaxed);
             self.dep_install_status = "Cancelling installation...".to_owned();
         }
     }
 
-    fn title_text(&self) -> String {
+    pub(crate) fn title_text(&self) -> String {
         match &self.active_project {
             Some(handle) => format!("ligma - {}", handle.project.name),
             None => "ligma - Untitled".to_owned(),
         }
     }
 
-    fn open_new_project_modal(&mut self) {
+    pub(crate) fn open_new_project_modal(&mut self) {
         self.new_project_modal_open = true;
         self.new_project_error = None;
         if self.project_new_dir.text.trim().is_empty() {
@@ -710,12 +711,12 @@ impl State {
         }
     }
 
-    fn close_new_project_modal(&mut self) {
+    pub(crate) fn close_new_project_modal(&mut self) {
         self.new_project_modal_open = false;
         self.new_project_error = None;
     }
 
-    fn resolved_new_project_dir(&self) -> Option<PathBuf> {
+    pub(crate) fn resolved_new_project_dir(&self) -> Option<PathBuf> {
         let base = self.project_new_dir.text.trim();
         if base.is_empty() {
             return None;
@@ -736,7 +737,7 @@ impl State {
         }
     }
 
-    fn submit_new_project_modal(&mut self) {
+    pub(crate) fn submit_new_project_modal(&mut self) {
         let name = self.project_new_name.text.trim().to_owned();
         if name.is_empty() {
             self.new_project_error = Some("Enter a project name.".to_owned());
@@ -750,7 +751,7 @@ impl State {
         self.spawn_create_project(name, dir);
     }
 
-    fn spawn_load_config(&mut self) {
+    pub(crate) fn spawn_load_config(&mut self) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -764,7 +765,7 @@ impl State {
         });
     }
 
-    fn spawn_save_config(&mut self) {
+    pub(crate) fn spawn_save_config(&mut self) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -778,7 +779,7 @@ impl State {
         });
     }
 
-    fn spawn_open_project(&mut self, path: PathBuf) {
+    pub(crate) fn spawn_open_project(&mut self, path: PathBuf) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -791,7 +792,7 @@ impl State {
         });
     }
 
-    fn spawn_create_project(&mut self, name: String, dir: PathBuf) {
+    pub(crate) fn spawn_create_project(&mut self, name: String, dir: PathBuf) {
         if name.trim().is_empty() || dir.as_os_str().is_empty() {
             self.status_text = "Enter both a project name and directory path".to_owned();
             return;
@@ -808,7 +809,7 @@ impl State {
         });
     }
 
-    fn sync_settings_edits(&mut self) {
+    pub(crate) fn sync_settings_edits(&mut self) {
         self.settings_hf_cache_edit = TextEdit::new(
             self.config
                 .hf_cache_dir
@@ -835,7 +836,7 @@ impl State {
         self.settings_json_error = None;
     }
 
-    fn sync_node_snapshot(&self) {
+    pub(crate) fn sync_node_snapshot(&self) {
         if let Ok(mut snap) = self.node_snapshot.write() {
             snap.port = self
                 .lan_server
@@ -860,7 +861,7 @@ impl State {
         }
     }
 
-    fn spawn_sync_node_hf_token(&self) {
+    pub(crate) fn spawn_sync_node_hf_token(&self) {
         let node = Arc::clone(&self.node_snapshot);
         let _ = rune::task::spawn("sync-node-hf-token", move || {
             let store = rune::credentials::Credentials::system();
@@ -871,7 +872,7 @@ impl State {
         });
     }
 
-    fn start_lan_server(&mut self) {
+    pub(crate) fn start_lan_server(&mut self) {
         self.stop_lan_server();
         self.sync_node_snapshot();
         let port = self.config.server.port;
@@ -898,14 +899,14 @@ impl State {
         }
     }
 
-    fn stop_lan_server(&mut self) {
+    pub(crate) fn stop_lan_server(&mut self) {
         if let Some(mut handle) = self.lan_server.take() {
             handle.stop();
         }
         self.lan_server_error = None;
     }
 
-    fn toggle_server_mode(&mut self) {
+    pub(crate) fn toggle_server_mode(&mut self) {
         self.config.server.enabled = !self.config.server.enabled;
         if self.config.server.enabled {
             self.start_lan_server();
@@ -917,7 +918,7 @@ impl State {
         self.spawn_save_config();
     }
 
-    fn apply_server_settings(&mut self) {
+    pub(crate) fn apply_server_settings(&mut self) {
         let port = match self.settings_server_port_edit.text.trim().parse::<u16>() {
             Ok(p) if p >= 1024 => p,
             _ => {
@@ -940,7 +941,7 @@ impl State {
         }
     }
 
-    fn spawn_check_lan_setup(&mut self) {
+    pub(crate) fn spawn_check_lan_setup(&mut self) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -955,7 +956,7 @@ impl State {
         });
     }
 
-    fn spawn_initialize_lan_access(&mut self) {
+    pub(crate) fn spawn_initialize_lan_access(&mut self) {
         if self.lan_initializing {
             return;
         }
@@ -976,7 +977,7 @@ impl State {
         });
     }
 
-    fn spawn_discover_lan_servers(&mut self) {
+    pub(crate) fn spawn_discover_lan_servers(&mut self) {
         if self.lan_scanning {
             return;
         }
@@ -995,7 +996,7 @@ impl State {
         });
     }
 
-    fn spawn_probe_remembered_server(&mut self, srv: RememberedServer) {
+    pub(crate) fn spawn_probe_remembered_server(&mut self, srv: RememberedServer) {
         self.remote_server_states
             .insert(srv.id.clone(), RemoteServerState::Connecting);
         let Some(waker) = self.waker.clone() else {
@@ -1015,14 +1016,14 @@ impl State {
         });
     }
 
-    fn spawn_probe_all_remembered_servers(&mut self) {
+    pub(crate) fn spawn_probe_all_remembered_servers(&mut self) {
         let servers = self.config.remembered_servers.clone();
         for srv in servers {
             self.spawn_probe_remembered_server(srv);
         }
     }
 
-    fn spawn_connect_manual_server(&mut self) {
+    pub(crate) fn spawn_connect_manual_server(&mut self) {
         let raw = self.client_manual_addr_edit.text.clone();
         let (host, port) = match network::parse_host_and_port(&raw, self.config.server.port) {
             Ok(hp) => hp,
@@ -1049,7 +1050,7 @@ impl State {
         });
     }
 
-    fn connect_discovered_server(&mut self, discovered: DiscoveredServer) {
+    pub(crate) fn connect_discovered_server(&mut self, discovered: DiscoveredServer) {
         if let Some(info) = discovered.info {
             let remembered = RememberedServer {
                 id: info.server_id.clone(),
@@ -1088,7 +1089,7 @@ impl State {
         }
     }
 
-    fn forget_remembered_server(&mut self, server_id: &str) {
+    pub(crate) fn forget_remembered_server(&mut self, server_id: &str) {
         self.config.forget_server(server_id);
         self.remote_server_states.remove(server_id);
         if let Some(handle) = self.active_project.as_mut()
@@ -1104,7 +1105,9 @@ impl State {
     }
 
     /// Returns the remembered server selected by the active project's `SystemConfig`, if any.
-    fn selected_remote_server(&self) -> Option<(&RememberedServer, Option<&RemoteServerState>)> {
+    pub(crate) fn selected_remote_server(
+        &self,
+    ) -> Option<(&RememberedServer, Option<&RemoteServerState>)> {
         let server_id = self
             .active_project
             .as_ref()?
@@ -1122,7 +1125,7 @@ impl State {
     }
 
     /// Returns the active project's selected remote server ONLY if it is currently connected.
-    fn connected_remote_info(&self) -> Option<(&RememberedServer, &ServerInfo)> {
+    pub(crate) fn connected_remote_info(&self) -> Option<(&RememberedServer, &ServerInfo)> {
         let (srv, state) = self.selected_remote_server()?;
         match state {
             Some(RemoteServerState::Connected(info)) => Some((srv, info.as_ref())),
@@ -1132,7 +1135,7 @@ impl State {
 
     /// Hardware profile used for warnings & preflight: reflects connected remote server if
     /// the active project targets one, otherwise local machine hardware.
-    fn effective_hardware(&self) -> Option<&HardwareProfile> {
+    pub(crate) fn effective_hardware(&self) -> Option<&HardwareProfile> {
         if let Some((_, info)) = self.connected_remote_info() {
             Some(&info.hardware)
         } else {
@@ -1142,7 +1145,7 @@ impl State {
 
     /// Dependency report used for warnings & preflight: reflects connected remote server if
     /// the active project targets one, otherwise local machine dependencies.
-    fn effective_deps(&self) -> &DependencyReport {
+    pub(crate) fn effective_deps(&self) -> &DependencyReport {
         if let Some((_, info)) = self.connected_remote_info() {
             &info.deps
         } else {
@@ -1152,7 +1155,7 @@ impl State {
 
     /// Installed HF models list: reflects connected remote server's cached models if the active
     /// project targets one, otherwise local machine cached models.
-    fn effective_cached_models(&self) -> &[CachedModel] {
+    pub(crate) fn effective_cached_models(&self) -> &[CachedModel] {
         if let Some((_, info)) = self.connected_remote_info() {
             &info.cached_models
         } else {
@@ -1160,7 +1163,7 @@ impl State {
         }
     }
 
-    fn open_export_project_bundle_dialog(&mut self, tx: &mut Tx) {
+    pub(crate) fn open_export_project_bundle_dialog(&mut self, tx: &mut Tx) {
         let Some(handle) = self.active_project.clone() else {
             self.status_text = "Open a project before exporting a bundle".to_owned();
             return;
@@ -1187,7 +1190,7 @@ impl State {
         });
     }
 
-    fn spawn_export_project_bundle(&mut self, handle: ProjectHandle, dest: PathBuf) {
+    pub(crate) fn spawn_export_project_bundle(&mut self, handle: ProjectHandle, dest: PathBuf) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -1202,7 +1205,7 @@ impl State {
         });
     }
 
-    fn open_import_project_bundle_dialog(&mut self, tx: &mut Tx) {
+    pub(crate) fn open_import_project_bundle_dialog(&mut self, tx: &mut Tx) {
         let opts = FileDialogOptions {
             title: "Select .ligma-bundle file to import".to_owned(),
             directory: std::env::var_os("HOME").map(PathBuf::from),
@@ -1241,7 +1244,7 @@ impl State {
         });
     }
 
-    fn spawn_import_project_bundle(&mut self, bundle_path: PathBuf, dest_dir: PathBuf) {
+    pub(crate) fn spawn_import_project_bundle(&mut self, bundle_path: PathBuf, dest_dir: PathBuf) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -1255,7 +1258,7 @@ impl State {
         });
     }
 
-    fn apply_simple_settings(&mut self) {
+    pub(crate) fn apply_simple_settings(&mut self) {
         let interval = match self
             .settings_autosave_interval_edit
             .text
@@ -1293,7 +1296,7 @@ impl State {
         }
     }
 
-    fn apply_advanced_settings_json(&mut self) {
+    pub(crate) fn apply_advanced_settings_json(&mut self) {
         match serde_json::from_str::<AppConfig>(&self.settings_json_edit.text) {
             Ok(mut cfg) => {
                 cfg.autosave_interval_secs = cfg.autosave_interval_secs.clamp(5, 3600);
@@ -1319,7 +1322,7 @@ impl State {
         }
     }
 
-    fn mark_project_dirty(&mut self) {
+    pub(crate) fn mark_project_dirty(&mut self) {
         if self.active_project.is_none() {
             return;
         }
@@ -1327,7 +1330,7 @@ impl State {
         self.schedule_autosave();
     }
 
-    fn schedule_autosave(&mut self) {
+    pub(crate) fn schedule_autosave(&mut self) {
         if !self.config.autosave_enabled || self.active_project.is_none() {
             return;
         }
@@ -1345,11 +1348,11 @@ impl State {
         });
     }
 
-    fn spawn_save_project(&mut self) {
+    pub(crate) fn spawn_save_project(&mut self) {
         self.spawn_save_project_inner(false);
     }
 
-    fn spawn_save_project_inner(&mut self, autosave: bool) {
+    pub(crate) fn spawn_save_project_inner(&mut self, autosave: bool) {
         // Flush any valid simple-mode form edits before writing to disk.
         let _ = self.flush_simple_edits_into_project(false);
         let Some(handle) = self.active_project.clone() else {
@@ -1383,7 +1386,7 @@ impl State {
         });
     }
 
-    fn activate_project(&mut self, handle: ProjectHandle, action: &str) {
+    pub(crate) fn activate_project(&mut self, handle: ProjectHandle, action: &str) {
         let name = handle.project.name.clone();
         let root = handle.root.clone();
         let first_sel = handle
@@ -1413,7 +1416,7 @@ impl State {
         self.spawn_save_config();
     }
 
-    fn spawn_scan_project_files(&mut self) {
+    pub(crate) fn spawn_scan_project_files(&mut self) {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
@@ -1428,7 +1431,7 @@ impl State {
         });
     }
 
-    fn sync_simple_edits_from_selection(&mut self) {
+    pub(crate) fn sync_simple_edits_from_selection(&mut self) {
         let Some(handle) = &self.active_project else {
             return;
         };
@@ -1445,7 +1448,7 @@ impl State {
         }
     }
 
-    fn sync_json_editor_from_selection(&mut self) {
+    pub(crate) fn sync_json_editor_from_selection(&mut self) {
         if let Some(handle) = &self.active_project
             && let Some(text) =
                 workspace::serialize_selection_for_editor(&handle.project, &self.tree_selection)
@@ -1454,7 +1457,10 @@ impl State {
         }
     }
 
-    fn flush_simple_edits_into_project(&mut self, report_error: bool) -> Result<(), String> {
+    pub(crate) fn flush_simple_edits_into_project(
+        &mut self,
+        report_error: bool,
+    ) -> Result<(), String> {
         if self.editor_config_mode != ConfigEditMode::Simple {
             return Ok(());
         }
@@ -1486,7 +1492,7 @@ impl State {
         Ok(())
     }
 
-    fn set_editor_config_mode(&mut self, mode: ConfigEditMode) {
+    pub(crate) fn set_editor_config_mode(&mut self, mode: ConfigEditMode) {
         if self.editor_config_mode == mode {
             return;
         }
@@ -1510,7 +1516,7 @@ impl State {
         self.editor_config_mode = mode;
     }
 
-    fn select_tree_node(&mut self, sel: TreeSelection) {
+    pub(crate) fn select_tree_node(&mut self, sel: TreeSelection) {
         // Persist in-flight simple form edits silently before switching selection.
         let _ = self.flush_simple_edits_into_project(false);
         self.editor_error = None;
@@ -1612,7 +1618,7 @@ impl State {
         }
     }
 
-    fn open_reference_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
+    pub(crate) fn open_reference_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
         let Some(handle) = &self.active_project else {
             return;
         };
@@ -1655,7 +1661,11 @@ impl State {
         });
     }
 
-    fn spawn_import_reference_files(&mut self, work_item_id: String, src_paths: Vec<PathBuf>) {
+    pub(crate) fn spawn_import_reference_files(
+        &mut self,
+        work_item_id: String,
+        src_paths: Vec<PathBuf>,
+    ) {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
@@ -1699,7 +1709,7 @@ impl State {
         });
     }
 
-    fn spawn_reveal_in_file_browser(&mut self, rel_path: String) {
+    pub(crate) fn spawn_reveal_in_file_browser(&mut self, rel_path: String) {
         self.context_menu = None;
         let Some(handle) = self.active_project.clone() else {
             return;
@@ -1717,7 +1727,7 @@ impl State {
         });
     }
 
-    fn open_export_file_dialog(&mut self, rel_path: String, tx: &mut Tx) {
+    pub(crate) fn open_export_file_dialog(&mut self, rel_path: String, tx: &mut Tx) {
         self.context_menu = None;
         let Some(handle) = &self.active_project else {
             return;
@@ -1758,7 +1768,7 @@ impl State {
         });
     }
 
-    fn spawn_export_file(&mut self, src_abs: PathBuf, dest_abs: PathBuf) {
+    pub(crate) fn spawn_export_file(&mut self, src_abs: PathBuf, dest_abs: PathBuf) {
         let Some(waker) = self.waker.clone() else {
             let res = std::fs::copy(&src_abs, &dest_abs)
                 .map(|_| dest_abs)
@@ -1782,7 +1792,7 @@ impl State {
         });
     }
 
-    fn restore_work_item_from_output(&mut self, record_id: String) {
+    pub(crate) fn restore_work_item_from_output(&mut self, record_id: String) {
         self.context_menu = None;
         let Some(handle) = self.active_project.as_mut() else {
             return;
@@ -1810,7 +1820,7 @@ impl State {
         }
     }
 
-    fn spawn_clear_all_outputs(&mut self) {
+    pub(crate) fn spawn_clear_all_outputs(&mut self) {
         self.clear_outputs_modal_open = false;
         let Some(handle) = self.active_project.clone() else {
             return;
@@ -1831,7 +1841,7 @@ impl State {
         });
     }
 
-    fn begin_rename_work_item(&mut self, id: String) {
+    pub(crate) fn begin_rename_work_item(&mut self, id: String) {
         self.context_menu = None;
         if let Some(handle) = &self.active_project
             && let Some(item) = handle.project.work_items.iter().find(|w| w.id == id)
@@ -1841,7 +1851,7 @@ impl State {
         }
     }
 
-    fn commit_rename_work_item(&mut self) {
+    pub(crate) fn commit_rename_work_item(&mut self) {
         let Some(id) = self.renaming_work_item_id.take() else {
             return;
         };
@@ -1860,11 +1870,11 @@ impl State {
         }
     }
 
-    fn cancel_rename_work_item(&mut self) {
+    pub(crate) fn cancel_rename_work_item(&mut self) {
         self.renaming_work_item_id = None;
     }
 
-    fn show_work_item_report(&mut self, work_item_id: &str) {
+    pub(crate) fn show_work_item_report(&mut self, work_item_id: &str) {
         self.context_menu = None;
         if let Some(report) = self.work_item_reports.get(work_item_id).cloned() {
             self.preview = PreviewContent::Report(report);
@@ -1872,7 +1882,7 @@ impl State {
         }
     }
 
-    fn spawn_load_prompt_file(&mut self, rel_path: String) {
+    pub(crate) fn spawn_load_prompt_file(&mut self, rel_path: String) {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
@@ -1891,7 +1901,7 @@ impl State {
         });
     }
 
-    fn spawn_load_preview(&mut self, rel_path: String) {
+    pub(crate) fn spawn_load_preview(&mut self, rel_path: String) {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
@@ -1934,7 +1944,7 @@ impl State {
         });
     }
 
-    fn apply_workspace_editor(&mut self) {
+    pub(crate) fn apply_workspace_editor(&mut self) {
         if self.active_project.is_none() {
             self.editor_error = Some("Open or create a project first.".to_owned());
             return;
@@ -1991,7 +2001,7 @@ impl State {
         }
     }
 
-    fn add_work_item(&mut self, item: WorkItem) {
+    pub(crate) fn add_work_item(&mut self, item: WorkItem) {
         let Some(handle) = self.active_project.as_mut() else {
             self.status_text = "Create or open a project before adding work items".to_owned();
             return;
@@ -2005,7 +2015,7 @@ impl State {
         self.spawn_save_project();
     }
 
-    fn duplicate_work_item(&mut self, idx: usize) {
+    pub(crate) fn duplicate_work_item(&mut self, idx: usize) {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
@@ -2028,7 +2038,7 @@ impl State {
         self.spawn_save_project();
     }
 
-    fn delete_work_item(&mut self, idx: usize) {
+    pub(crate) fn delete_work_item(&mut self, idx: usize) {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
@@ -2056,7 +2066,7 @@ impl State {
         self.spawn_save_project();
     }
 
-    fn toggle_work_item_queued(&mut self, idx: usize) {
+    pub(crate) fn toggle_work_item_queued(&mut self, idx: usize) {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
@@ -2068,7 +2078,7 @@ impl State {
         }
     }
 
-    fn chain_previous_work_item(&mut self, idx: usize) {
+    pub(crate) fn chain_previous_work_item(&mut self, idx: usize) {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
@@ -2093,7 +2103,7 @@ impl State {
         self.spawn_save_project();
     }
 
-    fn add_asset_to_selected_work_item(&mut self, asset_rel: String) {
+    pub(crate) fn add_asset_to_selected_work_item(&mut self, asset_rel: String) {
         let Some(selected_id) = self.tree_selection.work_item_id().map(str::to_owned) else {
             self.status_text = "Select a work item in the tree to attach an asset".to_owned();
             return;
@@ -2121,7 +2131,7 @@ impl State {
         }
     }
 
-    fn spawn_run_queue(&mut self) {
+    pub(crate) fn spawn_run_queue(&mut self) {
         let _ = self.flush_simple_edits_into_project(false);
         let Some(handle) = self.active_project.as_ref() else {
             self.status_text = "Open a project with work items first".to_owned();
@@ -2137,13 +2147,13 @@ impl State {
         self.spawn_run_work_items(queued_ids);
     }
 
-    fn spawn_run_single_work_item(&mut self, work_item_id: String) {
+    pub(crate) fn spawn_run_single_work_item(&mut self, work_item_id: String) {
         let _ = self.flush_simple_edits_into_project(false);
         self.context_menu = None;
         self.spawn_run_work_items(vec![work_item_id]);
     }
 
-    fn spawn_run_work_items(&mut self, target_ids: Vec<String>) {
+    pub(crate) fn spawn_run_work_items(&mut self, target_ids: Vec<String>) {
         if self.queue_running {
             self.status_text = "Queue is already running".to_owned();
             return;
@@ -2259,7 +2269,7 @@ impl State {
         self.execute_planned_queue(target_ids);
     }
 
-    fn execute_planned_queue(&mut self, target_ids: Vec<String>) {
+    pub(crate) fn execute_planned_queue(&mut self, target_ids: Vec<String>) {
         self.preflight_modal = None;
         if self.queue_running {
             self.status_text = "Queue is already running".to_owned();
@@ -2307,13 +2317,15 @@ impl State {
             let tx = self.event_tx.clone();
             let _ = rune::task::spawn("remote-queue-runner", move || {
                 network::run_remote_queue_blocking(
-                    &srv.host,
-                    srv.port,
-                    &srv_name,
-                    &handle.root,
-                    &handle.project.name,
-                    &handle.project.system,
-                    &steps,
+                    &network::RemoteQueueRequest {
+                        host: &srv.host,
+                        port: srv.port,
+                        server_display_name: &srv_name,
+                        project_root: &handle.root,
+                        project_name: &handle.project.name,
+                        system: &handle.project.system,
+                        steps: &steps,
+                    },
                     &cancel,
                     |ev| {
                         let _ = tx.send(AppEvent::QueueEvent(ev));
@@ -2351,7 +2363,7 @@ impl State {
         self.coordinator_queue = self.job_coordinator.snapshot_queue();
     }
 
-    fn cancel_queue_run(&mut self) {
+    pub(crate) fn cancel_queue_run(&mut self) {
         if let Some(job_id) = self.active_local_job_id.clone() {
             self.job_coordinator.cancel_job(&job_id);
         }
@@ -2367,7 +2379,7 @@ impl State {
         }
     }
 
-    fn unlink_project(&mut self, path: &Path) {
+    pub(crate) fn unlink_project(&mut self, path: &Path) {
         self.config.unlink_project(path);
         if self
             .active_project
@@ -2380,7 +2392,7 @@ impl State {
         self.spawn_save_config();
     }
 
-    fn spawn_check_hf_auth(&mut self) {
+    pub(crate) fn spawn_check_hf_auth(&mut self) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -2400,7 +2412,7 @@ impl State {
         });
     }
 
-    fn submit_hf_login(&mut self) {
+    pub(crate) fn submit_hf_login(&mut self) {
         let token = self.hf_token_input.expose_secret(|s| s.trim().to_owned());
         self.hf_token_input.clear_and_hide();
         if token.is_empty() {
@@ -2433,7 +2445,7 @@ impl State {
         });
     }
 
-    fn spawn_hf_logout(&mut self) {
+    pub(crate) fn spawn_hf_logout(&mut self) {
         self.hf_auth = HfAuthState::SignedOut;
         self.status_text = "Signing out of Hugging Face...".to_owned();
         let Some(waker) = self.waker.clone() else {
@@ -2449,7 +2461,7 @@ impl State {
         });
     }
 
-    fn spawn_scan_hf_cache(&mut self) {
+    pub(crate) fn spawn_scan_hf_cache(&mut self) {
         if self.hf_cache_scanning {
             return;
         }
@@ -2468,7 +2480,7 @@ impl State {
         });
     }
 
-    fn sync_hf_search(&mut self) -> bool {
+    pub(crate) fn sync_hf_search(&mut self) -> bool {
         if rune::is_headless() {
             return false;
         }
@@ -2493,7 +2505,7 @@ impl State {
         false
     }
 
-    fn spawn_delete_hf_model(&mut self, model: CachedModel) {
+    pub(crate) fn spawn_delete_hf_model(&mut self, model: CachedModel) {
         self.hf_confirm_delete = None;
         let repo_id = model.repo_id.clone();
         self.status_text = format!("Deleting cached model {repo_id}...");
@@ -2514,7 +2526,7 @@ impl State {
         });
     }
 
-    fn spawn_hf_download(&mut self, repo_id: String) {
+    pub(crate) fn spawn_hf_download(&mut self, repo_id: String) {
         if self.hf_download.is_downloading() {
             self.status_text = "A model download is already in progress".to_owned();
             return;
@@ -2569,7 +2581,7 @@ impl State {
         });
     }
 
-    fn cancel_hf_download(&mut self) {
+    pub(crate) fn cancel_hf_download(&mut self) {
         if let Some(repo) = self.hf_download.active_repo().map(str::to_owned) {
             self.hf_download.cancel_active();
             self.status_text = format!("Cancelling download of {repo}...");
@@ -2580,11 +2592,11 @@ impl State {
         }
     }
 
-    fn is_model_cached(&self, repo_id: &str) -> bool {
+    pub(crate) fn is_model_cached(&self, repo_id: &str) -> bool {
         self.hf_cached_models.iter().any(|m| m.repo_id == repo_id)
     }
 
-    fn apply_event(&mut self, event: AppEvent) -> bool {
+    pub(crate) fn apply_event(&mut self, event: AppEvent) -> bool {
         match event {
             AppEvent::ConfigLoaded(Ok(cfg)) => {
                 let last_path = cfg.last_project_path.clone();
@@ -3257,7 +3269,7 @@ fn reveal_path_in_os_file_manager(abs_path: &Path) -> Result<String, String> {
     }
 }
 
-fn default_projects_parent_dir(active: Option<&ProjectHandle>) -> PathBuf {
+pub(crate) fn default_projects_parent_dir(active: Option<&ProjectHandle>) -> PathBuf {
     if let Some(handle) = active
         && let Some(parent) = handle.root.parent()
     {
@@ -3269,7 +3281,7 @@ fn default_projects_parent_dir(active: Option<&ProjectHandle>) -> PathBuf {
     PathBuf::from(".")
 }
 
-fn slugify_folder_name(name: &str) -> String {
+pub(crate) fn slugify_folder_name(name: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in name.trim().chars() {
@@ -3374,6917 +3386,6 @@ fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
-fn tip(el: El, enabled: bool, msg: impl Into<String>) -> El {
-    if enabled { el.help(msg) } else { el }
-}
-
-fn view(s: &State, _: &mut Cx<State>) -> El {
-    let dark = s.config.dark_mode;
-    let tips = s.config.enable_tooltips;
-    let t = tok::theme(dark);
-    let accent = tok::accent(0, dark);
-    let warn_color = tok::accent(3, dark);
-    let danger_color = tok::accent(2, dark);
-
-    let mut warning_pills = row().items_center().gap(6.0);
-
-    // Local LAN server indicator pill when Server Mode is active.
-    if let Some(srv_handle) = &s.lan_server {
-        let active_remote = s
-            .coordinator_queue
-            .iter()
-            .filter(|j| j.owner.is_remote() && j.phase.is_active())
-            .count();
-        let ok_color = tok::accent(4, dark);
-        let pill_label = if active_remote > 0 {
-            format!("LAN :{} · {} remote", srv_handle.port, active_remote)
-        } else {
-            format!("LAN :{}", srv_handle.port)
-        };
-        let lan_url = s
-            .lan_setup
-            .lan_ips
-            .first()
-            .map(|ip| format!("http://{ip}:{}", srv_handle.port))
-            .unwrap_or_else(|| format!("0.0.0.0:{}", srv_handle.port));
-        warning_pills = warning_pills.child(tip(
-            el().key("title-lan-server-badge")
-                .role("button")
-                .label(pill_label.clone())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(ok_color.alpha(0.18))
-                .hover_fill(ok_color.alpha(0.30))
-                .border(1.0, ok_color.alpha(0.45))
-                .on_press(|s: &mut State| {
-                    s.active_menu = Some(MenuTab::Settings);
-                    s.settings_edit_mode = ConfigEditMode::Simple;
-                })
-                .child(text(pill_label).font(type_::MONO_CAPTION).color(ok_color)),
-            tips,
-            format!("Server Mode active at {lan_url} — accepting LAN client jobs alongside local runs. Click to open Settings."),
-        ));
-    }
-
-    // Remote execution target badge + target-aware hardware & dependency warnings.
-    let mut skip_hw_deps_warnings = false;
-    if let Some((srv, st)) = s.selected_remote_server() {
-        match st {
-            Some(RemoteServerState::Connected(info)) => {
-                let badge = format!("Server: {}", srv.display_name());
-                let badge_tip = format!(
-                    "Project runs remotely on {} ({}:{}) — {}. Title bar warnings and preflight checks reflect this server.",
-                    srv.display_name(),
-                    srv.host,
-                    srv.port,
-                    info.hardware.summary()
-                );
-                warning_pills = warning_pills.child(tip(
-                    el().key("title-remote-target-badge")
-                        .role("button")
-                        .label(badge.clone())
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(8.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(accent.alpha(0.18))
-                        .hover_fill(accent.alpha(0.30))
-                        .border(1.0, accent.alpha(0.45))
-                        .on_press(|s: &mut State| {
-                            s.active_menu = Some(MenuTab::Settings);
-                            s.settings_edit_mode = ConfigEditMode::Simple;
-                        })
-                        .child(text(badge).font(type_::MONO_CAPTION).color(accent)),
-                    tips,
-                    badge_tip,
-                ));
-            }
-            Some(RemoteServerState::Connecting) => {
-                skip_hw_deps_warnings = true;
-                warning_pills = warning_pills.child(tip(
-                    el().key("title-remote-connecting")
-                        .px(8.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(warn_color.alpha(0.18))
-                        .border(1.0, warn_color.alpha(0.45))
-                        .child(
-                            text(format!("Connecting: {}...", srv.display_name()))
-                                .font(type_::MONO_CAPTION)
-                                .color(warn_color),
-                        ),
-                    tips,
-                    format!("Probing remote server {}:{}...", srv.host, srv.port),
-                ));
-            }
-            _ => {
-                skip_hw_deps_warnings = true;
-                let badge = format!("Server Offline: {}", srv.display_name());
-                let err_detail = match st {
-                    Some(RemoteServerState::Offline(e)) => e.clone(),
-                    _ => "not connected yet".to_owned(),
-                };
-                warning_pills = warning_pills.child(tip(
-                    el().key("title-remote-offline-warning")
-                        .role("button")
-                        .label(badge.clone())
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(8.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(danger_color.alpha(0.18))
-                        .hover_fill(danger_color.alpha(0.30))
-                        .border(1.0, danger_color.alpha(0.45))
-                        .on_press(|s: &mut State| {
-                            s.active_menu = Some(MenuTab::Settings);
-                            s.settings_edit_mode = ConfigEditMode::Simple;
-                        })
-                        .child(
-                            text(format!("! {badge}"))
-                                .font(type_::MONO_CAPTION)
-                                .color(danger_color),
-                        ),
-                    tips,
-                    format!(
-                        "Selected execution server {} ({}:{}) is offline ({err_detail}). Click to reconnect in Settings.",
-                        srv.display_name(),
-                        srv.host,
-                        srv.port
-                    ),
-                ));
-            }
-        }
-    }
-
-    if !skip_hw_deps_warnings {
-        let remote_prefix = s
-            .connected_remote_info()
-            .map(|(srv, _)| format!("[{}] ", srv.display_name()))
-            .unwrap_or_default();
-
-        if let Some((badge, badge_tip)) = s
-            .effective_hardware()
-            .and_then(HardwareProfile::title_bar_warning)
-        {
-            warning_pills = warning_pills.child(tip(
-                el().key("title-hw-warning")
-                    .role("button")
-                    .label(badge.clone())
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(8.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .fill(danger_color.alpha(0.18))
-                    .hover_fill(danger_color.alpha(0.30))
-                    .border(1.0, danger_color.alpha(0.45))
-                    .on_press(|s: &mut State| s.open_kb_article("hardware"))
-                    .child(
-                        text(format!("! {remote_prefix}{badge}"))
-                            .font(type_::MONO_CAPTION)
-                            .color(danger_color),
-                    ),
-                tips,
-                format!("{remote_prefix}{badge_tip}"),
-            ));
-        }
-        if let Some((badge, badge_tip)) = s.effective_deps().title_bar_warning() {
-            warning_pills = warning_pills.child(tip(
-                el().key("title-deps-warning")
-                    .role("button")
-                    .label(badge.clone())
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(8.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .fill(warn_color.alpha(0.18))
-                    .hover_fill(warn_color.alpha(0.30))
-                    .border(1.0, warn_color.alpha(0.45))
-                    .on_press(|s: &mut State| {
-                        s.active_menu = Some(MenuTab::Settings);
-                        s.settings_edit_mode = ConfigEditMode::Simple;
-                    })
-                    .child(
-                        text(format!("! {remote_prefix}{badge}"))
-                            .font(type_::MONO_CAPTION)
-                            .color(warn_color),
-                    ),
-                tips,
-                format!("{remote_prefix}{badge_tip}"),
-            ));
-        }
-    }
-
-    let title_bar = row()
-        .key("title-bar")
-        .w_full()
-        .h(TITLE_BAR_H)
-        .px(12.0)
-        .justify_between()
-        .items_center()
-        .gap(8.0)
-        .fill(t.card)
-        .child(el().w(12.0))
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(icon(&ICON_APP_L, 20.0).key("app-logo-icon"))
-                .child(
-                    text(s.title_text())
-                        .key("title-bar-text")
-                        .font(type_::TITLE)
-                        .color(t.text)
-                        .truncate(),
-                ),
-        )
-        .child(warning_pills);
-
-    let mut menu_bar = col()
-        .key("menu-bar")
-        .role("tablist")
-        .w(MENU_RAIL_W)
-        .h_full()
-        .py(8.0)
-        .gap(6.0)
-        .items_center()
-        .fill(t.card);
-
-    for tab in MenuTab::TOP {
-        menu_bar = menu_bar.child(menu_rail_button(
-            tab,
-            s.active_menu == Some(tab),
-            tips,
-            t,
-            accent,
-        ));
-    }
-    menu_bar = menu_bar.child(el().grow(1.0)).child(menu_rail_button(
-        MenuTab::Help,
-        s.active_menu == Some(MenuTab::Help),
-        tips,
-        t,
-        accent,
-    ));
-
-    let workspace_panel = workspace_panel_view(s, t, accent);
-    let preview_panel = preview_panel_view(s, t, accent);
-
-    let main_split = row()
-        .key("main-split")
-        .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            if rect[2] > 1.0 {
-                s.main_split_w = rect[2];
-            }
-        })
-        .child(workspace_panel)
-        .child(workspace_split_handle(t, accent))
-        .child(preview_panel);
-
-    let mut body = row()
-        .key("shell-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(menu_bar)
-        .child(vertical_divider(t.separator));
-
-    if let Some(tab) = s.active_menu {
-        body = body
-            .child(menu_drawer(s, tab, t, accent))
-            .child(drawer_resize_handle(t, accent));
-    }
-
-    body = body.child(main_split);
-
-    let status_bar = row()
-        .key("status-bar")
-        .w_full()
-        .h(STATUS_BAR_H)
-        .px(12.0)
-        .justify_between()
-        .items_center()
-        .gap(8.0)
-        .fill(t.card)
-        .child(
-            text(s.status_text.clone())
-                .key("status-bar-text")
-                .shrink()
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .truncate(),
-        )
-        .child(
-            text(if s.project_dirty {
-                "unsaved"
-            } else if s.active_project.is_some() && s.config.autosave_enabled {
-                "autosave on"
-            } else {
-                ""
-            })
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary),
-        );
-
-    let mut root = col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .fill(t.bg)
-        .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            if rect[2] > 10.0 && rect[3] > 10.0 {
-                s.window_size = (rect[2], rect[3]);
-            }
-        })
-        .child(title_bar)
-        .child(hairline(t.separator))
-        .child(body)
-        .child(hairline(t.separator))
-        .child(status_bar);
-
-    if s.new_project_modal_open {
-        root = root.child(new_project_modal(s, t, accent));
-    } else if s.clear_outputs_modal_open {
-        root = root.child(clear_outputs_confirm_modal(s, t, accent));
-    } else if let Some(model) = &s.hf_confirm_delete {
-        root = root.child(hf_delete_confirm_modal(
-            model,
-            s.config.dark_mode,
-            t,
-            accent,
-        ));
-    } else if let Some(pf) = &s.preflight_modal {
-        root = root.child(preflight_warning_modal(
-            pf,
-            s.config.dark_mode,
-            tips,
-            t,
-            accent,
-        ));
-    } else if let Some(menu) = &s.context_menu {
-        root = root.child(context_menu_overlay(s, menu, t, accent));
-    }
-
-    root
-}
-
-fn workspace_panel_view(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let queued_count = s
-        .active_project
-        .as_ref()
-        .map(|h| h.project.work_items.iter().filter(|w| w.queued).count())
-        .unwrap_or(0);
-
-    let run_or_cancel = if s.queue_running {
-        tip(
-            secondary_button("queue-cancel-btn", "Cancel", t, accent, |s: &mut State| {
-                s.cancel_queue_run()
-            }),
-            tips,
-            "Stop the currently running batch queue and free GPU memory",
-        )
-    } else {
-        let label = if queued_count > 0 {
-            format!("Run Queue ({queued_count})")
-        } else {
-            "Run Queue".to_owned()
-        };
-        tip(
-            el().key("queue-run-btn")
-                .role("button")
-                .label("Run queued work items")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(10.0)
-                .py(4.0)
-                .radius(radius::SM)
-                .center()
-                .fill(accent)
-                .hover_fill(accent.mix(Color::WHITE, 0.14))
-                .press_fill(accent.mix(Color::BLACK, 0.14))
-                .motion(motion::SNAPPY)
-                .on_press(|s: &mut State| s.spawn_run_queue())
-                .child(text(label).font(type_::MONO_CAPTION).color(t.knob)),
-            tips,
-            "Run all queued work items in dependency order (expands prompts via Local LLM first if enabled)",
-        )
-    };
-
-    let toolbar = row()
-        .key("workspace-toolbar")
-        .w_full()
-        .flex_wrap()
-        .px(12.0)
-        .py(6.0)
-        .justify_between()
-        .items_center()
-        .gap(6.0)
-        .child(
-            row()
-                .gap(6.0)
-                .items_center()
-                .child(tip(
-                    compact_button("wi-add-image", "+ Image", t, accent, |s| {
-                        let id = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| h.project.next_work_item_id("img"))
-                            .unwrap_or_else(|| "img-001".to_owned());
-                        let label = format!("Image {}", id.trim_start_matches("img-"));
-                        s.add_work_item(WorkItem::new_image(id, label));
-                    }),
-                    tips,
-                    "Add a new image generation or editing work item (FLUX.2, Ideogram 4.6, Qwen-Image-Edit)",
-                ))
-                .child(tip(
-                    compact_button("wi-add-video", "+ Video", t, accent, |s| {
-                        let id = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| h.project.next_work_item_id("vid"))
-                            .unwrap_or_else(|| "vid-001".to_owned());
-                        let label = format!("Video {}", id.trim_start_matches("vid-"));
-                        s.add_work_item(WorkItem::new_video(id, label));
-                    }),
-                    tips,
-                    "Add a new video generation work item (Wan 2.2 / Wan 2.1)",
-                ))
-                .child(tip(
-                    compact_button("wi-add-concat", "+ Concat", t, accent, |s| {
-                        let id = s
-                            .active_project
-                            .as_ref()
-                            .map(|h| h.project.next_work_item_id("cat"))
-                            .unwrap_or_else(|| "cat-001".to_owned());
-                        let label = format!("Concat {}", id.trim_start_matches("cat-"));
-                        s.add_work_item(WorkItem::new_concat(id, label));
-                    }),
-                    tips,
-                    "Add an ffmpeg lossless video concatenation step to join prior video clips",
-                )),
-        )
-        .child(run_or_cancel);
-
-    let tree_pane = workspace_tree_view(s, t, accent);
-    let editor_pane = workspace_editor_view(s, t, accent);
-
-    let workspace_size_label = s
-        .active_project
-        .as_ref()
-        .map(|_| cache::format_bytes(s.project_files.project_total_bytes));
-
-    let mut panel = col()
-        .key("workspace-panel")
-        .grow(s.workspace_split_frac)
-        .h_full()
-        .min_w(160.0)
-        .min_h(0.0)
-        .fill(t.bg)
-        .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            if rect[3] > 1.0 {
-                s.workspace_panel_h = rect[3];
-            }
-        })
-        .child(panel_header_with_meta("Workspace", workspace_size_label, t))
-        .child(hairline(t.separator))
-        .child(toolbar)
-        .child(hairline(t.separator));
-
-    if !s.coordinator_queue.is_empty() || s.lan_server.is_some() {
-        panel = panel
-            .child(working_queue_bar_view(s, t, accent))
-            .child(hairline(t.separator));
-    }
-
-    panel.child(
-        col()
-            .key("workspace-vertical-split")
-            .grow(1.0)
-            .w_full()
-            .min_h(0.0)
-            .child(tree_pane)
-            .child(workspace_horizontal_handle(t, accent))
-            .child(editor_pane),
-    )
-}
-
-fn working_queue_bar_view(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let ok_color = tok::accent(4, s.config.dark_mode);
-    let warn_color = tok::accent(3, s.config.dark_mode);
-    let danger_color = tok::accent(2, s.config.dark_mode);
-
-    let active_count = s
-        .coordinator_queue
-        .iter()
-        .filter(|j| j.phase.is_active())
-        .count();
-    let has_finished = s.coordinator_queue.iter().any(|j| !j.phase.is_active());
-
-    let header_title = if active_count > 0 {
-        format!("WORKING QUEUE ({active_count} active)")
-    } else if let Some(srv) = &s.lan_server {
-        format!("WORKING QUEUE · LAN Server :{}", srv.port)
-    } else {
-        format!("WORKING QUEUE ({})", s.coordinator_queue.len())
-    };
-
-    let mut header = row()
-        .w_full()
-        .justify_between()
-        .items_center()
-        .gap(6.0)
-        .child(
-            text(header_title)
-                .font(type_::SECTION)
-                .color(if active_count > 0 {
-                    accent
-                } else {
-                    t.text_secondary
-                }),
-        );
-    if has_finished {
-        header = header.child(tip(
-            el().key("working-queue-clear-btn")
-                .role("button")
-                .label("Clear finished queue entries")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(6.0)
-                .py(1.0)
-                .radius(4.0)
-                .fill(t.control_track)
-                .hover_fill(t.hover)
-                .on_press(|s: &mut State| {
-                    s.job_coordinator.clear_finished();
-                    s.coordinator_queue = s.job_coordinator.snapshot_queue();
-                })
-                .child(
-                    text("Clear Done")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                ),
-            tips,
-            "Clear completed, failed, or cancelled jobs from the queue monitor",
-        ));
-    }
-
-    let mut bar = col()
-        .key("working-queue-bar")
-        .w_full()
-        .max_h(135.0)
-        .scroll(ScrollSpec::default())
-        .px(12.0)
-        .py(6.0)
-        .gap(5.0)
-        .fill(t.card.alpha(0.65))
-        .child(header);
-
-    if s.coordinator_queue.is_empty() {
-        let port = s
-            .lan_server
-            .as_ref()
-            .map(|h| h.port)
-            .unwrap_or(s.config.server.port);
-        bar = bar.child(
-            text(format!(
-                "Listening for LAN clients on :{port} — both local runs and incoming remote jobs appear here."
-            ))
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary)
-            .wrap(),
-        );
-    } else {
-        for (idx, job) in s.coordinator_queue.iter().rev().enumerate() {
-            let owner_color = if job.owner.is_remote() {
-                warn_color
-            } else {
-                accent
-            };
-            let phase_color = match job.phase {
-                JobPhase::Running => accent,
-                JobPhase::Queued => t.text_secondary,
-                JobPhase::Completed => ok_color,
-                JobPhase::Failed => danger_color,
-                JobPhase::Cancelled => warn_color,
-            };
-            let progress_str = if job.phase == JobPhase::Running {
-                let item_part = job
-                    .active_item_name
-                    .as_deref()
-                    .map(|n| format!("{n}: "))
-                    .unwrap_or_default();
-                let step_part = if job.active_total > 0 {
-                    format!(" ({}/{})", job.active_step, job.active_total)
-                } else {
-                    String::new()
-                };
-                format!("{item_part}{}{step_part}", job.active_message)
-            } else {
-                format!(
-                    "{} · {}/{} items",
-                    job.phase.label(),
-                    job.completed_items,
-                    job.total_items
-                )
-            };
-
-            let mut top_row = row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(6.0)
-                .child(
-                    row()
-                        .shrink()
-                        .items_center()
-                        .gap(6.0)
-                        .child(
-                            el().px(5.0)
-                                .py(1.0)
-                                .radius(3.0)
-                                .fill(owner_color.alpha(0.18))
-                                .child(
-                                    text(job.owner.badge())
-                                        .font(type_::MONO_CAPTION)
-                                        .color(owner_color),
-                                ),
-                        )
-                        .child(
-                            text(job.project_name.clone())
-                                .shrink()
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                        ),
-                );
-
-            if job.phase.is_active() {
-                let job_id_cancel = job.job_id.clone();
-                top_row = top_row.child(tip(
-                    el().key(format!("working-queue-cancel-{idx}"))
-                        .role("button")
-                        .label(format!("Cancel job {}", job.job_id))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(6.0)
-                        .py(1.0)
-                        .radius(4.0)
-                        .fill(danger_color.alpha(0.16))
-                        .hover_fill(danger_color.alpha(0.32))
-                        .on_press(move |s: &mut State| {
-                            s.job_coordinator.cancel_job(&job_id_cancel);
-                            s.coordinator_queue = s.job_coordinator.snapshot_queue();
-                        })
-                        .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
-                    tips,
-                    "Cancel this queued or running job",
-                ));
-            }
-
-            let job_card = col()
-                .key(format!("working-queue-job-{idx}"))
-                .w_full()
-                .gap(2.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(radius::SM)
-                .fill(t.bg)
-                .border(
-                    1.0,
-                    if job.phase == JobPhase::Running {
-                        owner_color.alpha(0.55)
-                    } else {
-                        t.card_border
-                    },
-                )
-                .child(top_row)
-                .child(
-                    text(progress_str)
-                        .w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(phase_color)
-                        .truncate(),
-                );
-            bar = bar.child(job_card);
-        }
-    }
-
-    bar
-}
-
-fn workspace_horizontal_handle(t: Theme, accent: Color) -> El {
-    el().key("workspace-horizontal-handle")
-        .label("Resize project tree and text editor")
-        .w_full()
-        .h(5.0)
-        .center()
-        .cursor(Cursor::ResizeRow)
-        .fill(t.bg.alpha(0.0))
-        .hover_fill(accent.alpha(0.28))
-        .press_fill(accent.alpha(0.45))
-        .on_drag(
-            |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
-                Phase::Down => drag.data = s.workspace_editor_split_frac,
-                Phase::Move | Phase::Up => {
-                    let denom = (s.workspace_panel_h - 68.0).max(200.0);
-                    s.workspace_editor_split_frac =
-                        (drag.data + drag.dy / denom).clamp(MIN_SPLIT_FRAC, MAX_SPLIT_FRAC);
-                }
-            },
-        )
-        .child(hairline(t.separator))
-}
-
-fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let mut tree = col()
-        .key("workspace-tree")
-        .grow(s.workspace_editor_split_frac)
-        .w_full()
-        .min_h(110.0)
-        .scroll(ScrollSpec::default())
-        .padding(12.0)
-        .gap(8.0);
-
-    let Some(handle) = &s.active_project else {
-        return tree.child(
-            col()
-                .w_full()
-                .padding(14.0)
-                .gap(6.0)
-                .radius(radius::MD)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .child(text("No project open").font(type_::LABEL).color(t.text))
-                .child(
-                    text("Open or create a project from the Projects menu to manage work items, prompts, and System Config.")
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
-        );
-    };
-
-    let sys_selected = s.tree_selection == TreeSelection::SystemConfig;
-    tree = tree.child(tip(
-        tree_row(
-            "tree-system-config",
-            "System Config",
-            Some("project.json"),
-            sys_selected,
-            0.0,
-            t,
-            accent,
-            |s: &mut State| s.select_tree_node(TreeSelection::SystemConfig),
-        ),
-        tips,
-        "Project-level hardware, Python runtime, VRAM offload, and Local LLM (llama-server) settings",
-    ));
-
-    let work_items_bytes = s.project_files.total_work_items_bytes();
-    tree = tree.child(
-        row()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .child(
-                text(format!("WORK ITEMS ({})", handle.project.work_items.len()))
-                    .font(type_::SECTION)
-                    .color(t.text_secondary),
-            )
-            .child(
-                text(cache::format_bytes(work_items_bytes))
-                    .key("tree-work-items-size")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
-            ),
-    );
-
-    if handle.project.work_items.is_empty() {
-        tree = tree.child(
-            text("Use + Image, + Video, or + Concat above to add a work item.")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    } else {
-        let danger = tok::accent(2, s.config.dark_mode);
-        let ok_color = tok::accent(4, s.config.dark_mode);
-
-        for (idx, item) in handle.project.work_items.iter().enumerate() {
-            let expanded = s.expanded_items.contains(&item.id);
-            let is_renaming = s.renaming_work_item_id.as_deref() == Some(item.id.as_str());
-            let run_state = s.work_item_states.get(&item.id);
-            let has_report = s.work_item_reports.contains_key(&item.id);
-            let status_tag = run_state
-                .map(WorkItemRunState::short_label)
-                .unwrap_or_default();
-            let status_color = match run_state {
-                Some(WorkItemRunState::Completed) => ok_color,
-                Some(WorkItemRunState::Failed(_)) => danger,
-                Some(WorkItemRunState::Running { .. }) => accent,
-                _ => t.text_secondary,
-            };
-
-            let item_id_toggle = item.id.clone();
-            let item_id_select = item.id.clone();
-            let item_id_rename = item.id.clone();
-            let item_id_ctx = item.id.clone();
-            let item_id_report = item.id.clone();
-            let caps = item.adapter.capabilities(&item.model_id);
-
-            let mut header_row = row()
-                .key(format!("tree-wi-{idx}"))
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(6.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(radius::SM)
-                .fill(
-                    if s.tree_selection.work_item_id() == Some(item.id.as_str()) {
-                        t.hover
-                    } else {
-                        t.card
-                    },
-                )
-                .border(1.0, t.card_border)
-                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                    s.open_dropdown = None;
-                    s.context_menu = Some(ContextMenuState {
-                        target: ContextMenuTarget::WorkItem {
-                            work_item_id: item_id_ctx.clone(),
-                        },
-                        x: pos.x,
-                        y: pos.y,
-                    });
-                });
-
-            let name_widget = if is_renaming {
-                row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .items_center()
-                    .gap(4.0)
-                    .child(
-                        text_input(&s.rename_edit, type_::LABEL)
-                            .key(format!("tree-wi-rename-input-{idx}"))
-                            .label("Rename work item")
-                            .autofocus()
-                            .grow(1.0)
-                            .min_w(40.0)
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(t.bg)
-                            .border(1.0, accent)
-                            .color(t.text)
-                            .on_edit(|s: &mut State| &mut s.rename_edit),
-                    )
-                    .child(tip(
-                        el().key(format!("tree-wi-rename-ok-{idx}"))
-                            .role("button")
-                            .label("Save name")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(5.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(accent)
-                            .on_press(|s: &mut State| s.commit_rename_work_item())
-                            .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
-                        tips,
-                        "Confirm new name (Enter)",
-                    ))
-                    .child(tip(
-                        el().key(format!("tree-wi-rename-cancel-{idx}"))
-                            .role("button")
-                            .label("Cancel rename")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(5.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(t.control_track)
-                            .on_press(|s: &mut State| s.cancel_rename_work_item())
-                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                        tips,
-                        "Cancel rename (Esc)",
-                    ))
-            } else {
-                let default_sel = if caps.uses_prompt {
-                    TreeSelection::WorkItemPrompt(item_id_select.clone())
-                } else {
-                    TreeSelection::WorkItemConfig(item_id_select.clone())
-                };
-                tip(
-                    el().key(format!("tree-wi-select-{idx}"))
-                        .role("button")
-                        .label(format!("Select {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .on_press(move |s: &mut State| {
-                            s.expanded_items.insert(item_id_select.clone());
-                            s.select_tree_node(default_sel.clone());
-                        })
-                        .on_double_press(move |s: &mut State| {
-                            s.begin_rename_work_item(item_id_rename.clone());
-                        })
-                        .child(
-                            text(item.name.clone())
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                        ),
-                    tips,
-                    "Click to select · Double-click to rename · Right-click for actions",
-                )
-            };
-
-            let left_part = row()
-                .grow(1.0)
-                .min_w(0.0)
-                .items_center()
-                .gap(6.0)
-                .child(tip(
-                    el().key(format!("tree-wi-expand-{idx}"))
-                        .role("button")
-                        .label(format!("Toggle {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .size(18.0, 18.0)
-                        .radius(radius::SM)
-                        .center()
-                        .hover_fill(t.control_track)
-                        .on_press(move |s: &mut State| {
-                            if !s.expanded_items.remove(&item_id_toggle) {
-                                s.expanded_items.insert(item_id_toggle.clone());
-                            }
-                        })
-                        .child(
-                            text(if expanded { "v" } else { ">" })
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                    tips,
-                    "Expand or collapse work item details",
-                ))
-                .child(
-                    el().px(5.0)
-                        .py(1.0)
-                        .radius(4.0)
-                        .fill(t.control_track)
-                        .child(
-                            text(item.kind.badge())
-                                .font(type_::MONO_CAPTION)
-                                .color(accent),
-                        ),
-                )
-                .child(name_widget);
-
-            let mut actions = row().items_center().gap(4.0);
-            if !status_tag.is_empty() {
-                if has_report {
-                    actions = actions.child(tip(
-                        el().key(format!("wi-failed-badge-{idx}"))
-                            .role("button")
-                            .label(format!("View error report for {}", item.name))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(5.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .fill(danger.alpha(0.18))
-                            .hover_fill(danger.alpha(0.32))
-                            .on_press(move |s: &mut State| {
-                                s.show_work_item_report(&item_id_report);
-                            })
-                            .child(text(status_tag).font(type_::MONO_CAPTION).color(danger)),
-                        tips,
-                        "Failed — click to open the full error report & logs in the Preview panel",
-                    ));
-                } else {
-                    actions = actions.child(
-                        text(status_tag)
-                            .font(type_::MONO_CAPTION)
-                            .color(status_color),
-                    );
-                }
-            }
-
-            actions = actions.child(tip(
-                el().key(format!("wi-toggle-queue-{idx}"))
-                    .role("button")
-                    .label(format!("Toggle queue for {}", item.name))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(6.0)
-                    .py(2.0)
-                    .radius(4.0)
-                    .fill(if item.queued { accent } else { t.control_track })
-                    .hover_fill(if item.queued {
-                        accent.mix(Color::WHITE, 0.14)
-                    } else {
-                        t.hover
-                    })
-                    .on_press(move |s: &mut State| s.toggle_work_item_queued(idx))
-                    .child(
-                        text(if item.queued { "Q" } else { "-" })
-                            .font(type_::MONO_CAPTION)
-                            .color(if item.queued {
-                                t.knob
-                            } else {
-                                t.text_secondary
-                            }),
-                    ),
-                tips,
-                if item.queued {
-                    "Queued for batch run — click to exclude"
-                } else {
-                    "Not queued — click to include in batch run"
-                },
-            ));
-
-            if idx > 0 {
-                actions = actions.child(tip(
-                    el().key(format!("wi-chain-prev-{idx}"))
-                        .role("button")
-                        .label(format!("Chain previous output into {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(5.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(t.control_track)
-                        .hover_fill(t.hover)
-                        .on_press(move |s: &mut State| s.chain_previous_work_item(idx))
-                        .child(
-                            text("+In")
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                    tips,
-                    "Chain the previous work item's output as an input to this work item",
-                ));
-            }
-
-            actions = actions
-                .child(tip(
-                    el().key(format!("wi-dup-{idx}"))
-                        .role("button")
-                        .label(format!("Duplicate {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(5.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(t.control_track)
-                        .hover_fill(t.hover)
-                        .on_press(move |s: &mut State| s.duplicate_work_item(idx))
-                        .child(
-                            text("Dup")
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                    tips,
-                    "Duplicate this work item with a new output path",
-                ))
-                .child(tip(
-                    el().key(format!("wi-del-{idx}"))
-                        .role("button")
-                        .label(format!("Delete {}", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .size(20.0, 20.0)
-                        .radius(4.0)
-                        .center()
-                        .hover_fill(danger.alpha(0.25))
-                        .press_fill(danger.alpha(0.45))
-                        .on_press(move |s: &mut State| s.delete_work_item(idx))
-                        .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                    tips,
-                    "Delete this work item from the project",
-                ));
-
-            header_row = header_row.child(left_part).child(actions);
-            tree = tree.child(header_row);
-
-            if expanded {
-                let id_p = item.id.clone();
-                let id_exp = item.id.clone();
-                let id_n = item.id.clone();
-                let id_c = item.id.clone();
-                let id_rep = item.id.clone();
-                let id_browse = item.id.clone();
-                let latest_rec = handle.project.latest_output_for_work_item(&item.id);
-                let out_rel = latest_rec
-                    .map(|r| r.path.clone())
-                    .unwrap_or_else(|| item.output_path.clone());
-                let out_rec_id = latest_rec.map(|r| r.id.clone());
-                let out_rel_ctx = out_rel.clone();
-                let out_size_meta = s
-                    .project_files
-                    .work_item_bytes
-                    .get(&item.id)
-                    .copied()
-                    .or_else(|| s.project_files.file_sizes.get(&out_rel).copied())
-                    .filter(|&b| b > 0)
-                    .map(cache::format_bytes);
-                let inputs_meta = format!("{} in · {}", item.inputs.len(), item.adapter.label());
-
-                if caps.uses_prompt {
-                    tree = tree.child(tip(
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-prompt"),
-                            "Prompt".to_owned(),
-                            None,
-                            s.tree_selection == TreeSelection::WorkItemPrompt(item.id.clone()),
-                            18.0,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::WorkItemPrompt(id_p.clone()));
-                            },
-                        ),
-                        tips,
-                        "Primary prompt describing what to generate or edit (always preserved verbatim)",
-                    ));
-                }
-
-                if caps.uses_prompt && (item.expanded_prompt.is_some() || item.expand_prompt) {
-                    let exp_meta = if item.expanded_prompt.is_some() {
-                        Some("LLM".to_owned())
-                    } else {
-                        Some("pending".to_owned())
-                    };
-                    tree = tree.child(tip(
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-expanded"),
-                            "Expanded Prompt".to_owned(),
-                            exp_meta,
-                            s.tree_selection
-                                == TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
-                            18.0,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::WorkItemExpandedPrompt(
-                                    id_exp.clone(),
-                                ));
-                            },
-                        ),
-                        tips,
-                        "Prompt expanded by the local LLM at run time; saved separately so your original prompt is never overwritten",
-                    ));
-                }
-
-                if caps.uses_negative_prompt {
-                    tree = tree.child(tip(
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-neg"),
-                            "Negative Prompt".to_owned(),
-                            None,
-                            s.tree_selection == TreeSelection::WorkItemNegative(item.id.clone()),
-                            18.0,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::WorkItemNegative(id_n.clone()));
-                            },
-                        ),
-                        tips,
-                        "Negative prompt: artifacts, styles, or motion to discourage during generation (used by Qwen-Image-Edit and Wan 2.2)",
-                    ));
-                }
-
-                tree = tree.child(tip(
-                    tree_row_owned(
-                        format!("tree-wi-{idx}-config"),
-                        "Tuning".to_owned(),
-                        Some(inputs_meta),
-                        s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
-                        18.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::WorkItemConfig(id_c.clone()));
-                        },
-                    ),
-                    tips,
-                    "Model selection, chained inputs, resolution, seed, steps, and model-specific tuning parameters",
-                ));
-
-                // Reference images / inputs directly inside the work item dropdown.
-                tree = tree.child(
-                    row()
-                        .w_full()
-                        .pl(26.0)
-                        .pr(8.0)
-                        .py(2.0)
-                        .justify_between()
-                        .items_center()
-                        .gap(6.0)
-                        .child(
-                            text(format!("References ({})", item.inputs.len()))
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        )
-                        .child(tip(
-                            el().key(format!("tree-wi-{idx}-add-ref"))
-                                .role("button")
-                                .label(format!("Add reference file to {}", item.name))
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .fill(t.control_track)
-                                .hover_fill(t.hover)
-                                .on_press(move |s: &mut State, tx: &mut Tx| {
-                                    s.open_reference_file_picker(id_browse.clone(), tx);
-                                })
-                                .child(
-                                    text("+ Browse...")
-                                        .font(type_::MONO_CAPTION)
-                                        .color(accent),
-                                ),
-                            tips,
-                            "Browse your computer for reference image(s) — copies them into the project's assets/ folder so the project stays portable",
-                        )),
-                );
-
-                for (inp_idx, inp) in item.inputs.iter().enumerate() {
-                    let (ref_label, ref_meta, ref_rel_path, ref_tip) = match inp {
-                        WorkInput::AssetFile { path, role } => {
-                            let fname = Path::new(path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(path);
-                            let sz = s
-                                .project_files
-                                .file_sizes
-                                .get(path)
-                                .map(|&b| format!("{} · {}", role.label(), cache::format_bytes(b)))
-                                .unwrap_or_else(|| role.label().to_owned());
-                            (
-                                fname.to_owned(),
-                                Some(sz),
-                                Some(path.clone()),
-                                "Click to preview reference image · Right-click to show in file browser or remove",
-                            )
-                        }
-                        WorkInput::WorkItemOutput {
-                            work_item_id: up_id,
-                            role,
-                        } => {
-                            let up_name = handle
-                                .project
-                                .work_items
-                                .iter()
-                                .find(|w| w.id == *up_id)
-                                .map(|w| w.name.clone())
-                                .unwrap_or_else(|| up_id.clone());
-                            let up_path = handle
-                                .project
-                                .latest_output_for_work_item(up_id)
-                                .map(|r| r.path.clone())
-                                .or_else(|| {
-                                    handle
-                                        .project
-                                        .work_items
-                                        .iter()
-                                        .find(|w| w.id == *up_id)
-                                        .map(|w| w.output_path.clone())
-                                });
-                            let exists = up_path
-                                .as_ref()
-                                .is_some_and(|p| s.project_files.file_sizes.contains_key(p));
-                            let meta = if exists {
-                                format!("{} · ready", role.label())
-                            } else {
-                                format!("{} · pending", role.label())
-                            };
-                            (
-                                format!("From: {up_name}"),
-                                Some(meta),
-                                if exists { up_path } else { None },
-                                "Chained upstream output — previews once generated (pending upstream outputs are allowed before running)",
-                            )
-                        }
-                    };
-
-                    let id_sel_ref = item.id.clone();
-                    let id_ctx_ref = item.id.clone();
-                    let selected_ref = s.tree_selection
-                        == TreeSelection::WorkItemInput {
-                            work_item_id: item.id.clone(),
-                            input_idx: inp_idx,
-                        };
-                    tree = tree.child(tip(
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-ref-{inp_idx}"),
-                            ref_label,
-                            ref_meta,
-                            selected_ref,
-                            28.0,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::WorkItemInput {
-                                    work_item_id: id_sel_ref.clone(),
-                                    input_idx: inp_idx,
-                                });
-                            },
-                        )
-                        .on_secondary_press(
-                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                                s.open_dropdown = None;
-                                s.context_menu = Some(ContextMenuState {
-                                    target: ContextMenuTarget::ReferenceInput {
-                                        work_item_id: id_ctx_ref.clone(),
-                                        input_idx: inp_idx,
-                                        rel_path: ref_rel_path.clone(),
-                                    },
-                                    x: pos.x,
-                                    y: pos.y,
-                                });
-                            },
-                        ),
-                        tips,
-                        ref_tip,
-                    ));
-                }
-
-                tree = tree.child(tip(
-                    tree_row_owned(
-                        format!("tree-wi-{idx}-output"),
-                        format!("Output: {out_rel}"),
-                        out_size_meta,
-                        s.tree_selection == TreeSelection::OutputFile(out_rel.clone()),
-                        18.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
-                        },
-                    )
-                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                        s.open_dropdown = None;
-                        s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: out_rel_ctx.clone(),
-                                output_record_id: out_rec_id.clone(),
-                                from_preview: false,
-                            },
-                            x: pos.x,
-                            y: pos.y,
-                        });
-                    }),
-                    tips,
-                    "Click to preview latest output · Right-click to show in file browser, export, or restore",
-                ));
-
-                if has_report {
-                    tree = tree.child(tip(
-                        tree_row_owned(
-                            format!("tree-wi-{idx}-report"),
-                            "Error Report".to_owned(),
-                            Some("failed".to_owned()),
-                            matches!(&s.preview, PreviewContent::Report(r) if r.work_item_id == item.id),
-                            18.0,
-                            t,
-                            danger,
-                            move |s: &mut State| s.show_work_item_report(&id_rep),
-                        ),
-                        tips,
-                        "Open the read-only failure report and captured worker/LLM logs in the Preview panel",
-                    ));
-                }
-            }
-        }
-    }
-
-    if !s.project_files.prompts.is_empty() {
-        tree = tree.child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text(format!("PROMPTS ({})", s.project_files.prompts.len()))
-                        .font(type_::SECTION)
-                        .color(t.text_secondary),
-                )
-                .child(
-                    text(cache::format_bytes(s.project_files.prompts_bytes))
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                ),
-        );
-        for (idx, rel) in s.project_files.prompts.iter().enumerate() {
-            let rel_clone = rel.clone();
-            tree = tree.child(tip(
-                tree_row_owned(
-                    format!("tree-prompt-file-{idx}"),
-                    rel.clone(),
-                    None,
-                    s.tree_selection == TreeSelection::PromptFile(rel.clone()),
-                    8.0,
-                    t,
-                    accent,
-                    move |s: &mut State| {
-                        s.select_tree_node(TreeSelection::PromptFile(rel_clone.clone()))
-                    },
-                ),
-                tips,
-                "Open and edit this prompt file from the project's prompts/ folder",
-            ));
-        }
-    }
-
-    if !s.project_files.assets.is_empty() {
-        tree = tree.child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text(format!("ASSETS ({})", s.project_files.assets.len()))
-                        .font(type_::SECTION)
-                        .color(t.text_secondary),
-                )
-                .child(
-                    text(cache::format_bytes(s.project_files.assets_bytes))
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                ),
-        );
-        for (idx, rel) in s.project_files.assets.iter().enumerate() {
-            let rel_clone = rel.clone();
-            let meta = s
-                .project_files
-                .file_sizes
-                .get(rel)
-                .map(|&b| format!("+Ref · {}", cache::format_bytes(b)))
-                .unwrap_or_else(|| "+Ref".to_owned());
-            tree = tree.child(tip(
-                tree_row_owned(
-                    format!("tree-asset-{idx}"),
-                    rel.clone(),
-                    Some(meta),
-                    false,
-                    8.0,
-                    t,
-                    accent,
-                    move |s: &mut State| s.add_asset_to_selected_work_item(rel_clone.clone()),
-                ),
-                tips,
-                "Attach this project asset as a reference input on the selected work item",
-            ));
-        }
-    }
-
-    // Build combined retained outputs list: recorded OutputRecords (newest first) + any other files in outputs/.
-    let mut output_entries: Vec<(String, String, Option<String>, Option<u64>)> = Vec::new();
-    let mut seen_out_paths = std::collections::BTreeSet::new();
-    for rec in &handle.project.output_history {
-        if seen_out_paths.insert(rec.path.clone()) {
-            let sz = s
-                .project_files
-                .file_sizes
-                .get(&rec.path)
-                .copied()
-                .or(Some(rec.size_bytes));
-            let fname = Path::new(&rec.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&rec.path);
-            let label = format!("{} — {fname}", rec.work_item_name);
-            output_entries.push((rec.path.clone(), label, Some(rec.id.clone()), sz));
-        }
-    }
-    for rel in &s.project_files.outputs {
-        if seen_out_paths.insert(rel.clone()) {
-            let sz = s.project_files.file_sizes.get(rel).copied();
-            output_entries.push((rel.clone(), rel.clone(), None, sz));
-        }
-    }
-
-    let danger = tok::accent(2, s.config.dark_mode);
-    let mut outputs_header = row()
-        .w_full()
-        .justify_between()
-        .items_center()
-        .gap(6.0)
-        .child(
-            text(format!("OUTPUTS ({})", output_entries.len()))
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        );
-    let mut outputs_right = row().items_center().gap(6.0).child(
-        text(cache::format_bytes(s.project_files.outputs_bytes))
-            .key("tree-outputs-size")
-            .font(type_::MONO_CAPTION)
-            .color(t.text_secondary),
-    );
-    if !output_entries.is_empty() {
-        outputs_right = outputs_right.child(tip(
-            el().key("outputs-clear-btn")
-                .role("button")
-                .label("Clear all outputs")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(danger.alpha(0.16))
-                .hover_fill(danger.alpha(0.30))
-                .on_press(|s: &mut State| {
-                    s.clear_outputs_modal_open = true;
-                })
-                .child(text("Clear").font(type_::MONO_CAPTION).color(danger)),
-            tips,
-            "Delete all generated output files and clear output history (asks for confirmation first)",
-        ));
-    }
-    outputs_header = outputs_header.child(outputs_right);
-    tree = tree.child(outputs_header);
-
-    if output_entries.is_empty() {
-        tree = tree.child(
-            text("Prior outputs are retained automatically here along with their work item snapshots.")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    } else {
-        for (idx, (rel, label, rec_id, sz)) in output_entries.into_iter().enumerate() {
-            let rel_sel = rel.clone();
-            let rel_ctx = rel.clone();
-            let rec_ctx = rec_id.clone();
-            let meta = match (rec_id.is_some(), sz) {
-                (true, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
-                (false, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
-                _ => None,
-            };
-            let tip_str = if rec_id.is_some() {
-                "Click to preview · Right-click to show in file browser, export, or restore the work item(s) that produced it"
-            } else {
-                "Click to preview · Right-click to show in file browser or export"
-            };
-            tree = tree.child(tip(
-                tree_row_owned(
-                    format!("tree-output-{idx}"),
-                    label,
-                    meta,
-                    s.tree_selection == TreeSelection::OutputFile(rel),
-                    8.0,
-                    t,
-                    accent,
-                    move |s: &mut State| {
-                        s.select_tree_node(TreeSelection::OutputFile(rel_sel.clone()))
-                    },
-                )
-                .on_secondary_press(
-                    move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                        s.open_dropdown = None;
-                        s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: rel_ctx.clone(),
-                                output_record_id: rec_ctx.clone(),
-                                from_preview: false,
-                            },
-                            x: pos.x,
-                            y: pos.y,
-                        });
-                    },
-                ),
-                tips,
-                tip_str,
-            ));
-        }
-    }
-
-    tree
-}
-
-fn mode_segmented_toggle(
-    key_prefix: &'static str,
-    mode: ConfigEditMode,
-    tips: bool,
-    t: Theme,
-    accent: Color,
-    on_simple: fn(&mut State),
-    on_advanced: fn(&mut State),
-) -> El {
-    let simple_active = mode == ConfigEditMode::Simple;
-    row()
-        .key(format!("{key_prefix}-mode-toggle"))
-        .padding(2.0)
-        .gap(2.0)
-        .radius(radius::SM)
-        .fill(t.control_track)
-        .border(1.0, t.card_border)
-        .child(tip(
-            el().key(format!("{key_prefix}-mode-simple"))
-                .role("button")
-                .label("Simple mode")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(if simple_active {
-                    accent
-                } else {
-                    t.control_track.alpha(0.02)
-                })
-                .hover_fill(if simple_active {
-                    accent.mix(Color::WHITE, 0.12)
-                } else {
-                    t.hover
-                })
-                .on_press(on_simple)
-                .child(
-                    text("Simple")
-                        .font(type_::MONO_CAPTION)
-                        .color(if simple_active {
-                            t.knob
-                        } else {
-                            t.text_secondary
-                        }),
-                ),
-            tips,
-            "Simple form editor with dropdowns, toggles, and model-relevant fields",
-        ))
-        .child(tip(
-            el().key(format!("{key_prefix}-mode-advanced"))
-                .role("button")
-                .label("Advanced JSON mode")
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(8.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(if !simple_active {
-                    accent
-                } else {
-                    t.control_track.alpha(0.02)
-                })
-                .hover_fill(if !simple_active {
-                    accent.mix(Color::WHITE, 0.12)
-                } else {
-                    t.hover
-                })
-                .on_press(on_advanced)
-                .child(
-                    text("Advanced")
-                        .font(type_::MONO_CAPTION)
-                        .color(if !simple_active {
-                            t.knob
-                        } else {
-                            t.text_secondary
-                        }),
-                ),
-            tips,
-            "Advanced raw JSON editor exposing every configuration field",
-        ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn simple_field_row(
-    key: &'static str,
-    label_text: &'static str,
-    tooltip: &'static str,
-    edit: &TextEdit,
-    placeholder: &'static str,
-    tips: bool,
-    t: Theme,
-    on_edit: fn(&mut State) -> &mut TextEdit,
-) -> El {
-    tip(
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(8.0)
-            .child(
-                text(label_text)
-                    .w(108.0)
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .truncate(),
-            )
-            .child(
-                text_input(edit, type_::MONO_CAPTION)
-                    .key(key)
-                    .label(label_text)
-                    .placeholder(placeholder, t.text_secondary)
-                    .grow(1.0)
-                    .min_w(60.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(radius::SM)
-                    .clip_rounded(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .color(t.text)
-                    .on_edit(on_edit),
-            ),
-        tips,
-        tooltip,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn simple_toggle_row<F>(
-    key: &'static str,
-    knob_key: &'static str,
-    label_text: &'static str,
-    tooltip: &'static str,
-    checked: bool,
-    tips: bool,
-    t: Theme,
-    accent: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    tip(
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(8.0)
-            .py(2.0)
-            .child(
-                text(label_text)
-                    .shrink()
-                    .font(type_::LABEL)
-                    .color(t.text)
-                    .truncate(),
-            )
-            .child(
-                el().key(key)
-                    .role("switch")
-                    .label(label_text)
-                    .checked(checked)
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .size(40.0, 22.0)
-                    .radius(11.0)
-                    .fill(if checked { accent } else { t.control_off })
-                    .hover_fill(if checked {
-                        accent.mix(Color::WHITE, 0.12)
-                    } else {
-                        t.control_off.mix(t.text, 0.12)
-                    })
-                    .motion(motion::SNAPPY)
-                    .on_press(on_press)
-                    .child(
-                        el().key(knob_key)
-                            .size(18.0, 18.0)
-                            .radius(9.0)
-                            .fill(t.knob)
-                            .shadow(1.0, 3.0, t.knob_shadow)
-                            .absolute(if checked { 20.0 } else { 2.0 }, 2.0)
-                            .motion(motion::SNAPPY),
-                    ),
-            ),
-        tips,
-        tooltip,
-    )
-}
-
-fn section_header_with_help(
-    title: impl Into<String>,
-    kb_id: &'static str,
-    help_tip: &'static str,
-    tips: bool,
-    t: Theme,
-    accent: Color,
-) -> El {
-    row()
-        .w_full()
-        .justify_between()
-        .items_center()
-        .gap(6.0)
-        .child(
-            text(title.into())
-                .shrink()
-                .font(type_::SECTION)
-                .color(t.text_secondary)
-                .truncate(),
-        )
-        .child(tip(
-            el().key(format!("kb-jump-{kb_id}"))
-                .role("button")
-                .label(format!("Open Knowledge Base: {kb_id}"))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(5.0)
-                .py(1.0)
-                .radius(4.0)
-                .fill(t.control_track)
-                .hover_fill(accent.alpha(0.22))
-                .on_press(move |s: &mut State| s.open_kb_article(kb_id))
-                .child(text("?").font(type_::MONO_CAPTION).color(accent)),
-            tips,
-            help_tip,
-        ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn simple_dropdown<F>(
-    dropdown_id: &'static str,
-    label_text: &'static str,
-    tooltip: &'static str,
-    current_label: String,
-    options: Vec<(String, String, String)>,
-    is_open: bool,
-    tips: bool,
-    t: Theme,
-    accent: Color,
-    on_select: F,
-) -> El
-where
-    F: Fn(&mut State, String) + Clone + 'static,
-{
-    let id_toggle = dropdown_id.to_owned();
-    let trigger = tip(
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(8.0)
-            .child(
-                text(label_text)
-                    .w(108.0)
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .truncate(),
-            )
-            .child(
-                el().key(format!("dd-{dropdown_id}"))
-                    .role("button")
-                    .label(format!("{label_text}: {current_label}"))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .grow(1.0)
-                    .min_w(60.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .hover_fill(t.hover)
-                    .border(1.0, if is_open { accent } else { t.card_border })
-                    .on_press(move |s: &mut State| {
-                        if s.open_dropdown.as_deref() == Some(id_toggle.as_str()) {
-                            s.open_dropdown = None;
-                        } else {
-                            s.open_dropdown = Some(id_toggle.clone());
-                        }
-                    })
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(6.0)
-                            .child(
-                                text(current_label.clone())
-                                    .shrink()
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(if is_open { "^" } else { "v" })
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary),
-                            ),
-                    ),
-            ),
-        tips,
-        tooltip,
-    );
-
-    let mut wrapper = col().w_full().gap(4.0).child(trigger);
-    if is_open {
-        let mut menu = col()
-            .key(format!("dd-menu-{dropdown_id}"))
-            .w_full()
-            .max_h(180.0)
-            .scroll(ScrollSpec::default())
-            .padding(4.0)
-            .gap(2.0)
-            .radius(radius::SM)
-            .fill(t.card)
-            .border(1.0, accent.alpha(0.6));
-
-        for (i, (val, display, opt_tip)) in options.into_iter().enumerate() {
-            let selected = display == current_label || val == current_label;
-            let cb = on_select.clone();
-            let val_clone = val.clone();
-            let item_el = el()
-                .key(format!("dd-opt-{dropdown_id}-{i}"))
-                .role("button")
-                .label(display.clone())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .w_full()
-                .px(8.0)
-                .py(5.0)
-                .radius(4.0)
-                .fill(if selected {
-                    accent.alpha(0.18)
-                } else {
-                    t.control_track.alpha(0.02)
-                })
-                .hover_fill(t.hover)
-                .on_press(move |s: &mut State| {
-                    s.open_dropdown = None;
-                    cb(s, val_clone.clone());
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap(6.0)
-                        .child(
-                            text(display)
-                                .shrink()
-                                .font(type_::MONO_CAPTION)
-                                .color(if selected { accent } else { t.text })
-                                .truncate(),
-                        )
-                        .child(
-                            text(if selected { "*" } else { "" })
-                                .font(type_::MONO_CAPTION)
-                                .color(accent),
-                        ),
-                );
-            menu = menu.child(if opt_tip.is_empty() {
-                item_el
-            } else {
-                tip(item_el, tips, opt_tip)
-            });
-        }
-        wrapper = wrapper.child(menu);
-    }
-    wrapper
-}
-
-fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let Some(handle) = &s.active_project else {
-        return col();
-    };
-    let sys = &handle.project.system;
-
-    let device_opts: Vec<(String, String, String)> = vec![
-        (
-            "Auto".to_owned(),
-            DeviceMode::Auto.label().to_owned(),
-            "Automatically selects CUDA on NVIDIA Linux/Windows, MPS on Apple Silicon macOS, or CPU fallback.".to_owned(),
-        ),
-        (
-            "Cuda".to_owned(),
-            DeviceMode::Cuda.label().to_owned(),
-            "Force NVIDIA CUDA GPU acceleration (requires CUDA-enabled PyTorch and NVIDIA drivers).".to_owned(),
-        ),
-        (
-            "Mps".to_owned(),
-            DeviceMode::Mps.label().to_owned(),
-            "Force Apple Silicon Metal Performance Shaders (M1/M2/M3/M4 Macs with unified memory).".to_owned(),
-        ),
-        (
-            "Cpu".to_owned(),
-            DeviceMode::Cpu.label().to_owned(),
-            "Run strictly on CPU RAM. Extremely slow for diffusion—only useful for debugging.".to_owned(),
-        ),
-    ];
-    let dtype_opts: Vec<(String, String, String)> = vec![
-        (
-            "Bfloat16".to_owned(),
-            DTypeMode::Bfloat16.label().to_owned(),
-            "Brain Float 16 (Recommended on RTX 30xx/40xx/50xx & M2+): wide exponent range avoids NaN/black outputs at half the VRAM of float32.".to_owned(),
-        ),
-        (
-            "Float16".to_owned(),
-            DTypeMode::Float16.label().to_owned(),
-            "Half Precision FP16: best choice for older GPUs without native BF16 (RTX 20xx Turing, Apple M1). Can occasionally overflow on heavy video/edit models.".to_owned(),
-        ),
-        (
-            "Float32".to_owned(),
-            DTypeMode::Float32.label().to_owned(),
-            "Full 32-bit Precision: maximum numerical precision (Wan 2.2 already uses FP32 for its VAE automatically), but doubles VRAM usage and runs much slower.".to_owned(),
-        ),
-    ];
-    let offload_opts: Vec<(String, String, String)> = vec![
-        (
-            "SequentialCpu".to_owned(),
-            OffloadMode::SequentialCpu.label().to_owned(),
-            "Streams one sublayer at a time between RAM and VRAM. Lowest peak VRAM (fits 12 GB GPUs reliably), slower per step due to PCIe transfers.".to_owned(),
-        ),
-        (
-            "GroupLeaf".to_owned(),
-            OffloadMode::GroupLeaf.label().to_owned(),
-            "Streams leaf module groups asynchronously from pinned CPU RAM. Much faster than Sequential on 12 GB GPUs when you have 48–64 GB system RAM.".to_owned(),
-        ),
-        (
-            "ModelCpu".to_owned(),
-            OffloadMode::ModelCpu.label().to_owned(),
-            "Moves whole components (Text Encoder, Transformer, VAE) onto GPU one at a time. Ideal for 16–24 GB VRAM, or 12 GB VRAM with 4-bit NF4 quantization.".to_owned(),
-        ),
-        (
-            "None".to_owned(),
-            OffloadMode::None.label().to_owned(),
-            "Keeps the entire pipeline resident in GPU VRAM. Fastest throughput; requires 24–48+ GB VRAM depending on model.".to_owned(),
-        ),
-    ];
-    let quant_opts: Vec<(String, String, String)> = vec![
-        (
-            "None".to_owned(),
-            QuantizationMode::None.label().to_owned(),
-            "Full unquantized checkpoint weights (highest visual fidelity, largest VRAM/RAM footprint).".to_owned(),
-        ),
-        (
-            "BnbNf4".to_owned(),
-            QuantizationMode::BnbNf4.label().to_owned(),
-            "4-bit NormalFloat quantization via bitsandbytes (~4x smaller VRAM, fits Ideogram 4.6 & FLUX.2 in 12 GB VRAM with Model Offload). Skips adaln_modulation to prevent color drift.".to_owned(),
-        ),
-        (
-            "Gguf".to_owned(),
-            QuantizationMode::Gguf.label().to_owned(),
-            "Loads pre-quantized .gguf transformer weights (Q4_K_M–Q8_0) for GGUF checkpoints like Qwen-Image-Edit-2511-GGUF or Wan2.2-GGUF.".to_owned(),
-        ),
-    ];
-
-    // Execution Target dropdown options: Local Machine + all remembered LAN servers.
-    let mut target_opts: Vec<(String, String, String)> = vec![(
-        String::new(),
-        "Local Machine".to_owned(),
-        "Run work items locally on this computer using local GPU/CPU and local .venv.".to_owned(),
-    )];
-    for srv in &s.config.remembered_servers {
-        let (status_tag, detail_tip) = match s.remote_server_states.get(&srv.id) {
-            Some(RemoteServerState::Connected(info)) => (
-                "Online",
-                format!(
-                    "Connected LAN server at {}:{} — {}. Hardware warnings, installed models, and execution run on this server.",
-                    srv.host,
-                    srv.port,
-                    info.hardware.summary()
-                ),
-            ),
-            Some(RemoteServerState::Connecting) => (
-                "Connecting...",
-                format!("Probing LAN server at {}:{}...", srv.host, srv.port),
-            ),
-            _ => (
-                "Offline",
-                format!(
-                    "Remembered LAN server at {}:{} ({}). Currently offline — reconnect in Settings -> Client / Server Networking.",
-                    srv.host, srv.port, srv.last_gpu_summary
-                ),
-            ),
-        };
-        target_opts.push((
-            srv.id.clone(),
-            format!("{} ({status_tag})", srv.display_name()),
-            detail_tip,
-        ));
-    }
-    let current_target_label = match sys.execution_server_id.as_deref() {
-        None => "Local Machine".to_owned(),
-        Some(id) => s
-            .config
-            .remembered_servers
-            .iter()
-            .find(|srv| srv.id == id)
-            .map(|srv| {
-                let tag = match s.remote_server_states.get(&srv.id) {
-                    Some(RemoteServerState::Connected(_)) => "Online",
-                    Some(RemoteServerState::Connecting) => "Connecting...",
-                    _ => "Offline",
-                };
-                format!("{} ({tag})", srv.display_name())
-            })
-            .unwrap_or_else(|| format!("Unknown Server ({id})")),
-    };
-
-    // Installed local LLM models from active target's HF cache (server or local) for llama-server.
-    let eff_models = s.effective_cached_models();
-    let mut llm_model_opts: Vec<(String, String, String)> = eff_models
-        .iter()
-        .filter(|m| m.category == ModelCategory::LocalInference)
-        .map(|m| {
-            let size_str = cache::format_bytes(m.size_bytes);
-            (
-                m.repo_id.clone(),
-                format!("{} ({size_str})", m.repo_id),
-                format!("Installed local LLM ({size_str}). Served by llama-server during Phase 1 prompt expansion, then unloaded before diffusion."),
-            )
-        })
-        .collect();
-    if llm_model_opts.is_empty() {
-        llm_model_opts.push((
-            "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
-            "unsloth/Qwen4-35B-A3B-GGUF (not cached)".to_owned(),
-            "Download a Local Inference GGUF model in the Hugging Face drawer to enable offline prompt expansion.".to_owned(),
-        ));
-    }
-
-    let selected_llm_ggufs: Vec<(String, String, String)> = eff_models
-        .iter()
-        .find(|m| m.repo_id == sys.local_llm.model_id)
-        .map(|m| {
-            let mut v = vec![(
-                String::new(),
-                "Auto-select first GGUF".to_owned(),
-                "Automatically picks the first valid .gguf model shard in the cached snapshot (ignoring mmproj files).".to_owned(),
-            )];
-            v.extend(m.gguf_files.iter().map(|f| {
-                (
-                    f.clone(),
-                    f.clone(),
-                    format!("Use quantization file `{f}` with llama-server (higher Q number = better quality, more VRAM/RAM)."),
-                )
-            }));
-            v
-        })
-        .unwrap_or_default();
-
-    let mut form = col()
-        .key("simple-system-config")
-        .grow(1.0)
-        .w_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(12.0)
-        .gap(10.0)
-        .child(section_header_with_help(
-            "EXECUTION TARGET",
-            "networking",
-            "Open Knowledge Base: Client / Server LAN Execution Mode & Bundling",
-            tips,
-            t,
-            accent,
-        ))
-        .child(simple_dropdown(
-            "sys-exec-target",
-            "Run On",
-            "Choose whether this project runs on this local computer or offloads bundled work items to a connected LAN ligma server (configure servers in Settings)",
-            current_target_label,
-            target_opts,
-            s.open_dropdown.as_deref() == Some("sys-exec-target"),
-            tips,
-            t,
-            accent,
-            |s, val| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.execution_server_id = if val.is_empty() { None } else { Some(val) };
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(hairline(t.separator))
-        .child(section_header_with_help(
-            "COMPUTE & VRAM OFFLOAD",
-            "system-config",
-            "Open Knowledge Base: Project System Config Reference (precision, offload, quantization)",
-            tips,
-            t,
-            accent,
-        ))
-        .child(simple_dropdown(
-            "sys-device",
-            "Device",
-            "Compute device passed to PyTorch (Auto selects CUDA on Linux or MPS on Apple Silicon)",
-            sys.device.label().to_owned(),
-            device_opts,
-            s.open_dropdown.as_deref() == Some("sys-device"),
-            tips,
-            t,
-            accent,
-            |s, val| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.device = match val.as_str() {
-                        "Cuda" => DeviceMode::Cuda,
-                        "Mps" => DeviceMode::Mps,
-                        "Cpu" => DeviceMode::Cpu,
-                        _ => DeviceMode::Auto,
-                    };
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(simple_dropdown(
-            "sys-dtype",
-            "Precision",
-            "Tensor floating-point dtype used for diffusion models (bfloat16 recommended on RTX 30xx/40xx)",
-            sys.dtype.label().to_owned(),
-            dtype_opts,
-            s.open_dropdown.as_deref() == Some("sys-dtype"),
-            tips,
-            t,
-            accent,
-            |s, val| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.dtype = match val.as_str() {
-                        "Float16" => DTypeMode::Float16,
-                        "Float32" => DTypeMode::Float32,
-                        _ => DTypeMode::Bfloat16,
-                    };
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(simple_dropdown(
-            "sys-offload",
-            "Offload Mode",
-            "Controls how model layers move between CPU RAM and GPU VRAM (Sequential CPU or Group Leaf fits 12 GB VRAM)",
-            sys.offload_mode.label().to_owned(),
-            offload_opts,
-            s.open_dropdown.as_deref() == Some("sys-offload"),
-            tips,
-            t,
-            accent,
-            |s, val| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.offload_mode = match val.as_str() {
-                        "None" => OffloadMode::None,
-                        "ModelCpu" => OffloadMode::ModelCpu,
-                        "GroupLeaf" => OffloadMode::GroupLeaf,
-                        _ => OffloadMode::SequentialCpu,
-                    };
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(simple_dropdown(
-            "sys-quant",
-            "Quantization",
-            "Weight quantization mode (None, 4-bit NF4 via bitsandbytes, or GGUF)",
-            sys.quantization.label().to_owned(),
-            quant_opts,
-            s.open_dropdown.as_deref() == Some("sys-quant"),
-            tips,
-            t,
-            accent,
-            |s, val| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.quantization = match val.as_str() {
-                        "BnbNf4" => QuantizationMode::BnbNf4,
-                        "Gguf" => QuantizationMode::Gguf,
-                        _ => QuantizationMode::None,
-                    };
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(simple_field_row(
-            "sys-max-ref-dim",
-            "Max Ref Dim",
-            "Maximum pixel edge length when downscaling reference images before encoding (saves VRAM)",
-            &s.simple_sys.max_reference_dim,
-            "768",
-            tips,
-            t,
-            |s| &mut s.simple_sys.max_reference_dim,
-        ))
-        .child(simple_field_row(
-            "sys-python-bin",
-            "Python Binary",
-            "Path to the Python interpreter with torch/diffusers installed (e.g. .venv/bin/python)",
-            &s.simple_sys.python_bin,
-            ".venv/bin/python",
-            tips,
-            t,
-            |s| &mut s.simple_sys.python_bin,
-        ))
-        .child(simple_toggle_row(
-            "sys-vae-tiling",
-            "sys-vae-tiling-knob",
-            "VAE Tiling",
-            "Decodes high-resolution latents in tiles to avoid VRAM spikes during VAE decode",
-            sys.vae_tiling,
-            tips,
-            t,
-            accent,
-            |s| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.vae_tiling = !h.project.system.vae_tiling;
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(simple_toggle_row(
-            "sys-vae-slicing",
-            "sys-vae-slicing-knob",
-            "VAE Slicing",
-            "Processes batch latents one slice at a time to reduce peak VAE memory",
-            sys.vae_slicing,
-            tips,
-            t,
-            accent,
-            |s| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.vae_slicing = !h.project.system.vae_slicing;
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(simple_toggle_row(
-            "sys-reuse-pipe",
-            "sys-reuse-pipe-knob",
-            "Reuse Pipeline",
-            "Keeps the loaded pipeline in memory across consecutive queued items sharing the same model",
-            sys.reuse_pipeline_across_items,
-            tips,
-            t,
-            accent,
-            |s| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.reuse_pipeline_across_items =
-                        !h.project.system.reuse_pipeline_across_items;
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(simple_toggle_row(
-            "sys-skip-existing",
-            "sys-skip-existing-knob",
-            "Skip Existing Outputs",
-            "Skips regenerating a work item if its output file already exists on disk",
-            sys.skip_existing_outputs,
-            tips,
-            t,
-            accent,
-            |s| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.skip_existing_outputs =
-                        !h.project.system.skip_existing_outputs;
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ))
-        .child(hairline(t.separator))
-        .child(section_header_with_help(
-            "LOCAL INFERENCE (LLAMA-SERVER)",
-            "local-llm",
-            "Open Knowledge Base: Local LLMs & Prompt Expansion guide",
-            tips,
-            t,
-            accent,
-        ))
-        .child(simple_toggle_row(
-            "sys-llm-enabled",
-            "sys-llm-enabled-knob",
-            "Enable Local LLM",
-            "Starts llama-server at queue start to expand opted-in prompts using packaged model guides, then shuts it down to free GPU VRAM before generation",
-            sys.local_llm.enabled,
-            tips,
-            t,
-            accent,
-            |s| {
-                if let Some(h) = s.active_project.as_mut() {
-                    h.project.system.local_llm.enabled = !h.project.system.local_llm.enabled;
-                    // Auto-pick first installed local inference model if empty.
-                    if h.project.system.local_llm.enabled
-                        && h.project.system.local_llm.model_id.is_empty()
-                        && let Some(first_llm) = s
-                            .hf_cached_models
-                            .iter()
-                            .find(|m| m.category == ModelCategory::LocalInference)
-                    {
-                        h.project.system.local_llm.model_id = first_llm.repo_id.clone();
-                        s.simple_sys.llm_model_id = TextEdit::new(&first_llm.repo_id);
-                    }
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ));
-
-    if sys.local_llm.enabled {
-        let current_llm_label = if sys.local_llm.model_id.is_empty() {
-            "Select installed text model...".to_owned()
-        } else {
-            sys.local_llm.model_id.clone()
-        };
-        form = form
-            .child(simple_dropdown(
-                "sys-llm-model",
-                "LLM Model",
-                "Installed Hugging Face local inference GGUF model to serve with llama-server",
-                current_llm_label,
-                llm_model_opts,
-                s.open_dropdown.as_deref() == Some("sys-llm-model"),
-                tips,
-                t,
-                accent,
-                |s, val| {
-                    if let Some(h) = s.active_project.as_mut() {
-                        h.project.system.local_llm.model_id = val.clone();
-                        h.project.system.local_llm.gguf_file = None;
-                        s.simple_sys.llm_model_id = TextEdit::new(&val);
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                    }
-                },
-            ))
-            .child(simple_field_row(
-                "sys-llm-model-custom",
-                "Model / Path",
-                "Hugging Face repo ID or direct local .gguf file path for llama-server",
-                &s.simple_sys.llm_model_id,
-                "unsloth/Qwen4-35B-A3B-GGUF or /path/to/model.gguf",
-                tips,
-                t,
-                |s| &mut s.simple_sys.llm_model_id,
-            ));
-
-        if selected_llm_ggufs.len() > 1 {
-            let cur_gguf = sys
-                .local_llm
-                .gguf_file
-                .clone()
-                .unwrap_or_else(|| "Auto-select first GGUF".to_owned());
-            form = form.child(simple_dropdown(
-                "sys-llm-gguf",
-                "GGUF Quant",
-                "Specific GGUF quantization file inside the selected cached model repository",
-                cur_gguf,
-                selected_llm_ggufs,
-                s.open_dropdown.as_deref() == Some("sys-llm-gguf"),
-                tips,
-                t,
-                accent,
-                |s, val| {
-                    if let Some(h) = s.active_project.as_mut() {
-                        h.project.system.local_llm.gguf_file = (!val.is_empty()).then_some(val);
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                    }
-                },
-            ));
-        }
-
-        form = form
-            .child(simple_field_row(
-                "sys-llm-bin",
-                "llama-server",
-                "Executable name or full path to llama.cpp's llama-server binary",
-                &s.simple_sys.llm_server_bin,
-                "llama-server",
-                tips,
-                t,
-                |s| &mut s.simple_sys.llm_server_bin,
-            ))
-            .child(simple_field_row(
-                "sys-llm-ctx",
-                "Context Size",
-                "Context window size (-c) for llama-server (4096–8192 is plenty for prompt guides)",
-                &s.simple_sys.llm_ctx_size,
-                "4096",
-                tips,
-                t,
-                |s| &mut s.simple_sys.llm_ctx_size,
-            ))
-            .child(simple_field_row(
-                "sys-llm-ngl",
-                "GPU Layers (-ngl)",
-                "Number of layers offloaded to GPU ('all', 'auto', or an integer if VRAM is tight)",
-                &s.simple_sys.llm_gpu_layers,
-                "all",
-                tips,
-                t,
-                |s| &mut s.simple_sys.llm_gpu_layers,
-            ))
-            .child(simple_field_row(
-                "sys-llm-temp",
-                "Temperature",
-                "Sampling temperature for prompt expansion (0.3–0.5 keeps results faithful and creative)",
-                &s.simple_sys.llm_temperature,
-                "0.40",
-                tips,
-                t,
-                |s| &mut s.simple_sys.llm_temperature,
-            ))
-            .child(simple_field_row(
-                "sys-llm-max-tok",
-                "Max Tokens",
-                "Maximum tokens generated per expanded prompt",
-                &s.simple_sys.llm_max_tokens,
-                "1024",
-                tips,
-                t,
-                |s| &mut s.simple_sys.llm_max_tokens,
-            ));
-    }
-
-    form
-}
-
-fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
-    let lower = repo_id.to_ascii_lowercase();
-    let size = if size_bytes > 0 {
-        format!(" ({})", cache::format_bytes(size_bytes))
-    } else {
-        String::new()
-    };
-    if lower.contains("flux") {
-        format!(
-            "FLUX.2-klein{size}: 4–8 step distilled image generation & multi-ref editing (no negative prompt needed). Auto-selects FLUX.2 pipeline."
-        )
-    } else if lower.contains("ideogram") {
-        format!(
-            "Ideogram 4.6{size}: typography, structured JSON layout prompts, and surgical multi-turn edits. Auto-selects Ideogram 4.6 pipeline."
-        )
-    } else if lower.contains("qwen") && lower.contains("image") {
-        format!(
-            "Qwen-Image-Edit{size}: instruction-driven image editing using True CFG Scale (~4.0) + Negative Prompt. Auto-selects Qwen-Image-Edit pipeline."
-        )
-    } else if lower.contains("wan") {
-        format!(
-            "Wan Video{size}: high-fidelity T2V/I2V/FLF2V video generation (4n+1 frames, FP32 VAE, negative prompts). Auto-selects Wan 2.2 pipeline."
-        )
-    } else if lower.starts_with("mock/") {
-        "Offline deterministic mock generator for testing queue execution, chaining, and error handling without a GPU.".to_owned()
-    } else {
-        format!(
-            "Model `{repo_id}`{size}. ligma automatically selects the matching Python diffusion pipeline."
-        )
-    }
-}
-
-fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let Some(handle) = &s.active_project else {
-        return col();
-    };
-    let Some(item) = handle.project.work_items.iter().find(|w| w.id == item_id) else {
-        return col();
-    };
-    let caps = item.adapter.capabilities(&item.model_id);
-    let llm_enabled = handle.project.system.local_llm.enabled;
-    let id_for_cb = item.id.clone();
-
-    let target_cat = match item.kind {
-        WorkItemKind::ImageGenerate => Some(ModelCategory::ImageGeneration),
-        WorkItemKind::VideoGenerate => Some(ModelCategory::VideoGeneration),
-        WorkItemKind::VideoConcat => None,
-    };
-
-    let eff_models = s.effective_cached_models();
-    let mut model_opts: Vec<(String, String, String)> = Vec::new();
-    if let Some(cat) = target_cat {
-        for m in eff_models.iter().filter(|m| m.category == cat) {
-            model_opts.push((
-                m.repo_id.clone(),
-                format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
-                model_option_tooltip(&m.repo_id, m.size_bytes),
-            ));
-        }
-        if model_opts.is_empty() {
-            match cat {
-                ModelCategory::ImageGeneration => {
-                    for repo in [
-                        "black-forest-labs/FLUX.2-klein-9b-kv",
-                        "ideogram-ai/Ideogram-4.6-dev",
-                        "Qwen/Qwen-Image-Edit-2511",
-                    ] {
-                        model_opts.push((
-                            repo.to_owned(),
-                            repo.to_owned(),
-                            model_option_tooltip(repo, 0),
-                        ));
-                    }
-                }
-                ModelCategory::VideoGeneration => {
-                    for repo in [
-                        "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
-                        "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
-                    ] {
-                        model_opts.push((
-                            repo.to_owned(),
-                            repo.to_owned(),
-                            model_option_tooltip(repo, 0),
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-        model_opts.push((
-            "mock/test".to_owned(),
-            "mock/test (Offline Mock)".to_owned(),
-            model_option_tooltip("mock/test", 0),
-        ));
-    }
-
-    let mut form = col()
-        .key("simple-tuning-config")
-        .grow(1.0)
-        .w_full()
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .padding(12.0)
-        .gap(10.0)
-        .child(section_header_with_help(
-            format!("MODEL & OUTPUT ({})", item.kind.badge()),
-            "models",
-            "Open Knowledge Base: Supported Models Deep Dive (FLUX.2, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2)",
-            tips,
-            t,
-            accent,
-        ));
-
-    if item.kind != WorkItemKind::VideoConcat {
-        let id_model = id_for_cb.clone();
-        let kind_copy = item.kind;
-        form = form.child(simple_dropdown(
-            "wi-model",
-            "Model",
-            "Pick any installed model — ligma automatically chooses the matching Python diffusion pipeline and shows only parameters this model supports (hover options for details)",
-            item.model_id.clone(),
-            model_opts,
-            s.open_dropdown.as_deref() == Some("wi-model"),
-            tips,
-            t,
-            accent,
-            move |s, val| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_model)
-                {
-                    wi.model_id = val.clone();
-                    wi.adapter = ModelAdapter::infer_for_model(kind_copy, &val);
-                    wi.tuning.gguf_file = None;
-                    s.simple_tuning.model_id = TextEdit::new(&val);
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ));
-
-        if caps.uses_gguf_file {
-            let gguf_opts: Vec<(String, String, String)> = eff_models
-                .iter()
-                .find(|m| m.repo_id == item.model_id)
-                .map(|m| {
-                    let mut v = vec![(
-                        String::new(),
-                        "Auto-select GGUF".to_owned(),
-                        "Automatically chooses the first compatible .gguf transformer file in the cached model.".to_owned(),
-                    )];
-                    v.extend(m.gguf_files.iter().map(|f| {
-                        (
-                            f.clone(),
-                            f.clone(),
-                            format!("Load quantized GGUF weight `{f}` (Q4_K_M is the recommended 12 GB floor; Q6_K/Q8_0 for 24+ GB)."),
-                        )
-                    }));
-                    v
-                })
-                .unwrap_or_default();
-            if !gguf_opts.is_empty() {
-                let id_gguf = id_for_cb.clone();
-                let cur_gguf = item
-                    .tuning
-                    .gguf_file
-                    .clone()
-                    .unwrap_or_else(|| "Auto-select GGUF".to_owned());
-                form = form.child(simple_dropdown(
-                    "wi-gguf",
-                    "GGUF File",
-                    "Select which quantized .gguf weight file to load from this cached repository",
-                    cur_gguf,
-                    gguf_opts,
-                    s.open_dropdown.as_deref() == Some("wi-gguf"),
-                    tips,
-                    t,
-                    accent,
-                    move |s, val| {
-                        if let Some(h) = s.active_project.as_mut()
-                            && let Some(wi) =
-                                h.project.work_items.iter_mut().find(|w| w.id == id_gguf)
-                        {
-                            wi.tuning.gguf_file = (!val.is_empty()).then_some(val);
-                            s.sync_json_editor_from_selection();
-                            s.mark_project_dirty();
-                        }
-                    },
-                ));
-            }
-        }
-    }
-
-    if caps.uses_prompt_format {
-        let id_pf = id_for_cb.clone();
-        form = form.child(simple_dropdown(
-            "wi-prompt-format",
-            "Prompt Format",
-            "Ideogram 4.6 supports both natural language and structured JSON layout prompts (hover options for details)",
-            item.prompt_format.label().to_owned(),
-            vec![
-                (
-                    "plain".to_owned(),
-                    PromptFormat::Plain.label().to_owned(),
-                    "Natural English description with exact quoted text for typography. Best for quick exploration.".to_owned(),
-                ),
-                (
-                    "ideogram_json".to_owned(),
-                    PromptFormat::IdeogramJson.label().to_owned(),
-                    "Structured Ideogram 4.6 JSON with 0–1000 bbox grid for precise multi-object & text placement (pairs great with Local LLM Prompt Expansion!).".to_owned(),
-                ),
-            ],
-            s.open_dropdown.as_deref() == Some("wi-prompt-format"),
-            tips,
-            t,
-            accent,
-            move |s, val| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_pf)
-                {
-                    wi.prompt_format = if val == "ideogram_json" {
-                        PromptFormat::IdeogramJson
-                    } else {
-                        PromptFormat::Plain
-                    };
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ));
-    }
-
-    if caps.uses_prompt {
-        let id_exp = id_for_cb.clone();
-        let exp_tip = if llm_enabled {
-            "When queued and run, llama-server expands this prompt using the packaged model guide and saves the result separately while preserving your original prompt"
-        } else {
-            "Expand prompt at run time via Local LLM (configure & enable Local LLM in System Config first)"
-        };
-        form = form.child(simple_toggle_row(
-            "wi-expand-prompt",
-            "wi-expand-prompt-knob",
-            "Expand Prompt (Local LLM)",
-            exp_tip,
-            item.expand_prompt,
-            tips,
-            t,
-            accent,
-            move |s| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_exp)
-                {
-                    wi.expand_prompt = !wi.expand_prompt;
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ));
-    }
-
-    form = form.child(simple_field_row(
-        "wi-output-path",
-        "Output Path",
-        "Project-relative path where this work item's output image or video will be saved",
-        &s.simple_tuning.output_path,
-        "outputs/shot-001.png",
-        tips,
-        t,
-        |s| &mut s.simple_tuning.output_path,
-    ));
-
-    if caps.uses_seed_steps_size {
-        form = form
-            .child(hairline(t.separator))
-            .child(section_header_with_help(
-                "GENERATION PARAMETERS",
-                "diffusion",
-                "Open Knowledge Base: How Diffusion & Generation Work (steps, CFG, flow shift, schedulers, seeds)",
-                tips,
-                t,
-                accent,
-            ))
-            .child(simple_field_row(
-                "wi-seed",
-                "Seed",
-                "Deterministic RNG seed for reproducible outputs",
-                &s.simple_tuning.seed,
-                "42",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.seed,
-            ))
-            .child(simple_field_row(
-                "wi-steps",
-                "Steps",
-                "Number of denoising inference steps (e.g. 4–8 for FLUX.2-klein, 30–40 for Wan 2.2)",
-                &s.simple_tuning.steps,
-                "8",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.steps,
-            ))
-            .child(simple_field_row(
-                "wi-width",
-                "Width",
-                "Output width in pixels (prefer multiples of 16 or 32)",
-                &s.simple_tuning.width,
-                "1024",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.width,
-            ))
-            .child(simple_field_row(
-                "wi-height",
-                "Height",
-                "Output height in pixels (prefer multiples of 16 or 32)",
-                &s.simple_tuning.height,
-                "1024",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.height,
-            ));
-    }
-
-    if caps.uses_guidance_scale {
-        form = form.child(simple_field_row(
-            "wi-guidance",
-            "Guidance Scale",
-            "Classifier-free guidance strength (higher follows prompt more strictly; leave blank for model default)",
-            &s.simple_tuning.guidance_scale,
-            "default",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.guidance_scale,
-        ));
-    }
-    if caps.uses_guidance_scale_2 {
-        form = form.child(simple_field_row(
-            "wi-guidance-2",
-            "Guidance Scale 2",
-            "Low-noise transformer guidance scale used by dual-stage Wan 2.2 14B models",
-            &s.simple_tuning.guidance_scale_2,
-            "3.5",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.guidance_scale_2,
-        ));
-    }
-    if caps.uses_true_cfg_scale {
-        form = form.child(simple_field_row(
-            "wi-true-cfg",
-            "True CFG Scale",
-            "Qwen-Image-Edit true classifier-free guidance scale (recommended ~4.0 alongside negative prompt)",
-            &s.simple_tuning.true_cfg_scale,
-            "4.0",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.true_cfg_scale,
-        ));
-    }
-    if caps.uses_flow_shift {
-        form = form.child(simple_field_row(
-            "wi-flow-shift",
-            "Flow Shift",
-            "Wan 2.2 UniPC/FlowMatch timestep shift (3.0–3.5 for 480p/5B, 5.0 for 720p/14B)",
-            &s.simple_tuning.flow_shift,
-            "3.5",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.flow_shift,
-        ));
-    }
-    if caps.uses_scheduler {
-        let id_sched = id_for_cb.clone();
-        let cur_sched = item
-            .tuning
-            .scheduler
-            .clone()
-            .unwrap_or_else(|| "unipc".to_owned());
-        form = form.child(simple_dropdown(
-            "wi-scheduler",
-            "Scheduler",
-            "Denoising sampler algorithm used by Wan 2.2 (hover options to compare)",
-            cur_sched,
-            vec![
-                (
-                    "unipc".to_owned(),
-                    "UniPC Multistep".to_owned(),
-                    "Recommended default for Wan 2.2: predictor-corrector multistep solver that converges smoothly in 25–40 steps.".to_owned(),
-                ),
-                (
-                    "flow_match_euler".to_owned(),
-                    "FlowMatch Euler".to_owned(),
-                    "First-order Euler ODE solver: simple and deterministic; pairs well with higher step counts or distilled LoRAs.".to_owned(),
-                ),
-                (
-                    String::new(),
-                    "Pipeline Default".to_owned(),
-                    "Leaves whatever scheduler is configured in the checkpoint's model_index.json untouched.".to_owned(),
-                ),
-            ],
-            s.open_dropdown.as_deref() == Some("wi-scheduler"),
-            tips,
-            t,
-            accent,
-            move |s, val| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_sched)
-                {
-                    wi.tuning.scheduler = (!val.is_empty()).then_some(val);
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                }
-            },
-        ));
-    }
-    if caps.uses_video_timing {
-        let id_drop = id_for_cb.clone();
-        form = form
-            .child(simple_field_row(
-                "wi-frames",
-                "Frames (4n+1)",
-                "Video frame count — Wan 2.2 requires 4n+1 frames (e.g. 49, 81, 121)",
-                &s.simple_tuning.num_frames,
-                "121",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.num_frames,
-            ))
-            .child(simple_field_row(
-                "wi-fps",
-                "FPS",
-                "Output video frames per second (default 24)",
-                &s.simple_tuning.fps,
-                "24",
-                tips,
-                t,
-                |s| &mut s.simple_tuning.fps,
-            ))
-            .child(simple_toggle_row(
-                "wi-drop-first",
-                "wi-drop-first-knob",
-                "Drop First Frame",
-                "Drops frame 0 when exporting chained continuation clips to avoid a duplicate frame at splice points",
-                item.tuning.drop_first_frame,
-                tips,
-                t,
-                accent,
-                move |s| {
-                    if let Some(h) = s.active_project.as_mut()
-                        && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_drop)
-                    {
-                        wi.tuning.drop_first_frame = !wi.tuning.drop_first_frame;
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                    }
-                },
-            ));
-    } else if item.adapter == ModelAdapter::VideoConcat {
-        form = form.child(simple_field_row(
-            "wi-fps",
-            "FPS",
-            "Target frame rate metadata for concatenated video output",
-            &s.simple_tuning.fps,
-            "24",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.fps,
-        ));
-    }
-    if caps.uses_num_images {
-        form = form.child(simple_field_row(
-            "wi-num-images",
-            "Num Images",
-            "Number of image variations generated per prompt",
-            &s.simple_tuning.num_images,
-            "1",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.num_images,
-        ));
-    }
-    if caps.uses_lora_weights {
-        form = form.child(simple_field_row(
-            "wi-lora",
-            "LoRA Weights",
-            "Optional LoRA repo ID or path (e.g. TurboTime 8-step LoRA for Ideogram 4.6)",
-            &s.simple_tuning.lora_weights,
-            "optional LoRA repo/path",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.lora_weights,
-        ));
-    }
-
-    // Inputs management card (show chained upstream items & assets, remove or add easily).
-    let mut inputs_card =
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(hairline(t.separator))
-            .child(section_header_with_help(
-                format!("INPUTS ({})", item.inputs.len()),
-                "work-items",
-                "Open Knowledge Base: Work Items & Output-to-Input Chaining guide",
-                tips,
-                t,
-                accent,
-            ));
-
-    if item.inputs.is_empty() {
-        inputs_card = inputs_card.child(
-            text("No inputs attached. Click an asset in the tree or add an upstream work item below.")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    } else {
-        let danger = tok::accent(2, s.config.dark_mode);
-        for (inp_idx, inp) in item.inputs.iter().enumerate() {
-            let desc = match inp {
-                WorkInput::AssetFile { path, role } => format!("[{}] {}", role.label(), path),
-                WorkInput::WorkItemOutput { work_item_id, role } => {
-                    format!("[{}] output of {}", role.label(), work_item_id)
-                }
-            };
-            let id_rm = id_for_cb.clone();
-            inputs_card = inputs_card.child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(6.0)
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(
-                        text(desc)
-                            .shrink()
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text)
-                            .truncate(),
-                    )
-                    .child(tip(
-                        el().key(format!("wi-rm-input-{inp_idx}"))
-                            .role("button")
-                            .label("Remove input")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .size(18.0, 18.0)
-                            .radius(4.0)
-                            .center()
-                            .hover_fill(danger.alpha(0.25))
-                            .on_press(move |s: &mut State| {
-                                if let Some(h) = s.active_project.as_mut()
-                                    && let Some(wi) =
-                                        h.project.work_items.iter_mut().find(|w| w.id == id_rm)
-                                    && inp_idx < wi.inputs.len()
-                                {
-                                    wi.inputs.remove(inp_idx);
-                                    s.sync_json_editor_from_selection();
-                                    s.mark_project_dirty();
-                                }
-                            })
-                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                        tips,
-                        "Detach this input from the work item",
-                    )),
-            );
-        }
-    }
-
-    // Add upstream work item dropdown if other work items exist in the project.
-    let upstream_opts: Vec<(String, String, String)> = handle
-        .project
-        .work_items
-        .iter()
-        .filter(|w| w.id != item.id)
-        .map(|w| {
-            (
-                w.id.clone(),
-                format!("{} ({})", w.name, w.id),
-                format!("Feed `{}` (`{}`) into this work item; ligma automatically runs upstream items first.", w.name, w.output_path),
-            )
-        })
-        .collect();
-    if !upstream_opts.is_empty() {
-        let id_add_up = id_for_cb.clone();
-        inputs_card = inputs_card.child(simple_dropdown(
-            "wi-add-upstream",
-            "Chain Upstream",
-            "Add another work item's generated output as an input to this work item",
-            "Add upstream output...".to_owned(),
-            upstream_opts,
-            s.open_dropdown.as_deref() == Some("wi-add-upstream"),
-            tips,
-            t,
-            accent,
-            move |s, up_id| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_add_up)
-                {
-                    let role = workspace::default_chain_role(wi);
-                    let next = WorkInput::WorkItemOutput {
-                        work_item_id: up_id,
-                        role,
-                    };
-                    if !wi.inputs.contains(&next) {
-                        wi.inputs.push(next);
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                    }
-                }
-            },
-        ));
-    }
-
-    let id_browse_tuning = id_for_cb.clone();
-    inputs_card = inputs_card.child(tip(
-        secondary_button_tx(
-            "wi-browse-ref-btn",
-            "+ Browse Reference File...",
-            t,
-            accent,
-            move |s: &mut State, tx: &mut Tx| {
-                s.open_reference_file_picker(id_browse_tuning.clone(), tx);
-            },
-        )
-        .w_full(),
-        tips,
-        "Select reference image(s) or video clip(s) from your computer and copy them into the project's assets/ folder",
-    ));
-
-    form.child(inputs_card)
-}
-
-fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let title = s
-        .tree_selection
-        .title(s.active_project.as_ref().map(|h| &h.project));
-    let can_edit = !matches!(
-        s.tree_selection,
-        TreeSelection::None | TreeSelection::OutputFile(_)
-    );
-    let show_mode_toggle = s.tree_selection.supports_simple_mode() && s.active_project.is_some();
-
-    let mut header = row()
-        .key("editor-header")
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .justify_between()
-        .items_center()
-        .gap(8.0)
-        .child(
-            text(title)
-                .key("editor-title")
-                .grow(1.0)
-                .min_w(0.0)
-                .font(type_::SECTION)
-                .color(t.text_secondary)
-                .truncate(),
-        );
-    if show_mode_toggle {
-        header = header.child(mode_segmented_toggle(
-            "editor",
-            s.editor_config_mode,
-            tips,
-            t,
-            accent,
-            |s| s.set_editor_config_mode(ConfigEditMode::Simple),
-            |s| s.set_editor_config_mode(ConfigEditMode::Advanced),
-        ));
-    }
-    header = header.child(tip(
-        primary_button(
-            "editor-apply-btn",
-            "Apply & Save",
-            accent,
-            t.knob,
-            |s: &mut State| s.apply_workspace_editor(),
-        ),
-        tips,
-        "Validate edits and save project.json immediately (autosave also runs periodically)",
-    ));
-
-    let mut editor_pane = col()
-        .key("workspace-editor")
-        .grow(1.0 - s.workspace_editor_split_frac)
-        .w_full()
-        .min_h(120.0)
-        .fill(t.bg)
-        .child(header)
-        .child(hairline(t.separator));
-
-    if let Some(err) = &s.editor_error {
-        editor_pane = editor_pane.child(
-            row()
-                .key("editor-error")
-                .w_full()
-                .px(12.0)
-                .py(6.0)
-                .fill(tok::accent(2, s.config.dark_mode).alpha(0.15))
-                .child(
-                    text(err.clone())
-                        .font(type_::MONO_CAPTION)
-                        .color(tok::accent(2, s.config.dark_mode))
-                        .wrap(),
-                ),
-        );
-    }
-
-    if show_mode_toggle && s.editor_config_mode == ConfigEditMode::Simple {
-        match &s.tree_selection {
-            TreeSelection::SystemConfig => {
-                editor_pane = editor_pane.child(simple_system_config_view(s, t, accent));
-            }
-            TreeSelection::WorkItemConfig(id) => {
-                editor_pane = editor_pane.child(simple_tuning_view(s, id, t, accent));
-            }
-            _ => {}
-        }
-    } else if can_edit {
-        let font = if s.tree_selection.is_json() {
-            type_::MONO_CAPTION
-        } else {
-            type_::BODY
-        };
-        editor_pane = editor_pane.child(
-            col()
-                .grow(1.0)
-                .w_full()
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .padding(10.0)
-                .child(
-                    text_input(&s.editor_text, font)
-                        .key("workspace-text-editor")
-                        .label("Workspace text editor")
-                        .return_inserts_newline(true)
-                        .placeholder("Edit prompt or JSON config...", t.text_secondary)
-                        .w_full()
-                        .min_h(160.0)
-                        .padding(10.0)
-                        .radius(radius::SM)
-                        .fill(t.card)
-                        .border(1.0, t.card_border)
-                        .color(t.text)
-                        .on_edit(|s: &mut State| &mut s.editor_text),
-                ),
-        );
-    } else {
-        editor_pane = editor_pane.child(
-            col()
-                .grow(1.0)
-                .w_full()
-                .min_h(0.0)
-                .padding(16.0)
-                .center()
-                .child(
-                    text("Select a prompt, Tuning, or System Config in the tree above to edit.")
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
-        );
-    }
-
-    editor_pane
-}
-
-fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let subtitle = match &s.preview {
-        PreviewContent::Image {
-            rel_path,
-            bytes_len,
-            ..
-        } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
-        PreviewContent::Video {
-            rel_path,
-            bytes_len,
-        } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
-        PreviewContent::Missing(rel) => Some(rel.clone()),
-        PreviewContent::PendingUpstream { expected_path, .. } => Some(expected_path.clone()),
-        PreviewContent::Report(r) => Some(format!("Error Report · {}", r.work_item_name)),
-        PreviewContent::Empty => None,
-    };
-
-    let header = row()
-        .w_full()
-        .h(32.0)
-        .px(12.0)
-        .justify_between()
-        .items_center()
-        .gap(8.0)
-        .child(text("Preview").font(type_::SECTION).color(t.text_secondary))
-        .child(
-            text(subtitle.unwrap_or_default())
-                .shrink()
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .truncate(),
-        );
-
-    let body = match &s.preview {
-        PreviewContent::Image {
-            rel_path, image, ..
-        } => {
-            let rel_ctx = rel_path.clone();
-            let rec_ctx = s
-                .active_project
-                .as_ref()
-                .and_then(|h| h.project.output_record_by_path(rel_path))
-                .map(|r| r.id.clone());
-            tip(
-                col()
-                    .key("preview-image-body")
-                    .grow(1.0)
-                    .w_full()
-                    .min_h(0.0)
-                    .padding(16.0)
-                    .gap(8.0)
-                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                        s.open_dropdown = None;
-                        s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: rel_ctx.clone(),
-                                output_record_id: rec_ctx.clone(),
-                                from_preview: true,
-                            },
-                            x: pos.x,
-                            y: pos.y,
-                        });
-                    })
-                    .child(
-                        el().key("preview-image-frame")
-                            .grow(1.0)
-                            .w_full()
-                            .min_h(0.0)
-                            .radius(radius::MD)
-                            .clip_rounded(radius::MD)
-                            .fill(t.card)
-                            .border(1.0, t.card_border)
-                            .role("img")
-                            .label(format!("Preview of {rel_path}"))
-                            .pixels_fit(image.pixels(), SurfaceFit::Fit),
-                    ),
-                tips,
-                "Right-click to show file in file browser, export to a chosen location, or restore the work item(s) that produced it",
-            )
-        }
-        PreviewContent::Video {
-            rel_path,
-            bytes_len,
-        } => {
-            let rel_ctx = rel_path.clone();
-            let rec_ctx = s
-                .active_project
-                .as_ref()
-                .and_then(|h| h.project.output_record_by_path(rel_path))
-                .map(|r| r.id.clone());
-            tip(
-                col()
-                    .key("preview-video-body")
-                    .grow(1.0)
-                    .w_full()
-                    .min_h(0.0)
-                    .padding(24.0)
-                    .center()
-                    .gap(8.0)
-                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                        s.open_dropdown = None;
-                        s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: rel_ctx.clone(),
-                                output_record_id: rec_ctx.clone(),
-                                from_preview: true,
-                            },
-                            x: pos.x,
-                            y: pos.y,
-                        });
-                    })
-                    .child(
-                        col()
-                            .padding(16.0)
-                            .gap(6.0)
-                            .radius(radius::MD)
-                            .fill(t.card)
-                            .border(1.0, accent.alpha(0.5))
-                            .child(text("Video Output Ready").font(type_::LABEL).color(t.text))
-                            .child(
-                                text(rel_path.clone())
-                                    .font(type_::MONO_CAPTION)
-                                    .color(accent),
-                            )
-                            .child(
-                                text(format!("File size: {}", cache::format_bytes(*bytes_len)))
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary),
-                            )
-                            .child(
-                                text("Right-click to show in file browser or export")
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary),
-                            ),
-                    ),
-                tips,
-                "Right-click to show file in file browser, export to a chosen location, or restore the work item(s) that produced it",
-            )
-        }
-        PreviewContent::PendingUpstream {
-            upstream_name,
-            expected_path,
-        } => col()
-            .key("preview-pending-upstream")
-            .grow(1.0)
-            .w_full()
-            .min_h(0.0)
-            .padding(24.0)
-            .center()
-            .gap(8.0)
-            .child(
-                col()
-                    .padding(16.0)
-                    .gap(6.0)
-                    .radius(radius::MD)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(
-                        text("Upstream Input Pending")
-                            .font(type_::LABEL)
-                            .color(t.text),
-                    )
-                    .child(
-                        text(format!(
-                            "This input uses the output of `{upstream_name}` ({expected_path}), which hasn't been generated yet."
-                        ))
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
-                    )
-                    .child(
-                        text("Queue and run — ligma will generate the upstream item first and preview it here once available.")
-                            .font(type_::MONO_CAPTION)
-                            .color(accent)
-                            .wrap(),
-                    ),
-            ),
-        PreviewContent::Report(report) => {
-            let danger = tok::accent(2, s.config.dark_mode);
-            let copy_text = report.formatted_text();
-            let exit_label = report
-                .exit_code
-                .map(|c| format!("Exit code {c}"))
-                .unwrap_or_else(|| "Process / runtime error".to_owned());
-
-            col()
-                .key("preview-report-body")
-                .grow(1.0)
-                .w_full()
-                .min_h(0.0)
-                .padding(14.0)
-                .gap(10.0)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .shrink()
-                                .child(
-                                    el().px(7.0)
-                                        .py(2.0)
-                                        .radius(4.0)
-                                        .fill(danger.alpha(0.22))
-                                        .child(
-                                            text("FAILED")
-                                                .font(type_::MONO_CAPTION)
-                                                .color(danger),
-                                        ),
-                                )
-                                .child(
-                                    text(format!("{} — {}", report.work_item_name, report.stage))
-                                        .shrink()
-                                        .font(type_::LABEL)
-                                        .color(t.text)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(tip(
-                            el().key("preview-report-copy")
-                                .role("button")
-                                .label("Copy error report")
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .px(8.0)
-                                .py(4.0)
-                                .radius(radius::SM)
-                                .fill(t.card)
-                                .hover_fill(t.hover)
-                                .border(1.0, t.card_border)
-                                .on_press(move |s: &mut State, tx: &mut Tx| {
-                                    tx.copy(copy_text.clone());
-                                    s.status_text = "Copied error report to clipboard".to_owned();
-                                })
-                                .child(
-                                    text("Copy Log")
-                                        .font(type_::MONO_CAPTION)
-                                        .color(t.text),
-                                ),
-                            tips,
-                            "Copy the full error summary and traceback/stderr log to your clipboard",
-                        )),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .padding(10.0)
-                        .gap(4.0)
-                        .radius(radius::SM)
-                        .fill(danger.alpha(0.12))
-                        .border(1.0, danger.alpha(0.35))
-                        .child(
-                            text(report.summary.clone())
-                                .key("preview-report-summary")
-                                .font(type_::LABEL)
-                                .color(danger)
-                                .wrap(),
-                        )
-                        .child(
-                            text(exit_label)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .w_full()
-                        .min_h(0.0)
-                        .scroll(ScrollSpec::default())
-                        .padding(10.0)
-                        .radius(radius::SM)
-                        .fill(t.card)
-                        .border(1.0, t.card_border)
-                        .child(
-                            text(if report.details.trim().is_empty() {
-                                "(No additional stderr or traceback captured.)".to_owned()
-                            } else {
-                                report.details.clone()
-                            })
-                            .key("preview-report-details")
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text)
-                            .wrap(),
-                        ),
-                )
-        }
-        PreviewContent::Missing(rel) => col()
-            .grow(1.0)
-            .w_full()
-            .min_h(0.0)
-            .padding(24.0)
-            .center()
-            .gap(6.0)
-            .child(
-                text("Output not generated yet")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary),
-            )
-            .child(
-                text(format!("Queue and run to generate {rel}"))
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary)
-                    .wrap(),
-            ),
-        PreviewContent::Empty => col()
-            .grow(1.0)
-            .w_full()
-            .min_h(0.0)
-            .padding(24.0)
-            .center()
-            .gap(6.0)
-            .child(
-                text("Output preview")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary),
-            )
-            .child(
-                text("Generated images, videos, and read-only failure reports will appear here.")
-                    .font(type_::BODY)
-                    .color(t.text_secondary)
-                    .wrap(),
-            ),
-    };
-
-    col()
-        .key("preview-panel")
-        .grow(1.0 - s.workspace_split_frac)
-        .h_full()
-        .min_w(160.0)
-        .min_h(0.0)
-        .fill(t.bg)
-        .child(header)
-        .child(hairline(t.separator))
-        .child(body)
-}
-
-fn context_menu_overlay(s: &State, menu: &ContextMenuState, t: Theme, accent: Color) -> El {
-    let Some(handle) = &s.active_project else {
-        return el();
-    };
-    let menu_w = 216.0;
-    let menu_h = 230.0;
-    let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
-    let top = menu.y.clamp(8.0, (s.window_size.1 - menu_h - 8.0).max(8.0));
-    let danger = tok::accent(2, s.config.dark_mode);
-
-    let card = match &menu.target {
-        ContextMenuTarget::WorkItem { work_item_id } => {
-            let Some((idx, item)) = handle
-                .project
-                .work_items
-                .iter()
-                .enumerate()
-                .find(|(_, w)| w.id == *work_item_id)
-            else {
-                return el();
-            };
-            let has_report = s.work_item_reports.contains_key(&item.id);
-            let id_rename = item.id.clone();
-            let id_run = item.id.clone();
-            let id_tuning = item.id.clone();
-            let id_browse = item.id.clone();
-            let id_report = item.id.clone();
-
-            let mut c = col()
-                .key("work-item-context-menu")
-                .w(menu_w)
-                .padding(5.0)
-                .gap(2.0)
-                .radius(radius::MD)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .shadow(6.0, 18.0, t.shadow)
-                .absolute(left, top)
-                .child(context_menu_item(
-                    "ctx-rename",
-                    "Rename",
-                    t.text,
-                    t.hover,
-                    move |s| s.begin_rename_work_item(id_rename.clone()),
-                ))
-                .child(context_menu_item(
-                    "ctx-run-one",
-                    "Run This Item",
-                    accent,
-                    t.hover,
-                    move |s| s.spawn_run_single_work_item(id_run.clone()),
-                ))
-                .child(context_menu_item(
-                    "ctx-toggle-queue",
-                    if item.queued {
-                        "Remove from Queue"
-                    } else {
-                        "Add to Queue"
-                    },
-                    t.text,
-                    t.hover,
-                    move |s| {
-                        s.context_menu = None;
-                        s.toggle_work_item_queued(idx);
-                    },
-                ))
-                .child(context_menu_item_tx(
-                    "ctx-add-ref-file",
-                    "Add Reference File...",
-                    t.text,
-                    t.hover,
-                    move |s, tx| {
-                        s.context_menu = None;
-                        s.open_reference_file_picker(id_browse.clone(), tx);
-                    },
-                ))
-                .child(context_menu_item(
-                    "ctx-open-tuning",
-                    "Edit Tuning",
-                    t.text,
-                    t.hover,
-                    move |s| {
-                        s.context_menu = None;
-                        s.expanded_items.insert(id_tuning.clone());
-                        s.select_tree_node(TreeSelection::WorkItemConfig(id_tuning.clone()));
-                    },
-                ))
-                .child(context_menu_item(
-                    "ctx-duplicate",
-                    "Duplicate",
-                    t.text,
-                    t.hover,
-                    move |s| {
-                        s.context_menu = None;
-                        s.duplicate_work_item(idx);
-                    },
-                ));
-
-            if idx > 0 {
-                c = c.child(context_menu_item(
-                    "ctx-chain-prev",
-                    "Chain Previous Output",
-                    t.text,
-                    t.hover,
-                    move |s| {
-                        s.context_menu = None;
-                        s.chain_previous_work_item(idx);
-                    },
-                ));
-            }
-            if has_report {
-                c = c.child(context_menu_item(
-                    "ctx-view-report",
-                    "View Error Report",
-                    danger,
-                    t.hover,
-                    move |s| s.show_work_item_report(&id_report),
-                ));
-            }
-            c.child(hairline(t.separator)).child(context_menu_item(
-                "ctx-delete",
-                "Delete Work Item",
-                danger,
-                danger.alpha(0.18),
-                move |s| {
-                    s.context_menu = None;
-                    s.delete_work_item(idx);
-                },
-            ))
-        }
-        ContextMenuTarget::Output {
-            rel_path,
-            output_record_id,
-            from_preview,
-        } => {
-            let rel_show = rel_path.clone();
-            let rel_export = rel_path.clone();
-            let rel_preview = rel_path.clone();
-
-            let mut c = col()
-                .key("output-context-menu")
-                .w(menu_w)
-                .padding(5.0)
-                .gap(2.0)
-                .radius(radius::MD)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .shadow(6.0, 18.0, t.shadow)
-                .absolute(left, top);
-
-            if !from_preview {
-                c = c.child(context_menu_item(
-                    "ctx-output-preview",
-                    "Preview Output",
-                    t.text,
-                    t.hover,
-                    move |s| {
-                        s.context_menu = None;
-                        s.select_tree_node(TreeSelection::OutputFile(rel_preview.clone()));
-                    },
-                ));
-            }
-
-            c = c
-                .child(context_menu_item(
-                    "ctx-output-reveal",
-                    "Show in File Browser",
-                    t.text,
-                    t.hover,
-                    move |s| s.spawn_reveal_in_file_browser(rel_show.clone()),
-                ))
-                .child(context_menu_item_tx(
-                    "ctx-output-export",
-                    "Export to Location...",
-                    accent,
-                    t.hover,
-                    move |s, tx| s.open_export_file_dialog(rel_export.clone(), tx),
-                ));
-
-            if let Some(rec_id) = output_record_id.clone() {
-                c = c.child(hairline(t.separator)).child(context_menu_item(
-                    "ctx-output-restore",
-                    "Restore Work Item(s)",
-                    accent,
-                    accent.alpha(0.16),
-                    move |s| s.restore_work_item_from_output(rec_id.clone()),
-                ));
-            }
-            c
-        }
-        ContextMenuTarget::ReferenceInput {
-            work_item_id,
-            input_idx,
-            rel_path,
-        } => {
-            let id_prev = work_item_id.clone();
-            let id_rm = work_item_id.clone();
-            let idx_copy = *input_idx;
-
-            let mut c = col()
-                .key("ref-context-menu")
-                .w(menu_w)
-                .padding(5.0)
-                .gap(2.0)
-                .radius(radius::MD)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .shadow(6.0, 18.0, t.shadow)
-                .absolute(left, top)
-                .child(context_menu_item(
-                    "ctx-ref-preview",
-                    "Preview Reference",
-                    t.text,
-                    t.hover,
-                    move |s| {
-                        s.context_menu = None;
-                        s.select_tree_node(TreeSelection::WorkItemInput {
-                            work_item_id: id_prev.clone(),
-                            input_idx: idx_copy,
-                        });
-                    },
-                ));
-
-            if let Some(rel) = rel_path.clone() {
-                c = c.child(context_menu_item(
-                    "ctx-ref-reveal",
-                    "Show in File Browser",
-                    t.text,
-                    t.hover,
-                    move |s| s.spawn_reveal_in_file_browser(rel.clone()),
-                ));
-            }
-
-            c.child(hairline(t.separator)).child(context_menu_item(
-                "ctx-ref-remove",
-                "Remove Reference",
-                danger,
-                danger.alpha(0.18),
-                move |s| {
-                    s.context_menu = None;
-                    if let Some(h) = s.active_project.as_mut()
-                        && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_rm)
-                        && idx_copy < wi.inputs.len()
-                    {
-                        wi.inputs.remove(idx_copy);
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                        s.spawn_save_project();
-                    }
-                },
-            ))
-        }
-    };
-
-    el().key("context-menu-backdrop")
-        .w_full()
-        .h_full()
-        .absolute(0.0, 0.0)
-        .on_press(|s: &mut State| s.context_menu = None)
-        .child(card)
-}
-
-fn context_menu_item<F>(
-    key: &'static str,
-    label_text: &'static str,
-    text_color: Color,
-    hover_bg: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(label_text)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .px(8.0)
-        .py(5.0)
-        .radius(4.0)
-        .hover_fill(hover_bg)
-        .on_press(on_press)
-        .child(text(label_text).font(type_::LABEL).color(text_color))
-}
-
-fn context_menu_item_tx<F>(
-    key: &'static str,
-    label_text: &'static str,
-    text_color: Color,
-    hover_bg: Color,
-    on_press: F,
-) -> El
-where
-    F: Fn(&mut State, &mut Tx) + 'static,
-{
-    el().key(key)
-        .role("button")
-        .label(label_text)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .px(8.0)
-        .py(5.0)
-        .radius(4.0)
-        .hover_fill(hover_bg)
-        .on_press(on_press)
-        .child(text(label_text).font(type_::LABEL).color(text_color))
-}
-
-fn clear_outputs_confirm_modal(s: &State, t: Theme, accent: Color) -> El {
-    let danger = tok::accent(2, s.config.dark_mode);
-    let file_count = s.project_files.outputs.len();
-    let hist_count = s
-        .active_project
-        .as_ref()
-        .map(|h| h.project.output_history.len())
-        .unwrap_or(0);
-    let total_size = cache::format_bytes(s.project_files.outputs_bytes);
-
-    let dialog = col()
-        .key("clear-outputs-modal")
-        .w(430.0)
-        .padding(18.0)
-        .gap(12.0)
-        .radius(radius::LG)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .shadow(10.0, 28.0, t.shadow)
-        .child(
-            text("Clear All Outputs?")
-                .font(type_::TITLE)
-                .color(t.text),
-        )
-        .child(
-            text(format!(
-                "This will permanently delete {file_count} output file(s) ({total_size}) from outputs/ and clear {hist_count} saved output snapshot(s). Your work items and reference assets will not be affected."
-            ))
-            .font(type_::BODY)
-            .color(t.text_secondary)
-            .wrap(),
-        )
-        .child(hairline(t.separator))
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text("Esc to cancel")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(secondary_button(
-                            "clear-outputs-cancel",
-                            "Cancel",
-                            t,
-                            accent,
-                            |s: &mut State| s.clear_outputs_modal_open = false,
-                        ))
-                        .child(
-                            el().key("clear-outputs-confirm")
-                                .role("button")
-                                .label("Confirm clear all outputs")
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .px(12.0)
-                                .py(6.0)
-                                .radius(radius::SM)
-                                .fill(danger)
-                                .hover_fill(danger.mix(Color::WHITE, 0.14))
-                                .press_fill(danger.mix(Color::BLACK, 0.14))
-                                .on_press(|s: &mut State| s.spawn_clear_all_outputs())
-                                .child(
-                                    text("Clear All Outputs")
-                                        .font(type_::LABEL)
-                                        .color(t.knob),
-                                ),
-                        ),
-                ),
-        );
-
-    el().key("clear-outputs-backdrop")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .fill(Color::srgba_u8(0, 0, 0, 150))
-        .child(dialog)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn tree_row(
-    key: &'static str,
-    label: &'static str,
-    meta: Option<&'static str>,
-    selected: bool,
-    indent: f32,
-    t: Theme,
-    accent: Color,
-    on_press: fn(&mut State),
-) -> El {
-    let mut r = row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .justify_between()
-        .items_center()
-        .gap(6.0)
-        .pl(8.0 + indent)
-        .pr(8.0)
-        .py(5.0)
-        .radius(radius::SM)
-        .fill(if selected { t.hover } else { t.bg.alpha(0.0) })
-        .hover_fill(t.hover)
-        .press_fill(t.press)
-        .border(1.0, if selected { accent } else { t.bg.alpha(0.0) })
-        .on_press(on_press)
-        .child(
-            text(label)
-                .shrink()
-                .font(type_::BODY)
-                .color(if selected { t.text } else { t.text_secondary })
-                .truncate(),
-        );
-    if let Some(m) = meta {
-        r = r.child(text(m).font(type_::MONO_CAPTION).color(t.text_secondary));
-    }
-    r
-}
-
-#[allow(clippy::too_many_arguments)]
-fn tree_row_owned(
-    key: String,
-    label: String,
-    meta: Option<String>,
-    selected: bool,
-    indent: f32,
-    t: Theme,
-    accent: Color,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    let mut r = row()
-        .key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .w_full()
-        .justify_between()
-        .items_center()
-        .gap(6.0)
-        .pl(8.0 + indent)
-        .pr(8.0)
-        .py(4.0)
-        .radius(radius::SM)
-        .fill(if selected { t.hover } else { t.bg.alpha(0.0) })
-        .hover_fill(t.hover)
-        .press_fill(t.press)
-        .border(1.0, if selected { accent } else { t.bg.alpha(0.0) })
-        .on_press(on_press)
-        .child(
-            text(label)
-                .shrink()
-                .font(type_::MONO_CAPTION)
-                .color(if selected { t.text } else { t.text_secondary })
-                .truncate(),
-        );
-    if let Some(m) = meta {
-        r = r.child(text(m).font(type_::MONO_CAPTION).color(t.text_secondary));
-    }
-    r
-}
-
-fn compact_button(
-    key: &'static str,
-    label: &'static str,
-    t: Theme,
-    accent: Color,
-    on_press: fn(&mut State),
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(8.0)
-        .py(4.0)
-        .radius(radius::SM)
-        .center()
-        .fill(t.control_track)
-        .hover_fill(t.control_track.mix(t.text, 0.12))
-        .press_fill(t.press)
-        .border(1.0, t.card_border)
-        .hover_border(accent.alpha(0.6))
-        .motion(motion::SNAPPY)
-        .on_press(on_press)
-        .child(text(label).font(type_::MONO_CAPTION).color(t.text))
-}
-
-fn workspace_split_handle(t: Theme, accent: Color) -> El {
-    el().key("workspace-split-handle")
-        .label("Resize workspace and preview panels")
-        .w(5.0)
-        .h_full()
-        .center()
-        .cursor(Cursor::ResizeColumn)
-        .fill(t.bg.alpha(0.0))
-        .hover_fill(accent.alpha(0.28))
-        .press_fill(accent.alpha(0.45))
-        .on_drag(
-            |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
-                Phase::Down => drag.data = s.workspace_split_frac,
-                Phase::Move | Phase::Up => {
-                    let denom = s.main_split_w.max(200.0);
-                    s.workspace_split_frac =
-                        (drag.data + drag.dx / denom).clamp(MIN_SPLIT_FRAC, MAX_SPLIT_FRAC);
-                }
-            },
-        )
-        .child(el().w(1.0).h_full().fill(t.separator))
-}
-
-fn hf_delete_confirm_modal(model: &CachedModel, dark: bool, t: Theme, accent: Color) -> El {
-    let danger = tok::accent(2, dark);
-    let model_to_delete = model.clone();
-    let size_label = cache::format_bytes(model.size_bytes);
-
-    let dialog = col()
-        .key("hf-delete-modal")
-        .w(420.0)
-        .padding(20.0)
-        .gap(12.0)
-        .radius(radius::LG)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(
-            text("Delete cached model?")
-                .font(type_::TITLE)
-                .color(t.text),
-        )
-        .child(
-            text(format!(
-                "This removes {} ({}) from your local Hugging Face cache. You can re-download it later.",
-                model.repo_id, size_label
-            ))
-            .font(type_::BODY)
-            .color(t.text_secondary)
-            .wrap(),
-        )
-        .child(hairline(t.separator))
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text("Esc to cancel")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(secondary_button(
-                            "hf-delete-cancel",
-                            "Cancel",
-                            t,
-                            accent,
-                            |s: &mut State| s.hf_confirm_delete = None,
-                        ))
-                        .child(
-                            el().key("hf-delete-confirm")
-                                .role("button")
-                                .label("Confirm delete model")
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .px(12.0)
-                                .py(6.0)
-                                .radius(radius::SM)
-                                .center()
-                                .fill(danger)
-                                .hover_fill(danger.mix(Color::WHITE, 0.14))
-                                .press_fill(danger.mix(Color::BLACK, 0.14))
-                                .motion(motion::SNAPPY)
-                                .on_press(move |s: &mut State| {
-                                    s.spawn_delete_hf_model(model_to_delete.clone());
-                                })
-                                .child(text("Delete").font(type_::LABEL).color(t.knob)),
-                        ),
-                ),
-        );
-
-    el().key("hf-delete-modal-backdrop")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .fill(Color::srgba_u8(0, 0, 0, 145))
-        .child(dialog)
-}
-
-fn drawer_resize_handle(t: Theme, accent: Color) -> El {
-    el().key("drawer-resize-handle")
-        .label("Resize sidebar")
-        .w(5.0)
-        .h_full()
-        .center()
-        .cursor(Cursor::ResizeColumn)
-        .fill(t.bg.alpha(0.0))
-        .hover_fill(accent.alpha(0.28))
-        .press_fill(accent.alpha(0.45))
-        .on_drag(
-            |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
-                Phase::Down => drag.data = s.drawer_width,
-                Phase::Move | Phase::Up => {
-                    s.drawer_width = (drag.data + drag.dx).clamp(MIN_DRAWER_W, MAX_DRAWER_W);
-                }
-            },
-        )
-        .child(el().w(1.0).h_full().fill(t.separator))
-}
-
-fn menu_rail_button(tab: MenuTab, active: bool, tips: bool, t: Theme, accent: Color) -> El {
-    let icon_color = if active { accent } else { t.text_secondary };
-    let glyph = match tab.icon() {
-        Some(ic) => icon(ic, 18.0).color(icon_color),
-        None => text("HF").font(type_::SECTION).color(icon_color),
-    };
-    let tooltip = match tab {
-        MenuTab::Settings => {
-            "Settings (theme, tooltips, autosave, hardware info, one-click dependency installer, AppConfig JSON)"
-        }
-        MenuTab::Projects => "Projects (create, open, save, and switch linked projects)",
-        MenuTab::HuggingFace => "Hugging Face (account auth, local model cache, search & download)",
-        MenuTab::Help => {
-            "Knowledge Base & Documentation (models, diffusion concepts, local LLMs, hardware & settings wiki)"
-        }
-    };
-    let mut btn = tip(
-        el().key(tab.key())
-            .role("tab")
-            .label(tab.label())
-            .a11y_selected(active)
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .size(34.0, 34.0)
-            .radius(radius::SM)
-            .center()
-            .fill(if active { t.hover } else { t.card.alpha(0.0) })
-            .hover_fill(t.hover)
-            .press_fill(t.press)
-            .motion(motion::SNAPPY)
-            .on_press(move |s: &mut State| s.toggle_menu(tab))
-            .child(glyph),
-        tips,
-        tooltip,
-    );
-
-    if active {
-        btn = btn.child(
-            el().key("menu-active-indicator")
-                .size(2.5, 18.0)
-                .radius(1.25)
-                .fill(accent)
-                .absolute(-7.0, 8.0),
-        );
-    }
-
-    btn
-}
-
-fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
-    let content = match tab {
-        MenuTab::Settings => settings_drawer_content(s, t, accent),
-        MenuTab::Projects => projects_drawer_content(s, t, accent),
-        MenuTab::HuggingFace => hf_drawer_content(s, t, accent),
-        MenuTab::Help => help_drawer_content(s, t, accent),
-    };
-
-    col()
-        .key("menu-drawer")
-        .w(s.drawer_width)
-        .h_full()
-        .min_h(0.0)
-        .fill(t.card)
-        .child(panel_header(tab.label(), t))
-        .child(hairline(t.separator))
-        .child(
-            col()
-                .grow(1.0)
-                .w_full()
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .padding(14.0)
-                .gap(12.0)
-                .child(content),
-        )
-}
-
-fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let cfg_path_str = s.config_path.display().to_string();
-    let linked_count = format!("{} linked", s.config.linked_projects.len());
-    let danger = tok::accent(2, s.config.dark_mode);
-
-    let mode_header = row()
-        .w_full()
-        .justify_between()
-        .items_center()
-        .gap(8.0)
-        .child(
-            text("APPLICATION CONFIG")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
-        .child(mode_segmented_toggle(
-            "settings",
-            s.settings_edit_mode,
-            tips,
-            t,
-            accent,
-            |s| {
-                s.settings_edit_mode = ConfigEditMode::Simple;
-                s.sync_settings_edits();
-            },
-            |s| {
-                s.settings_edit_mode = ConfigEditMode::Advanced;
-                s.sync_settings_edits();
-            },
-        ));
-
-    let mut root = col()
-        .key("settings-drawer")
-        .w_full()
-        .gap(12.0)
-        .child(mode_header);
-
-    if let Some(err) = &s.settings_json_error {
-        root = root.child(
-            row()
-                .key("settings-config-error")
-                .w_full()
-                .padding(8.0)
-                .radius(radius::SM)
-                .fill(danger.alpha(0.15))
-                .child(
-                    text(err.clone())
-                        .font(type_::MONO_CAPTION)
-                        .color(danger)
-                        .wrap(),
-                ),
-        );
-    }
-
-    if s.settings_edit_mode == ConfigEditMode::Advanced {
-        root = root
-            .child(
-                text_input(&s.settings_json_edit, type_::MONO_CAPTION)
-                    .key("settings-json-editor")
-                    .label("Application config JSON editor")
-                    .return_inserts_newline(true)
-                    .w_full()
-                    .min_h(260.0)
-                    .padding(10.0)
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
-                    .color(t.text)
-                    .on_edit(|s: &mut State| &mut s.settings_json_edit),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        tip(
-                            primary_button(
-                                "settings-json-apply",
-                                "Apply JSON",
-                                accent,
-                                t.knob,
-                                |s: &mut State| s.apply_advanced_settings_json(),
-                            ),
-                            tips,
-                            "Validate and save the edited AppConfig JSON",
-                        )
-                        .grow(1.0),
-                    )
-                    .child(tip(
-                        secondary_button(
-                            "settings-json-reload",
-                            "Reset",
-                            t,
-                            accent,
-                            |s: &mut State| s.sync_settings_edits(),
-                        ),
-                        tips,
-                        "Discard unsaved JSON edits and reload from current config",
-                    )),
-            );
-    } else {
-        root = root
-            .child(
-                col()
-                    .w_full()
-                    .padding(10.0)
-                    .gap(8.0)
-                    .radius(radius::MD)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
-                    .child(
-                        tip(
-                            row()
-                                .w_full()
-                                .justify_between()
-                                .items_center()
-                                .gap(10.0)
-                                .child(
-                                    col()
-                                        .shrink()
-                                        .gap(2.0)
-                                        .child(text("Dark theme").font(type_::LABEL).color(t.text))
-                                        .child(
-                                            text(if s.config.dark_mode { "Dark" } else { "Light" })
-                                                .font(type_::MONO_CAPTION)
-                                                .color(t.text_secondary),
-                                        ),
-                                )
-                                .child(toggle_switch(
-                                    "theme-switch",
-                                    "theme-knob",
-                                    "Dark theme",
-                                    s.config.dark_mode,
-                                    t,
-                                    accent,
-                                    |s: &mut State| {
-                                        s.config.dark_mode = !s.config.dark_mode;
-                                        s.sync_settings_edits();
-                                        s.status_text = if s.config.dark_mode {
-                                            "Theme: Dark".to_owned()
-                                        } else {
-                                            "Theme: Light".to_owned()
-                                        };
-                                        s.spawn_save_config();
-                                    },
-                                )),
-                            tips,
-                            "Switch between dark and light UI themes",
-                        ),
-                    )
-                    .child(hairline(t.separator))
-                    .child(simple_toggle_row(
-                        "tooltips-switch",
-                        "tooltips-knob",
-                        "Enable Tooltips",
-                        "Show helpful hover tooltips on buttons, work item nodes, and configuration fields",
-                        s.config.enable_tooltips,
-                        tips,
-                        t,
-                        accent,
-                        |s: &mut State| {
-                            s.config.enable_tooltips = !s.config.enable_tooltips;
-                            s.sync_settings_edits();
-                            s.status_text = if s.config.enable_tooltips {
-                                "Tooltips enabled".to_owned()
-                            } else {
-                                "Tooltips disabled".to_owned()
-                            };
-                            s.spawn_save_config();
-                        },
-                    ))
-                    .child(hairline(t.separator))
-                    .child(simple_toggle_row(
-                        "autosave-switch",
-                        "autosave-knob",
-                        "Autosave Project",
-                        "Periodically saves project.json in the background after edits",
-                        s.config.autosave_enabled,
-                        tips,
-                        t,
-                        accent,
-                        |s: &mut State| {
-                            s.config.autosave_enabled = !s.config.autosave_enabled;
-                            s.sync_settings_edits();
-                            if s.config.autosave_enabled && s.project_dirty {
-                                s.schedule_autosave();
-                            }
-                            s.status_text = if s.config.autosave_enabled {
-                                "Autosave enabled".to_owned()
-                            } else {
-                                "Autosave disabled".to_owned()
-                            };
-                            s.spawn_save_config();
-                        },
-                    )),
-            )
-            .child(
-                col()
-                    .w_full()
-                    .padding(10.0)
-                    .gap(8.0)
-                    .radius(radius::MD)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
-                    .child(simple_field_row(
-                        "settings-autosave-secs",
-                        "Autosave (sec)",
-                        "Seconds to wait after edits before autosaving project.json (5–3600)",
-                        &s.settings_autosave_interval_edit,
-                        "30",
-                        tips,
-                        t,
-                        |s| &mut s.settings_autosave_interval_edit,
-                    ))
-                    .child(simple_field_row(
-                        "settings-hf-cache-dir",
-                        "HF Cache Dir",
-                        "Optional override for Hugging Face cache folder (blank uses ~/.cache/huggingface/hub)",
-                        &s.settings_hf_cache_edit,
-                        "~/.cache/huggingface",
-                        tips,
-                        t,
-                        |s| &mut s.settings_hf_cache_edit,
-                    ))
-                    .child(tip(
-                        primary_button(
-                            "settings-simple-apply",
-                            "Save Settings",
-                            accent,
-                            t.knob,
-                            |s: &mut State| s.apply_simple_settings(),
-                        )
-                        .w_full(),
-                        tips,
-                        "Apply autosave interval and HF cache directory changes to config.json",
-                    )),
-            );
-    }
-
-    root.child(settings_networking_section(s, t, accent))
-        .child(
-            col()
-                .key("settings-config-info")
-                .w_full()
-                .padding(10.0)
-                .gap(6.0)
-                .radius(radius::MD)
-                .fill(t.bg)
-                .border(1.0, t.card_border)
-                .child(text("Config file").font(type_::LABEL).color(t.text))
-                .child(
-                    text(cfg_path_str)
-                        .key("settings-config-path")
-                        .w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .truncate(),
-                )
-                .child(hairline(t.separator))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(text("Projects").font(type_::LABEL).color(t.text))
-                        .child(
-                            text(linked_count)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                ),
-        )
-        .child(settings_hardware_and_deps_section(s, t, accent))
-}
-
-fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let ok_color = tok::accent(4, s.config.dark_mode);
-    let warn_color = tok::accent(3, s.config.dark_mode);
-    let danger_color = tok::accent(2, s.config.dark_mode);
-
-    // --- 1. Server Mode Card ---
-    let mut server_card = col()
-        .key("settings-server-card")
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .child(simple_toggle_row(
-            "server-mode-switch",
-            "server-mode-knob",
-            "Enable LAN Server",
-            "Exposes ligma's execution API on your local network so another computer (like a laptop) can offload jobs here. Persisted across restarts.",
-            s.config.server.enabled,
-            tips,
-            t,
-            accent,
-            |s: &mut State| s.toggle_server_mode(),
-        ))
-        .child(simple_field_row(
-            "settings-server-name",
-            "Server Name",
-            "Friendly name broadcast on the local network (defaults to machine hostname)",
-            &s.settings_server_name_edit,
-            "Desktop GPU",
-            tips,
-            t,
-            |s| &mut s.settings_server_name_edit,
-        ))
-        .child(simple_field_row(
-            "settings-server-port",
-            "LAN Port",
-            "TCP port for the LAN HTTP API (default 47820; UDP discovery uses 47821)",
-            &s.settings_server_port_edit,
-            "47820",
-            tips,
-            t,
-            |s| &mut s.settings_server_port_edit,
-        ))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    tip(
-                        secondary_button(
-                            "server-apply-btn",
-                            "Apply Port/Name",
-                            t,
-                            accent,
-                            |s: &mut State| s.apply_server_settings(),
-                        ),
-                        tips,
-                        "Save server name and port (restarts LAN listener if Server Mode is enabled)",
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    tip(
-                        primary_button(
-                            "server-init-lan-btn",
-                            if s.lan_initializing {
-                                "Initializing..."
-                            } else {
-                                "Initialize LAN"
-                            },
-                            accent,
-                            t.knob,
-                            |s: &mut State| s.spawn_initialize_lan_access(),
-                        ),
-                        tips,
-                        "Checks local LAN IP, verifies port availability, and configures OS firewall rules (ufw/firewalld) for LAN API & discovery",
-                    )
-                    .grow(1.0),
-                ),
-        );
-
-    if let Some(err) = &s.lan_server_error {
-        server_card = server_card.child(
-            text(err.clone())
-                .key("server-error-text")
-                .font(type_::MONO_CAPTION)
-                .color(danger_color)
-                .wrap(),
-        );
-    } else if let Some(srv) = &s.lan_server {
-        let lan_url = s
-            .lan_setup
-            .lan_ips
-            .first()
-            .map(|ip| format!("http://{ip}:{}", srv.port))
-            .unwrap_or_else(|| format!("http://0.0.0.0:{}", srv.port));
-        let disc_note = if srv.discovery_active {
-            format!("UDP discovery :{}", srv.discovery_port)
-        } else {
-            "manual IP connect".to_owned()
-        };
-        server_card = server_card.child(
-            text(format!("Listening at {lan_url} ({disc_note})"))
-                .key("server-listening-text")
-                .font(type_::MONO_CAPTION)
-                .color(ok_color)
-                .wrap(),
-        );
-    } else if s.config.server.enabled {
-        server_card = server_card.child(
-            text(format!(
-                "Server mode enabled on port {} (starts automatically on launch).",
-                s.config.server.port
-            ))
-            .font(type_::MONO_CAPTION)
-            .color(ok_color)
-            .wrap(),
-        );
-    } else {
-        server_card = server_card.child(
-            text("Server mode is off (toggle on to accept LAN jobs).")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    }
-
-    if s.lan_setup.checked {
-        let setup_color = if s.lan_setup.port_bindable && s.lan_setup.firewall_ready {
-            t.text_secondary
-        } else {
-            warn_color
-        };
-        server_card = server_card.child(
-            text(s.lan_setup.summary.clone())
-                .key("server-lan-setup-summary")
-                .font(type_::MONO_CAPTION)
-                .color(setup_color)
-                .wrap(),
-        );
-        if let Some(cmd) = &s.lan_setup.manual_command {
-            server_card = server_card.child(
-                text(cmd.clone())
-                    .font(type_::MONO_CAPTION)
-                    .color(warn_color)
-                    .wrap(),
-            );
-        }
-    }
-
-    // --- 2. Remote Servers (Client Offloading) Card ---
-    let mut client_card = col()
-        .key("settings-client-servers-card")
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    tip(
-                        primary_button(
-                            "lan-scan-btn",
-                            if s.lan_scanning {
-                                "Scanning LAN..."
-                            } else {
-                                "Scan Local Network"
-                            },
-                            accent,
-                            t.knob,
-                            |s: &mut State| s.spawn_discover_lan_servers(),
-                        ),
-                        tips,
-                        "Broadcasts a LAN discovery probe to find computers running ligma in Server Mode",
-                    )
-                    .grow(1.0),
-                )
-                .child(tip(
-                    secondary_button(
-                        "lan-refresh-all-btn",
-                        "Refresh",
-                        t,
-                        accent,
-                        |s: &mut State| s.spawn_probe_all_remembered_servers(),
-                    ),
-                    tips,
-                    "Re-check status, GPU info, dependencies, and installed models on all remembered servers",
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(
-                    tip(
-                        field_input(
-                            "lan-manual-addr",
-                            &s.client_manual_addr_edit,
-                            "host:port (e.g. 192.168.1.50:47820)",
-                            t,
-                        )
-                        .grow(1.0)
-                        .on_edit(|s: &mut State| &mut s.client_manual_addr_edit),
-                        tips,
-                        "Manually enter a LAN server's IP/hostname and port (useful across VLANs, VPNs, or Tailscale)",
-                    ),
-                )
-                .child(tip(
-                    secondary_button(
-                        "lan-manual-connect-btn",
-                        "Connect",
-                        t,
-                        accent,
-                        |s: &mut State| s.spawn_connect_manual_server(),
-                    ),
-                    tips,
-                    "Connect to the entered server address and save it to remembered servers",
-                )),
-        );
-
-    // Discovered servers from the last LAN scan.
-    if !s.discovered_servers.is_empty() {
-        client_card = client_card.child(hairline(t.separator)).child(
-            text(format!(
-                "DISCOVERED ON LAN ({})",
-                s.discovered_servers.len()
-            ))
-            .font(type_::SECTION)
-            .color(t.text_secondary),
-        );
-        for (idx, disc) in s.discovered_servers.iter().enumerate() {
-            let already_saved = s
-                .config
-                .remembered_servers
-                .iter()
-                .any(|r| r.id == disc.beacon.server_id);
-            let disc_clone = disc.clone();
-            client_card = client_card.child(
-                row()
-                    .key(format!("lan-discovered-{idx}"))
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(6.0)
-                    .padding(6.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(
-                        col()
-                            .shrink()
-                            .gap(1.0)
-                            .child(
-                                text(format!(
-                                    "{} ({}:{})",
-                                    disc.beacon.server_name, disc.host, disc.port
-                                ))
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                            )
-                            .child(
-                                text(disc.beacon.gpu_summary.clone())
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(tip(
-                        el().key(format!("lan-disc-save-{idx}"))
-                            .role("button")
-                            .label(format!("Save server {}", disc.beacon.server_name))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(8.0)
-                            .py(4.0)
-                            .radius(4.0)
-                            .fill(accent)
-                            .hover_fill(accent.mix(Color::WHITE, 0.14))
-                            .on_press(move |s: &mut State| {
-                                s.connect_discovered_server(disc_clone.clone());
-                            })
-                            .child(
-                                text(if already_saved { "Update" } else { "Save" })
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.knob),
-                            ),
-                        tips,
-                        "Connect and save this LAN server so projects can select it in System Config",
-                    )),
-            );
-        }
-    }
-
-    // Remembered servers list.
-    client_card = client_card.child(hairline(t.separator)).child(
-        text(format!(
-            "REMEMBERED SERVERS ({})",
-            s.config.remembered_servers.len()
-        ))
-        .font(type_::SECTION)
-        .color(t.text_secondary),
-    );
-
-    if s.config.remembered_servers.is_empty() {
-        client_card = client_card.child(
-            text("No remembered servers yet. Scan your LAN or enter a host:port above.")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    } else {
-        for (idx, srv) in s.config.remembered_servers.iter().enumerate() {
-            let (status_badge, badge_color, gpu_line) = match s.remote_server_states.get(&srv.id) {
-                Some(RemoteServerState::Connected(info)) => {
-                    let q_active = info.queue.iter().filter(|j| j.phase.is_active()).count();
-                    let extra = if q_active > 0 {
-                        format!(" · {q_active} running")
-                    } else {
-                        String::new()
-                    };
-                    (
-                        "ONLINE",
-                        ok_color,
-                        format!("{}{extra}", info.hardware.summary()),
-                    )
-                }
-                Some(RemoteServerState::Connecting) => {
-                    ("...", warn_color, "Connecting...".to_owned())
-                }
-                Some(RemoteServerState::Offline(_)) => (
-                    "OFFLINE",
-                    danger_color,
-                    if srv.last_gpu_summary.is_empty() {
-                        "Unreachable".to_owned()
-                    } else {
-                        format!("Offline · {}", srv.last_gpu_summary)
-                    },
-                ),
-                None => (
-                    "SAVED",
-                    t.text_secondary,
-                    if srv.last_gpu_summary.is_empty() {
-                        srv.address()
-                    } else {
-                        srv.last_gpu_summary.clone()
-                    },
-                ),
-            };
-            let srv_probe = srv.clone();
-            let srv_forget_id = srv.id.clone();
-
-            client_card = client_card.child(
-                col()
-                    .key(format!("remembered-server-{idx}"))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(4.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(6.0)
-                            .child(
-                                text(format!("{} ({})", srv.display_name(), srv.address()))
-                                    .shrink()
-                                    .font(type_::LABEL)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                el().px(5.0)
-                                    .py(1.0)
-                                    .radius(3.0)
-                                    .fill(badge_color.alpha(0.18))
-                                    .child(
-                                        text(status_badge)
-                                            .font(type_::MONO_CAPTION)
-                                            .color(badge_color),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        text(gpu_line)
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary)
-                            .wrap(),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(6.0)
-                            .child(tip(
-                                el().key(format!("remembered-server-refresh-{idx}"))
-                                    .role("button")
-                                    .label(format!("Reconnect {}", srv.display_name()))
-                                    .focusable(true)
-                                    .cursor(Cursor::Pointer)
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(t.control_track)
-                                    .hover_fill(t.hover)
-                                    .on_press(move |s: &mut State| {
-                                        s.spawn_probe_remembered_server(srv_probe.clone());
-                                    })
-                                    .child(
-                                        text("Reconnect / Refresh")
-                                            .font(type_::MONO_CAPTION)
-                                            .color(accent),
-                                    ),
-                                tips,
-                                "Fetch live GPU, dependencies, installed models, and queue status from this server",
-                            ))
-                            .child(tip(
-                                el().key(format!("remembered-server-forget-{idx}"))
-                                    .role("button")
-                                    .label(format!("Forget {}", srv.display_name()))
-                                    .focusable(true)
-                                    .cursor(Cursor::Pointer)
-                                    .px(6.0)
-                                    .py(2.0)
-                                    .radius(4.0)
-                                    .fill(danger_color.alpha(0.14))
-                                    .hover_fill(danger_color.alpha(0.28))
-                                    .on_press(move |s: &mut State| {
-                                        s.forget_remembered_server(&srv_forget_id);
-                                    })
-                                    .child(
-                                        text("Forget")
-                                            .font(type_::MONO_CAPTION)
-                                            .color(danger_color),
-                                    ),
-                                tips,
-                                "Remove this server from remembered servers (projects using it will switch back to Local Machine)",
-                            )),
-                    ),
-            );
-        }
-    }
-
-    col()
-        .w_full()
-        .gap(10.0)
-        .child(section_header_with_help(
-            "CLIENT / SERVER NETWORKING",
-            "networking",
-            "Open Knowledge Base: Client / Server LAN Mode, Firewall & Bundling",
-            tips,
-            t,
-            accent,
-        ))
-        .child(server_card)
-        .child(client_card)
-}
-
-fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let ok_color = tok::accent(4, s.config.dark_mode);
-    let warn_color = tok::accent(3, s.config.dark_mode);
-    let danger_color = tok::accent(2, s.config.dark_mode);
-
-    let hw_card = match &s.hardware {
-        Some(hw) => {
-            let features = format!(
-                "{} · BF16: {} · FP8: {}",
-                hw.tier.label(),
-                if hw.supports_bf16 { "yes" } else { "no" },
-                if hw.supports_fp8 { "yes" } else { "no" },
-            );
-            let mut card = col()
-                .key("settings-hardware-card")
-                .w_full()
-                .padding(10.0)
-                .gap(4.0)
-                .radius(radius::MD)
-                .fill(t.bg)
-                .border(1.0, t.card_border)
-                .child(text(hw.summary()).font(type_::LABEL).color(t.text).wrap())
-                .child(
-                    text(features)
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .wrap(),
-                );
-            if let Some((warn_title, warn_tip)) = hw.title_bar_warning() {
-                card = card.child(
-                    text(format!("! {warn_title}: {warn_tip}"))
-                        .font(type_::MONO_CAPTION)
-                        .color(danger_color)
-                        .wrap(),
-                );
-            }
-            card
-        }
-        None => col()
-            .key("settings-hardware-card")
-            .w_full()
-            .padding(10.0)
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .child(
-                text("Detecting GPU and system memory...")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
-            ),
-    };
-
-    let mut deps_card = col()
-        .key("settings-deps-card")
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border);
-
-    let install_btn = if s.dep_installing {
-        tip(
-            secondary_button(
-                "deps-cancel-btn",
-                "Cancel Install",
-                t,
-                danger_color,
-                |s: &mut State| s.cancel_install_dependencies(),
-            )
-            .grow(1.0),
-            tips,
-            "Stop the active dependency installation process",
-        )
-    } else {
-        tip(
-            primary_button(
-                "deps-install-btn",
-                "Install Required Dependencies",
-                accent,
-                t.knob,
-                |s: &mut State| s.spawn_install_dependencies(),
-            )
-            .grow(1.0),
-            tips,
-            "Creates .venv/ and installs PyTorch (matching your GPU), Diffusers, Transformers, Accelerate, Pillow, GGUF, OpenCV, and ImageIO-FFmpeg",
-        )
-    };
-
-    deps_card = deps_card.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .items_center()
-            .child(install_btn)
-            .child(tip(
-                secondary_button("deps-recheck-btn", "Check", t, accent, |s: &mut State| {
-                    s.spawn_check_dependencies();
-                    s.spawn_detect_hardware();
-                }),
-                tips,
-                "Rescan installed Python packages, FFmpeg, llama-server, and GPU hardware",
-            )),
-    );
-
-    if !s.dep_install_status.is_empty() {
-        deps_card = deps_card.child(
-            text(s.dep_install_status.clone())
-                .key("deps-install-status")
-                .font(type_::MONO_CAPTION)
-                .color(accent)
-                .wrap(),
-        );
-    }
-
-    if !s.dep_install_logs.is_empty() {
-        let log_body = s.dep_install_logs.join("\n");
-        deps_card = deps_card.child(
-            col()
-                .key("deps-install-log")
-                .w_full()
-                .max_h(130.0)
-                .scroll(ScrollSpec::default())
-                .padding(8.0)
-                .radius(radius::SM)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .child(
-                    text(log_body)
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
-        );
-    }
-
-    if !s.deps.checked {
-        deps_card = deps_card.child(
-            text("Checking Python .venv, PyTorch, Diffusers, and FFmpeg...")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary),
-        );
-    } else {
-        for dep in &s.deps.items {
-            let (badge, badge_color) = if dep.installed {
-                ("OK", ok_color)
-            } else if dep.required {
-                ("MISSING", warn_color)
-            } else {
-                ("OPT", t.text_secondary)
-            };
-            deps_card = deps_card.child(tip(
-                row()
-                    .key(format!("dep-row-{}", dep.id))
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(6.0)
-                    .child(
-                        col()
-                            .shrink()
-                            .gap(1.0)
-                            .child(
-                                text(dep.name.as_ref())
-                                    .font(type_::LABEL)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(dep.detail.clone())
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        el().px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .fill(badge_color.alpha(0.16))
-                            .child(text(badge).font(type_::MONO_CAPTION).color(badge_color)),
-                    ),
-                tips,
-                dep.tooltip.as_ref(),
-            ));
-        }
-    }
-
-    col()
-        .w_full()
-        .gap(10.0)
-        .child(section_header_with_help(
-            "SYSTEM HARDWARE",
-            "hardware",
-            "Open Knowledge Base: Hardware, GPUs & VRAM Guide",
-            tips,
-            t,
-            accent,
-        ))
-        .child(hw_card)
-        .child(section_header_with_help(
-            "RUNTIME DEPENDENCIES",
-            "dependencies",
-            "Open Knowledge Base: Dependencies & Libraries Explained",
-            tips,
-            t,
-            accent,
-        ))
-        .child(deps_card)
-}
-
-fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let matching = docs_kb::search_articles(&s.kb_search.text);
-    let active_article = if matching.iter().any(|a| a.id == s.kb_article_id) {
-        docs_kb::find_article(&s.kb_article_id)
-    } else if let Some(first) = matching.first() {
-        first
-    } else {
-        docs_kb::find_article(&s.kb_article_id)
-    };
-
-    let search_box = tip(
-        field_input(
-            "kb-search-input",
-            &s.kb_search,
-            "Search wiki (models, bf16, torch, wan, offload)...",
-            t,
-        )
-        .on_edit(|s: &mut State| &mut s.kb_search),
-        tips,
-        "Filter Knowledge Base articles by keyword, model name, error message, or setting name",
-    );
-
-    let mut toc = col()
-        .key("kb-toc")
-        .w_full()
-        .padding(8.0)
-        .gap(4.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .child(
-            text(format!(
-                "CONTENTS ({}/{})",
-                matching.len(),
-                docs_kb::KB_ARTICLES.len()
-            ))
-            .font(type_::SECTION)
-            .color(t.text_secondary),
-        );
-
-    if matching.is_empty() {
-        toc = toc.child(
-            text("No matching articles. Try searching 'flux', 'wan', 'bfloat16', 'torch', or 'llama'.")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    } else {
-        for article in &matching {
-            let is_cur = article.id == active_article.id;
-            let art_id = article.id;
-            toc = toc.child(tip(
-                el().key(format!("kb-toc-{}", article.id))
-                    .role("button")
-                    .label(article.title)
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(4.0)
-                    .fill(if is_cur {
-                        accent.alpha(0.18)
-                    } else {
-                        t.control_track.alpha(0.02)
-                    })
-                    .hover_fill(t.hover)
-                    .on_press(move |s: &mut State| {
-                        s.kb_article_id = art_id.to_owned();
-                    })
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(6.0)
-                            .child(
-                                text(article.title)
-                                    .shrink()
-                                    .font(type_::LABEL)
-                                    .color(if is_cur { accent } else { t.text })
-                                    .truncate(),
-                            )
-                            .child(
-                                text(article.category)
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary),
-                            ),
-                    ),
-                tips,
-                article.summary,
-            ));
-        }
-    }
-
-    let mut page = col()
-        .key(format!("kb-article-{}", active_article.id))
-        .w_full()
-        .padding(12.0)
-        .gap(10.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .child(
-            text(active_article.category.to_ascii_uppercase())
-                .font(type_::MONO_CAPTION)
-                .color(accent),
-        )
-        .child(
-            text(active_article.title)
-                .key("kb-article-title")
-                .font(type_::TITLE)
-                .color(t.text)
-                .wrap(),
-        )
-        .child(
-            text(active_article.summary)
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .wrap(),
-        )
-        .child(hairline(t.separator));
-
-    for sec in active_article.sections {
-        page = page.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(text(sec.heading).font(type_::LABEL).color(t.text).wrap())
-                .child(
-                    text(sec.body)
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
-        );
-    }
-
-    if !active_article.related.is_empty() {
-        let mut links = row().w_full().flex_wrap().gap(6.0);
-        for &rel_id in active_article.related {
-            let rel = docs_kb::find_article(rel_id);
-            links = links.child(tip(
-                el().key(format!("kb-link-{rel_id}"))
-                    .role("button")
-                    .label(format!("Read {}", rel.title))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(4.0)
-                    .fill(t.card)
-                    .hover_fill(accent.alpha(0.20))
-                    .border(1.0, t.card_border)
-                    .on_press(move |s: &mut State| {
-                        s.kb_article_id = rel_id.to_owned();
-                    })
-                    .child(
-                        text(format!("-> {}", rel.title))
-                            .font(type_::MONO_CAPTION)
-                            .color(accent),
-                    ),
-                tips,
-                rel.summary,
-            ));
-        }
-        page = page
-            .child(hairline(t.separator))
-            .child(
-                text("RELATED ARTICLES")
-                    .font(type_::SECTION)
-                    .color(t.text_secondary),
-            )
-            .child(links);
-    }
-
-    col()
-        .key("help-drawer")
-        .w_full()
-        .gap(10.0)
-        .child(search_box)
-        .child(toc)
-        .child(page)
-}
-
-fn preflight_warning_modal(
-    pf: &PreflightPromptState,
-    dark: bool,
-    tips: bool,
-    t: Theme,
-    accent: Color,
-) -> El {
-    let danger = tok::accent(2, dark);
-    let warn_color = tok::accent(3, dark);
-    let ids_for_run = pf.target_ids.clone();
-
-    let mut list = col()
-        .w_full()
-        .max_h(280.0)
-        .scroll(ScrollSpec::default())
-        .gap(8.0);
-
-    for (idx, w) in pf.warnings.iter().enumerate() {
-        let (tag, col_c) = match w.severity {
-            WarningSeverity::Critical => ("CRITICAL", danger),
-            WarningSeverity::Warning => ("WARNING", warn_color),
-        };
-        list = list.child(
-            col()
-                .key(format!("preflight-warn-{idx}"))
-                .w_full()
-                .padding(10.0)
-                .gap(4.0)
-                .radius(radius::SM)
-                .fill(col_c.alpha(0.11))
-                .border(1.0, col_c.alpha(0.4))
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(6.0)
-                        .child(
-                            el().px(5.0)
-                                .py(1.0)
-                                .radius(3.0)
-                                .fill(col_c.alpha(0.22))
-                                .child(text(tag).font(type_::MONO_CAPTION).color(col_c)),
-                        )
-                        .child(
-                            text(format!("[{}] {}", w.scope, w.title))
-                                .shrink()
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    text(w.suggestion.clone())
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
-        );
-    }
-
-    let mut action_row = row().gap(8.0).items_center();
-    action_row = action_row.child(tip(
-        secondary_button("preflight-cancel", "Cancel & Adjust", t, accent, |s| {
-            s.preflight_modal = None;
-        }),
-        tips,
-        "Close this dialog so you can adjust System Config or Tuning settings first",
-    ));
-    if pf.missing_deps {
-        action_row = action_row.child(tip(
-            primary_button(
-                "preflight-install-deps",
-                "Install Missing Deps",
-                accent,
-                t.knob,
-                |s| s.spawn_install_dependencies(),
-            ),
-            tips,
-            "Open Settings and automatically create .venv with PyTorch, Diffusers, and FFmpeg",
-        ));
-    }
-    action_row = action_row.child(tip(
-        el().key("preflight-run-anyway")
-            .role("button")
-            .label("Run Anyway")
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .px(12.0)
-            .py(6.0)
-            .radius(radius::SM)
-            .fill(if pf.missing_deps { t.card } else { warn_color })
-            .hover_fill(if pf.missing_deps {
-                t.hover
-            } else {
-                warn_color.mix(Color::WHITE, 0.14)
-            })
-            .border(
-                1.0,
-                if pf.missing_deps {
-                    t.card_border
-                } else {
-                    warn_color
-                },
-            )
-            .on_press(move |s: &mut State| s.execute_planned_queue(ids_for_run.clone()))
-            .child(
-                text("Run Anyway")
-                    .font(type_::LABEL)
-                    .color(if pf.missing_deps { t.text } else { t.knob }),
-            ),
-        tips,
-        "Ignore warnings and start queue execution anyway",
-    ));
-
-    let dialog = col()
-        .key("preflight-modal")
-        .w(540.0)
-        .padding(18.0)
-        .gap(12.0)
-        .radius(radius::LG)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .shadow(10.0, 28.0, t.shadow)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text("Queue Preflight Warnings")
-                        .font(type_::TITLE)
-                        .color(t.text),
-                )
-                .child(
-                    text(format!("{} issue(s)", pf.warnings.len()))
-                        .font(type_::MONO_CAPTION)
-                        .color(warn_color),
-                ),
-        )
-        .child(
-            text("One or more queued settings or dependencies may fail on your detected hardware:")
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .wrap(),
-        )
-        .child(list)
-        .child(hairline(t.separator))
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text("Esc to cancel")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                )
-                .child(action_row),
-        );
-
-    el().key("preflight-modal-backdrop")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .fill(Color::srgba_u8(0, 0, 0, 150))
-        .child(dialog)
-}
-
-fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let quick_actions = row()
-        .w_full()
-        .gap(8.0)
-        .child(
-            tip(
-                primary_button(
-                    "project-new-modal-btn",
-                    "New Project...",
-                    accent,
-                    t.knob,
-                    |s| {
-                        s.open_new_project_modal();
-                    },
-                ),
-                tips,
-                "Create a new portable project folder with project.json, assets/, prompts/, and outputs/",
-            )
-            .grow(1.0),
-        )
-        .child(
-            tip(
-                secondary_button_tx(
-                    "project-open-browse-btn",
-                    "Open Folder...",
-                    t,
-                    accent,
-                    |s, tx| {
-                        let start_dir = default_projects_parent_dir(s.active_project.as_ref());
-                        let opts = FileDialogOptions {
-                            title: "Open ligma project folder".to_owned(),
-                            directory: Some(start_dir),
-                            ..FileDialogOptions::default()
-                        };
-                        tx.open_folder::<State>(opts, |s, result, _tx| match result {
-                            Ok(Some(path)) => s.spawn_open_project(path),
-                            Ok(None) => {}
-                            Err(err) => {
-                                s.status_text = format!("Folder browser unavailable: {err}");
-                            }
-                        });
-                    },
-                ),
-                tips,
-                "Browse for an existing ligma project directory containing project.json",
-            )
-            .grow(1.0),
-        );
-
-    let active_card = match &s.active_project {
-        Some(handle) => col()
-            .key("active-project-card")
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        col()
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(6.0)
-                                    .child(
-                                        text(handle.project.name.clone())
-                                            .shrink()
-                                            .font(type_::LABEL)
-                                            .color(t.text)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        text(cache::format_bytes(
-                                            s.project_files.project_total_bytes,
-                                        ))
-                                        .key("active-project-size")
-                                        .font(type_::MONO_CAPTION)
-                                        .color(t.text_secondary),
-                                    ),
-                            )
-                            .child(
-                                text(handle.root.display().to_string())
-                                    .w_full()
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(tip(
-                        primary_button(
-                            "project-save-btn",
-                            "Save",
-                            accent,
-                            t.knob,
-                            |s: &mut State| s.spawn_save_project(),
-                        ),
-                        tips,
-                        "Write project.json to disk now",
-                    )),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        tip(
-                            secondary_button_tx(
-                                "project-export-bundle-btn",
-                                "Export Bundle...",
-                                t,
-                                accent,
-                                |s: &mut State, tx: &mut Tx| {
-                                    s.open_export_project_bundle_dialog(tx);
-                                },
-                            ),
-                            tips,
-                            "Package project.json, assets/, prompts/, and outputs/ into a single portable .ligma-bundle file",
-                        )
-                        .grow(1.0),
-                    )
-                    .child(
-                        tip(
-                            secondary_button_tx(
-                                "project-import-bundle-btn",
-                                "Import Bundle...",
-                                t,
-                                accent,
-                                |s: &mut State, tx: &mut Tx| {
-                                    s.open_import_project_bundle_dialog(tx);
-                                },
-                            ),
-                            tips,
-                            "Unpack a portable .ligma-bundle archive into a project folder and open it",
-                        )
-                        .grow(1.0),
-                    ),
-            ),
-        None => col()
-            .key("active-project-card")
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .child(
-                text("No project open")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-            )
-            .child(tip(
-                secondary_button_tx(
-                    "project-import-bundle-btn",
-                    "Import Project Bundle...",
-                    t,
-                    accent,
-                    |s: &mut State, tx: &mut Tx| {
-                        s.open_import_project_bundle_dialog(tx);
-                    },
-                )
-                .w_full(),
-                tips,
-                "Unpack a portable .ligma-bundle archive exported from another machine",
-            )),
-    };
-
-    let mut linked_list = col().key("linked-projects-list").w_full().gap(6.0);
-    if s.config.linked_projects.is_empty() {
-        linked_list = linked_list.child(
-            text("No linked projects yet.")
-                .font(type_::BODY)
-                .color(t.text_secondary),
-        );
-    } else {
-        let active_root = s.active_project.as_ref().map(|h| h.root.as_path());
-        for (idx, item) in s.config.linked_projects.iter().enumerate() {
-            let is_active = active_root == Some(item.path.as_path());
-            let open_path = item.path.clone();
-            let unlink_path = item.path.clone();
-            linked_list = linked_list.child(
-                row()
-                    .key(format!("linked-project-{idx}"))
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(6.0)
-                    .padding(8.0)
-                    .radius(radius::SM)
-                    .fill(if is_active { t.hover } else { t.bg })
-                    .hover_fill(t.hover)
-                    .press_fill(t.press)
-                    .border(1.0, if is_active { accent } else { t.card_border })
-                    .hover_border(accent.alpha(0.6))
-                    .child(
-                        col()
-                            .key(format!("project-open-linked-{idx}"))
-                            .role("button")
-                            .label(format!("Open {}", item.name))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .on_press(move |s: &mut State| {
-                                s.spawn_open_project(open_path.clone());
-                            })
-                            .child(
-                                text(item.name.clone())
-                                    .font(type_::LABEL)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(item.path.display().to_string())
-                                    .w_full()
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        el().key(format!("project-unlink-{idx}"))
-                            .role("button")
-                            .label(format!("Unlink {}", item.name))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .size(22.0, 22.0)
-                            .radius(radius::SM)
-                            .center()
-                            .hover_fill(t.control_track)
-                            .press_fill(t.press)
-                            .on_press(move |s: &mut State| s.unlink_project(&unlink_path))
-                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                    ),
-            );
-        }
-    }
-
-    let open_form = col()
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .child(
-            field_input(
-                "project-open-path",
-                &s.project_open_path,
-                "Paste folder or project.json",
-                t,
-            )
-            .on_edit(|s: &mut State| &mut s.project_open_path),
-        )
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text("Or drop folder here")
-                        .shrink()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .truncate(),
-                )
-                .child(secondary_button(
-                    "project-open-btn",
-                    "Open",
-                    t,
-                    accent,
-                    |s: &mut State| {
-                        let raw = s.project_open_path.text.trim();
-                        if raw.is_empty() {
-                            s.status_text = "Enter a project path to open".to_owned();
-                        } else {
-                            s.spawn_open_project(PathBuf::from(raw));
-                        }
-                    },
-                )),
-        );
-
-    col()
-        .key("projects-drawer")
-        .w_full()
-        .gap(12.0)
-        .on_drop_files(|s: &mut State, files: &[PathBuf], _tx| {
-            if let Some(first) = files.first() {
-                s.spawn_open_project(first.clone());
-            }
-        })
-        .child(quick_actions)
-        .child(
-            text("ACTIVE PROJECT")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
-        .child(active_card)
-        .child(
-            text("LINKED PROJECTS")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
-        .child(linked_list)
-        .child(
-            text("OPEN BY PATH")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
-        .child(open_form)
-}
-
-fn new_project_modal(s: &State, t: Theme, accent: Color) -> El {
-    let preview_path = s
-        .resolved_new_project_dir()
-        .map(|p| p.join(project::PROJECT_FILE).display().to_string())
-        .unwrap_or_else(|| "Select a directory...".to_owned());
-
-    let mut dialog = col()
-        .key("new-project-modal")
-        .w(460.0)
-        .padding(20.0)
-        .gap(14.0)
-        .radius(radius::LG)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(icon(&ICON_FOLDER, 16.0).color(accent))
-                        .child(text("New Project").font(type_::TITLE).color(t.text)),
-                )
-                .child(
-                    el().key("new-project-modal-close")
-                        .role("button")
-                        .label("Close New Project dialog")
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .size(26.0, 26.0)
-                        .radius(radius::SM)
-                        .center()
-                        .hover_fill(t.hover)
-                        .press_fill(t.press)
-                        .on_press(|s: &mut State| s.close_new_project_modal())
-                        .child(text("x").font(type_::LABEL).color(t.text_secondary)),
-                ),
-        )
-        .child(hairline(t.separator))
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(text("Project name").font(type_::LABEL).color(t.text))
-                .child(
-                    field_input(
-                        "modal-project-name",
-                        &s.project_new_name,
-                        "e.g. Winter Poster",
-                        t,
-                    )
-                    .on_edit(|s: &mut State| &mut s.project_new_name)
-                    .on_submit(|s: &mut State, _tx| s.submit_new_project_modal()),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(text("Location").font(type_::LABEL).color(t.text))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(
-                            field_input(
-                                "modal-project-dir",
-                                &s.project_new_dir,
-                                "Choose parent folder...",
-                                t,
-                            )
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .on_edit(|s: &mut State| &mut s.project_new_dir),
-                        )
-                        .child(secondary_button_tx(
-                            "modal-project-browse",
-                            "Browse...",
-                            t,
-                            accent,
-                            |s, tx| {
-                                let current = s.project_new_dir.text.trim();
-                                let start_dir = if !current.is_empty() {
-                                    Some(PathBuf::from(current))
-                                } else {
-                                    Some(default_projects_parent_dir(s.active_project.as_ref()))
-                                };
-                                let opts = FileDialogOptions {
-                                    title: "Choose parent directory for new project".to_owned(),
-                                    directory: start_dir,
-                                    ..FileDialogOptions::default()
-                                };
-                                tx.open_folder::<State>(opts, |s, result, _tx| match result {
-                                    Ok(Some(path)) => {
-                                        s.project_new_dir.text = path.display().to_string();
-                                        s.new_project_error = None;
-                                    }
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        s.new_project_error =
-                                            Some(format!("Folder browser error: {err}"));
-                                    }
-                                });
-                            },
-                        )),
-                )
-                .child(
-                    text(format!("Will create: {preview_path}"))
-                        .key("modal-project-preview")
-                        .w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .truncate(),
-                ),
-        );
-
-    if let Some(err) = &s.new_project_error {
-        dialog = dialog.child(
-            text(err.clone())
-                .key("modal-project-error")
-                .font(type_::MONO_CAPTION)
-                .color(tok::accent(2, s.config.dark_mode))
-                .wrap(),
-        );
-    }
-
-    dialog = dialog.child(hairline(t.separator)).child(
-        row()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .child(
-                text("Esc to cancel")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
-            )
-            .child(
-                row()
-                    .gap(8.0)
-                    .child(secondary_button(
-                        "modal-project-cancel",
-                        "Cancel",
-                        t,
-                        accent,
-                        |s: &mut State| s.close_new_project_modal(),
-                    ))
-                    .child(primary_button(
-                        "modal-project-create",
-                        "Create Project",
-                        accent,
-                        t.knob,
-                        |s: &mut State| s.submit_new_project_modal(),
-                    )),
-            ),
-    );
-
-    el().key("new-project-modal-backdrop")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .center()
-        .fill(Color::srgba_u8(0, 0, 0, 145))
-        .child(dialog)
-}
-
-fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
-    let tips = s.config.enable_tooltips;
-    let auth_card = match &s.hf_auth {
-        HfAuthState::SignedIn { username, source } => col()
-            .key("hf-auth-card")
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        col()
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                text(format!("Signed in as {username}"))
-                                    .key("hf-auth-status")
-                                    .font(type_::LABEL)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(format!("Source: {}", source.label()))
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary),
-                            ),
-                    )
-                    .child(tip(
-                        secondary_button(
-                            "hf-logout-btn",
-                            "Sign Out",
-                            t,
-                            accent,
-                            |s: &mut State| s.spawn_hf_logout(),
-                        ),
-                        tips,
-                        "Remove stored Hugging Face token from OS keychain",
-                    )),
-            ),
-        HfAuthState::Verifying => col()
-            .key("hf-auth-card")
-            .w_full()
-            .padding(10.0)
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .child(
-                text("Verifying Hugging Face token...")
-                    .key("hf-auth-status")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-            ),
-        HfAuthState::SignedOut | HfAuthState::Error(_) => {
-            let mut card = col()
-                .key("hf-auth-card")
-                .w_full()
-                .padding(10.0)
-                .gap(8.0)
-                .radius(radius::MD)
-                .fill(t.bg)
-                .border(1.0, t.card_border)
-                .child(
-                    text("Not signed in")
-                        .key("hf-auth-status")
-                        .font(type_::LABEL)
-                        .color(t.text),
-                );
-            if let HfAuthState::Error(err) = &s.hf_auth {
-                card = card.child(
-                    text(err.clone())
-                        .font(type_::MONO_CAPTION)
-                        .color(tok::accent(2, s.config.dark_mode))
-                        .wrap(),
-                );
-            }
-            card.child(
-                secret_input(&s.hf_token_input, type_::BODY)
-                    .key("hf-token-input")
-                    .label("Hugging Face access token")
-                    .placeholder("hf_... (read token)", t.text_secondary)
-                    .w_full()
-                    .px(8.0)
-                    .py(6.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .color(t.text)
-                    .on_secret_edit(|s: &mut State| &mut s.hf_token_input),
-            )
-            .child(primary_button(
-                "hf-login-btn",
-                "Sign In",
-                accent,
-                t.knob,
-                |s: &mut State| s.submit_hf_login(),
-            ))
-        }
-    };
-
-    let refresh_btn = if s.hf_cache_scanning {
-        el().key("hf-cache-refresh")
-            .role("button")
-            .label("Scanning Hugging Face cache")
-            .aria_disabled(true)
-            .w(84.0)
-            .h(26.0)
-            .radius(radius::SM)
-            .center()
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .opacity(0.7)
-            .child(
-                text("Syncing...")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
-            )
-    } else {
-        tip(
-            secondary_button("hf-cache-refresh", "Refresh", t, accent, |s: &mut State| {
-                s.spawn_scan_hf_cache()
-            })
-            .w(84.0)
-            .h(26.0),
-            tips,
-            "Rescan the local Hugging Face hub cache for downloaded models and disk sizes",
-        )
-    };
-
-    let mut cache_section = col().key("hf-cache-section").w_full().gap(8.0).child(
-        row()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap(8.0)
-            .child(
-                text("DOWNLOADED MODELS")
-                    .shrink()
-                    .font(type_::SECTION)
-                    .color(t.text_secondary)
-                    .truncate(),
-            )
-            .child(refresh_btn),
-    );
-
-    for category in ModelCategory::PRIMARY {
-        cache_section = cache_section.child(hf_category_group(
-            category,
-            &s.hf_cached_models,
-            s.hf_size_col_w,
-            t,
-            accent,
-        ));
-    }
-    if s.hf_cached_models
-        .iter()
-        .any(|m| m.category == ModelCategory::Other)
-    {
-        cache_section = cache_section.child(hf_category_group(
-            ModelCategory::Other,
-            &s.hf_cached_models,
-            s.hf_size_col_w,
-            t,
-            accent,
-        ));
-    }
-
-    let search_section = hf_search_section(s, t, accent);
-
-    col()
-        .key("hf-drawer")
-        .w_full()
-        .gap(12.0)
-        .child(
-            text("AUTHENTICATION")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
-        .child(auth_card)
-        .child(search_section)
-        .child(cache_section)
-}
-
-fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
-    let filter_bar = row()
-        .key("hf-filter-bar")
-        .w_full()
-        .flex_wrap()
-        .gap(4.0)
-        .child(hf_filter_pill(
-            "hf-filter-all",
-            "All",
-            None,
-            s.hf_search_filter.is_none(),
-            t,
-            accent,
-        ))
-        .child(hf_filter_pill(
-            "hf-filter-local",
-            "Local",
-            Some(ModelCategory::LocalInference),
-            s.hf_search_filter == Some(ModelCategory::LocalInference),
-            t,
-            accent,
-        ))
-        .child(hf_filter_pill(
-            "hf-filter-image",
-            "Image",
-            Some(ModelCategory::ImageGeneration),
-            s.hf_search_filter == Some(ModelCategory::ImageGeneration),
-            t,
-            accent,
-        ))
-        .child(hf_filter_pill(
-            "hf-filter-video",
-            "Video",
-            Some(ModelCategory::VideoGeneration),
-            s.hf_search_filter == Some(ModelCategory::VideoGeneration),
-            t,
-            accent,
-        ));
-
-    let search_box = field_input(
-        "hf-search-input",
-        &s.hf_search_input,
-        "Search HF models...",
-        t,
-    )
-    .on_edit(|s: &mut State| &mut s.hf_search_input)
-    .on_submit(|s: &mut State, _tx| {
-        s.sync_hf_search();
-    });
-
-    let mut section = col()
-        .key("hf-search-section")
-        .w_full()
-        .gap(8.0)
-        .child(
-            text("SEARCH & DOWNLOAD")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
-        )
-        .child(search_box)
-        .child(filter_bar);
-
-    if let DownloadState::Downloading {
-        detail, progress, ..
-    } = &s.hf_download
-    {
-        let frac = progress.unwrap_or(0.0).clamp(0.0, 1.0);
-        let pct_label = match progress {
-            Some(p) => format!("{}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32),
-            None => "...".to_owned(),
-        };
-        let fill_grow = frac.max(0.001);
-        let rem_grow = (1.0 - frac).max(0.001);
-
-        section = section.child(
-            col()
-                .key("hf-download-banner")
-                .w_full()
-                .gap(6.0)
-                .padding(8.0)
-                .radius(radius::SM)
-                .fill(t.bg)
-                .border(1.0, accent)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap(8.0)
-                        .child(
-                            text(detail.clone())
-                                .shrink()
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text)
-                                .truncate(),
-                        )
-                        .child(
-                            text(pct_label)
-                                .key("hf-download-pct")
-                                .font(type_::MONO_CAPTION)
-                                .color(accent),
-                        )
-                        .child(secondary_button(
-                            "hf-download-cancel",
-                            "Cancel",
-                            t,
-                            accent,
-                            |s: &mut State| s.cancel_hf_download(),
-                        )),
-                )
-                .child(
-                    row()
-                        .key("hf-download-progress-bar")
-                        .w_full()
-                        .h(6.0)
-                        .radius(3.0)
-                        .clip_rounded(3.0)
-                        .fill(t.control_track)
-                        .child(
-                            el().key("hf-download-progress-fill")
-                                .h_full()
-                                .grow(fill_grow)
-                                .fill(accent)
-                                .motion(motion::SNAPPY),
-                        )
-                        .child(el().h_full().grow(rem_grow)),
-                ),
-        );
-    }
-
-    if let Some(err) = &s.hf_search_error {
-        section = section.child(
-            text(err.clone())
-                .font(type_::MONO_CAPTION)
-                .color(tok::accent(2, s.config.dark_mode))
-                .wrap(),
-        );
-    }
-
-    let visible = hub::filter_results_by_category(&s.hf_search_results, s.hf_search_filter);
-    if !visible.is_empty() {
-        let mut results_col = col().key("hf-search-results").w_full().gap(6.0);
-        for (idx, item) in visible.iter().take(8).enumerate() {
-            let cached = s.is_model_cached(&item.repo_id);
-            let downloading_this = s.hf_download.active_repo() == Some(item.repo_id.as_str());
-            let repo_for_dl = item.repo_id.clone();
-
-            let mut meta_text = item.category.label().to_owned();
-            if item.gated {
-                meta_text.push_str(" · gated");
-            }
-
-            let right_control = if cached {
-                text("Cached")
-                    .font(type_::MONO_CAPTION)
-                    .color(tok::accent(4, s.config.dark_mode))
-            } else if downloading_this {
-                text("Active").font(type_::MONO_CAPTION).color(accent)
-            } else {
-                el().key(format!("hf-download-{idx}"))
-                    .role("button")
-                    .label(format!("Download {}", item.repo_id))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(radius::SM)
-                    .center()
-                    .fill(accent)
-                    .hover_fill(accent.mix(Color::WHITE, 0.14))
-                    .press_fill(accent.mix(Color::BLACK, 0.14))
-                    .motion(motion::SNAPPY)
-                    .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
-                    .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
-            };
-
-            results_col = results_col.child(
-                row()
-                    .key(format!("hf-result-{idx}"))
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(6.0)
-                    .padding(8.0)
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
-                    .child(
-                        col()
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                text(item.repo_id.clone())
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(meta_text)
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(right_control),
-            );
-        }
-        section = section.child(results_col);
-    }
-
-    section
-}
-
-fn hf_filter_pill(
-    key: &'static str,
-    label: &'static str,
-    filter: Option<ModelCategory>,
-    selected: bool,
-    t: Theme,
-    accent: Color,
-) -> El {
-    el().key(key)
-        .role("tab")
-        .label(label)
-        .a11y_selected(selected)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(8.0)
-        .py(4.0)
-        .radius(radius::SM)
-        .fill(if selected { accent } else { t.bg })
-        .hover_fill(if selected {
-            accent.mix(Color::WHITE, 0.14)
-        } else {
-            t.hover
-        })
-        .press_fill(if selected {
-            accent.mix(Color::BLACK, 0.14)
-        } else {
-            t.press
-        })
-        .border(1.0, if selected { accent } else { t.card_border })
-        .hover_border(accent.alpha(0.65))
-        .motion(motion::SNAPPY)
-        .on_press(move |s: &mut State| s.hf_search_filter = filter)
-        .child(text(label).font(type_::MONO_CAPTION).color(if selected {
-            t.knob
-        } else {
-            t.text_secondary
-        }))
-}
-
-fn hf_category_group(
-    category: ModelCategory,
-    models: &[CachedModel],
-    size_col_w: f32,
-    t: Theme,
-    accent: Color,
-) -> El {
-    let items: Vec<&CachedModel> = models.iter().filter(|m| m.category == category).collect();
-    let group_key = match category {
-        ModelCategory::LocalInference => "hf-cat-local",
-        ModelCategory::ImageGeneration => "hf-cat-image",
-        ModelCategory::VideoGeneration => "hf-cat-video",
-        ModelCategory::Other => "hf-cat-other",
-    };
-
-    let mut card = col()
-        .key(group_key)
-        .w_full()
-        .padding(10.0)
-        .gap(6.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(text(category.label()).font(type_::LABEL).color(t.text))
-                .child(
-                    text(items.len().to_string())
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
-                ),
-        );
-
-    if items.is_empty() {
-        card = card.child(
-            text("No cached models")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary),
-        );
-    } else {
-        let col_splitter = el()
-            .key(format!("hf-col-resize-{group_key}"))
-            .label("Resize model and size columns")
-            .w(8.0)
-            .h(18.0)
-            .center()
-            .cursor(Cursor::ResizeColumn)
-            .hover_fill(accent.alpha(0.25))
-            .press_fill(accent.alpha(0.45))
-            .on_drag(
-                |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
-                    Phase::Down => drag.data = s.hf_size_col_w,
-                    Phase::Move | Phase::Up => {
-                        s.hf_size_col_w =
-                            (drag.data - drag.dx).clamp(MIN_SIZE_COL_W, MAX_SIZE_COL_W);
-                    }
-                },
-            )
-            .child(el().w(1.0).h_full().fill(t.separator));
-
-        let header_row = row()
-            .w_full()
-            .items_center()
-            .pb(4.0)
-            .child(
-                text("Model")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary)
-                    .truncate(),
-            )
-            .child(col_splitter)
-            .child(
-                text("Size")
-                    .w(size_col_w)
-                    .align(Align::End)
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
-            )
-            .child(el().w(DELETE_COL_W).h(1.0));
-
-        let danger = tok::accent(2, true);
-        let mut table = col()
-            .w_full()
-            .gap(4.0)
-            .child(header_row)
-            .child(hairline(t.separator));
-
-        for (idx, model) in items.into_iter().enumerate() {
-            let model_for_del = model.clone();
-            table = table.child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .py(2.0)
-                    .child(
-                        text(model.repo_id.clone())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .pr(4.0)
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text)
-                            .truncate(),
-                    )
-                    .child(
-                        el().w(8.0)
-                            .h(16.0)
-                            .center()
-                            .child(el().w(1.0).h_full().fill(t.separator.alpha(0.5))),
-                    )
-                    .child(
-                        text(cache::format_bytes(model.size_bytes))
-                            .w(size_col_w)
-                            .align(Align::End)
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary),
-                    )
-                    .child(
-                        row().w(DELETE_COL_W).h(20.0).center().child(
-                            el().key(format!("hf-delete-{group_key}-{idx}"))
-                                .role("button")
-                                .label(format!("Delete {}", model.repo_id))
-                                .focusable(true)
-                                .cursor(Cursor::Pointer)
-                                .size(20.0, 20.0)
-                                .radius(radius::SM)
-                                .center()
-                                .hover_fill(danger.alpha(0.25))
-                                .press_fill(danger.alpha(0.45))
-                                .on_press(move |s: &mut State| {
-                                    s.hf_confirm_delete = Some(model_for_del.clone());
-                                })
-                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                        ),
-                    ),
-            );
-        }
-
-        card = card.child(table);
-    }
-
-    card
-}
-
-fn field_input(key: &'static str, edit: &TextEdit, placeholder: &'static str, t: Theme) -> El {
-    text_input(edit, type_::BODY)
-        .key(key)
-        .label(placeholder)
-        .single_line()
-        .placeholder(placeholder, t.text_secondary)
-        .w_full()
-        .px(8.0)
-        .py(6.0)
-        .radius(radius::SM)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .color(t.text)
-}
-
-fn primary_button(
-    key: &'static str,
-    label: &'static str,
-    accent: Color,
-    fg: Color,
-    on_press: fn(&mut State),
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(12.0)
-        .py(6.0)
-        .radius(radius::SM)
-        .center()
-        .fill(accent)
-        .hover_fill(accent.mix(Color::WHITE, 0.14))
-        .press_fill(accent.mix(Color::BLACK, 0.14))
-        .motion(motion::SNAPPY)
-        .on_press(on_press)
-        .child(text(label).font(type_::LABEL).color(fg))
-}
-
-fn secondary_button(
-    key: &'static str,
-    label: &'static str,
-    t: Theme,
-    accent: Color,
-    on_press: fn(&mut State),
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(10.0)
-        .py(6.0)
-        .radius(radius::SM)
-        .center()
-        .fill(t.control_track)
-        .hover_fill(t.control_track.mix(t.text, 0.12))
-        .press_fill(t.press)
-        .border(1.0, t.card_border)
-        .hover_border(accent.alpha(0.6))
-        .motion(motion::SNAPPY)
-        .on_press(on_press)
-        .child(text(label).font(type_::LABEL).color(t.text))
-}
-
-fn secondary_button_tx(
-    key: &'static str,
-    label: &'static str,
-    t: Theme,
-    accent: Color,
-    on_press: impl Fn(&mut State, &mut Tx) + 'static,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .px(10.0)
-        .py(6.0)
-        .radius(radius::SM)
-        .center()
-        .fill(t.control_track)
-        .hover_fill(t.control_track.mix(t.text, 0.12))
-        .press_fill(t.press)
-        .border(1.0, t.card_border)
-        .hover_border(accent.alpha(0.6))
-        .motion(motion::SNAPPY)
-        .on_press(on_press)
-        .child(text(label).font(type_::LABEL).color(t.text))
-}
-
-fn panel_header(title: &'static str, t: Theme) -> El {
-    panel_header_with_meta(title, None, t)
-}
-
-fn panel_header_with_meta(title: &'static str, meta: Option<String>, t: Theme) -> El {
-    let mut r = row()
-        .w_full()
-        .h(32.0)
-        .px(12.0)
-        .justify_between()
-        .items_center()
-        .gap(8.0)
-        .child(text(title).font(type_::SECTION).color(t.text_secondary));
-    if let Some(m) = meta {
-        r = r.child(
-            text(m)
-                .key(format!("panel-meta-{}", title.to_ascii_lowercase()))
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary),
-        );
-    }
-    r
-}
-
-fn vertical_divider(color: Color) -> El {
-    el().w(1.0).h_full().fill(color)
-}
-
-fn toggle_switch(
-    key: &'static str,
-    knob_key: &'static str,
-    label: &'static str,
-    on: bool,
-    t: Theme,
-    accent: Color,
-    on_press: fn(&mut State),
-) -> El {
-    let knob = el()
-        .key(knob_key)
-        .size(18.0, 18.0)
-        .radius(9.0)
-        .fill(t.knob)
-        .absolute(if on { 18.0 } else { 2.0 }, 2.0);
-    el().key(key)
-        .role("switch")
-        .label(label)
-        .checked(on)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .size(38.0, 22.0)
-        .radius(11.0)
-        .fill(if on { accent } else { t.control_off })
-        .hover_fill(if on {
-            accent.mix(Color::WHITE, 0.12)
-        } else {
-            t.control_off.mix(t.text, 0.12)
-        })
-        .motion(motion::SNAPPY)
-        .on_press(on_press)
-        .child(knob)
-}
-
 fn main() {
     rune::set_app_id("dev.ligma.app");
     rune::run(AppSpec::<State> {
@@ -10292,507 +3393,17 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        scenes: &[
-            ("default", |_| {}),
-            ("settings", |s| {
-                s.active_menu = Some(MenuTab::Settings);
-            }),
-            ("workspace", |s| {
-                let mut proj = Project::new("Winter Poster");
-                let mut kf0 = WorkItem::new_image("img-001", "Headshot 1");
-                kf0.inputs.push(WorkInput::AssetFile {
-                    path: "assets/base_portrait.png".to_owned(),
-                    role: InputRole::Reference,
-                });
-                let mut comp = WorkItem::new_image("img-002", "Composite 1");
-                comp.inputs.push(WorkInput::WorkItemOutput {
-                    work_item_id: "img-001".to_owned(),
-                    role: InputRole::Reference,
-                });
-                let mut vid = WorkItem::new_video("vid-001", "FLF2V Bridge 1");
-                vid.inputs.push(WorkInput::WorkItemOutput {
-                    work_item_id: "img-001".to_owned(),
-                    role: InputRole::FirstFrame,
-                });
-                vid.inputs.push(WorkInput::WorkItemOutput {
-                    work_item_id: "img-002".to_owned(),
-                    role: InputRole::LastFrame,
-                });
-                proj.work_items = vec![kf0, comp, vid];
-                s.expanded_items.insert("img-001".to_owned());
-                s.work_item_states
-                    .insert("img-001".to_owned(), WorkItemRunState::Completed);
-                s.work_item_states.insert(
-                    "img-002".to_owned(),
-                    WorkItemRunState::Running {
-                        step: 4,
-                        total: 8,
-                        message: "FLUX.2-klein step 4/8".to_owned(),
-                    },
-                );
-                s.project_files = ProjectFilesSnapshot {
-                    prompts: vec!["prompts/look_layer.txt".to_owned()],
-                    assets: vec!["assets/base_portrait.png".to_owned()],
-                    outputs: vec!["outputs/img-001.png".to_owned()],
-                    ..ProjectFilesSnapshot::default()
-                };
-                s.active_project = Some(ProjectHandle {
-                    root: PathBuf::from("/workspace/winter-poster"),
-                    project: proj,
-                });
-                s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
-                s.preview = PreviewContent::Video {
-                    rel_path: "outputs/vid-001.mp4".to_owned(),
-                    bytes_len: 14_500_000,
-                };
-                s.status_text = "FLUX.2-klein step 4/8".to_owned();
-            }),
-            ("projects", |s| {
-                let p1 = PathBuf::from("/workspace/winter-poster");
-                let p2 = PathBuf::from("/workspace/studio-portraits");
-                s.config.link_project("Studio Portraits".to_owned(), p2);
-                s.config
-                    .link_project("Winter Poster".to_owned(), p1.clone());
-                s.active_project = Some(ProjectHandle {
-                    root: p1,
-                    project: Project::new("Winter Poster"),
-                });
-                s.active_menu = Some(MenuTab::Projects);
-                s.status_text = "Opened project: Winter Poster".to_owned();
-            }),
-            ("new-project", |s| {
-                s.active_menu = Some(MenuTab::Projects);
-                s.new_project_modal_open = true;
-                s.project_new_name.text = "Winter Poster".to_owned();
-                s.project_new_dir.text = "/home/user/Projects".to_owned();
-            }),
-            ("hf", |s| {
-                s.active_menu = Some(MenuTab::HuggingFace);
-                s.hf_auth = HfAuthState::SignedIn {
-                    username: "studio-user".to_owned(),
-                    source: TokenSource::CachedFile,
-                };
-                s.hf_cache_loaded = true;
-                s.hf_cached_models = vec![
-                    CachedModel {
-                        repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
-                        category: ModelCategory::LocalInference,
-                        size_bytes: 60_800_000_000,
-                        snapshot_count: 1,
-                        path: PathBuf::from("/cache/qwen4"),
-                        gguf_files: vec![
-                            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
-                        ],
-                    },
-                    CachedModel {
-                        repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
-                        category: ModelCategory::ImageGeneration,
-                        size_bytes: 34_725_000_000,
-                        snapshot_count: 1,
-                        path: PathBuf::from("/cache/flux2"),
-                        gguf_files: Vec::new(),
-                    },
-                    CachedModel {
-                        repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
-                        category: ModelCategory::VideoGeneration,
-                        size_bytes: 34_200_000_000,
-                        snapshot_count: 1,
-                        path: PathBuf::from("/cache/wan22"),
-                        gguf_files: Vec::new(),
-                    },
-                ];
-                s.hf_search_input.text = "flux".to_owned();
-                s.hf_search_results = vec![
-                    HubModelResult {
-                        repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
-                        pipeline_tag: Some("text-to-image".to_owned()),
-                        category: ModelCategory::ImageGeneration,
-                        downloads: 42000,
-                        likes: 950,
-                        gated: true,
-                    },
-                    HubModelResult {
-                        repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
-                        pipeline_tag: Some("text-to-image".to_owned()),
-                        category: ModelCategory::ImageGeneration,
-                        downloads: 68000,
-                        likes: 1400,
-                        gated: false,
-                    },
-                ];
-                s.status_text = "HF cache: 3 models found".to_owned();
-            }),
-            ("hf-scanning", |s| {
-                s.active_menu = Some(MenuTab::HuggingFace);
-                s.hf_cache_scanning = true;
-                s.drawer_width = 400.0;
-                s.hf_cached_models = vec![CachedModel {
-                    repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
-                    category: ModelCategory::ImageGeneration,
-                    size_bytes: 34_725_000_000,
-                    snapshot_count: 1,
-                    path: PathBuf::from("/cache/flux2"),
-                    gguf_files: Vec::new(),
-                }];
-                s.hf_download = DownloadState::Downloading {
-                    repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
-                    detail: "Downloading ideogram-ai/Ideogram-4.6-dev (4/12)".to_owned(),
-                    progress: Some(0.62),
-                    cancel: Arc::new(AtomicBool::new(false)),
-                };
-                s.status_text = "Downloading ideogram-ai/Ideogram-4.6-dev (62%)".to_owned();
-            }),
-            ("light", |s| {
-                s.config.dark_mode = false;
-                s.config.server.server_name = "gpu-workstation".to_owned();
-                s.sync_settings_edits();
-                s.active_menu = Some(MenuTab::Settings);
-            }),
-            ("tuning", |s| {
-                let mut proj = Project::new("Editorial Studio");
-                let mut img = WorkItem::new_image("img-001", "Hero Portrait");
-                img.expand_prompt = true;
-                let mut vid = WorkItem::new_video("vid-001", "Slow Zoom Clip");
-                vid.inputs.push(WorkInput::WorkItemOutput {
-                    work_item_id: "img-001".to_owned(),
-                    role: InputRole::FirstFrame,
-                });
-                proj.work_items = vec![img, vid];
-                proj.system.local_llm.enabled = true;
-                proj.system.local_llm.model_id = "unsloth/Qwen4-35B-A3B-GGUF".to_owned();
-                s.hf_cached_models = vec![
-                    CachedModel {
-                        repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
-                        category: ModelCategory::LocalInference,
-                        size_bytes: 60_800_000_000,
-                        snapshot_count: 1,
-                        path: PathBuf::from("/cache/qwen4"),
-                        gguf_files: vec![
-                            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
-                        ],
-                    },
-                    CachedModel {
-                        repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
-                        category: ModelCategory::ImageGeneration,
-                        size_bytes: 34_725_000_000,
-                        snapshot_count: 1,
-                        path: PathBuf::from("/cache/flux2"),
-                        gguf_files: Vec::new(),
-                    },
-                    CachedModel {
-                        repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
-                        category: ModelCategory::VideoGeneration,
-                        size_bytes: 34_200_000_000,
-                        snapshot_count: 1,
-                        path: PathBuf::from("/cache/wan22"),
-                        gguf_files: Vec::new(),
-                    },
-                ];
-                s.active_project = Some(ProjectHandle {
-                    root: PathBuf::from("/projects/editorial-studio"),
-                    project: proj,
-                });
-                s.expanded_items.insert("img-001".to_owned());
-                s.expanded_items.insert("vid-001".to_owned());
-                s.select_tree_node(TreeSelection::WorkItemConfig("vid-001".to_owned()));
-                s.status_text = "Editing Tuning (Simple mode)".to_owned();
-            }),
-            ("system-config", |s| {
-                let mut proj = Project::new("Editorial Studio");
-                proj.system.local_llm.enabled = true;
-                proj.system.local_llm.model_id = "unsloth/Qwen4-35B-A3B-GGUF".to_owned();
-                s.hf_cached_models = vec![CachedModel {
-                    repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
-                    category: ModelCategory::LocalInference,
-                    size_bytes: 60_800_000_000,
-                    snapshot_count: 1,
-                    path: PathBuf::from("/cache/qwen4"),
-                    gguf_files: vec![
-                        "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
-                    ],
-                }];
-                s.active_project = Some(ProjectHandle {
-                    root: PathBuf::from("/projects/editorial-studio"),
-                    project: proj,
-                });
-                s.select_tree_node(TreeSelection::SystemConfig);
-                s.status_text = "Editing System Config (Simple mode)".to_owned();
-            }),
-            ("report", |s| {
-                let mut proj = Project::new("Editorial Studio");
-                let wi = WorkItem::new_video("vid-001", "Slow Zoom Clip");
-                proj.work_items = vec![wi];
-                s.active_project = Some(ProjectHandle {
-                    root: PathBuf::from("/projects/editorial-studio"),
-                    project: proj,
-                });
-                s.expanded_items.insert("vid-001".to_owned());
-                let rep = ExecutionReport {
-                    work_item_id: "vid-001".to_owned(),
-                    work_item_name: "Slow Zoom Clip".to_owned(),
-                    stage: "Python Worker (wan22)".to_owned(),
-                    summary: "CUDA out of memory. Tried to allocate 1.42 GiB".to_owned(),
-                    details: "Traceback (most recent call last):\n  File \"worker/main.py\", line 142, in execute_run_item\n    adapter.run_item(...)\ntorch.OutOfMemoryError: CUDA out of memory.".to_owned(),
-                    exit_code: None,
-                };
-                s.work_item_states.insert(
-                    "vid-001".to_owned(),
-                    WorkItemRunState::Failed(rep.summary.clone()),
-                );
-                s.work_item_reports
-                    .insert("vid-001".to_owned(), rep.clone());
-                s.preview = PreviewContent::Report(rep);
-                s.select_tree_node(TreeSelection::WorkItemPrompt("vid-001".to_owned()));
-                s.status_text = "Work item `vid-001` failed: CUDA out of memory".to_owned();
-            }),
-            ("help", |s| {
-                s.active_menu = Some(MenuTab::Help);
-                s.drawer_width = 430.0;
-                s.kb_article_id = "models".to_owned();
-                s.hardware = hardware::parse_nvidia_smi_csv(
-                    "NVIDIA GeForce RTX 3080 Ti, 12288, 8.6",
-                    65_536,
-                );
-                s.status_text = "Knowledge Base".to_owned();
-            }),
-            ("preflight", |s| {
-                let mut proj = Project::new("Editorial Studio");
-                proj.system.offload_mode = OffloadMode::None;
-                proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
-                s.active_project = Some(ProjectHandle {
-                    root: PathBuf::from("/projects/editorial-studio"),
-                    project: proj,
-                });
-                s.hardware = Some(HardwareProfile::default());
-                s.deps = DependencyReport {
-                    checked: true,
-                    venv_exists: false,
-                    python_bin_used: "python3".to_owned(),
-                    items: vec![deps::DependencyItem {
-                        id: std::borrow::Cow::Borrowed("torch"),
-                        name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
-                        required: true,
-                        installed: false,
-                        detail: "not installed".to_owned(),
-                        tooltip: std::borrow::Cow::Borrowed("PyTorch"),
-                    }],
-                };
-                s.preflight_modal = Some(PreflightPromptState {
-                    target_ids: vec!["img-001".to_owned()],
-                    missing_deps: true,
-                    warnings: vec![
-                        PreflightWarning {
-                            severity: WarningSeverity::Critical,
-                            scope: "Dependencies".to_owned(),
-                            title: "PyTorch (torch) is not installed in .venv".to_owned(),
-                            suggestion: "Click 'Install Missing Deps' to create .venv with PyTorch and diffusers.".to_owned(),
-                        },
-                        PreflightWarning {
-                            severity: WarningSeverity::Critical,
-                            scope: "Hardware".to_owned(),
-                            title: "No supported GPU detected (CPU-only)".to_owned(),
-                            suggestion: "Install NVIDIA CUDA drivers, AMD ROCm, or run on Apple Silicon.".to_owned(),
-                        },
-                    ],
-                });
-                s.status_text = "Review hardware & dependency warnings before running".to_owned();
-            }),
-            ("settings-deps", |s| {
-                s.active_menu = Some(MenuTab::Settings);
-                s.drawer_width = 360.0;
-                s.hardware = hardware::parse_nvidia_smi_csv(
-                    "NVIDIA GeForce RTX 3080 Ti, 12288, 8.6",
-                    65_536,
-                );
-                s.deps = DependencyReport {
-                    checked: true,
-                    venv_exists: false,
-                    python_bin_used: "python3".to_owned(),
-                    items: vec![
-                        deps::DependencyItem {
-                            id: std::borrow::Cow::Borrowed("venv"),
-                            name: std::borrow::Cow::Borrowed("Python .venv"),
-                            required: true,
-                            installed: false,
-                            detail: "missing .venv/".to_owned(),
-                            tooltip: std::borrow::Cow::Borrowed("Python venv"),
-                        },
-                        deps::DependencyItem {
-                            id: std::borrow::Cow::Borrowed("torch"),
-                            name: std::borrow::Cow::Borrowed("PyTorch (torch)"),
-                            required: true,
-                            installed: false,
-                            detail: "not installed".to_owned(),
-                            tooltip: std::borrow::Cow::Borrowed("PyTorch"),
-                        },
-                        deps::DependencyItem {
-                            id: std::borrow::Cow::Borrowed("ffmpeg"),
-                            name: std::borrow::Cow::Borrowed("FFmpeg / Video I/O"),
-                            required: true,
-                            installed: true,
-                            detail: "ffmpeg version 7.1".to_owned(),
-                            tooltip: std::borrow::Cow::Borrowed("FFmpeg"),
-                        },
-                    ],
-                };
-                s.status_text =
-                    "Missing 2 deps — open Settings -> Dependencies to install".to_owned();
-            }),
-            ("outputs-history", |s| {
-                let mut proj = Project::new("Editorial Studio");
-                let mut img = WorkItem::new_image("img-001", "Hero Portrait");
-                img.inputs.push(WorkInput::AssetFile {
-                    path: "assets/model_ref.png".to_owned(),
-                    role: InputRole::Reference,
-                });
-                let mut vid = WorkItem::new_video("vid-001", "Slow Zoom Clip");
-                vid.inputs.push(WorkInput::WorkItemOutput {
-                    work_item_id: "img-001".to_owned(),
-                    role: InputRole::FirstFrame,
-                });
-                proj.work_items = vec![img.clone(), vid.clone()];
-                proj.record_output(
-                    "outputs/img-001.png".to_owned(),
-                    2_450_000,
-                    img.clone(),
-                    Vec::new(),
-                );
-                proj.record_output(
-                    "outputs/img-001_r2.png".to_owned(),
-                    2_810_000,
-                    img,
-                    Vec::new(),
-                );
-                s.project_files = ProjectFilesSnapshot {
-                    prompts: Vec::new(),
-                    assets: vec!["assets/model_ref.png".to_owned()],
-                    outputs: vec![
-                        "outputs/img-001.png".to_owned(),
-                        "outputs/img-001_r2.png".to_owned(),
-                    ],
-                    file_sizes: BTreeMap::from([
-                        ("assets/model_ref.png".to_owned(), 840_000),
-                        ("outputs/img-001.png".to_owned(), 2_450_000),
-                        ("outputs/img-001_r2.png".to_owned(), 2_810_000),
-                    ]),
-                    project_total_bytes: 6_100_000,
-                    prompts_bytes: 0,
-                    assets_bytes: 840_000,
-                    outputs_bytes: 5_260_000,
-                    work_item_bytes: BTreeMap::from([("img-001".to_owned(), 5_260_000)]),
-                };
-                s.active_project = Some(ProjectHandle {
-                    root: PathBuf::from("/projects/editorial-studio"),
-                    project: proj,
-                });
-                s.expanded_items.insert("img-001".to_owned());
-                s.expanded_items.insert("vid-001".to_owned());
-                s.preview = PreviewContent::PendingUpstream {
-                    upstream_name: "Hero Portrait".to_owned(),
-                    expected_path: "outputs/img-001_r2.png".to_owned(),
-                };
-                s.status_text = "Retained 2 prior outputs (5.0 MB)".to_owned();
-            }),
-            ("networking", |s| {
-                let desktop_hw = hardware::parse_nvidia_smi_csv(
-                    "NVIDIA GeForce RTX 3080 Ti, 12288, 8.6",
-                    65_536,
-                )
-                .unwrap_or_default();
-                let srv = RememberedServer {
-                    id: "srv-desktop-gpu".to_owned(),
-                    name: "Desktop RTX".to_owned(),
-                    host: "192.168.1.42".to_owned(),
-                    port: 47820,
-                    last_gpu_summary: desktop_hw.summary(),
-                };
-                s.config.server.enabled = true;
-                s.config.server.server_name = "Desktop RTX".to_owned();
-                s.config.upsert_remembered_server(srv.clone());
-                s.sync_settings_edits();
-                s.lan_setup = LanSetupReport {
-                    checked: true,
-                    lan_ips: vec!["192.168.1.42".to_owned()],
-                    port: 47820,
-                    discovery_port: 47821,
-                    port_bindable: true,
-                    firewall_tool: "ufw (active)".to_owned(),
-                    firewall_ready: true,
-                    summary: "LAN ready at http://192.168.1.42:47820 (ufw (active)).".to_owned(),
-                    manual_command: None,
-                };
-                s.remote_server_states.insert(
-                    srv.id.clone(),
-                    RemoteServerState::Connected(Box::new(ServerInfo {
-                        server_id: srv.id.clone(),
-                        server_name: srv.name.clone(),
-                        hostname: "arch-desktop".to_owned(),
-                        app_version: "0.1.0".to_owned(),
-                        port: 47820,
-                        hardware: desktop_hw,
-                        deps: DependencyReport {
-                            checked: true,
-                            venv_exists: true,
-                            python_bin_used: ".venv/bin/python".to_owned(),
-                            items: Vec::new(),
-                        },
-                        cached_models: Vec::new(),
-                        queue: Vec::new(),
-                    })),
-                );
-                // Simulate laptop with no local GPU targeting the healthy Desktop RTX server.
-                s.hardware = Some(HardwareProfile::default());
-                let mut proj = Project::new("Laptop Offload Demo");
-                proj.system.execution_server_id = Some(srv.id);
-                proj.work_items = vec![WorkItem::new_image("img-001", "Hero Portrait")];
-                s.active_project = Some(ProjectHandle {
-                    root: PathBuf::from("/projects/laptop-offload"),
-                    project: proj,
-                });
-                s.select_tree_node(TreeSelection::SystemConfig);
-                s.coordinator_queue = vec![
-                    QueuedJobSummary {
-                        job_id: "local-0001".to_owned(),
-                        owner: network::JobOwner::Local,
-                        project_name: "Studio Pack".to_owned(),
-                        phase: JobPhase::Completed,
-                        total_items: 2,
-                        completed_items: 2,
-                        failed_items: 0,
-                        active_item_name: None,
-                        active_message: "2 done, 0 failed".to_owned(),
-                        active_step: 0,
-                        active_total: 0,
-                    },
-                    QueuedJobSummary {
-                        job_id: "remote-0002".to_owned(),
-                        owner: network::JobOwner::Remote {
-                            client_name: "studio-laptop".to_owned(),
-                            client_addr: "192.168.1.77".to_owned(),
-                        },
-                        project_name: "Laptop Offload Demo".to_owned(),
-                        phase: JobPhase::Running,
-                        total_items: 3,
-                        completed_items: 1,
-                        failed_items: 0,
-                        active_item_name: Some("Hero Portrait".to_owned()),
-                        active_message: "Denoising".to_owned(),
-                        active_step: 4,
-                        active_total: 8,
-                    },
-                ];
-                s.active_menu = Some(MenuTab::Settings);
-                s.drawer_width = 370.0;
-                s.status_text = "Connected to LAN server: Desktop RTX".to_owned();
-            }),
-        ],
-        ..AppSpec::new("ligma", (1120.0, 720.0), State::default, view)
+        scenes: scenes::SCENES,
+        ..AppSpec::new("ligma", (1120.0, 720.0), State::default, ui::view)
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::JobPhase;
+    use crate::project::OffloadMode;
+    use crate::ui::view;
     use rune::{Env, Runtime};
 
     fn new_runtime() -> Runtime<State> {

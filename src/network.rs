@@ -1710,23 +1710,34 @@ fn download_remote_output(
     Ok(written)
 }
 
+/// Parameters for executing a planned project batch on a remote LAN `ligma` server.
+pub struct RemoteQueueRequest<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub server_display_name: &'a str,
+    pub project_root: &'a Path,
+    pub project_name: &'a str,
+    pub system: &'a SystemConfig,
+    pub steps: &'a [PlannedStep],
+}
+
 /// Bundles a queued batch of work items, submits them to a connected LAN `ligma` server,
 /// streams live progress/status/reports back to the client UI, downloads produced outputs
 /// into retained local versioned paths under `project_root`, and cleans up remote temp files.
-#[allow(clippy::too_many_arguments)]
 pub fn run_remote_queue_blocking<F>(
-    host: &str,
-    port: u16,
-    server_display_name: &str,
-    project_root: &Path,
-    project_name: &str,
-    system: &SystemConfig,
-    steps: &[PlannedStep],
+    req: &RemoteQueueRequest<'_>,
     cancel: &Arc<AtomicBool>,
     mut on_event: F,
 ) where
     F: FnMut(QueueRunEvent),
 {
+    let host = req.host;
+    let port = req.port;
+    let server_display_name = req.server_display_name;
+    let project_root = req.project_root;
+    let project_name = req.project_name;
+    let system = req.system;
+    let steps = req.steps;
     let fail_all = |summary: String, details: String, on_event: &mut F| {
         for step in steps {
             let report = ExecutionReport {
@@ -2102,13 +2113,15 @@ mod tests {
         let mut finished = None;
 
         run_remote_queue_blocking(
-            "127.0.0.1",
-            server.port,
-            "Desktop RTX",
-            &handle.root,
-            &handle.project.name,
-            &handle.project.system,
-            &steps,
+            &RemoteQueueRequest {
+                host: "127.0.0.1",
+                port: server.port,
+                server_display_name: "Desktop RTX",
+                project_root: &handle.root,
+                project_name: &handle.project.name,
+                system: &handle.project.system,
+                steps: &steps,
+            },
             &cancel,
             |ev| match ev {
                 QueueRunEvent::ItemDone { output_path, .. } => done_paths.push(output_path),

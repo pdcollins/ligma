@@ -1,0 +1,970 @@
+//! Settings drawer: application preferences, Client/Server LAN networking,
+//! hardware detection summary, and runtime dependency installer.
+
+use rune::tok::{self, Theme, radius, type_};
+use rune::{Color, Cursor, El, ScrollSpec, col, el, hairline, row, text, text_input};
+
+use crate::ui::widgets::{
+    field_input, mode_segmented_toggle, primary_button, secondary_button, section_header_with_help,
+    simple_field_row, simple_toggle_row, tip, toggle_switch,
+};
+use crate::workspace::ConfigEditMode;
+use crate::{RemoteServerState, State};
+
+pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let cfg_path_str = s.config_path.display().to_string();
+    let linked_count = format!("{} linked", s.config.linked_projects.len());
+    let danger = tok::accent(2, s.config.dark_mode);
+
+    let mode_header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text("APPLICATION CONFIG")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(mode_segmented_toggle(
+            "settings",
+            s.settings_edit_mode,
+            tips,
+            t,
+            accent,
+            |s| {
+                s.settings_edit_mode = ConfigEditMode::Simple;
+                s.sync_settings_edits();
+            },
+            |s| {
+                s.settings_edit_mode = ConfigEditMode::Advanced;
+                s.sync_settings_edits();
+            },
+        ));
+
+    let mut root = col()
+        .key("settings-drawer")
+        .w_full()
+        .gap(12.0)
+        .child(mode_header);
+
+    if let Some(err) = &s.settings_json_error {
+        root = root.child(
+            row()
+                .key("settings-config-error")
+                .w_full()
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(danger.alpha(0.15))
+                .child(
+                    text(err.clone())
+                        .font(type_::MONO_CAPTION)
+                        .color(danger)
+                        .wrap(),
+                ),
+        );
+    }
+
+    if s.settings_edit_mode == ConfigEditMode::Advanced {
+        root = root
+            .child(
+                text_input(&s.settings_json_edit, type_::MONO_CAPTION)
+                    .key("settings-json-editor")
+                    .label("Application config JSON editor")
+                    .return_inserts_newline(true)
+                    .w_full()
+                    .min_h(260.0)
+                    .padding(10.0)
+                    .radius(radius::SM)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .color(t.text)
+                    .on_edit(|s: &mut State| &mut s.settings_json_edit),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        tip(
+                            primary_button(
+                                "settings-json-apply",
+                                "Apply JSON",
+                                accent,
+                                t.knob,
+                                |s: &mut State| s.apply_advanced_settings_json(),
+                            ),
+                            tips,
+                            "Validate and save the edited AppConfig JSON",
+                        )
+                        .grow(1.0),
+                    )
+                    .child(tip(
+                        secondary_button(
+                            "settings-json-reload",
+                            "Reset",
+                            t,
+                            accent,
+                            |s: &mut State| s.sync_settings_edits(),
+                        ),
+                        tips,
+                        "Discard unsaved JSON edits and reload from current config",
+                    )),
+            );
+    } else {
+        root = root
+            .child(
+                col()
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(
+                        tip(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap(10.0)
+                                .child(
+                                    col()
+                                        .shrink()
+                                        .gap(2.0)
+                                        .child(text("Dark theme").font(type_::LABEL).color(t.text))
+                                        .child(
+                                            text(if s.config.dark_mode { "Dark" } else { "Light" })
+                                                .font(type_::MONO_CAPTION)
+                                                .color(t.text_secondary),
+                                        ),
+                                )
+                                .child(toggle_switch(
+                                    "theme-switch",
+                                    "theme-knob",
+                                    "Dark theme",
+                                    s.config.dark_mode,
+                                    t,
+                                    accent,
+                                    |s: &mut State| {
+                                        s.config.dark_mode = !s.config.dark_mode;
+                                        s.sync_settings_edits();
+                                        s.status_text = if s.config.dark_mode {
+                                            "Theme: Dark".to_owned()
+                                        } else {
+                                            "Theme: Light".to_owned()
+                                        };
+                                        s.spawn_save_config();
+                                    },
+                                )),
+                            tips,
+                            "Switch between dark and light UI themes",
+                        ),
+                    )
+                    .child(hairline(t.separator))
+                    .child(simple_toggle_row(
+                        "tooltips-switch",
+                        "tooltips-knob",
+                        "Enable Tooltips",
+                        "Show helpful hover tooltips on buttons, work item nodes, and configuration fields",
+                        s.config.enable_tooltips,
+                        tips,
+                        t,
+                        accent,
+                        |s: &mut State| {
+                            s.config.enable_tooltips = !s.config.enable_tooltips;
+                            s.sync_settings_edits();
+                            s.status_text = if s.config.enable_tooltips {
+                                "Tooltips enabled".to_owned()
+                            } else {
+                                "Tooltips disabled".to_owned()
+                            };
+                            s.spawn_save_config();
+                        },
+                    ))
+                    .child(hairline(t.separator))
+                    .child(simple_toggle_row(
+                        "autosave-switch",
+                        "autosave-knob",
+                        "Autosave Project",
+                        "Periodically saves project.json in the background after edits",
+                        s.config.autosave_enabled,
+                        tips,
+                        t,
+                        accent,
+                        |s: &mut State| {
+                            s.config.autosave_enabled = !s.config.autosave_enabled;
+                            s.sync_settings_edits();
+                            if s.config.autosave_enabled && s.project_dirty {
+                                s.schedule_autosave();
+                            }
+                            s.status_text = if s.config.autosave_enabled {
+                                "Autosave enabled".to_owned()
+                            } else {
+                                "Autosave disabled".to_owned()
+                            };
+                            s.spawn_save_config();
+                        },
+                    )),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(simple_field_row(
+                        "settings-autosave-secs",
+                        "Autosave (sec)",
+                        "Seconds to wait after edits before autosaving project.json (5–3600)",
+                        &s.settings_autosave_interval_edit,
+                        "30",
+                        tips,
+                        t,
+                        |s| &mut s.settings_autosave_interval_edit,
+                    ))
+                    .child(simple_field_row(
+                        "settings-hf-cache-dir",
+                        "HF Cache Dir",
+                        "Optional override for Hugging Face cache folder (blank uses ~/.cache/huggingface/hub)",
+                        &s.settings_hf_cache_edit,
+                        "~/.cache/huggingface",
+                        tips,
+                        t,
+                        |s| &mut s.settings_hf_cache_edit,
+                    ))
+                    .child(tip(
+                        primary_button(
+                            "settings-simple-apply",
+                            "Save Settings",
+                            accent,
+                            t.knob,
+                            |s: &mut State| s.apply_simple_settings(),
+                        )
+                        .w_full(),
+                        tips,
+                        "Apply autosave interval and HF cache directory changes to config.json",
+                    )),
+            );
+    }
+
+    root.child(settings_networking_section(s, t, accent))
+        .child(
+            col()
+                .key("settings-config-info")
+                .w_full()
+                .padding(10.0)
+                .gap(6.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(text("Config file").font(type_::LABEL).color(t.text))
+                .child(
+                    text(cfg_path_str)
+                        .key("settings-config-path")
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(hairline(t.separator))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(text("Projects").font(type_::LABEL).color(t.text))
+                        .child(
+                            text(linked_count)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                ),
+        )
+        .child(settings_hardware_and_deps_section(s, t, accent))
+}
+
+fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let ok_color = tok::accent(4, s.config.dark_mode);
+    let warn_color = tok::accent(3, s.config.dark_mode);
+    let danger_color = tok::accent(2, s.config.dark_mode);
+
+    // --- 1. Server Mode Card ---
+    let mut server_card = col()
+        .key("settings-server-card")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(simple_toggle_row(
+            "server-mode-switch",
+            "server-mode-knob",
+            "Enable LAN Server",
+            "Exposes ligma's execution API on your local network so another computer (like a laptop) can offload jobs here. Persisted across restarts.",
+            s.config.server.enabled,
+            tips,
+            t,
+            accent,
+            |s: &mut State| s.toggle_server_mode(),
+        ))
+        .child(simple_field_row(
+            "settings-server-name",
+            "Server Name",
+            "Friendly name broadcast on the local network (defaults to machine hostname)",
+            &s.settings_server_name_edit,
+            "Desktop GPU",
+            tips,
+            t,
+            |s| &mut s.settings_server_name_edit,
+        ))
+        .child(simple_field_row(
+            "settings-server-port",
+            "LAN Port",
+            "TCP port for the LAN HTTP API (default 47820; UDP discovery uses 47821)",
+            &s.settings_server_port_edit,
+            "47820",
+            tips,
+            t,
+            |s| &mut s.settings_server_port_edit,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    tip(
+                        secondary_button(
+                            "server-apply-btn",
+                            "Apply Port/Name",
+                            t,
+                            accent,
+                            |s: &mut State| s.apply_server_settings(),
+                        ),
+                        tips,
+                        "Save server name and port (restarts LAN listener if Server Mode is enabled)",
+                    )
+                    .grow(1.0),
+                )
+                .child(
+                    tip(
+                        primary_button(
+                            "server-init-lan-btn",
+                            if s.lan_initializing {
+                                "Initializing..."
+                            } else {
+                                "Initialize LAN"
+                            },
+                            accent,
+                            t.knob,
+                            |s: &mut State| s.spawn_initialize_lan_access(),
+                        ),
+                        tips,
+                        "Checks local LAN IP, verifies port availability, and configures OS firewall rules (ufw/firewalld) for LAN API & discovery",
+                    )
+                    .grow(1.0),
+                ),
+        );
+
+    if let Some(err) = &s.lan_server_error {
+        server_card = server_card.child(
+            text(err.clone())
+                .key("server-error-text")
+                .font(type_::MONO_CAPTION)
+                .color(danger_color)
+                .wrap(),
+        );
+    } else if let Some(srv) = &s.lan_server {
+        let lan_url = s
+            .lan_setup
+            .lan_ips
+            .first()
+            .map(|ip| format!("http://{ip}:{}", srv.port))
+            .unwrap_or_else(|| format!("http://0.0.0.0:{}", srv.port));
+        let disc_note = if srv.discovery_active {
+            format!("UDP discovery :{}", srv.discovery_port)
+        } else {
+            "manual IP connect".to_owned()
+        };
+        server_card = server_card.child(
+            text(format!("Listening at {lan_url} ({disc_note})"))
+                .key("server-listening-text")
+                .font(type_::MONO_CAPTION)
+                .color(ok_color)
+                .wrap(),
+        );
+    } else if s.config.server.enabled {
+        server_card = server_card.child(
+            text(format!(
+                "Server mode enabled on port {} (starts automatically on launch).",
+                s.config.server.port
+            ))
+            .font(type_::MONO_CAPTION)
+            .color(ok_color)
+            .wrap(),
+        );
+    } else {
+        server_card = server_card.child(
+            text("Server mode is off (toggle on to accept LAN jobs).")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+
+    if s.lan_setup.checked {
+        let setup_color = if s.lan_setup.port_bindable && s.lan_setup.firewall_ready {
+            t.text_secondary
+        } else {
+            warn_color
+        };
+        server_card = server_card.child(
+            text(s.lan_setup.summary.clone())
+                .key("server-lan-setup-summary")
+                .font(type_::MONO_CAPTION)
+                .color(setup_color)
+                .wrap(),
+        );
+        if let Some(cmd) = &s.lan_setup.manual_command {
+            server_card = server_card.child(
+                text(cmd.clone())
+                    .font(type_::MONO_CAPTION)
+                    .color(warn_color)
+                    .wrap(),
+            );
+        }
+    }
+
+    // --- 2. Remote Servers (Client Offloading) Card ---
+    let mut client_card = col()
+        .key("settings-client-servers-card")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    tip(
+                        primary_button(
+                            "lan-scan-btn",
+                            if s.lan_scanning {
+                                "Scanning LAN..."
+                            } else {
+                                "Scan Local Network"
+                            },
+                            accent,
+                            t.knob,
+                            |s: &mut State| s.spawn_discover_lan_servers(),
+                        ),
+                        tips,
+                        "Broadcasts a LAN discovery probe to find computers running ligma in Server Mode",
+                    )
+                    .grow(1.0),
+                )
+                .child(tip(
+                    secondary_button(
+                        "lan-refresh-all-btn",
+                        "Refresh",
+                        t,
+                        accent,
+                        |s: &mut State| s.spawn_probe_all_remembered_servers(),
+                    ),
+                    tips,
+                    "Re-check status, GPU info, dependencies, and installed models on all remembered servers",
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    tip(
+                        field_input(
+                            "lan-manual-addr",
+                            &s.client_manual_addr_edit,
+                            "host:port (e.g. 192.168.1.50:47820)",
+                            t,
+                        )
+                        .grow(1.0)
+                        .on_edit(|s: &mut State| &mut s.client_manual_addr_edit),
+                        tips,
+                        "Manually enter a LAN server's IP/hostname and port (useful across VLANs, VPNs, or Tailscale)",
+                    ),
+                )
+                .child(tip(
+                    secondary_button(
+                        "lan-manual-connect-btn",
+                        "Connect",
+                        t,
+                        accent,
+                        |s: &mut State| s.spawn_connect_manual_server(),
+                    ),
+                    tips,
+                    "Connect to the entered server address and save it to remembered servers",
+                )),
+        );
+
+    // Discovered servers from the last LAN scan.
+    if !s.discovered_servers.is_empty() {
+        client_card = client_card.child(hairline(t.separator)).child(
+            text(format!(
+                "DISCOVERED ON LAN ({})",
+                s.discovered_servers.len()
+            ))
+            .font(type_::SECTION)
+            .color(t.text_secondary),
+        );
+        for (idx, disc) in s.discovered_servers.iter().enumerate() {
+            let already_saved = s
+                .config
+                .remembered_servers
+                .iter()
+                .any(|r| r.id == disc.beacon.server_id);
+            let disc_clone = disc.clone();
+            client_card = client_card.child(
+                row()
+                    .key(format!("lan-discovered-{idx}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .padding(6.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(1.0)
+                            .child(
+                                text(format!(
+                                    "{} ({}:{})",
+                                    disc.beacon.server_name, disc.host, disc.port
+                                ))
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                            )
+                            .child(
+                                text(disc.beacon.gpu_summary.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(tip(
+                        el().key(format!("lan-disc-save-{idx}"))
+                            .role("button")
+                            .label(format!("Save server {}", disc.beacon.server_name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(4.0)
+                            .fill(accent)
+                            .hover_fill(accent.mix(Color::WHITE, 0.14))
+                            .on_press(move |s: &mut State| {
+                                s.connect_discovered_server(disc_clone.clone());
+                            })
+                            .child(
+                                text(if already_saved { "Update" } else { "Save" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.knob),
+                            ),
+                        tips,
+                        "Connect and save this LAN server so projects can select it in System Config",
+                    )),
+            );
+        }
+    }
+
+    // Remembered servers list.
+    client_card = client_card.child(hairline(t.separator)).child(
+        text(format!(
+            "REMEMBERED SERVERS ({})",
+            s.config.remembered_servers.len()
+        ))
+        .font(type_::SECTION)
+        .color(t.text_secondary),
+    );
+
+    if s.config.remembered_servers.is_empty() {
+        client_card = client_card.child(
+            text("No remembered servers yet. Scan your LAN or enter a host:port above.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        for (idx, srv) in s.config.remembered_servers.iter().enumerate() {
+            let (status_badge, badge_color, gpu_line) = match s.remote_server_states.get(&srv.id) {
+                Some(RemoteServerState::Connected(info)) => {
+                    let q_active = info.queue.iter().filter(|j| j.phase.is_active()).count();
+                    let extra = if q_active > 0 {
+                        format!(" · {q_active} running")
+                    } else {
+                        String::new()
+                    };
+                    (
+                        "ONLINE",
+                        ok_color,
+                        format!("{}{extra}", info.hardware.summary()),
+                    )
+                }
+                Some(RemoteServerState::Connecting) => {
+                    ("...", warn_color, "Connecting...".to_owned())
+                }
+                Some(RemoteServerState::Offline(_)) => (
+                    "OFFLINE",
+                    danger_color,
+                    if srv.last_gpu_summary.is_empty() {
+                        "Unreachable".to_owned()
+                    } else {
+                        format!("Offline · {}", srv.last_gpu_summary)
+                    },
+                ),
+                None => (
+                    "SAVED",
+                    t.text_secondary,
+                    if srv.last_gpu_summary.is_empty() {
+                        srv.address()
+                    } else {
+                        srv.last_gpu_summary.clone()
+                    },
+                ),
+            };
+            let srv_probe = srv.clone();
+            let srv_forget_id = srv.id.clone();
+
+            client_card = client_card.child(
+                col()
+                    .key(format!("remembered-server-{idx}"))
+                    .w_full()
+                    .padding(8.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(format!("{} ({})", srv.display_name(), srv.address()))
+                                    .shrink()
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                el().px(5.0)
+                                    .py(1.0)
+                                    .radius(3.0)
+                                    .fill(badge_color.alpha(0.18))
+                                    .child(
+                                        text(status_badge)
+                                            .font(type_::MONO_CAPTION)
+                                            .color(badge_color),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        text(gpu_line)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(tip(
+                                el().key(format!("remembered-server-refresh-{idx}"))
+                                    .role("button")
+                                    .label(format!("Reconnect {}", srv.display_name()))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(t.control_track)
+                                    .hover_fill(t.hover)
+                                    .on_press(move |s: &mut State| {
+                                        s.spawn_probe_remembered_server(srv_probe.clone());
+                                    })
+                                    .child(
+                                        text("Reconnect / Refresh")
+                                            .font(type_::MONO_CAPTION)
+                                            .color(accent),
+                                    ),
+                                tips,
+                                "Fetch live GPU, dependencies, installed models, and queue status from this server",
+                            ))
+                            .child(tip(
+                                el().key(format!("remembered-server-forget-{idx}"))
+                                    .role("button")
+                                    .label(format!("Forget {}", srv.display_name()))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(danger_color.alpha(0.14))
+                                    .hover_fill(danger_color.alpha(0.28))
+                                    .on_press(move |s: &mut State| {
+                                        s.forget_remembered_server(&srv_forget_id);
+                                    })
+                                    .child(
+                                        text("Forget")
+                                            .font(type_::MONO_CAPTION)
+                                            .color(danger_color),
+                                    ),
+                                tips,
+                                "Remove this server from remembered servers (projects using it will switch back to Local Machine)",
+                            )),
+                    ),
+            );
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(section_header_with_help(
+            "CLIENT / SERVER NETWORKING",
+            "networking",
+            "Open Knowledge Base: Client / Server LAN Mode, Firewall & Bundling",
+            tips,
+            t,
+            accent,
+        ))
+        .child(server_card)
+        .child(client_card)
+}
+
+fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let ok_color = tok::accent(4, s.config.dark_mode);
+    let warn_color = tok::accent(3, s.config.dark_mode);
+    let danger_color = tok::accent(2, s.config.dark_mode);
+
+    let hw_card = match &s.hardware {
+        Some(hw) => {
+            let features = format!(
+                "{} · BF16: {} · FP8: {}",
+                hw.tier.label(),
+                if hw.supports_bf16 { "yes" } else { "no" },
+                if hw.supports_fp8 { "yes" } else { "no" },
+            );
+            let mut card = col()
+                .key("settings-hardware-card")
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(text(hw.summary()).font(type_::LABEL).color(t.text).wrap())
+                .child(
+                    text(features)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                );
+            if let Some((warn_title, warn_tip)) = hw.title_bar_warning() {
+                card = card.child(
+                    text(format!("! {warn_title}: {warn_tip}"))
+                        .font(type_::MONO_CAPTION)
+                        .color(danger_color)
+                        .wrap(),
+                );
+            }
+            card
+        }
+        None => col()
+            .key("settings-hardware-card")
+            .w_full()
+            .padding(10.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                text("Detecting GPU and system memory...")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            ),
+    };
+
+    let mut deps_card = col()
+        .key("settings-deps-card")
+        .w_full()
+        .padding(10.0)
+        .gap(8.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border);
+
+    let install_btn = if s.dep_installing {
+        tip(
+            secondary_button(
+                "deps-cancel-btn",
+                "Cancel Install",
+                t,
+                danger_color,
+                |s: &mut State| s.cancel_install_dependencies(),
+            )
+            .grow(1.0),
+            tips,
+            "Stop the active dependency installation process",
+        )
+    } else {
+        tip(
+            primary_button(
+                "deps-install-btn",
+                "Install Required Dependencies",
+                accent,
+                t.knob,
+                |s: &mut State| s.spawn_install_dependencies(),
+            )
+            .grow(1.0),
+            tips,
+            "Creates .venv/ and installs PyTorch (matching your GPU), Diffusers, Transformers, Accelerate, Pillow, GGUF, OpenCV, and ImageIO-FFmpeg",
+        )
+    };
+
+    deps_card = deps_card.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(install_btn)
+            .child(tip(
+                secondary_button("deps-recheck-btn", "Check", t, accent, |s: &mut State| {
+                    s.spawn_check_dependencies();
+                    s.spawn_detect_hardware();
+                }),
+                tips,
+                "Rescan installed Python packages, FFmpeg, llama-server, and GPU hardware",
+            )),
+    );
+
+    if !s.dep_install_status.is_empty() {
+        deps_card = deps_card.child(
+            text(s.dep_install_status.clone())
+                .key("deps-install-status")
+                .font(type_::MONO_CAPTION)
+                .color(accent)
+                .wrap(),
+        );
+    }
+
+    if !s.dep_install_logs.is_empty() {
+        let log_body = s.dep_install_logs.join("\n");
+        deps_card = deps_card.child(
+            col()
+                .key("deps-install-log")
+                .w_full()
+                .max_h(130.0)
+                .scroll(ScrollSpec::default())
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text(log_body)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    }
+
+    if !s.deps.checked {
+        deps_card = deps_card.child(
+            text("Checking Python .venv, PyTorch, Diffusers, and FFmpeg...")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    } else {
+        for dep in &s.deps.items {
+            let (badge, badge_color) = if dep.installed {
+                ("OK", ok_color)
+            } else if dep.required {
+                ("MISSING", warn_color)
+            } else {
+                ("OPT", t.text_secondary)
+            };
+            deps_card = deps_card.child(tip(
+                row()
+                    .key(format!("dep-row-{}", dep.id))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(1.0)
+                            .child(
+                                text(dep.name.as_ref())
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(dep.detail.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        el().px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(badge_color.alpha(0.16))
+                            .child(text(badge).font(type_::MONO_CAPTION).color(badge_color)),
+                    ),
+                tips,
+                dep.tooltip.as_ref(),
+            ));
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(section_header_with_help(
+            "SYSTEM HARDWARE",
+            "hardware",
+            "Open Knowledge Base: Hardware, GPUs & VRAM Guide",
+            tips,
+            t,
+            accent,
+        ))
+        .child(hw_card)
+        .child(section_header_with_help(
+            "RUNTIME DEPENDENCIES",
+            "dependencies",
+            "Open Knowledge Base: Dependencies & Libraries Explained",
+            tips,
+            t,
+            accent,
+        ))
+        .child(deps_card)
+}

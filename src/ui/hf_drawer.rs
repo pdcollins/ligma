@@ -1,0 +1,599 @@
+//! Hugging Face drawer: keychain/env auth, Hub search, downloads, and local cache management.
+
+use rune::tok::{self, Theme, motion, radius, type_};
+use rune::{Align, Color, Cursor, Drag, El, Phase, Tx, col, el, hairline, row, secret_input, text};
+
+use crate::hf::auth::HfAuthState;
+use crate::hf::cache::{self, CachedModel, ModelCategory};
+use crate::hf::hub::{self, DownloadState};
+use crate::ui::widgets::{field_input, primary_button, secondary_button, tip};
+use crate::{DELETE_COL_W, MAX_SIZE_COL_W, MIN_SIZE_COL_W, State};
+
+pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let auth_card = match &s.hf_auth {
+        HfAuthState::SignedIn { username, source } => col()
+            .key("hf-auth-card")
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(format!("Signed in as {username}"))
+                                    .key("hf-auth-status")
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(format!("Source: {}", source.label()))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    )
+                    .child(tip(
+                        secondary_button(
+                            "hf-logout-btn",
+                            "Sign Out",
+                            t,
+                            accent,
+                            |s: &mut State| s.spawn_hf_logout(),
+                        ),
+                        tips,
+                        "Remove stored Hugging Face token from OS keychain",
+                    )),
+            ),
+        HfAuthState::Verifying => col()
+            .key("hf-auth-card")
+            .w_full()
+            .padding(10.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                text("Verifying Hugging Face token...")
+                    .key("hf-auth-status")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            ),
+        HfAuthState::SignedOut | HfAuthState::Error(_) => {
+            let mut card = col()
+                .key("hf-auth-card")
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(
+                    text("Not signed in")
+                        .key("hf-auth-status")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                );
+            if let HfAuthState::Error(err) = &s.hf_auth {
+                card = card.child(
+                    text(err.clone())
+                        .font(type_::MONO_CAPTION)
+                        .color(tok::accent(2, s.config.dark_mode))
+                        .wrap(),
+                );
+            }
+            card.child(
+                secret_input(&s.hf_token_input, type_::BODY)
+                    .key("hf-token-input")
+                    .label("Hugging Face access token")
+                    .placeholder("hf_... (read token)", t.text_secondary)
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .color(t.text)
+                    .on_secret_edit(|s: &mut State| &mut s.hf_token_input),
+            )
+            .child(primary_button(
+                "hf-login-btn",
+                "Sign In",
+                accent,
+                t.knob,
+                |s: &mut State| s.submit_hf_login(),
+            ))
+        }
+    };
+
+    let refresh_btn = if s.hf_cache_scanning {
+        el().key("hf-cache-refresh")
+            .role("button")
+            .label("Scanning Hugging Face cache")
+            .aria_disabled(true)
+            .w(84.0)
+            .h(26.0)
+            .radius(radius::SM)
+            .center()
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .opacity(0.7)
+            .child(
+                text("Syncing...")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+    } else {
+        tip(
+            secondary_button("hf-cache-refresh", "Refresh", t, accent, |s: &mut State| {
+                s.spawn_scan_hf_cache()
+            })
+            .w(84.0)
+            .h(26.0),
+            tips,
+            "Rescan the local Hugging Face hub cache for downloaded models and disk sizes",
+        )
+    };
+
+    let mut cache_section = col().key("hf-cache-section").w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text("DOWNLOADED MODELS")
+                    .shrink()
+                    .font(type_::SECTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(refresh_btn),
+    );
+
+    for category in ModelCategory::PRIMARY {
+        cache_section = cache_section.child(hf_category_group(
+            category,
+            &s.hf_cached_models,
+            s.hf_size_col_w,
+            t,
+            accent,
+        ));
+    }
+    if s.hf_cached_models
+        .iter()
+        .any(|m| m.category == ModelCategory::Other)
+    {
+        cache_section = cache_section.child(hf_category_group(
+            ModelCategory::Other,
+            &s.hf_cached_models,
+            s.hf_size_col_w,
+            t,
+            accent,
+        ));
+    }
+
+    let search_section = hf_search_section(s, t, accent);
+
+    col()
+        .key("hf-drawer")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("AUTHENTICATION")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(auth_card)
+        .child(search_section)
+        .child(cache_section)
+}
+
+fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
+    let filter_bar = row()
+        .key("hf-filter-bar")
+        .w_full()
+        .flex_wrap()
+        .gap(4.0)
+        .child(hf_filter_pill(
+            "hf-filter-all",
+            "All",
+            None,
+            s.hf_search_filter.is_none(),
+            t,
+            accent,
+        ))
+        .child(hf_filter_pill(
+            "hf-filter-local",
+            "Local",
+            Some(ModelCategory::LocalInference),
+            s.hf_search_filter == Some(ModelCategory::LocalInference),
+            t,
+            accent,
+        ))
+        .child(hf_filter_pill(
+            "hf-filter-image",
+            "Image",
+            Some(ModelCategory::ImageGeneration),
+            s.hf_search_filter == Some(ModelCategory::ImageGeneration),
+            t,
+            accent,
+        ))
+        .child(hf_filter_pill(
+            "hf-filter-video",
+            "Video",
+            Some(ModelCategory::VideoGeneration),
+            s.hf_search_filter == Some(ModelCategory::VideoGeneration),
+            t,
+            accent,
+        ));
+
+    let search_box = field_input(
+        "hf-search-input",
+        &s.hf_search_input,
+        "Search HF models...",
+        t,
+    )
+    .on_edit(|s: &mut State| &mut s.hf_search_input)
+    .on_submit(|s: &mut State, _tx| {
+        s.sync_hf_search();
+    });
+
+    let mut section = col()
+        .key("hf-search-section")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("SEARCH & DOWNLOAD")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        )
+        .child(search_box)
+        .child(filter_bar);
+
+    if let DownloadState::Downloading {
+        detail, progress, ..
+    } = &s.hf_download
+    {
+        let frac = progress.unwrap_or(0.0).clamp(0.0, 1.0);
+        let pct_label = match progress {
+            Some(p) => format!("{}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32),
+            None => "...".to_owned(),
+        };
+        let fill_grow = frac.max(0.001);
+        let rem_grow = (1.0 - frac).max(0.001);
+
+        section = section.child(
+            col()
+                .key("hf-download-banner")
+                .w_full()
+                .gap(6.0)
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(t.bg)
+                .border(1.0, accent)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(detail.clone())
+                                .shrink()
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(pct_label)
+                                .key("hf-download-pct")
+                                .font(type_::MONO_CAPTION)
+                                .color(accent),
+                        )
+                        .child(secondary_button(
+                            "hf-download-cancel",
+                            "Cancel",
+                            t,
+                            accent,
+                            |s: &mut State| s.cancel_hf_download(),
+                        )),
+                )
+                .child(
+                    row()
+                        .key("hf-download-progress-bar")
+                        .w_full()
+                        .h(6.0)
+                        .radius(3.0)
+                        .clip_rounded(3.0)
+                        .fill(t.control_track)
+                        .child(
+                            el().key("hf-download-progress-fill")
+                                .h_full()
+                                .grow(fill_grow)
+                                .fill(accent)
+                                .motion(motion::SNAPPY),
+                        )
+                        .child(el().h_full().grow(rem_grow)),
+                ),
+        );
+    }
+
+    if let Some(err) = &s.hf_search_error {
+        section = section.child(
+            text(err.clone())
+                .font(type_::MONO_CAPTION)
+                .color(tok::accent(2, s.config.dark_mode))
+                .wrap(),
+        );
+    }
+
+    let visible = hub::filter_results_by_category(&s.hf_search_results, s.hf_search_filter);
+    if !visible.is_empty() {
+        let mut results_col = col().key("hf-search-results").w_full().gap(6.0);
+        for (idx, item) in visible.iter().take(8).enumerate() {
+            let cached = s.is_model_cached(&item.repo_id);
+            let downloading_this = s.hf_download.active_repo() == Some(item.repo_id.as_str());
+            let repo_for_dl = item.repo_id.clone();
+
+            let mut meta_text = item.category.label().to_owned();
+            if item.gated {
+                meta_text.push_str(" · gated");
+            }
+
+            let right_control = if cached {
+                text("Cached")
+                    .font(type_::MONO_CAPTION)
+                    .color(tok::accent(4, s.config.dark_mode))
+            } else if downloading_this {
+                text("Active").font(type_::MONO_CAPTION).color(accent)
+            } else {
+                el().key(format!("hf-download-{idx}"))
+                    .role("button")
+                    .label(format!("Download {}", item.repo_id))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(radius::SM)
+                    .center()
+                    .fill(accent)
+                    .hover_fill(accent.mix(Color::WHITE, 0.14))
+                    .press_fill(accent.mix(Color::BLACK, 0.14))
+                    .motion(motion::SNAPPY)
+                    .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
+                    .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
+            };
+
+            results_col = results_col.child(
+                row()
+                    .key(format!("hf-result-{idx}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .padding(8.0)
+                    .radius(radius::SM)
+                    .fill(t.bg)
+                    .border(1.0, t.card_border)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text(item.repo_id.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(meta_text)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(right_control),
+            );
+        }
+        section = section.child(results_col);
+    }
+
+    section
+}
+
+fn hf_filter_pill(
+    key: &'static str,
+    label: &'static str,
+    filter: Option<ModelCategory>,
+    selected: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    el().key(key)
+        .role("tab")
+        .label(label)
+        .a11y_selected(selected)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(8.0)
+        .py(4.0)
+        .radius(radius::SM)
+        .fill(if selected { accent } else { t.bg })
+        .hover_fill(if selected {
+            accent.mix(Color::WHITE, 0.14)
+        } else {
+            t.hover
+        })
+        .press_fill(if selected {
+            accent.mix(Color::BLACK, 0.14)
+        } else {
+            t.press
+        })
+        .border(1.0, if selected { accent } else { t.card_border })
+        .hover_border(accent.alpha(0.65))
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut State| s.hf_search_filter = filter)
+        .child(text(label).font(type_::MONO_CAPTION).color(if selected {
+            t.knob
+        } else {
+            t.text_secondary
+        }))
+}
+
+fn hf_category_group(
+    category: ModelCategory,
+    models: &[CachedModel],
+    size_col_w: f32,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let items: Vec<&CachedModel> = models.iter().filter(|m| m.category == category).collect();
+    let group_key = match category {
+        ModelCategory::LocalInference => "hf-cat-local",
+        ModelCategory::ImageGeneration => "hf-cat-image",
+        ModelCategory::VideoGeneration => "hf-cat-video",
+        ModelCategory::Other => "hf-cat-other",
+    };
+
+    let mut card = col()
+        .key(group_key)
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(text(category.label()).font(type_::LABEL).color(t.text))
+                .child(
+                    text(items.len().to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        );
+
+    if items.is_empty() {
+        card = card.child(
+            text("No cached models")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    } else {
+        let col_splitter = el()
+            .key(format!("hf-col-resize-{group_key}"))
+            .label("Resize model and size columns")
+            .w(8.0)
+            .h(18.0)
+            .center()
+            .cursor(Cursor::ResizeColumn)
+            .hover_fill(accent.alpha(0.25))
+            .press_fill(accent.alpha(0.45))
+            .on_drag(
+                |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
+                    Phase::Down => drag.data = s.hf_size_col_w,
+                    Phase::Move | Phase::Up => {
+                        s.hf_size_col_w =
+                            (drag.data - drag.dx).clamp(MIN_SIZE_COL_W, MAX_SIZE_COL_W);
+                    }
+                },
+            )
+            .child(el().w(1.0).h_full().fill(t.separator));
+
+        let header_row = row()
+            .w_full()
+            .items_center()
+            .pb(4.0)
+            .child(
+                text("Model")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(col_splitter)
+            .child(
+                text("Size")
+                    .w(size_col_w)
+                    .align(Align::End)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+            .child(el().w(DELETE_COL_W).h(1.0));
+
+        let danger = tok::accent(2, true);
+        let mut table = col()
+            .w_full()
+            .gap(4.0)
+            .child(header_row)
+            .child(hairline(t.separator));
+
+        for (idx, model) in items.into_iter().enumerate() {
+            let model_for_del = model.clone();
+            table = table.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .py(2.0)
+                    .child(
+                        text(model.repo_id.clone())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .pr(4.0)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        el().w(8.0)
+                            .h(16.0)
+                            .center()
+                            .child(el().w(1.0).h_full().fill(t.separator.alpha(0.5))),
+                    )
+                    .child(
+                        text(cache::format_bytes(model.size_bytes))
+                            .w(size_col_w)
+                            .align(Align::End)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    )
+                    .child(
+                        row().w(DELETE_COL_W).h(20.0).center().child(
+                            el().key(format!("hf-delete-{group_key}-{idx}"))
+                                .role("button")
+                                .label(format!("Delete {}", model.repo_id))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(20.0, 20.0)
+                                .radius(radius::SM)
+                                .center()
+                                .hover_fill(danger.alpha(0.25))
+                                .press_fill(danger.alpha(0.45))
+                                .on_press(move |s: &mut State| {
+                                    s.hf_confirm_delete = Some(model_for_del.clone());
+                                })
+                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        ),
+                    ),
+            );
+        }
+
+        card = card.child(table);
+    }
+
+    card
+}
