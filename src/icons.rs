@@ -2,28 +2,57 @@
 
 use rune::{Icon, SvgRasterOptions, encode_png_rgba8, set_app_icon, svg_rgba_with_options};
 
-/// Full standalone SVG for the ligma "L" monogram app icon (used both in-UI and rasterized
-/// to PNG for the OS window/dock/taskbar icon).
+/// Full standalone SVG for the ligma faceted geometric "L" app icon (used both in-UI and
+/// rasterized to PNG for the OS window/dock/taskbar icon).
 pub const APP_ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
     <linearGradient id="ligma-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1E1B4B"/>
-      <stop offset="55%" stop-color="#312E81"/>
-      <stop offset="100%" stop-color="#0F172A"/>
-    </linearGradient>
-    <linearGradient id="ligma-l" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#F8FAFC"/>
-      <stop offset="55%" stop-color="#A5B4FC"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
+      <stop offset="0%" stop-color="#252C38"/>
+      <stop offset="55%" stop-color="#181D27"/>
+      <stop offset="100%" stop-color="#11151E"/>
     </linearGradient>
     <linearGradient id="ligma-border" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#818CF8"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
+      <stop offset="0%" stop-color="#5B6678"/>
+      <stop offset="50%" stop-color="#363E4D"/>
+      <stop offset="100%" stop-color="#272E3B"/>
+    </linearGradient>
+    <radialGradient id="ligma-glow-blue" cx="34%" cy="46%" r="36%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ligma-glow-amber" cx="64%" cy="66%" r="32%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ligma-prism" x1="17" y1="14" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="32%" stop-color="#38BDF8"/>
+      <stop offset="56%" stop-color="#60A5FA"/>
+      <stop offset="78%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="ligma-inner" x1="31" y1="22" x2="44" y2="35" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#93C5FD"/>
+      <stop offset="55%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#ligma-bg)" stroke="url(#ligma-border)" stroke-width="2.5"/>
-  <path d="M18 14h10.5c1.1 0 1.8.8 1.5 1.9L25.5 41h19.5c1.1 0 1.8.9 1.5 2l-2 6.2c-.2.8-1 1.3-1.8 1.3H15.8c-1.1 0-1.9-.9-1.7-2l5.8-32.7c.2-1 .9-1.8 2-1.8Z" fill="url(#ligma-l)"/>
-  <path d="M46 13l1.9 5.1L53 20l-5.1 1.9L46 27l-1.9-5.1L39 20l5.1-1.9L46 13Z" fill="#38BDF8"/>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#ligma-bg)" stroke="url(#ligma-border)" stroke-width="2.2"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#ligma-glow-blue)"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#ligma-glow-amber)"/>
+  <!-- Soft outer glow pass -->
+  <g fill="none" stroke="url(#ligma-prism)" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round" opacity="0.22">
+    <path d="M25 13 L17 21 V42 L25 50 H40 L48 42 H17"/>
+    <path d="M25 13 V50"/>
+    <path d="M32 22 V34 H43"/>
+  </g>
+  <!-- Crisp main faceted L prism -->
+  <g fill="none" stroke="url(#ligma-prism)" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M25 13 L17 21 V42 L25 50 H40 L48 42 H17"/>
+    <path d="M25 13 V50"/>
+  </g>
+  <!-- Inner floating L accent -->
+  <path d="M32 22 V34 H43" fill="none" stroke="url(#ligma-inner)" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"##;
 
 pub const ICON_APP_L: Icon = Icon::svg("ligma-app", APP_ICON_SVG);
