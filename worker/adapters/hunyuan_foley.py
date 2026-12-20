@@ -107,9 +107,11 @@ def _resolve_config_path(local_dir: str, pkg_file: str | None = None) -> str:
 
 
 def _ensure_hunyuan_foley_compat() -> None:
-    """Restores legacy PyTorch / Transformers symbols expected by `hunyuanvideo_foley`
-    on modern PyTorch 2.16+ (where `torch.jit.script` was removed) and `transformers` 5.x
-    (where BERT head-pruning helpers were removed from `transformers.pytorch_utils`)."""
+    """Restores legacy PyTorch / Transformers / AudioTools behavior expected by
+    `hunyuanvideo_foley` on modern PyTorch 2.16+ (removed `torch.jit.script`, default
+    `torch.load(..., weights_only=True)`) and `transformers` 5.x (removed BERT head-pruning
+    helpers and `Siglip2Model.get_image_features()` returning `BaseModelOutputWithPooling`)."""
+    import inspect
     import torch
 
     if hasattr(torch, "jit") and not hasattr(torch.jit, "script"):
@@ -118,9 +120,9 @@ def _ensure_hunyuan_foley_compat() -> None:
     try:
         import transformers.pytorch_utils as _tpu
     except ImportError:
-        return
+        _tpu = None
 
-    if not hasattr(_tpu, "find_pruneable_heads_and_indices"):
+    if _tpu is not None and not hasattr(_tpu, "find_pruneable_heads_and_indices"):
         def _find_pruneable_heads_and_indices(
             heads: Any, n_heads: int, head_size: int, already_pruned_heads: set[int]
         ) -> tuple[set[int], Any]:
@@ -134,11 +136,88 @@ def _ensure_hunyuan_foley_compat() -> None:
 
         _tpu.find_pruneable_heads_and_indices = _find_pruneable_heads_and_indices
 
-    if not hasattr(_tpu, "prune_linear_layer"):
+    if _tpu is not None and not hasattr(_tpu, "prune_linear_layer"):
         def _prune_linear_layer(layer: Any, index: Any, dim: int = 0) -> Any:
             return layer
 
         _tpu.prune_linear_layer = _prune_linear_layer
+
+    # Patch `audiotools.ml.layers.base.BaseModel.load` so PyTorch 2.6+'s default
+    # `weights_only=True` does not fail when loading `vae_128d_48k.pth` metadata.
+    try:
+        from audiotools.ml.layers.base import BaseModel
+
+        if not getattr(BaseModel, "_ligma_load_patched", False):
+            @classmethod  # type: ignore[misc]
+            def _compat_load(
+                cls: Any,
+                location: str,
+                *args: Any,
+                package_name: str | None = None,
+                strict: bool = False,
+                **kwargs: Any,
+            ) -> Any:
+                try:
+                    return cls._load_package(location, package_name=package_name)
+                except Exception:
+                    model_dict = torch.load(location, map_location="cpu", weights_only=False)
+                    metadata = model_dict["metadata"]
+                    metadata["kwargs"].update(kwargs)
+                    class_keys = list(inspect.signature(cls).parameters.keys())
+                    for k in list(metadata["kwargs"].keys()):
+                        if k not in class_keys:
+                            metadata["kwargs"].pop(k)
+                    model = cls(*args, **metadata["kwargs"])
+                    model.load_state_dict(model_dict["state_dict"], strict=strict)
+                    model.metadata = metadata
+                    return model
+
+            BaseModel.load = _compat_load
+            BaseModel._ligma_load_patched = True
+    except Exception:
+        pass
+
+
+def _patch_siglip2_feature_extraction() -> None:
+    """Patches `hunyuanvideo_foley.utils.feature_utils.encode_video_with_siglip2` for
+    `transformers` 5.x where `Siglip2Model.get_image_features()` returns a
+    `BaseModelOutputWithPooling` object instead of a raw `torch.Tensor`."""
+    try:
+        import torch
+        from einops import rearrange
+        from hunyuanvideo_foley.utils import feature_utils
+    except Exception:
+        return
+
+    if getattr(feature_utils, "_ligma_siglip2_patched", False):
+        return
+
+    @torch.inference_mode()
+    def _compat_encode_video_with_siglip2(
+        x: Any, model_dict: Any, batch_size: int = -1
+    ) -> Any:
+        b, t, _c, _h, _w = x.shape
+        if batch_size < 0:
+            batch_size = b * t
+        x = rearrange(x, "b t c h w -> (b t) c h w")
+        outputs = []
+        for i in range(0, b * t, batch_size):
+            feat = model_dict.siglip2_model.get_image_features(
+                pixel_values=x[i : i + batch_size]
+            )
+            if not isinstance(feat, torch.Tensor):
+                if hasattr(feat, "pooler_output") and feat.pooler_output is not None:
+                    feat = feat.pooler_output
+                elif hasattr(feat, "last_hidden_state") and feat.last_hidden_state is not None:
+                    feat = feat.last_hidden_state[:, 0]
+                elif isinstance(feat, (tuple, list)) and len(feat) > 0:
+                    feat = feat[1] if len(feat) > 1 and isinstance(feat[1], torch.Tensor) else feat[0]
+            outputs.append(feat)
+        res = torch.cat(outputs, dim=0)
+        return rearrange(res, "(b t) d -> b t d", b=b)
+
+    feature_utils.encode_video_with_siglip2 = _compat_encode_video_with_siglip2
+    feature_utils._ligma_siglip2_patched = True
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
@@ -200,6 +279,7 @@ def run_audio(
     import torch
 
     _ensure_hunyuan_foley_compat()
+    _patch_siglip2_feature_extraction()
     from hunyuanvideo_foley.utils.feature_utils import feature_process
     from hunyuanvideo_foley.utils.model_utils import denoise_process
 
