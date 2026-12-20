@@ -7,6 +7,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Standalone Audio Work Items (`+ Audio`, `WorkItemKind::AudioGenerate`):**
+  - Added an independent **Audio (`AUD`)** work item type alongside `+ Image`, `+ Video`, and `+ Concat`, supporting all 7 audio adapters (`AudioLDM 2` / `MusicLDM`, `Stable Audio Open 1.0 / Small`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, and `Suno Bark`).
+  - Simple Tuning exposes standalone audio controls (Seed, model-clamped **Duration (s)** slider, Steps, Guidance Scale, Temperature, Top-K, Ref Strength, Voice Preset, and optional Audio Reference / Video Clip inputs) while omitting video-only controls, outputs `.wav` audio files, and previews them in-app via Rune's native audio player **paused by default** (no autoplay; click Play to start).
+- **Hugging Face OAuth 2.0 (PKCE) Browser Login:**
+  - Replaced manual token paste as the primary sign-in path with a 1-click **Sign in with Hugging Face** desktop OAuth 2.0 Authorization Code + PKCE (`S256`) loopback flow (`http://127.0.0.1:<port>/callback`, scopes `openid profile read-repos gated-repos`), automatic refresh-token rotation stored securely in the OS keychain (`rune::credentials`), and a compact collapsible **Or paste token ▸** fallback for headless/CI or custom tokens (configurable via `HF_OAUTH_CLIENT_ID` or `LIGMA_HF_OAUTH_CLIENT_ID`).
+
+### Fixed
+- **AudioLDM 2 (`transformers` 5.x) Generation Compatibility & Live Progress:**
+  - Patched `AudioLDM2Pipeline.language_model` (`GPT2Model`) with `_update_model_kwargs_for_generation` compatibility for `transformers` 5.x (where `PreTrainedModel` no longer inherits `GenerationMixin` and returns `cache`), and switched `AudioLDM2`/`AudioLDM`/`MusicLDM` to their native `callback` + `callback_steps=1` hook for live step progress and cancellation.
+- **Work Item Progress Text Consistency:**
+  - Reset `active_step` and `active_total` in `JobCoordinator` and client-side `remote_queue` mirroring on `ItemStatus` and non-step stage transitions (and avoided duplicating `(step/total)` when already present in the message), preventing stale video step counters like `(30/30)` from lingering alongside post-video audio progress such as `(20/24)`.
+- **LAN Server Bearer Token Copy UI:**
+  - Removed the overflowing inline bearer token string from Settings → Client / Server Networking and replaced it with a compact **Copy** button (copies directly to clipboard) alongside **Regenerate**.
+
+### Added (Earlier in Unreleased)
 - **LAN Server Bearer-Token Authentication & Security Hardening:**
   - LAN Server Mode now auto-generates a 256-bit Access Token (copyable/regenerable in Settings → Client / Server Networking) verified in constant time via `Authorization: Bearer <token>` on all `/api/v1/*` routes, bounds concurrent HTTP worker threads, serializes remote `/api/v1/vision-describe` & `/api/v1/expand-prompt` calls behind `JobCoordinator`'s GPU lock, and strips untrusted client/bundle `python_bin`, `server_bin`, and `extra_args` overrides.
   - Hardened `.ligma-bundle` packing/unpacking with atomic temp+rename writes, cumulative 2 GiB extraction limits, pre-creation manifest validation, and full relative-path validation across `JobBundleSpec.steps`, client output downloads, and `output_history`.

@@ -4,13 +4,13 @@ Shipped pure-Rust Hugging Face subsystem (`src/hf/{auth.rs, cache.rs, hub.rs, su
 
 ## Authentication (`src/hf/auth.rs`)
 
-- **Keychain storage:** Uses `rune::credentials::Credentials::system()` under service `"ligma.huggingface"` / key `"token"`.
+- **OAuth 2.0 + PKCE (primary):** Public OAuth 2.0 Authorization Code + PKCE (`S256`) loopback flow (`http://127.0.0.1:<ephemeral_port>/callback`, scopes `openid profile read-repos gated-repos`) configured via `HF_OAUTH_CLIENT_ID` (or runtime env override `LIGMA_HF_OAUTH_CLIENT_ID`). Stores access token in OS keychain (`ligma.huggingface`) plus refresh token & expiration metadata (`ligma.huggingface.oauth`), transparently rotating expired tokens via `POST https://huggingface.co/oauth/token` (`grant_type=refresh_token`).
+- **Manual token fallback:** Compact collapsible **Or paste token ▸** section in the HF drawer and Welcome Tour for headless/CI or custom fine-grained tokens.
 - **Token resolution order:**
-  1. OS Keychain (`ligma.huggingface`)
+  1. OS Keychain (`ligma.huggingface`, refreshing OAuth session automatically when within 5 minutes of expiry)
   2. `HF_TOKEN` environment variable
   3. Cached token file (`$HF_HOME/token` or `~/.cache/huggingface/token` via cross-platform `user_home_dir()`)
-- **Verification:** `GET https://huggingface.co/api/whoami-v2` via `ureq` with `Authorization: Bearer <token>`.
-- **Browser-assisted login:** Opens Hugging Face token creation page in the user's browser; never embeds credentials in `config.json` or `project.json`.
+- **Verification:** `GET https://huggingface.co/api/whoami-v2` via `ureq` with `Authorization: Bearer <token>`. Never embeds credentials in `config.json` or `project.json`.
 
 ## Local Cache Scanning & Compatibility (`src/hf/cache.rs` + `src/models.rs`)
 
