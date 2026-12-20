@@ -1056,3 +1056,107 @@ fn uuid_provenance_output_rename_drag_drop_and_preview_lru_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn client_remote_queue_card_and_fixed_width_resource_meters_work() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::hardware::SystemUsageSnapshot;
+    use crate::network::JobOwner;
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    let mut init_state = State::default();
+    let mut proj = Project::new("Long Video");
+    proj.work_items
+        .push(WorkItem::new_video("vid-1", "Wan 2.2 Video"));
+    init_state.active_project = Some(ProjectHandle {
+        root: PathBuf::from("/tmp/ligma-test-remote-ui"),
+        project: proj,
+    });
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    init_state.queue_running = true;
+    init_state.queue_cancel = Some(Arc::clone(&cancel_flag));
+    init_state.remote_queue.push(QueuedJobSummary {
+        job_id: "remote-0001".to_owned(),
+        owner: JobOwner::Remote {
+            client_name: "archdesktop".to_owned(),
+            client_addr: "192.168.1.173:47820".to_owned(),
+        },
+        project_name: "Long Video".to_owned(),
+        phase: JobPhase::Running,
+        total_items: 2,
+        completed_items: 1,
+        failed_items: 0,
+        active_item_name: Some("Wan 2.2 Video".to_owned()),
+        active_message: "Wan 2.2 step 4/30".to_owned(),
+        active_step: 4,
+        active_total: 30,
+    });
+    init_state.system_usage = SystemUsageSnapshot {
+        sampled: true,
+        cpu_pct: 9.0,
+        ram_used_mb: 8_192,
+        ram_total_mb: 65_536,
+        gpu_util_pct: Some(8.0),
+        vram_used_mb: Some(1_024),
+        vram_total_mb: Some(12_288),
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+    rt.frame(0.0);
+
+    // 1. Client-side remote job card and cancel button must be present.
+    assert!(rt.find("working-queue-job-0").is_some());
+    assert!(rt.find("working-queue-cancel-0").is_some());
+
+    // Record resource meter centers at low digit counts (9%, 8.0/64G, 8%, 1.0/12G).
+    let cpu_before = rt.find("res-cpu").expect("res-cpu pill");
+    let ram_before = rt.find("res-ram").expect("res-ram pill");
+    let gpu_before = rt.find("res-gpu").expect("res-gpu pill");
+    let vram_before = rt.find("res-vram").expect("res-vram pill");
+
+    // 2. Update values to max-width digit counts (100%, 63.9/64G, 100%, 11.9/12G) + progress event.
+    rt.state.system_usage = SystemUsageSnapshot {
+        sampled: true,
+        cpu_pct: 100.0,
+        ram_used_mb: 65_433,
+        ram_total_mb: 65_536,
+        gpu_util_pct: Some(100.0),
+        vram_used_mb: Some(12_185),
+        vram_total_mb: Some(12_288),
+    };
+    rt.state
+        .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemProgress {
+            work_item_id: "vid-1".to_owned(),
+            step: 15,
+            total: 30,
+            message: "Wan 2.2 step 15/30".to_owned(),
+        }));
+    rt.frame(0.016);
+
+    assert_eq!(rt.state.remote_queue[0].active_step, 15);
+    assert_eq!(rt.state.remote_queue[0].active_total, 30);
+
+    // Resource meter positions must NOT shift horizontally when digits change width!
+    let cpu_after = rt.find("res-cpu").unwrap();
+    let ram_after = rt.find("res-ram").unwrap();
+    let gpu_after = rt.find("res-gpu").unwrap();
+    let vram_after = rt.find("res-vram").unwrap();
+    assert!((cpu_before.0 - cpu_after.0).abs() < 0.5);
+    assert!((ram_before.0 - ram_after.0).abs() < 0.5);
+    assert!((gpu_before.0 - gpu_after.0).abs() < 0.5);
+    assert!((vram_before.0 - vram_after.0).abs() < 0.5);
+
+    // 3. Clicking Cancel on the remote queue card cancels the remote job!
+    let (cx, cy) = rt.find("working-queue-cancel-0").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.032);
+    assert!(cancel_flag.load(Ordering::Relaxed));
+    assert_eq!(rt.state.remote_queue[0].phase, JobPhase::Cancelled);
+}

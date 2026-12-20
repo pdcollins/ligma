@@ -382,203 +382,292 @@ impl State {
                     false
                 }
             }
-            AppEvent::QueueEvent(ev) => match ev {
-                QueueRunEvent::ItemStarted { work_item_id } => {
-                    self.work_item_reports.remove(&work_item_id);
-                    self.work_item_states.insert(
-                        work_item_id.clone(),
-                        WorkItemRunState::Running {
-                            step: 0,
-                            total: 0,
-                            message: "Starting...".to_owned(),
-                        },
-                    );
-                    self.status_text = format!("Running {work_item_id}...");
-                    true
-                }
-                QueueRunEvent::ItemStatus {
-                    work_item_id,
-                    message,
-                } => {
-                    self.work_item_states.insert(
-                        work_item_id,
-                        WorkItemRunState::Running {
-                            step: 0,
-                            total: 0,
-                            message: message.clone(),
-                        },
-                    );
-                    self.status_text = message;
-                    true
-                }
-                QueueRunEvent::ItemReferenceDescribed {
-                    work_item_id,
-                    input_idx,
-                    description,
-                    source_hash,
-                } => {
-                    if let Some(handle) = self.active_project.as_mut()
-                        && let Some(item) = handle
-                            .project
-                            .work_items
-                            .iter_mut()
-                            .find(|w| w.id == work_item_id)
-                    {
-                        if let Some(hash) = source_hash {
-                            item.set_input_description_with_hash(input_idx, description, hash);
-                        } else {
-                            item.set_input_description(input_idx, description);
+            AppEvent::QueueEvent(ev) => {
+                // Mirror live progress/status into the client-side remote queue entry when
+                // executing on a remote LAN server (local jobs already update `coordinator_queue`).
+                if self.active_local_job_id.is_none()
+                    && let Some(job) = self
+                        .remote_queue
+                        .iter_mut()
+                        .rev()
+                        .find(|j| j.phase.is_active())
+                {
+                    let lookup_name = |wi_id: &str| {
+                        self.active_project
+                            .as_ref()
+                            .and_then(|h| h.project.work_items.iter().find(|w| w.id == wi_id))
+                            .map(|w| w.name.clone())
+                    };
+                    match &ev {
+                        QueueRunEvent::ItemStarted { work_item_id } => {
+                            job.active_item_name = lookup_name(work_item_id);
+                            job.active_message = "Starting...".to_owned();
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
-                        if self.tree_selection
-                            == (TreeSelection::WorkItemInput {
-                                work_item_id: work_item_id.clone(),
-                                input_idx,
-                            })
-                        {
-                            self.sync_json_editor_from_selection();
+                        QueueRunEvent::ItemStatus {
+                            work_item_id,
+                            message,
+                        } => {
+                            job.active_item_name = lookup_name(work_item_id);
+                            job.active_message = message.clone();
                         }
-                        self.mark_project_dirty();
-                        self.spawn_save_project_inner(true);
+                        QueueRunEvent::ItemReferenceDescribed {
+                            work_item_id,
+                            input_idx,
+                            ..
+                        } => {
+                            job.active_item_name = lookup_name(work_item_id);
+                            job.active_message = format!("Described reference #{}", input_idx + 1);
+                        }
+                        QueueRunEvent::ItemPromptExpanded { work_item_id, .. } => {
+                            job.active_item_name = lookup_name(work_item_id);
+                            job.active_message = "Expanded prompt".to_owned();
+                        }
+                        QueueRunEvent::ItemProgress {
+                            work_item_id,
+                            step,
+                            total,
+                            message,
+                        } => {
+                            job.active_item_name = lookup_name(work_item_id);
+                            job.active_message = message.clone();
+                            job.active_step = *step;
+                            job.active_total = *total;
+                        }
+                        QueueRunEvent::ItemDone {
+                            output_path,
+                            skipped,
+                            ..
+                        } => {
+                            job.completed_items += 1;
+                            job.active_message = if *skipped {
+                                format!("Skipped {output_path}")
+                            } else {
+                                format!("Completed {output_path}")
+                            };
+                        }
+                        QueueRunEvent::ItemFailed { message, .. } => {
+                            job.failed_items += 1;
+                            job.active_message = format!("Failed: {message}");
+                        }
+                        QueueRunEvent::QueueFinished { completed, failed } => {
+                            job.completed_items = *completed;
+                            job.failed_items = *failed;
+                            job.phase = if *failed > 0 && *completed == 0 {
+                                crate::network::JobPhase::Failed
+                            } else {
+                                crate::network::JobPhase::Completed
+                            };
+                            job.active_item_name = None;
+                            job.active_message = format!("{completed} done, {failed} failed");
+                        }
+                        QueueRunEvent::QueueCancelled => {
+                            job.phase = crate::network::JobPhase::Cancelled;
+                            job.active_item_name = None;
+                            job.active_message = "Cancelled".to_owned();
+                        }
                     }
-                    self.status_text = format!(
-                        "Reference #{} description generated for {work_item_id}",
-                        input_idx + 1
-                    );
-                    true
                 }
-                QueueRunEvent::ItemPromptExpanded {
-                    work_item_id,
-                    expanded_prompt,
-                    expanded_negative_prompt,
-                } => {
-                    if let Some(handle) = self.active_project.as_mut() {
-                        let llm_model = handle.project.system.local_llm.model_id.clone();
-                        if let Some(item) = handle
-                            .project
-                            .work_items
-                            .iter_mut()
-                            .find(|w| w.id == work_item_id)
+                match ev {
+                    QueueRunEvent::ItemStarted { work_item_id } => {
+                        self.work_item_reports.remove(&work_item_id);
+                        self.work_item_states.insert(
+                            work_item_id.clone(),
+                            WorkItemRunState::Running {
+                                step: 0,
+                                total: 0,
+                                message: "Starting...".to_owned(),
+                            },
+                        );
+                        self.status_text = format!("Running {work_item_id}...");
+                        true
+                    }
+                    QueueRunEvent::ItemStatus {
+                        work_item_id,
+                        message,
+                    } => {
+                        self.work_item_states.insert(
+                            work_item_id,
+                            WorkItemRunState::Running {
+                                step: 0,
+                                total: 0,
+                                message: message.clone(),
+                            },
+                        );
+                        self.status_text = message;
+                        true
+                    }
+                    QueueRunEvent::ItemReferenceDescribed {
+                        work_item_id,
+                        input_idx,
+                        description,
+                        source_hash,
+                    } => {
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
                         {
-                            item.expanded_prompt = Some(expanded_prompt);
-                            if let Some(neg) = expanded_negative_prompt {
-                                item.expanded_negative_prompt = Some(neg);
+                            if let Some(hash) = source_hash {
+                                item.set_input_description_with_hash(input_idx, description, hash);
+                            } else {
+                                item.set_input_description(input_idx, description);
                             }
-                            item.expanded_source_hash =
-                                Some(item.expansion_fingerprint(&llm_model));
                             if self.tree_selection
-                                == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
-                                || self.tree_selection
-                                    == TreeSelection::WorkItemExpandedNegativePrompt(
-                                        work_item_id.clone(),
-                                    )
+                                == (TreeSelection::WorkItemInput {
+                                    work_item_id: work_item_id.clone(),
+                                    input_idx,
+                                })
                             {
                                 self.sync_json_editor_from_selection();
                             }
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
-                    }
-                    self.status_text = format!("Expanded prompt saved for {work_item_id}");
-                    true
-                }
-                QueueRunEvent::ItemProgress {
-                    work_item_id,
-                    step,
-                    total,
-                    message,
-                } => {
-                    self.work_item_states.insert(
-                        work_item_id,
-                        WorkItemRunState::Running {
-                            step,
-                            total,
-                            message: message.clone(),
-                        },
-                    );
-                    self.status_text = message;
-                    true
-                }
-                QueueRunEvent::ItemDone {
-                    work_item_id,
-                    output_path,
-                    size_bytes,
-                    skipped,
-                    elapsed_ms,
-                    produced_item,
-                    upstream_items,
-                } => {
-                    self.work_item_reports.remove(&work_item_id);
-                    self.work_item_states.insert(
-                        work_item_id.clone(),
-                        if skipped {
-                            WorkItemRunState::Skipped
-                        } else {
-                            WorkItemRunState::Completed
-                        },
-                    );
-                    if !skipped && let Some(handle) = self.active_project.as_mut() {
-                        handle.project.record_output(
-                            output_path.clone(),
-                            size_bytes,
-                            *produced_item,
-                            upstream_items,
+                        self.status_text = format!(
+                            "Reference #{} description generated for {work_item_id}",
+                            input_idx + 1
                         );
-                        self.mark_project_dirty();
-                        self.spawn_save_project_inner(true);
+                        true
                     }
-                    self.status_text = if skipped {
-                        format!("Skipped {work_item_id} (output exists)")
-                    } else {
-                        format!(
-                            "Completed {work_item_id} -> {output_path} ({:.1}s)",
-                            elapsed_ms as f64 / 1000.0
-                        )
-                    };
-                    self.spawn_scan_project_files();
-                    self.spawn_load_preview(output_path);
-                    true
-                }
-                QueueRunEvent::ItemFailed {
-                    work_item_id,
-                    message,
-                    report,
-                } => {
-                    self.work_item_states.insert(
-                        work_item_id.clone(),
-                        WorkItemRunState::Failed {
-                            message: message.clone(),
-                        },
-                    );
-                    self.work_item_reports
-                        .insert(work_item_id.clone(), report.clone());
-                    if self.tree_selection.work_item_id() == Some(work_item_id.as_str())
-                        || matches!(
-                            self.preview,
-                            PreviewContent::Empty | PreviewContent::Missing(_)
-                        )
-                    {
-                        self.preview = PreviewContent::Report(report);
+                    QueueRunEvent::ItemPromptExpanded {
+                        work_item_id,
+                        expanded_prompt,
+                        expanded_negative_prompt,
+                    } => {
+                        if let Some(handle) = self.active_project.as_mut() {
+                            let llm_model = handle.project.system.local_llm.model_id.clone();
+                            if let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                            {
+                                item.expanded_prompt = Some(expanded_prompt);
+                                if let Some(neg) = expanded_negative_prompt {
+                                    item.expanded_negative_prompt = Some(neg);
+                                }
+                                item.expanded_source_hash =
+                                    Some(item.expansion_fingerprint(&llm_model));
+                                if self.tree_selection
+                                    == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
+                                    || self.tree_selection
+                                        == TreeSelection::WorkItemExpandedNegativePrompt(
+                                            work_item_id.clone(),
+                                        )
+                                {
+                                    self.sync_json_editor_from_selection();
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
+                            }
+                        }
+                        self.status_text = format!("Expanded prompt saved for {work_item_id}");
+                        true
                     }
-                    self.status_text = format!("Work item `{work_item_id}` failed: {message}");
-                    true
+                    QueueRunEvent::ItemProgress {
+                        work_item_id,
+                        step,
+                        total,
+                        message,
+                    } => {
+                        self.work_item_states.insert(
+                            work_item_id,
+                            WorkItemRunState::Running {
+                                step,
+                                total,
+                                message: message.clone(),
+                            },
+                        );
+                        self.status_text = message;
+                        true
+                    }
+                    QueueRunEvent::ItemDone {
+                        work_item_id,
+                        output_path,
+                        size_bytes,
+                        skipped,
+                        elapsed_ms,
+                        produced_item,
+                        upstream_items,
+                    } => {
+                        self.work_item_reports.remove(&work_item_id);
+                        self.work_item_states.insert(
+                            work_item_id.clone(),
+                            if skipped {
+                                WorkItemRunState::Skipped
+                            } else {
+                                WorkItemRunState::Completed
+                            },
+                        );
+                        if !skipped && let Some(handle) = self.active_project.as_mut() {
+                            handle.project.record_output(
+                                output_path.clone(),
+                                size_bytes,
+                                *produced_item,
+                                upstream_items,
+                            );
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                        }
+                        self.status_text = if skipped {
+                            format!("Skipped {work_item_id} (output exists)")
+                        } else {
+                            format!(
+                                "Completed {work_item_id} -> {output_path} ({:.1}s)",
+                                elapsed_ms as f64 / 1000.0
+                            )
+                        };
+                        self.spawn_scan_project_files();
+                        self.spawn_load_preview(output_path);
+                        true
+                    }
+                    QueueRunEvent::ItemFailed {
+                        work_item_id,
+                        message,
+                        report,
+                    } => {
+                        self.work_item_states.insert(
+                            work_item_id.clone(),
+                            WorkItemRunState::Failed {
+                                message: message.clone(),
+                            },
+                        );
+                        self.work_item_reports
+                            .insert(work_item_id.clone(), report.clone());
+                        if self.tree_selection.work_item_id() == Some(work_item_id.as_str())
+                            || matches!(
+                                self.preview,
+                                PreviewContent::Empty | PreviewContent::Missing(_)
+                            )
+                        {
+                            self.preview = PreviewContent::Report(report);
+                        }
+                        self.status_text = format!("Work item `{work_item_id}` failed: {message}");
+                        true
+                    }
+                    QueueRunEvent::QueueFinished { completed, failed } => {
+                        self.queue_running = false;
+                        self.queue_cancel = None;
+                        self.active_local_job_id = None;
+                        self.reset_active_work_item_states();
+                        self.status_text =
+                            format!("Queue finished: {completed} done, {failed} failed");
+                        true
+                    }
+                    QueueRunEvent::QueueCancelled => {
+                        self.queue_running = false;
+                        self.queue_cancel = None;
+                        self.active_local_job_id = None;
+                        self.reset_active_work_item_states();
+                        self.status_text = "Queue cancelled".to_owned();
+                        true
+                    }
                 }
-                QueueRunEvent::QueueFinished { completed, failed } => {
-                    self.queue_running = false;
-                    self.queue_cancel = None;
-                    self.active_local_job_id = None;
-                    self.reset_active_work_item_states();
-                    self.status_text = format!("Queue finished: {completed} done, {failed} failed");
-                    true
-                }
-                QueueRunEvent::QueueCancelled => {
-                    self.queue_running = false;
-                    self.queue_cancel = None;
-                    self.active_local_job_id = None;
-                    self.reset_active_work_item_states();
-                    self.status_text = "Queue cancelled".to_owned();
-                    true
-                }
-            },
+            }
             AppEvent::OnDemandReferenceDescribed {
                 work_item_id,
                 input_idx,

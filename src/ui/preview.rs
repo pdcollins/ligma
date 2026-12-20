@@ -1157,17 +1157,23 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
     let active_count = s
         .coordinator_queue
         .iter()
+        .chain(s.remote_queue.iter())
         .filter(|j| j.phase.is_active())
         .count();
-    let has_finished =
-        s.coordinator_queue.iter().any(|j| !j.phase.is_active()) || !s.work_item_reports.is_empty();
+    let total_queue_jobs = s.coordinator_queue.len() + s.remote_queue.len();
+    let has_finished = s
+        .coordinator_queue
+        .iter()
+        .chain(s.remote_queue.iter())
+        .any(|j| !j.phase.is_active())
+        || !s.work_item_reports.is_empty();
 
     let header_title = if active_count > 0 {
         format!("WORKING QUEUE ({active_count} active)")
     } else if let Some(srv) = &s.lan_server {
         format!("WORKING QUEUE · LAN :{}", srv.port)
-    } else if !s.coordinator_queue.is_empty() {
-        format!("WORKING QUEUE ({})", s.coordinator_queue.len())
+    } else if total_queue_jobs > 0 {
+        format!("WORKING QUEUE ({total_queue_jobs})")
     } else {
         "WORKING QUEUE".to_owned()
     };
@@ -1265,7 +1271,8 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         .py(8.0)
         .gap(6.0);
 
-    if s.coordinator_queue.is_empty() && s.work_item_reports.is_empty() {
+    if s.coordinator_queue.is_empty() && s.remote_queue.is_empty() && s.work_item_reports.is_empty()
+    {
         let empty_msg = if let Some(srv) = &s.lan_server {
             format!(
                 "Listening for LAN clients on :{} — local runs and incoming remote jobs appear here.",
@@ -1283,7 +1290,15 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 .wrap(),
         );
     } else {
-        for (idx, job) in s.coordinator_queue.iter().rev().enumerate() {
+        let all_jobs: Vec<(bool, &crate::network::QueuedJobSummary)> = s
+            .remote_queue
+            .iter()
+            .rev()
+            .map(|j| (true, j))
+            .chain(s.coordinator_queue.iter().rev().map(|j| (false, j)))
+            .collect();
+
+        for (idx, (is_client_remote, job)) in all_jobs.into_iter().enumerate() {
             let owner_color = if job.owner.is_remote() {
                 warn_color
             } else {
@@ -1384,8 +1399,12 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         .fill(danger_color.alpha(0.16))
                         .hover_fill(danger_color.alpha(0.32))
                         .on_press(move |s: &mut State| {
-                            s.job_coordinator.cancel_job(&job_id_cancel);
-                            s.coordinator_queue = s.job_coordinator.snapshot_queue();
+                            if is_client_remote {
+                                s.cancel_queue_run();
+                            } else {
+                                s.job_coordinator.cancel_job(&job_id_cancel);
+                                s.coordinator_queue = s.job_coordinator.snapshot_queue();
+                            }
                         })
                         .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
                     tips,
@@ -1517,7 +1536,9 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
 fn resource_meter_pill(
     key: &'static str,
     label: &'static str,
+    label_w: f32,
     value_text: String,
+    value_w: f32,
     frac: f32,
     tooltip: String,
     tips: bool,
@@ -1538,10 +1559,17 @@ fn resource_meter_pill(
             .key(key)
             .items_center()
             .gap(5.0)
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .fill(t.bg.alpha(0.45))
+            .border(1.0, t.card_border.alpha(0.6))
             .child(
-                text(label)
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
+                el().w(label_w).child(
+                    text(label)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
             )
             .child(
                 el().w(44.0).h(5.0).radius(2.5).fill(t.control_track).child(
@@ -1551,7 +1579,14 @@ fn resource_meter_pill(
                         .fill(bar_color),
                 ),
             )
-            .child(text(value_text).font(type_::MONO_CAPTION).color(t.text)),
+            .child(
+                el().w(value_w).justify_end().child(
+                    text(value_text)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text)
+                        .truncate(),
+                ),
+            ),
         tips,
         tooltip,
     )
@@ -1589,16 +1624,18 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
         .key("queue-resource-monitor")
         .w_full()
         .flex_wrap()
-        .px(10.0)
-        .py(5.0)
+        .px(8.0)
+        .py(4.0)
         .justify_between()
         .items_center()
-        .gap(10.0)
+        .gap(6.0)
         .fill(t.card.alpha(0.75))
         .child(resource_meter_pill(
             "res-cpu",
             "CPU",
+            24.0,
             cpu_str,
+            30.0,
             cpu_frac,
             format!("Host CPU utilization: {:.1}%", u.cpu_pct),
             tips,
@@ -1607,14 +1644,16 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
             accent,
         ))
         .child(resource_meter_pill(
-            "res-ram", "RAM", ram_str, ram_frac, ram_tip, tips, dark, t, accent,
+            "res-ram", "RAM", 24.0, ram_str, 64.0, ram_frac, ram_tip, tips, dark, t, accent,
         ));
 
     if let Some(gpu_pct) = u.gpu_util_pct {
         bar = bar.child(resource_meter_pill(
             "res-gpu",
             "GPU",
+            24.0,
             format!("{gpu_pct:.0}%"),
+            30.0,
             gpu_pct / 100.0,
             format!("GPU compute utilization: {gpu_pct:.0}%"),
             tips,
@@ -1632,7 +1671,9 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
         bar = bar.child(resource_meter_pill(
             "res-vram",
             "VRAM",
+            32.0,
             format!("{used_gb:.1}/{total_gb:.0}G"),
+            64.0,
             (v_used as f32 / v_total as f32).clamp(0.0, 1.0),
             format!("GPU VRAM: {used_gb:.1} GB used of {total_gb:.1} GB total"),
             tips,

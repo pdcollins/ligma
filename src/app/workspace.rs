@@ -1159,6 +1159,7 @@ impl State {
     pub(crate) fn clear_finished_queue_and_reports(&mut self) {
         self.job_coordinator.clear_finished();
         self.coordinator_queue = self.job_coordinator.snapshot_queue();
+        self.remote_queue.retain(|j| j.phase.is_active());
         self.work_item_reports.clear();
         if matches!(self.preview, PreviewContent::Report(_)) {
             self.preview = PreviewContent::Empty;
