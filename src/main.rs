@@ -182,7 +182,7 @@ fn setup(s: &mut State, waker: Waker) {
     }
 }
 
-fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
+fn poll(s: &mut State, dt: f64, _tx: &mut Tx) -> bool {
     let mut changed = false;
     while let Ok(ev) = s.event_rx.try_recv() {
         if s.apply_event(ev) {
@@ -190,6 +190,9 @@ fn poll(s: &mut State, _dt: f64, _tx: &mut Tx) -> bool {
         }
     }
     if s.sync_live_editor_state() {
+        changed = true;
+    }
+    if s.poll_media_player(dt) {
         changed = true;
     }
     if s.active_menu == Some(MenuTab::HuggingFace) && s.sync_hf_search() {

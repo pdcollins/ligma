@@ -27,14 +27,17 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/stable-diffusion.md`](docs/context/stable-diffusion.md) — `SDXL`, `SD 3.5` (`Large` / `Turbo` / `Medium`), and `SD 1.5` (`StableDiffusion*Pipeline`).
 - [`docs/context/z-image-and-hidream.md`](docs/context/z-image-and-hidream.md) — `Z-Image` / `Z-Image-Turbo` (`ZImagePipeline`) & `HiDream-I1` (`HiDreamImagePipeline`).
 - [`docs/context/wan22.md`](docs/context/wan22.md) — `Wan 2.2` TI2V-5B / I2V-A14B (`WanImageToVideoPipeline`, FP32 `AutoencoderKLWan`, `4n+1` frames).
+- [`docs/context/minimax-h3.md`](docs/context/minimax-h3.md) — `MiniMaxAI/MiniMax-H3` (`ModularPipeline`, `t2va`/`fl2va`/`ref2va`, `17n+5` frames @ 24 fps, 32 kHz stereo audio).
 - [`docs/context/ltx-video.md`](docs/context/ltx-video.md) — `LTX-2` / `2.3` / `2.5` (`LTX2Pipeline` audio-video) & `LTX-Video` (`LTXPipeline`, `8n+1` frames).
 - [`docs/context/hunyuan-and-cogvideo.md`](docs/context/hunyuan-and-cogvideo.md) — `HunyuanVideo-1.5` / `v1` (`HunyuanVideo15Pipeline`) & `CogVideoX` / `1.5` (`CogVideoXPipeline`).
+- [`docs/context/audio-models.md`](docs/context/audio-models.md) — Audio models (`StableAudio`, `AudioLDM2`/`MusicLDM`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, `Bark`) & FFmpeg video+audio muxing.
 
 **Prompt Engineering (for Local LLM Expansion & Agents):**
 - [`docs/context/prompt-engineering.md`](docs/context/prompt-engineering.md) — Cross-model image prompting across all supported image adapters.
 - [`docs/context/ideogram-4.6-json.md`](docs/context/ideogram-4.6-json.md) — Ideogram 4.6 T2I & edit JSON schemas (`bbox` 0–1000 grid), validator, NL→JSON system prompt.
 - [`docs/context/wan22-prompting.md`](docs/context/wan22-prompting.md) — Wan 2.2 TI2V/I2V 4-layer prompt formula, negative prompts, multi-clip continuity.
 - [`docs/context/video-prompting.md`](docs/context/video-prompting.md) — Cross-model video prompting for LTX-2.x (with audio cues), LTX-Video, HunyuanVideo-1.5, and CogVideoX.
+- [`docs/context/audio-prompting.md`](docs/context/audio-prompting.md) — Cross-model audio prompting for Foley, ambience, music, and speech.
 
 Overview: [`docs/architecture.md`](docs/architecture.md). Dependencies & install guide: [`docs/dependencies.md`](docs/dependencies.md). Changelog: [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -53,7 +56,7 @@ python3 -m compileall -q worker                       # Python worker syntax che
 python3 -m unittest discover -s worker/tests -v       # Python worker unit tests
 ```
 
-Linux runtime packages for windowed runs (loaded via `dlopen`): Arch `sudo pacman -S libxkbcommon wayland`; Ubuntu/Debian `sudo apt install libxkbcommon0 libwayland-client0`. Headless `--snap` and `--tree` require no display server.
+Linux runtime packages for windowed runs (loaded via `dlopen`): Arch `sudo pacman -S libxkbcommon wayland` (plus optional `gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav` for native MP4 video preview); Ubuntu/Debian `sudo apt install libxkbcommon0 libwayland-client0` (plus optional `gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav`). Headless `--snap` and `--tree` require no display server.
 
 ## Rules
 

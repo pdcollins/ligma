@@ -238,6 +238,10 @@ fn hf_menu_toggles_and_clears_token_on_submit() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/flux"),
                 gguf_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: Vec::new(),
+                incomplete: false,
             }])))
     );
     let (hx, hy) = rt.find("menu-hf").unwrap();
@@ -278,6 +282,8 @@ fn hf_search_filters_and_download_lifecycle_work() {
             downloads: 40000,
             likes: 900,
             gated: true,
+            supported: true,
+            supported_categories: vec![ModelCategory::ImageGeneration],
         },
         HubModelResult {
             repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
@@ -286,6 +292,18 @@ fn hf_search_filters_and_download_lifecycle_work() {
             downloads: 20000,
             likes: 500,
             gated: false,
+            supported: true,
+            supported_categories: vec![ModelCategory::VideoGeneration],
+        },
+        HubModelResult {
+            repo_id: "openai/whisper-large-v3".to_owned(),
+            pipeline_tag: Some("automatic-speech-recognition".to_owned()),
+            category: ModelCategory::Other,
+            downloads: 90000,
+            likes: 3000,
+            gated: false,
+            supported: false,
+            supported_categories: vec![ModelCategory::Other],
         },
     ];
 
@@ -642,6 +660,7 @@ fn title_warnings_preflight_modal_adapter_hidden_and_knowledge_base_work() {
             installed: false,
             detail: "not installed".to_owned(),
             tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+            update_available: None,
         }],
     }));
     init_state.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
@@ -826,6 +845,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             installed: false,
             detail: "not installed".to_owned(),
             tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+            update_available: None,
         }],
     }));
 
@@ -851,6 +871,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
                     installed: true,
                     detail: "2.6.0 (cuda)".to_owned(),
                     tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+                    update_available: None,
                 },
                 deps::DependencyItem {
                     id: std::borrow::Cow::Borrowed("diffusers"),
@@ -859,6 +880,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
                     installed: true,
                     detail: "0.33.0".to_owned(),
                     tooltip: std::borrow::Cow::Borrowed("Diffusers"),
+                    update_available: None,
                 },
             ],
         },
@@ -869,6 +891,10 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             snapshot_count: 1,
             path: PathBuf::new(),
             gguf_files: Vec::new(),
+            supported: true,
+            detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+            supported_categories: Vec::new(),
+            incomplete: false,
         }],
         queue: Vec::new(),
     };
@@ -1245,4 +1271,322 @@ fn help_drawer_renders_markdown_without_raw_delimiters() {
     assert!(a11y.contains("Expand Now"));
     assert!(!a11y.contains("**Expand Now**"));
     assert!(!a11y.contains("`llama-server`"));
+}
+
+#[test]
+fn video_audio_section_is_collapsible_ordered_and_hides_video_inferred_controls() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Audio UX Test");
+    proj.work_items
+        .push(WorkItem::new_video("vid-1", "Hearth Clip"));
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/audio-ux"),
+            project: proj,
+        }),
+        ..State::default()
+    };
+    init_state.expanded_items.insert("vid-1".to_owned());
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    rt.frame(0.0);
+
+    // Audio header sits strictly below References and strictly above Output.
+    let refs_pos = rt.find("tree-wi-0-refs-header").expect("refs header");
+    let audio_pos = rt.find("tree-wi-0-audio-header").expect("audio header");
+    let out_pos = rt.find("tree-wi-0-output").expect("output row");
+    assert!(
+        audio_pos.1 > refs_pos.1,
+        "Audio row must sit below References"
+    );
+    assert!(out_pos.1 > audio_pos.1, "Output row must sit below Audio");
+    assert!(
+        rt.find("tree-wi-0-audio-prompt").is_none(),
+        "Audio starts collapsed"
+    );
+
+    // Enabling Audio switch turns audio on and auto-expands the Audio tree children.
+    let sw = rt
+        .find("tree-wi-0-audio-enable")
+        .expect("audio enable switch");
+    rt.pointer_down(sw.0, sw.1);
+    rt.pointer_up(sw.0, sw.1);
+    rt.frame(0.016);
+    assert!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .audio
+            .enabled
+    );
+    assert!(rt.find("tree-wi-0-audio-prompt").is_some());
+    assert!(rt.find("tree-wi-0-audio-neg").is_some());
+    assert!(rt.find("tree-wi-0-audio-expand-toggle").is_some());
+    assert!(rt.find("tree-wi-0-audio-expanded").is_some());
+    assert!(rt.find("tree-wi-0-audio-expanded-neg").is_some());
+    assert!(rt.find("tree-wi-0-audio-config").is_some());
+    assert!(rt.find("tree-wi-0-audio-refs-header").is_some());
+
+    // Clicking Audio Tuning opens Simple Audio Tuning without video-inferred fps/frames/width controls.
+    let cfg_btn = rt.find("tree-wi-0-audio-config").expect("audio tuning row");
+    rt.pointer_down(cfg_btn.0, cfg_btn.1);
+    rt.pointer_up(cfg_btn.0, cfg_btn.1);
+    rt.frame(0.016);
+    assert!(rt.find("simple-audio-tuning-config").is_some());
+    assert!(rt.find("wi-audio-enabled").is_some());
+    assert!(rt.find("wi-audio-inferred-summary").is_some());
+    assert!(rt.find("wi-audio-seed").is_some());
+    assert!(rt.find("wi-fps").is_none());
+    assert!(rt.find("wi-frames").is_none());
+    assert!(rt.find("wi-width").is_none());
+
+    // Switching to Advanced JSON shows the serialized Audio Tuning JSON patch.
+    let adv_btn = rt
+        .find("editor-mode-advanced")
+        .expect("advanced mode toggle");
+    rt.pointer_down(adv_btn.0, adv_btn.1);
+    rt.pointer_up(adv_btn.0, adv_btn.1);
+    rt.frame(0.016);
+    assert!(rt.state.editor_text.text.contains("\"enabled\": true"));
+    assert!(rt.state.editor_text.text.contains("\"mix_mode\""));
+}
+
+#[test]
+fn native_video_and_audio_preview_transport_controls_work() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Media Preview Test");
+    proj.work_items
+        .push(WorkItem::new_video("vid-1", "Hearth Clip"));
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/media-preview"),
+            project: proj,
+        }),
+        ..State::default()
+    };
+    init_state.preview = crate::workspace::PreviewContent::Video {
+        rel_path: "outputs/hearth_clip.mp4".to_owned(),
+        bytes_len: 3_400_000,
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+
+    // Video preview renders the transport bar with play, loop, mute, and volume controls.
+    assert!(rt.find("preview-video-controls").is_some());
+    assert!(rt.find("preview-video-scrub").is_some());
+    assert!(rt.find("preview-video-play-btn").is_some());
+    assert!(rt.find("preview-video-loop-btn").is_some());
+    assert!(rt.find("preview-video-mute-btn").is_some());
+    assert!(rt.find("preview-video-volume").is_some());
+
+    // Loop defaults to true and toggles cleanly via the Loop button.
+    assert!(rt.state.config.preview_video_loop);
+    rt.click("preview-video-loop-btn");
+    assert!(!rt.state.config.preview_video_loop);
+    rt.click("preview-video-loop-btn");
+    assert!(rt.state.config.preview_video_loop);
+
+    // Mute toggles and remembers previous non-zero volume; setting volume unmutes automatically.
+    assert!(!rt.state.config.preview_audio_muted);
+    assert_eq!(rt.state.config.preview_audio_volume_pct, 100);
+    rt.state.set_media_volume_pct(42);
+    rt.frame(0.016);
+    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
+    assert!(!rt.state.config.preview_audio_muted);
+
+    rt.click("preview-video-mute-btn");
+    assert!(rt.state.config.preview_audio_muted);
+    rt.click("preview-video-mute-btn");
+    assert!(!rt.state.config.preview_audio_muted);
+    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
+
+    rt.state.set_media_volume_pct(0);
+    assert!(rt.state.config.preview_audio_muted);
+    rt.click("preview-video-mute-btn");
+    assert!(!rt.state.config.preview_audio_muted);
+    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
+
+    // Standalone audio preview shows the audio player card + transport controls.
+    let mut audio_state = State {
+        active_project: rt.state.active_project.clone(),
+        ..State::default()
+    };
+    audio_state.preview = crate::workspace::PreviewContent::Audio {
+        rel_path: "assets/campfire_bed.wav".to_owned(),
+        bytes_len: 1_250_000,
+    };
+    let mut rt_audio = Runtime::new(audio_state, view, (1280.0, 900.0), env);
+    rt_audio.frame(0.0);
+    assert!(rt_audio.find("preview-audio-body").is_some());
+    assert!(rt_audio.find("preview-video-play-btn").is_some());
+    assert!(rt_audio.find("preview-video-loop-btn").is_some());
+    assert!(rt_audio.find("preview-video-mute-btn").is_some());
+}
+
+#[test]
+fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let init_state = State {
+        active_menu: Some(MenuTab::HuggingFace),
+        hf_search_input: TextEdit::new("whisper"),
+        hf_search_results: vec![HubModelResult {
+            repo_id: "openai/whisper-large-v3".to_owned(),
+            pipeline_tag: Some("automatic-speech-recognition".to_owned()),
+            category: ModelCategory::Other,
+            downloads: 120_000,
+            likes: 3_500,
+            gated: false,
+            supported: false,
+            supported_categories: vec![ModelCategory::Other],
+        }],
+        hf_cached_models: vec![CachedModel {
+            repo_id: "fal/AuraFlow-v0.3".to_owned(),
+            category: ModelCategory::ImageGeneration,
+            size_bytes: 14_000_000_000,
+            snapshot_count: 1,
+            path: PathBuf::from("/tmp/auraflow"),
+            gguf_files: Vec::new(),
+            supported: false,
+            detected_adapter: None,
+            supported_categories: Vec::new(),
+            incomplete: false,
+        }],
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    rt.frame(0.0);
+
+    // Supported-only starts ON: unsupported search result is hidden with an explanatory hint.
+    assert!(rt.state.hf_search_supported_only);
+    assert!(rt.find("hf-filter-supported").is_some());
+    assert!(rt.find("hf-result-0").is_none());
+    assert!(rt.find("hf-search-hidden-note").is_some());
+
+    // Unsupported cached model stays visible with an Unsupported badge AND deletable!
+    assert!(rt.find("hf-unsupported-hf-cat-image-0").is_some());
+    assert!(rt.find("hf-delete-hf-cat-image-0").is_some());
+
+    // Toggling Supported-only OFF reveals all Hub search results.
+    rt.click("hf-filter-supported");
+    assert!(!rt.state.hf_search_supported_only);
+    assert!(rt.find("hf-result-0").is_some());
+    assert!(rt.find("hf-search-hidden-note").is_none());
+}
+
+#[test]
+fn multi_capability_minimax_h3_is_selectable_in_both_video_and_audio_dropdowns() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Omni Model Test");
+    let mut vid = WorkItem::new_video("vid-1", "Wan Clip");
+    vid.audio.enabled = true;
+    proj.work_items.push(vid);
+
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/omni-test"),
+            project: proj,
+        }),
+        hf_cached_models: vec![CachedModel {
+            repo_id: "MiniMaxAI/MiniMax-H3".to_owned(),
+            category: ModelCategory::VideoGeneration,
+            size_bytes: 65_000_000_000,
+            snapshot_count: 1,
+            path: PathBuf::from("/tmp/minimax-h3"),
+            gguf_files: Vec::new(),
+            supported: true,
+            detected_adapter: Some(crate::project::ModelAdapter::MiniMaxH3),
+            supported_categories: vec![
+                ModelCategory::VideoGeneration,
+                ModelCategory::AudioGeneration,
+            ],
+            incomplete: false,
+        }],
+        ..State::default()
+    };
+    init_state.expanded_items.insert("vid-1".to_owned());
+    init_state
+        .expanded_audio_sections
+        .insert("vid-1".to_owned());
+    init_state.select_tree_node(TreeSelection::WorkItemAudioConfig("vid-1".to_owned()));
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    rt.frame(0.0);
+
+    // On a Wan 2.2 Video work item, MiniMax-H3 appears first (cached) in the Audio Model dropdown!
+    rt.click("dd-wi-audio-model");
+    rt.click("dd-opt-wi-audio-model-0");
+    let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(wi.adapter, crate::project::ModelAdapter::Wan22);
+    assert_eq!(wi.audio.model_id, "MiniMaxAI/MiniMax-H3");
+    assert_eq!(wi.audio.adapter, crate::project::ModelAdapter::MiniMaxH3);
+
+    // And MiniMax-H3 ALSO appears first (cached) in the Video Model dropdown!
+    rt.click("tree-wi-0-config");
+    rt.click("dd-wi-model");
+    rt.click("dd-opt-wi-model-0");
+    let wi2 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(wi2.model_id, "MiniMaxAI/MiniMax-H3");
+    assert_eq!(wi2.adapter, crate::project::ModelAdapter::MiniMaxH3);
+    assert!(wi2.has_builtin_video_audio());
+}
+
+#[test]
+fn settings_deps_flags_outdated_packages_and_updates_install_button() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let init_state = State {
+        active_menu: Some(MenuTab::Settings),
+        deps: DependencyReport {
+            checked: true,
+            venv_exists: true,
+            python_bin_used: ".venv/bin/python".to_owned(),
+            items: vec![
+                deps::DependencyItem {
+                    id: std::borrow::Cow::Borrowed("transformers"),
+                    name: std::borrow::Cow::Borrowed("Transformers"),
+                    required: true,
+                    installed: true,
+                    detail: "5.27.1".to_owned(),
+                    tooltip: std::borrow::Cow::Borrowed("Transformers"),
+                    update_available: Some("5.28.0".to_owned()),
+                },
+                deps::DependencyItem {
+                    id: std::borrow::Cow::Borrowed("mmaudio"),
+                    name: std::borrow::Cow::Borrowed("MMAudio (V2A Foley)"),
+                    required: false,
+                    installed: true,
+                    detail: "0.1.0".to_owned(),
+                    tooltip: std::borrow::Cow::Borrowed("MMAudio"),
+                    update_available: Some("git a1b2c3d".to_owned()),
+                },
+            ],
+        },
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1400.0), env);
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.deps.outdated_count(), 2);
+    assert!(rt.find("deps-install-btn").is_some());
+    assert!(rt.find("deps-recheck-btn").is_some());
+    assert!(rt.find("dep-badge-transformers").is_some());
+    assert!(rt.find("dep-badge-mmaudio").is_some());
+    let a11y = rt.accessibility_json().to_string();
+    assert!(a11y.contains("Update Dependencies (2)"));
+    assert!(a11y.contains("UPDATE"));
 }

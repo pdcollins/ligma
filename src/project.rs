@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROJECT_FILE: &str = "project.json";
-pub const PROJECT_SCHEMA_VERSION: u32 = 4;
+pub const PROJECT_SCHEMA_VERSION: u32 = 5;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -82,6 +82,7 @@ pub struct ProjectPrompts {
 pub struct ProjectModels {
     pub image_model: Option<String>,
     pub video_model: Option<String>,
+    pub audio_model: Option<String>,
     pub llm_model: Option<String>,
 }
 
@@ -209,7 +210,7 @@ impl Default for LocalLlmConfig {
             model_id: String::new(),
             gguf_file: None,
             ctx_size: 8192,
-            gpu_layers: "all".to_owned(),
+            gpu_layers: "auto".to_owned(),
             temperature: 0.4,
             max_tokens: 2048,
             startup_timeout_secs: 120,
@@ -249,7 +250,7 @@ impl Default for VisionLlmConfig {
             gguf_file: None,
             mmproj_file: None,
             ctx_size: 8192,
-            gpu_layers: "all".to_owned(),
+            gpu_layers: "auto".to_owned(),
             temperature: 0.3,
             max_tokens: 512,
             startup_timeout_secs: 120,
@@ -363,11 +364,26 @@ pub enum ModelAdapter {
     Sdxl,
     Sd35,
     Sd15,
+    #[serde(rename = "hidream_i1", alias = "hi_dream_i1")]
     HiDreamI1,
     Wan22,
+    #[serde(rename = "minimax_h3", alias = "mini_max_h3")]
+    MiniMaxH3,
     LtxVideo,
     HunyuanVideo,
+    #[serde(rename = "cogvideox", alias = "cog_video_x")]
     CogVideoX,
+    StableAudio,
+    #[serde(rename = "audioldm2", alias = "audio_ldm2")]
+    AudioLdm2,
+    #[serde(rename = "musicgen", alias = "music_gen")]
+    MusicGen,
+    #[serde(rename = "mmaudio", alias = "mm_audio")]
+    MmAudio,
+    HunyuanFoley,
+    #[serde(rename = "tangoflux", alias = "tango_flux")]
+    TangoFlux,
+    Bark,
     VideoConcat,
     Mock,
 }
@@ -380,6 +396,7 @@ pub struct ModelCapabilities {
     pub uses_negative_prompt: bool,
     pub uses_prompt_format: bool,
     pub uses_seed_steps_size: bool,
+    pub uses_steps: bool,
     pub uses_guidance_scale: bool,
     pub uses_guidance_scale_2: bool,
     pub uses_true_cfg_scale: bool,
@@ -392,6 +409,42 @@ pub struct ModelCapabilities {
     pub uses_gguf_file: bool,
     pub uses_lora_weights: bool,
     pub uses_max_reference_dim: bool,
+    pub is_audio_model: bool,
+    pub is_video_conditioned_audio: bool,
+    pub uses_audio_temperature: bool,
+    pub uses_audio_top_k: bool,
+    pub uses_audio_strength: bool,
+    pub uses_voice_preset: bool,
+}
+
+impl ModelCapabilities {
+    const fn base() -> Self {
+        Self {
+            uses_prompt: false,
+            uses_negative_prompt: false,
+            uses_prompt_format: false,
+            uses_seed_steps_size: false,
+            uses_steps: false,
+            uses_guidance_scale: false,
+            uses_guidance_scale_2: false,
+            uses_true_cfg_scale: false,
+            uses_flow_shift: false,
+            uses_scheduler: false,
+            uses_strength: false,
+            uses_video_timing: false,
+            uses_drop_first_frame: false,
+            uses_num_images: false,
+            uses_gguf_file: false,
+            uses_lora_weights: false,
+            uses_max_reference_dim: false,
+            is_audio_model: false,
+            is_video_conditioned_audio: false,
+            uses_audio_temperature: false,
+            uses_audio_top_k: false,
+            uses_audio_strength: false,
+            uses_voice_preset: false,
+        }
+    }
 }
 
 impl ModelAdapter {
@@ -409,9 +462,17 @@ impl ModelAdapter {
             ModelAdapter::Sd15 => "sd15",
             ModelAdapter::HiDreamI1 => "hidream_i1",
             ModelAdapter::Wan22 => "wan22",
+            ModelAdapter::MiniMaxH3 => "minimax_h3",
             ModelAdapter::LtxVideo => "ltx_video",
             ModelAdapter::HunyuanVideo => "hunyuan_video",
             ModelAdapter::CogVideoX => "cogvideox",
+            ModelAdapter::StableAudio => "stable_audio",
+            ModelAdapter::AudioLdm2 => "audioldm2",
+            ModelAdapter::MusicGen => "musicgen",
+            ModelAdapter::MmAudio => "mmaudio",
+            ModelAdapter::HunyuanFoley => "hunyuan_foley",
+            ModelAdapter::TangoFlux => "tangoflux",
+            ModelAdapter::Bark => "bark",
             ModelAdapter::VideoConcat => "video_concat",
             ModelAdapter::Mock => "mock",
         }
@@ -431,11 +492,100 @@ impl ModelAdapter {
             ModelAdapter::Sd15 => "Stable Diffusion 1.5",
             ModelAdapter::HiDreamI1 => "HiDream-I1",
             ModelAdapter::Wan22 => "Wan 2.2 / 2.1 Video",
+            ModelAdapter::MiniMaxH3 => "MiniMax-H3 (Video + Audio)",
             ModelAdapter::LtxVideo => "LTX-2 / LTX-Video",
             ModelAdapter::HunyuanVideo => "HunyuanVideo",
             ModelAdapter::CogVideoX => "CogVideoX",
+            ModelAdapter::StableAudio => "Stable Audio Open",
+            ModelAdapter::AudioLdm2 => "AudioLDM 2 / MusicLDM",
+            ModelAdapter::MusicGen => "MusicGen",
+            ModelAdapter::MmAudio => "MMAudio (V2A)",
+            ModelAdapter::HunyuanFoley => "HunyuanVideo-Foley",
+            ModelAdapter::TangoFlux => "TangoFlux",
+            ModelAdapter::Bark => "Suno Bark",
             ModelAdapter::VideoConcat => "Video Concat (ffmpeg)",
             ModelAdapter::Mock => "Mock (Test)",
+        }
+    }
+
+    /// All media categories this adapter can serve (multi-function models like `MiniMax-H3`
+    /// and `LTX-2.x` return both `VideoGeneration` and `AudioGeneration` so they appear in
+    /// every applicable work item dropdown).
+    pub fn supported_categories(self, model_id: &str) -> Vec<crate::hf::cache::ModelCategory> {
+        use crate::hf::cache::ModelCategory;
+        let lower = model_id.to_ascii_lowercase();
+        match self {
+            ModelAdapter::Flux2KleinKv
+            | ModelAdapter::Flux2Dev
+            | ModelAdapter::Flux1
+            | ModelAdapter::Ideogram46
+            | ModelAdapter::QwenImageEdit
+            | ModelAdapter::QwenImage
+            | ModelAdapter::ZImage
+            | ModelAdapter::Sdxl
+            | ModelAdapter::Sd35
+            | ModelAdapter::Sd15
+            | ModelAdapter::HiDreamI1 => vec![ModelCategory::ImageGeneration],
+            ModelAdapter::MiniMaxH3 => vec![
+                ModelCategory::VideoGeneration,
+                ModelCategory::AudioGeneration,
+            ],
+            ModelAdapter::LtxVideo => {
+                if lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2") {
+                    vec![
+                        ModelCategory::VideoGeneration,
+                        ModelCategory::AudioGeneration,
+                    ]
+                } else {
+                    vec![ModelCategory::VideoGeneration]
+                }
+            }
+            ModelAdapter::Wan22
+            | ModelAdapter::HunyuanVideo
+            | ModelAdapter::CogVideoX
+            | ModelAdapter::VideoConcat => vec![ModelCategory::VideoGeneration],
+            ModelAdapter::StableAudio
+            | ModelAdapter::AudioLdm2
+            | ModelAdapter::MusicGen
+            | ModelAdapter::MmAudio
+            | ModelAdapter::HunyuanFoley
+            | ModelAdapter::TangoFlux
+            | ModelAdapter::Bark => vec![ModelCategory::AudioGeneration],
+            ModelAdapter::Mock => vec![
+                ModelCategory::ImageGeneration,
+                ModelCategory::VideoGeneration,
+                ModelCategory::AudioGeneration,
+            ],
+        }
+    }
+
+    /// Infers the best audio adapter for a Hugging Face audio (or multi-modal audio-video) repo ID.
+    pub fn infer_for_audio_model(model_id: &str) -> ModelAdapter {
+        let lower = model_id.to_ascii_lowercase();
+        if lower.starts_with("mock/") {
+            ModelAdapter::Mock
+        } else if lower.contains("minimax-h3")
+            || lower.contains("minimax_h3")
+            || lower.contains("minimaxh3")
+            || (lower.contains("minimax") && lower.contains("h3"))
+        {
+            ModelAdapter::MiniMaxH3
+        } else if lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2") {
+            ModelAdapter::LtxVideo
+        } else if lower.contains("mmaudio") {
+            ModelAdapter::MmAudio
+        } else if lower.contains("foley") {
+            ModelAdapter::HunyuanFoley
+        } else if lower.contains("tangoflux") {
+            ModelAdapter::TangoFlux
+        } else if lower.contains("stable-audio") || lower.contains("stable_audio") {
+            ModelAdapter::StableAudio
+        } else if lower.contains("musicgen") {
+            ModelAdapter::MusicGen
+        } else if lower.contains("bark") {
+            ModelAdapter::Bark
+        } else {
+            ModelAdapter::AudioLdm2
         }
     }
 
@@ -447,6 +597,12 @@ impl ModelAdapter {
             WorkItemKind::VideoGenerate => {
                 if lower.starts_with("mock/") {
                     ModelAdapter::Mock
+                } else if lower.contains("minimax-h3")
+                    || lower.contains("minimax_h3")
+                    || lower.contains("minimaxh3")
+                    || (lower.contains("minimax") && lower.contains("h3"))
+                {
+                    ModelAdapter::MiniMaxH3
                 } else if lower.contains("ltx") {
                     ModelAdapter::LtxVideo
                 } else if lower.contains("hunyuan") {
@@ -524,294 +680,248 @@ impl ModelAdapter {
         let is_kontext = lower.contains("kontext");
         let is_qwen21 = lower.contains("2.1") || lower.contains("2_1");
         let is_hidream_distilled = lower.contains("dev") || lower.contains("fast");
+        let is_musicgen_melody = lower.contains("melody");
         match self {
             ModelAdapter::Flux2KleinKv => ModelCapabilities {
                 uses_prompt: true,
-                uses_negative_prompt: false,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: true,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
-                uses_num_images: false,
                 uses_gguf_file: is_gguf,
-                uses_lora_weights: false,
                 uses_max_reference_dim: true,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::Flux2Dev => ModelCapabilities {
                 uses_prompt: true,
-                uses_negative_prompt: false,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: true,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
                 uses_num_images: true,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
-                uses_max_reference_dim: false,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::Flux1 => ModelCapabilities {
                 uses_prompt: true,
-                uses_negative_prompt: false,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: !is_turbo,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
                 uses_strength: !is_kontext,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
                 uses_num_images: true,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 uses_max_reference_dim: true,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::Ideogram46 => ModelCapabilities {
                 uses_prompt: true,
-                uses_negative_prompt: false,
                 uses_prompt_format: true,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: true,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
                 uses_num_images: true,
-                uses_gguf_file: false,
                 uses_lora_weights: true,
                 uses_max_reference_dim: true,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::QwenImageEdit => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: true,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: true,
-                uses_guidance_scale_2: false,
                 uses_true_cfg_scale: true,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
-                uses_num_images: false,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 uses_max_reference_dim: true,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::QwenImage => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: !is_qwen21,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: is_qwen21,
-                uses_guidance_scale_2: false,
                 uses_true_cfg_scale: !is_qwen21,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
                 uses_num_images: true,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 uses_max_reference_dim: is_qwen21,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::ZImage => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: !is_turbo,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: !is_turbo,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
                 uses_strength: true,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
                 uses_num_images: true,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 uses_max_reference_dim: true,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::Sdxl | ModelAdapter::Sd15 => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: !is_turbo,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: !is_turbo,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
                 uses_scheduler: true,
                 uses_strength: true,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
                 uses_num_images: true,
-                uses_gguf_file: false,
                 uses_lora_weights: true,
                 uses_max_reference_dim: true,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::Sd35 => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: !is_turbo,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: !is_turbo,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
                 uses_flow_shift: true,
-                uses_scheduler: false,
                 uses_strength: true,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
                 uses_num_images: true,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 uses_max_reference_dim: true,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::HiDreamI1 => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: !is_hidream_distilled,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: !is_hidream_distilled,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
                 uses_num_images: true,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
-                uses_max_reference_dim: false,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::Wan22 => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: true,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: true,
                 uses_guidance_scale_2: is_dual_wan,
-                uses_true_cfg_scale: false,
                 uses_flow_shift: true,
                 uses_scheduler: true,
-                uses_strength: false,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
-                uses_num_images: false,
                 uses_gguf_file: is_gguf,
-                uses_lora_weights: false,
-                uses_max_reference_dim: false,
+                ..ModelCapabilities::base()
             },
-            ModelAdapter::LtxVideo => ModelCapabilities {
+            ModelAdapter::MiniMaxH3 => ModelCapabilities {
                 uses_prompt: true,
-                uses_negative_prompt: true,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
-                uses_guidance_scale: true,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
+                uses_steps: true,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
-                uses_num_images: false,
-                uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
-                uses_max_reference_dim: false,
+                is_audio_model: true,
+                is_video_conditioned_audio: true,
+                ..ModelCapabilities::base()
             },
+            ModelAdapter::LtxVideo => {
+                let is_ltx2 =
+                    lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2");
+                ModelCapabilities {
+                    uses_prompt: true,
+                    uses_negative_prompt: true,
+                    uses_seed_steps_size: true,
+                    uses_steps: true,
+                    uses_guidance_scale: true,
+                    uses_video_timing: true,
+                    uses_drop_first_frame: true,
+                    uses_gguf_file: is_gguf,
+                    uses_lora_weights: true,
+                    is_audio_model: is_ltx2,
+                    is_video_conditioned_audio: is_ltx2,
+                    ..ModelCapabilities::base()
+                }
+            }
             ModelAdapter::HunyuanVideo => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: true,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: true,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
-                uses_num_images: false,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
-                uses_max_reference_dim: false,
+                ..ModelCapabilities::base()
             },
             ModelAdapter::CogVideoX => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: true,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
+                uses_steps: true,
                 uses_guidance_scale: true,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
-                uses_num_images: false,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
-                uses_max_reference_dim: false,
+                ..ModelCapabilities::base()
             },
-            ModelAdapter::VideoConcat => ModelCapabilities {
-                uses_prompt: false,
-                uses_negative_prompt: false,
-                uses_prompt_format: false,
-                uses_seed_steps_size: false,
-                uses_guidance_scale: false,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
-                uses_num_images: false,
-                uses_gguf_file: false,
-                uses_lora_weights: false,
-                uses_max_reference_dim: false,
+            ModelAdapter::StableAudio => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: true,
+                uses_steps: true,
+                uses_guidance_scale: true,
+                is_audio_model: true,
+                uses_audio_strength: true,
+                ..ModelCapabilities::base()
             },
+            ModelAdapter::AudioLdm2 => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: true,
+                uses_steps: true,
+                uses_guidance_scale: true,
+                is_audio_model: true,
+                ..ModelCapabilities::base()
+            },
+            ModelAdapter::MusicGen => ModelCapabilities {
+                uses_prompt: true,
+                uses_guidance_scale: true,
+                is_audio_model: true,
+                uses_audio_temperature: true,
+                uses_audio_top_k: true,
+                uses_audio_strength: is_musicgen_melody,
+                ..ModelCapabilities::base()
+            },
+            ModelAdapter::MmAudio | ModelAdapter::HunyuanFoley => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: true,
+                uses_steps: true,
+                uses_guidance_scale: true,
+                is_audio_model: true,
+                is_video_conditioned_audio: true,
+                ..ModelCapabilities::base()
+            },
+            ModelAdapter::TangoFlux => ModelCapabilities {
+                uses_prompt: true,
+                uses_steps: true,
+                uses_guidance_scale: true,
+                is_audio_model: true,
+                ..ModelCapabilities::base()
+            },
+            ModelAdapter::Bark => ModelCapabilities {
+                uses_prompt: true,
+                is_audio_model: true,
+                uses_audio_temperature: true,
+                uses_voice_preset: true,
+                ..ModelCapabilities::base()
+            },
+            ModelAdapter::VideoConcat => ModelCapabilities::base(),
             ModelAdapter::Mock => ModelCapabilities {
                 uses_prompt: true,
-                uses_negative_prompt: false,
-                uses_prompt_format: false,
                 uses_seed_steps_size: true,
-                uses_guidance_scale: false,
-                uses_guidance_scale_2: false,
-                uses_true_cfg_scale: false,
-                uses_flow_shift: false,
-                uses_scheduler: false,
-                uses_strength: false,
-                uses_video_timing: false,
-                uses_drop_first_frame: false,
-                uses_num_images: false,
-                uses_gguf_file: false,
-                uses_lora_weights: false,
-                uses_max_reference_dim: false,
+                uses_steps: true,
+                ..ModelCapabilities::base()
             },
         }
     }
@@ -842,6 +952,7 @@ pub enum InputRole {
     FirstFrame,
     LastFrame,
     VideoClip,
+    AudioReference,
 }
 
 impl InputRole {
@@ -851,7 +962,321 @@ impl InputRole {
             InputRole::FirstFrame => "First Frame",
             InputRole::LastFrame => "Last Frame",
             InputRole::VideoClip => "Video Clip",
+            InputRole::AudioReference => "Audio Ref",
         }
+    }
+}
+
+/// How generated audio combines with any audio already present in the rendered video (e.g. LTX-2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioMixMode {
+    #[default]
+    Replace,
+    Mix,
+}
+
+impl AudioMixMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AudioMixMode::Replace => "Replace Video Audio",
+            AudioMixMode::Mix => "Mix with Video Audio",
+        }
+    }
+}
+
+/// Audio-model-specific tuning parameters. Video-derivable parameters (duration, fps, resolution)
+/// are intentionally omitted from Simple Tuning and inferred automatically from the rendered video.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioTuning {
+    pub seed: u64,
+    pub steps: u32,
+    pub guidance_scale: Option<f32>,
+    pub temperature: Option<f32>,
+    pub top_k: Option<u32>,
+    pub audio_strength: Option<f32>,
+    pub voice_preset: Option<String>,
+    pub mix_mode: AudioMixMode,
+    pub gain_db: f32,
+    /// Optional power-user override (Advanced JSON only); `None` auto-matches the rendered video duration.
+    pub duration_override_s: Option<f32>,
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for AudioTuning {
+    fn default() -> Self {
+        Self {
+            seed: 42,
+            steps: 100,
+            guidance_scale: Some(3.5),
+            temperature: None,
+            top_k: None,
+            audio_strength: None,
+            voice_preset: None,
+            mix_mode: AudioMixMode::Replace,
+            gain_db: 0.0,
+            duration_override_s: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// Post-video audio generation configuration embedded inside a `VideoGenerate` `WorkItem`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoAudioConfig {
+    pub enabled: bool,
+    pub adapter: ModelAdapter,
+    pub model_id: String,
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub expanded_prompt: Option<String>,
+    pub expanded_negative_prompt: Option<String>,
+    pub expanded_source_hash: Option<String>,
+    pub expand_prompt: bool,
+    pub expand_negative_prompt: bool,
+    pub inputs: Vec<WorkInput>,
+    pub input_descriptions: Vec<String>,
+    pub input_description_hashes: Vec<String>,
+    pub tuning: AudioTuning,
+}
+
+impl Default for VideoAudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            adapter: ModelAdapter::AudioLdm2,
+            model_id: "cvssp/audioldm2-large".to_owned(),
+            prompt: String::new(),
+            negative_prompt: "low quality, muffled, distortion, static noise".to_owned(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
+            expanded_source_hash: None,
+            expand_prompt: false,
+            expand_negative_prompt: true,
+            inputs: Vec::new(),
+            input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
+            tuning: AudioTuning::default(),
+        }
+    }
+}
+
+impl VideoAudioConfig {
+    pub fn effective_adapter(&self) -> ModelAdapter {
+        if self.adapter == ModelAdapter::Mock {
+            ModelAdapter::Mock
+        } else {
+            ModelAdapter::infer_for_audio_model(&self.model_id)
+        }
+    }
+
+    pub fn capabilities(&self) -> ModelCapabilities {
+        self.effective_adapter().capabilities(&self.model_id)
+    }
+
+    pub fn input_description(&self, idx: usize) -> &str {
+        self.input_descriptions
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    pub fn set_input_description(&mut self, idx: usize, desc: String) {
+        self.set_input_description_with_hash(idx, desc, String::new());
+    }
+
+    pub fn set_input_description_with_hash(
+        &mut self,
+        idx: usize,
+        desc: String,
+        source_hash: String,
+    ) {
+        if idx >= self.inputs.len() {
+            return;
+        }
+        if self.input_descriptions.len() <= idx {
+            self.input_descriptions.resize(idx + 1, String::new());
+        }
+        if self.input_description_hashes.len() <= idx {
+            self.input_description_hashes.resize(idx + 1, String::new());
+        }
+        self.input_description_hashes[idx] = source_hash;
+        if self.input_descriptions[idx] != desc {
+            self.input_descriptions[idx] = desc;
+            self.expanded_prompt = None;
+            self.expanded_negative_prompt = None;
+            self.expanded_source_hash = None;
+        }
+    }
+
+    pub fn remove_input(&mut self, idx: usize) {
+        if idx < self.inputs.len() {
+            self.inputs.remove(idx);
+            if idx < self.input_descriptions.len() {
+                self.input_descriptions.remove(idx);
+            }
+            if idx < self.input_description_hashes.len() {
+                self.input_description_hashes.remove(idx);
+            }
+            self.expanded_prompt = None;
+            self.expanded_negative_prompt = None;
+            self.expanded_source_hash = None;
+        }
+    }
+
+    pub fn composite_prompt(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for idx in 0..self.inputs.len() {
+            let d = self.input_description(idx).trim();
+            if !d.is_empty() {
+                parts.push(d.to_owned());
+            }
+        }
+        let base = self.prompt.trim();
+        if !base.is_empty() {
+            parts.push(base.to_owned());
+        }
+        parts.join("\n\n")
+    }
+
+    pub fn expansion_fingerprint(&self, video_prompt: &str, llm_model_id: &str) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        let eff = self.effective_adapter();
+        mix(&mut h, b"audio");
+        mix(&mut h, video_prompt.trim().as_bytes());
+        mix(&mut h, self.composite_prompt().as_bytes());
+        mix(&mut h, self.negative_prompt.as_bytes());
+        for inp in &self.inputs {
+            match inp {
+                WorkInput::AssetFile { path, role } => {
+                    mix(&mut h, b"asset");
+                    mix(&mut h, path.as_bytes());
+                    mix(&mut h, role.label().as_bytes());
+                }
+                WorkInput::WorkItemOutput { work_item_id, role } => {
+                    mix(&mut h, b"upstream");
+                    mix(&mut h, work_item_id.as_bytes());
+                    mix(&mut h, role.label().as_bytes());
+                }
+                WorkInput::OutputRef { output_id, role } => {
+                    mix(&mut h, b"output_ref");
+                    mix(&mut h, output_id.as_bytes());
+                    mix(&mut h, role.label().as_bytes());
+                }
+            }
+        }
+        mix(&mut h, self.model_id.as_bytes());
+        mix(&mut h, eff.id().as_bytes());
+        mix(
+            &mut h,
+            if self.expand_negative_prompt {
+                b"1"
+            } else {
+                b"0"
+            },
+        );
+        mix(&mut h, llm_model_id.as_bytes());
+        format!("{h:016x}")
+    }
+
+    pub fn needs_prompt_expansion(&self, video_prompt: &str, llm_model_id: &str) -> bool {
+        if !self.enabled || !self.expand_prompt {
+            return false;
+        }
+        let Some(existing) = self.expanded_prompt.as_deref() else {
+            return true;
+        };
+        if existing.trim().is_empty() {
+            return true;
+        }
+        let eff = self.effective_adapter();
+        if self.expand_negative_prompt
+            && eff.capabilities(&self.model_id).uses_negative_prompt
+            && self
+                .expanded_negative_prompt
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return true;
+        }
+        let fp = self.expansion_fingerprint(video_prompt, llm_model_id);
+        self.expanded_source_hash.as_deref() != Some(fp.as_str())
+    }
+
+    /// Updates `model_id`, infers `adapter`, and resets step/guidance defaults to match the model.
+    pub fn select_model(&mut self, model_id: String) {
+        let next_adapter = ModelAdapter::infer_for_audio_model(&model_id);
+        let adapter_changed = next_adapter != self.adapter;
+        let lower = model_id.to_ascii_lowercase();
+        self.model_id = model_id;
+        self.adapter = next_adapter;
+        if adapter_changed {
+            match next_adapter {
+                ModelAdapter::StableAudio => {
+                    self.tuning.steps = if lower.contains("small") { 8 } else { 100 };
+                    self.tuning.guidance_scale = Some(7.0);
+                }
+                ModelAdapter::AudioLdm2 => {
+                    self.tuning.steps = 100;
+                    self.tuning.guidance_scale =
+                        Some(if lower.contains("musicldm") { 2.0 } else { 3.5 });
+                }
+                ModelAdapter::MusicGen => {
+                    self.tuning.guidance_scale = Some(3.0);
+                    self.tuning.temperature = Some(1.0);
+                    self.tuning.top_k = Some(250);
+                }
+                ModelAdapter::MmAudio | ModelAdapter::TangoFlux => {
+                    self.tuning.steps = 25;
+                    self.tuning.guidance_scale = Some(4.5);
+                }
+                ModelAdapter::HunyuanFoley => {
+                    self.tuning.steps = 30;
+                    self.tuning.guidance_scale = Some(4.5);
+                }
+                ModelAdapter::MiniMaxH3 => {
+                    self.tuning.steps = 50;
+                    self.tuning.guidance_scale = None;
+                }
+                ModelAdapter::LtxVideo => {
+                    self.tuning.steps = 30;
+                    self.tuning.guidance_scale = Some(3.0);
+                }
+                ModelAdapter::Bark => {
+                    self.tuning.temperature = Some(0.7);
+                }
+                _ => {}
+            }
+        }
+        self.expanded_prompt = None;
+        self.expanded_negative_prompt = None;
+        self.expanded_source_hash = None;
+    }
+
+    pub fn matches_prior_run(&self, prior: &VideoAudioConfig) -> bool {
+        if !self.enabled && !prior.enabled {
+            return true;
+        }
+        self.enabled == prior.enabled
+            && self.adapter == prior.adapter
+            && self.model_id == prior.model_id
+            && self.prompt == prior.prompt
+            && self.negative_prompt == prior.negative_prompt
+            && self.expand_prompt == prior.expand_prompt
+            && self.expand_negative_prompt == prior.expand_negative_prompt
+            && self.inputs == prior.inputs
+            && self.input_descriptions == prior.input_descriptions
+            && self.tuning == prior.tuning
     }
 }
 
@@ -961,6 +1386,8 @@ pub struct WorkItem {
     #[serde(default)]
     pub input_description_hashes: Vec<String>,
     pub tuning: ModelTuning,
+    #[serde(default)]
+    pub audio: VideoAudioConfig,
     pub output_path: String,
     pub queued: bool,
 }
@@ -1002,6 +1429,7 @@ impl WorkItem {
                 height: 1024,
                 ..ModelTuning::default()
             },
+            audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.png"),
             queued: true,
         }
@@ -1042,6 +1470,7 @@ impl WorkItem {
                 fps: Some(24),
                 ..ModelTuning::default()
             },
+            audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.mp4"),
             queued: true,
         }
@@ -1075,6 +1504,7 @@ impl WorkItem {
                 fps: Some(24),
                 ..ModelTuning::default()
             },
+            audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.mp4"),
             queued: true,
         }
@@ -1298,6 +1728,19 @@ impl WorkItem {
             && self.inputs == prior.inputs
             && self.input_descriptions == prior.input_descriptions
             && self.tuning == prior.tuning
+            && self.audio.matches_prior_run(&prior.audio)
+    }
+
+    /// Returns whether this video item's selected model natively generates synchronized audio
+    /// (currently Lightricks LTX-2 / 2.3 / 2.5).
+    pub fn has_builtin_video_audio(&self) -> bool {
+        if self.kind != WorkItemKind::VideoGenerate {
+            return false;
+        }
+        let lower = self.model_id.to_ascii_lowercase();
+        self.adapter == ModelAdapter::MiniMaxH3
+            || (self.adapter == ModelAdapter::LtxVideo
+                && (lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2")))
     }
 }
 
@@ -1612,12 +2055,16 @@ impl Project {
                 if affected.contains(&item.id) {
                     continue;
                 }
-                let depends = item.inputs.iter().any(|inp| match inp {
-                    WorkInput::WorkItemOutput { work_item_id, .. } => {
-                        affected.contains(work_item_id)
-                    }
-                    _ => false,
-                });
+                let depends =
+                    item.inputs
+                        .iter()
+                        .chain(item.audio.inputs.iter())
+                        .any(|inp| match inp {
+                            WorkInput::WorkItemOutput { work_item_id, .. } => {
+                                affected.contains(work_item_id)
+                            }
+                            _ => false,
+                        });
                 if depends {
                     affected.insert(item.id.clone());
                     changed = true;
@@ -1967,6 +2414,11 @@ impl Project {
             for input in &item.inputs {
                 if let WorkInput::AssetFile { path, .. } = input {
                     validate_relative_path("work_item.inputs.path", path)?;
+                }
+            }
+            for input in &item.audio.inputs {
+                if let WorkInput::AssetFile { path, .. } = input {
+                    validate_relative_path("work_item.audio.inputs.path", path)?;
                 }
             }
         }
@@ -2622,6 +3074,7 @@ mod tests {
 
         let video_cases = [
             ("Wan-AI/Wan2.2-TI2V-5B-Diffusers", ModelAdapter::Wan22),
+            ("MiniMaxAI/MiniMax-H3", ModelAdapter::MiniMaxH3),
             ("Lightricks/LTX-2.5-Diffusers", ModelAdapter::LtxVideo),
             ("diffusers/LTX-2.3-Diffusers", ModelAdapter::LtxVideo),
             ("Lightricks/LTX-Video", ModelAdapter::LtxVideo),
@@ -2640,6 +3093,75 @@ mod tests {
                 expected,
                 "video routing mismatch for {repo}"
             );
+        }
+
+        // Multi-function models route cleanly in audio mode too.
+        assert_eq!(
+            ModelAdapter::infer_for_audio_model("MiniMaxAI/MiniMax-H3"),
+            ModelAdapter::MiniMaxH3
+        );
+        assert_eq!(
+            ModelAdapter::infer_for_audio_model("Lightricks/LTX-2.5-Diffusers"),
+            ModelAdapter::LtxVideo
+        );
+        assert_eq!(
+            ModelAdapter::MiniMaxH3.supported_categories("MiniMaxAI/MiniMax-H3"),
+            vec![
+                crate::hf::cache::ModelCategory::VideoGeneration,
+                crate::hf::cache::ModelCategory::AudioGeneration,
+            ]
+        );
+
+        // Every single ModelAdapter variant MUST serialize to its exact Python worker `id()`.
+        let all_adapters = [
+            ModelAdapter::Flux2KleinKv,
+            ModelAdapter::Flux2Dev,
+            ModelAdapter::Flux1,
+            ModelAdapter::Ideogram46,
+            ModelAdapter::QwenImageEdit,
+            ModelAdapter::QwenImage,
+            ModelAdapter::ZImage,
+            ModelAdapter::Sdxl,
+            ModelAdapter::Sd35,
+            ModelAdapter::Sd15,
+            ModelAdapter::HiDreamI1,
+            ModelAdapter::Wan22,
+            ModelAdapter::MiniMaxH3,
+            ModelAdapter::LtxVideo,
+            ModelAdapter::HunyuanVideo,
+            ModelAdapter::CogVideoX,
+            ModelAdapter::StableAudio,
+            ModelAdapter::AudioLdm2,
+            ModelAdapter::MusicGen,
+            ModelAdapter::MmAudio,
+            ModelAdapter::HunyuanFoley,
+            ModelAdapter::TangoFlux,
+            ModelAdapter::Bark,
+            ModelAdapter::VideoConcat,
+            ModelAdapter::Mock,
+        ];
+        for adapter in all_adapters {
+            let serialized = serde_json::to_string(&adapter).unwrap();
+            assert_eq!(
+                serialized,
+                format!("\"{}\"", adapter.id()),
+                "serde wire ID mismatch for {adapter:?}"
+            );
+            let roundtrip: ModelAdapter = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(roundtrip, adapter);
+        }
+        // Legacy camel-split aliases remain deserializable for existing saved projects.
+        for (legacy, expected) in [
+            ("\"mm_audio\"", ModelAdapter::MmAudio),
+            ("\"audio_ldm2\"", ModelAdapter::AudioLdm2),
+            ("\"music_gen\"", ModelAdapter::MusicGen),
+            ("\"tango_flux\"", ModelAdapter::TangoFlux),
+            ("\"cog_video_x\"", ModelAdapter::CogVideoX),
+            ("\"hi_dream_i1\"", ModelAdapter::HiDreamI1),
+            ("\"mini_max_h3\"", ModelAdapter::MiniMaxH3),
+        ] {
+            let parsed: ModelAdapter = serde_json::from_str(legacy).unwrap();
+            assert_eq!(parsed, expected);
         }
     }
 }

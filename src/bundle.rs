@@ -395,7 +395,11 @@ pub fn pack_job_bundle_to_writer<W: Write>(
         {
             rel_paths.insert(existing.trim().to_owned());
         }
-        for inp in &step.resolved_inputs {
+        for inp in step
+            .resolved_inputs
+            .iter()
+            .chain(step.audio_resolved_inputs.iter())
+        {
             // Include every referenced asset file, plus any upstream output that already exists
             // on disk (either not being regenerated in this batch, or usable when skip_existing is on).
             let include = match &inp.from_work_item {

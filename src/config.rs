@@ -100,6 +100,10 @@ fn default_autosave_interval_secs() -> u64 {
     30
 }
 
+fn default_audio_volume_pct() -> u8 {
+    100
+}
+
 /// Default behavior when restoring a work item from a retained output snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +134,12 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub preview_enabled: bool,
     #[serde(default = "default_true")]
+    pub preview_video_loop: bool,
+    #[serde(default = "default_audio_volume_pct")]
+    pub preview_audio_volume_pct: u8,
+    #[serde(default)]
+    pub preview_audio_muted: bool,
+    #[serde(default = "default_true")]
     pub confirm_delete_asset: bool,
     #[serde(default = "default_true")]
     pub confirm_delete_output: bool,
@@ -156,6 +166,9 @@ impl Default for AppConfig {
             dark_mode: true,
             enable_tooltips: true,
             preview_enabled: true,
+            preview_video_loop: true,
+            preview_audio_volume_pct: 100,
+            preview_audio_muted: false,
             confirm_delete_asset: true,
             confirm_delete_output: true,
             has_completed_tour: false,

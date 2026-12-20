@@ -5,20 +5,28 @@ from __future__ import annotations
 from typing import Any
 
 from . import (
+    audioldm2,
+    bark,
     cogvideox,
     flux1,
     flux2_dev,
     flux2_klein,
     hidream_i1,
+    hunyuan_foley,
     hunyuan_video,
     ideogram46,
     ltx_video,
+    minimax_h3,
+    mmaudio,
     mock,
+    musicgen,
     qwen_image,
     qwen_image_edit,
     sd15,
     sd35,
     sdxl,
+    stable_audio,
+    tangoflux,
     video_concat,
     wan22,
     z_image,
@@ -38,14 +46,34 @@ ADAPTERS: dict[str, Any] = {
     "hidream_i1": hidream_i1,
     "wan22": wan22,
     "ltx_video": ltx_video,
+    "minimax_h3": minimax_h3,
     "hunyuan_video": hunyuan_video,
     "cogvideox": cogvideox,
+    "stable_audio": stable_audio,
+    "audioldm2": audioldm2,
+    "musicgen": musicgen,
+    "mmaudio": mmaudio,
+    "hunyuan_foley": hunyuan_foley,
+    "tangoflux": tangoflux,
+    "bark": bark,
     "video_concat": video_concat,
     "mock": mock,
 }
 
 
+_ADAPTER_ALIASES: dict[str, str] = {
+    "hi_dream_i1": "hidream_i1",
+    "mini_max_h3": "minimax_h3",
+    "cog_video_x": "cogvideox",
+    "audio_ldm2": "audioldm2",
+    "music_gen": "musicgen",
+    "mm_audio": "mmaudio",
+    "tango_flux": "tangoflux",
+}
+
+
 def get_adapter(name: str) -> Any:
-    if name not in ADAPTERS:
+    canonical = _ADAPTER_ALIASES.get(name, name)
+    if canonical not in ADAPTERS:
         raise ValueError(f"unknown model adapter `{name}` (available: {', '.join(sorted(ADAPTERS))})")
-    return ADAPTERS[name]
+    return ADAPTERS[canonical]

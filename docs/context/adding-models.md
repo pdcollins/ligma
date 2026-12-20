@@ -25,10 +25,10 @@ Before writing code, distill the model's official `diffusers`/inference API and 
 ## 2. Rust Core Registry, Capabilities & Presets
 
 1. **[`src/project.rs`](../../src/project.rs):**
-   - Add variant to `ModelAdapter` enum (keep `#[serde(rename_all = "snake_case")]` stable).
-   - Update `ModelAdapter::id()`, `ModelAdapter::label()`, and `ModelAdapter::infer_for_model(kind, model_id)` (ensure case-insensitive substring matching doesn't collide with existing models).
-   - Update `ModelAdapter::capabilities(model_id)` (`uses_prompt`, `supports_negative_prompt`, `supports_guidance`, `supports_true_cfg`, `supports_flow_shift`, `supports_scheduler`, `supports_lora`, `supports_prompt_format`, `supports_frames`, `max_references`, etc.).
-   - If the model supports negative prompt expansion via Local LLM, add it to the negative-prompt check in `WorkItem::needs_prompt_expansion()`.
+   - Add variant to `ModelAdapter` enum. **Serde wire-ID trap:** `#[serde(rename_all = "snake_case")]` splits on every capital letter (e.g., `MmAudio` → `mm_audio`, `AudioLdm2` → `audio_ldm2`, `MiniMaxH3` → `mini_max_h3`). Whenever `snake_case` differs from `ModelAdapter::id()`, add an explicit `#[serde(rename = "<id>")]` so serialized JSON matches Python's `ADAPTERS` key verbatim, and add the new variant to the serde wire-ID parity list in `project::tests::infer_for_model_routes_all_supported_families_cleanly`.
+   - Update `ModelAdapter::id()`, `ModelAdapter::label()`, `ModelAdapter::supported_categories(model_id)` (return multiple categories like `[VideoGeneration, AudioGeneration]` for omni/joint models so they appear in every applicable dropdown), `ModelAdapter::infer_for_model(kind, model_id)`, and `ModelAdapter::infer_for_audio_model(model_id)` if audio-capable (ensure case-insensitive substring matching doesn't collide with existing models).
+   - Update `ModelAdapter::capabilities(model_id)` (`uses_prompt`, `uses_negative_prompt`, `uses_guidance_scale`, `uses_true_cfg_scale`, `uses_flow_shift`, `uses_scheduler`, `uses_lora_weights`, `uses_prompt_format`, `uses_video_timing`, `is_audio_model`, `is_video_conditioned_audio`, etc.), plus `WorkItem::has_builtin_video_audio()` if the video model natively outputs synchronized audio.
+   - If the model supports negative prompt expansion via Local LLM, verify `WorkItem::needs_prompt_expansion()` / `VideoAudioConfig::needs_prompt_expansion()`.
    - If the model introduces a new `PromptFormat` or tuning field, add it with `#[serde(default)]` for backwards compatibility with existing `project.json` files.
 2. **[`src/workspace.rs`](../../src/workspace.rs):**
    - Add Aspect Ratio (`16:9`, `9:16`, `1:1`) × Size (`Small`, `Medium`, `Large`) pixel-aligned presets in `preset_dimensions_for_model()`.
@@ -39,8 +39,9 @@ Before writing code, distill the model's official `diffusers`/inference API and 
    - Add auto-remediation rules in `auto_adjust_system_for_queue()` (for the preflight modal's one-click fix).
    - Add unit test coverage in `src/hardware.rs` tests.
 4. **[`src/hf/cache.rs`](../../src/hf/cache.rs):**
-   - Add repo-name keywords to `infer_model_category()` so downloaded HF snapshots and Hub search results auto-categorize cleanly into `ImageGeneration`, `VideoGeneration`, or `LocalInference`.
-   - Add/update cache categorization unit test if keyword ordering is subtle (e.g. Qwen image vs Qwen LLM).
+   - Add pipeline class name(s) (from `model_index.json` / `modular_model_index.json` `_class_name` or `config.json` `architectures`/`model_type`) to `adapter_from_pipeline_class()` so HF Search `Supported only` filtering and local cache inspection recognize both official repos and custom-named fine-tunes.
+   - Add repo-name keywords to `detect_supported_repo_id()` and `classify_model()` (keep audio markers checked before video markers so V2A Foley models like `HunyuanVideo-Foley` classify as `AudioGeneration`).
+   - Add/update cache categorization & support unit tests if keyword ordering or manifest layout (`modular_model_index.json`) is subtle.
 
 ---
 
@@ -61,8 +62,9 @@ Before writing code, distill the model's official `diffusers`/inference API and 
    - Implement `run_item(project_root, system, item, resolved_inputs, emit_status, emit_progress, cancel_check)` reusing helpers from `worker/common.py` (`load_pil_image`, `resize_to_multiple`, `apply_offload`, `resolve_device_and_dtype`, etc.).
    - Emit step progress (`emit_progress(step, total, msg)`) via pipeline `callback_on_step_end` and honor `cancel_check()` between steps.
    - Cache/reuse the loaded pipeline across consecutive items using the same `(adapter, model_id, device, dtype, offload, quant)` and free VRAM cleanly when switching models.
-2. **Register in [`worker/adapters/__init__.py`](../../worker/adapters/__init__.py):**
-   - Import the module and map `ModelAdapter::id()` → module in `ADAPTERS`.
+2. **Register in [`worker/adapters/__init__.py`](../../worker/adapters/__init__.py) & [`worker/tests/test_worker.py`](../../worker/tests/test_worker.py):**
+   - Import the module and map the exact `ModelAdapter::id()` (which must match `serde_json::to_string(&adapter)`) → module in `ADAPTERS`.
+   - Implement `run_audio(...)` as well as `run_item(...)` if the model supports audio generation or extraction, and add the adapter key to `expected` in `test_all_registered_adapters_expose_load_and_run_callables`.
 3. **Python / system dependencies (if new packages or minimum versions are needed):**
    - Update [`src/deps.rs`](../../src/deps.rs) (`check_dependencies` probes + one-click installer package list).
    - Update [`docs/dependencies.md`](../dependencies.md) in the same change.

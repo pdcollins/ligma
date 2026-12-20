@@ -793,10 +793,12 @@ pub(crate) fn context_menu_overlay(
             work_item_id,
             input_idx,
             rel_path,
+            is_audio,
         } => {
             let id_prev = work_item_id.clone();
             let id_rm = work_item_id.clone();
             let idx_copy = *input_idx;
+            let is_audio_copy = *is_audio;
 
             let mut c = col()
                 .key("ref-context-menu")
@@ -815,10 +817,17 @@ pub(crate) fn context_menu_overlay(
                     t.hover,
                     move |s| {
                         s.context_menu = None;
-                        s.select_tree_node(TreeSelection::WorkItemInput {
-                            work_item_id: id_prev.clone(),
-                            input_idx: idx_copy,
-                        });
+                        if is_audio_copy {
+                            s.select_tree_node(TreeSelection::WorkItemAudioInput {
+                                work_item_id: id_prev.clone(),
+                                input_idx: idx_copy,
+                            });
+                        } else {
+                            s.select_tree_node(TreeSelection::WorkItemInput {
+                                work_item_id: id_prev.clone(),
+                                input_idx: idx_copy,
+                            });
+                        }
                     },
                 ));
 
@@ -850,12 +859,20 @@ pub(crate) fn context_menu_overlay(
                     s.context_menu = None;
                     if let Some(h) = s.active_project.as_mut()
                         && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_rm)
-                        && idx_copy < wi.inputs.len()
                     {
-                        wi.remove_input(idx_copy);
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                        s.spawn_save_project();
+                        if is_audio_copy {
+                            if idx_copy < wi.audio.inputs.len() {
+                                wi.audio.remove_input(idx_copy);
+                                s.sync_json_editor_from_selection();
+                                s.mark_project_dirty();
+                                s.spawn_save_project();
+                            }
+                        } else if idx_copy < wi.inputs.len() {
+                            wi.remove_input(idx_copy);
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                            s.spawn_save_project();
+                        }
                     }
                 },
             ))
@@ -1668,13 +1685,16 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
     }
 
     let starter_model_id = "black-forest-labs/FLUX.2-klein-4B";
+    let starter_incomplete = s.is_model_incomplete(starter_model_id);
     let cached_starter_name = s
         .hf_cached_models
         .iter()
-        .find(|m| m.repo_id.eq_ignore_ascii_case(starter_model_id))
+        .find(|m| !m.incomplete && m.supported && m.repo_id.eq_ignore_ascii_case(starter_model_id))
         .or_else(|| {
             s.hf_cached_models.iter().find(|m| {
-                m.category == ModelCategory::ImageGeneration
+                !m.incomplete
+                    && m.supported
+                    && m.category == ModelCategory::ImageGeneration
                     && m.repo_id.to_ascii_lowercase().contains("flux")
             })
         })
@@ -1966,12 +1986,16 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                         .child(
                             text(if let Some(cached) = &cached_starter_name {
                                 format!("Image model already cached: {cached}")
+                            } else if starter_incomplete {
+                                format!("Incomplete download detected: {starter_model_id} (resume to finish missing weights)")
                             } else {
                                 format!("Recommended: {starter_model_id}")
                             })
                             .font(type_::MONO_CAPTION)
                             .color(if has_cached_image_model {
                                 ok_color
+                            } else if starter_incomplete {
+                                warn_color
                             } else {
                                 accent
                             })
@@ -1995,6 +2019,8 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                             "tour-download-starter",
                             if is_running {
                                 "Downloading..."
+                            } else if starter_incomplete {
+                                "Resume FLUX.2-klein-4B"
                             } else {
                                 "Download FLUX.2-klein-4B"
                             },

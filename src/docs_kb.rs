@@ -100,14 +100,51 @@ pub const KB_ARTICLES: &[KbArticle] = &[
 • HiDream-I1 (`Full` / `Dev` / `Fast`): 17B MIT-licensed sparse DiT (`HiDreamImagePipeline`) with Llama-3.1 + T5 + CLIP; supports 4-bit NF4 and LoRA.",
             },
             KbSection {
-                heading: "Video Models: Wan 2.2, LTX-2 / LTX-Video, HunyuanVideo & CogVideoX",
+                heading: "Video Models: Wan 2.2, MiniMax-H3, LTX-2 / LTX-Video, HunyuanVideo & CogVideoX",
                 body: "• Wan 2.2 / 2.1 (`TI2V-5B`, `I2V-A14B`): T2V, I2V, and FLF2V with FP32 `AutoencoderKLWan`, `4n+1` frames, UniPC/FlowMatch schedulers, and dual CFG on A14B.\n\
-• Lightricks LTX-2 / 2.3 / 2.5 & LTX-Video: Fast T2V/I2V on `8n+1` frames & 32 px grid (`LTX2Pipeline` / `LTXPipeline`). LTX-2.x synthesizes synchronized video + audio directly into MP4; LTX-Video 2B runs fast on 8–12 GB GPUs.\n\
+• MiniMax-H3 (`MiniMaxAI/MiniMax-H3`): Omni-modal `ModularPipeline` (`t2va`, `fl2va`, `ref2va` with image/video/audio references) generating 24 fps video (`17n+5` frames, 5–15s, 32 px grid, guidance-distilled) + synchronized 32 kHz stereo audio. Uses `ComponentsManager` CPU offload for its partitioned 61.7 GB transformers and can be selected in both Video and Audio dropdowns.\n\
+• Lightricks LTX-2 / 2.3 / 2.5 & LTX-Video: Fast T2V/I2V on `8n+1` frames & 32 px grid (`LTX2Pipeline` / `LTXPipeline`). LTX-2.x synthesizes synchronized video + audio directly into MP4 and is selectable in both Video and Audio dropdowns; LTX-Video 2B runs fast on 8–12 GB GPUs.\n\
 • Tencent HunyuanVideo-1.5 & HunyuanVideo: Cinematic 480p/720p T2V & I2V (`HunyuanVideo15Pipeline`, `4n+1` frames, VAE tiling, consumer-GPU friendly 8.3B v1.5).\n\
 • CogVideoX / 1.5 (`2b`, `5b`, `5b-I2V`): Prompt-faithful 2B/5B T2V & I2V (`CogVideoXPipeline`, `4n+1` frames, 8/16 fps) running cleanly on 12–16 GB GPUs with offload + VAE tiling.",
             },
+            KbSection {
+                heading: "Audio Models & Video Soundtracks",
+                body: "• Video-to-Audio Foley: `MMAudio` (`hkchengrex/MMAudio`) and `HunyuanVideo-Foley` (`tencent/HunyuanVideo-Foley`) analyze the rendered video frames to synthesize frame-locked sound effects.\n\
+• Text-to-Audio, SFX & Ambience: `Stable Audio Open 1.0 / Small`, `AudioLDM 2` / `MusicLDM` (`cvssp/audioldm2-large`), and `TangoFlux`.\n\
+• Music & Speech: `MusicGen` (`facebook/musicgen-small/medium/large`, `stereo-*`, `melody` with Audio Reference conditioning) and `Bark` (`suno/bark-small`, `suno/bark` with speaker presets).\n\
+See the dedicated Audio Generation & Video Soundtracks article for workflow, merging, and tuning details.",
+            },
         ],
-        related: &["diffusion", "local-llm", "hardware", "work-items"],
+        related: &["audio", "diffusion", "local-llm", "hardware", "work-items"],
+    },
+    KbArticle {
+        id: "audio",
+        category: "Models",
+        title: "Audio Generation & Video Soundtracks",
+        summary: "Adding synthesized soundtracks, Foley, music, or speech to Video work items with automatic duration inference and FFmpeg muxing.",
+        sections: &[
+            KbSection {
+                heading: "Collapsible Audio Section in Video Work Items",
+                body: "Every Video (`VID`) work item includes a collapsible `Audio` section directly below `References` and above `Output`. Flip its inline toggle ON to expand its full authoring tree: `Prompt`, `Negative Prompt` (shown for CFG-capable models), `Prompt Expansion`, `Expanded Prompt`, `Expanded Negative Prompt`, `Tuning` (Simple / Advanced JSON), and `References` (optional `.wav`/`.mp3`/`.flac`/`.ogg` conditioning clips for melody or style).",
+            },
+            KbSection {
+                heading: "Automatic Video Inference & Post-Video Execution",
+                body: "Dedicated audio models run automatically **after** the video finishes rendering—ligma unloads the video pipeline first to free 100% of VRAM, probes the rendered MP4 for its exact duration and framerate, and passes those values (plus the rendered video itself for V2A Foley models like `MMAudio` and `HunyuanVideo-Foley`) directly to the audio adapter.\n\
+Because duration, FPS, and resolution are inferred automatically from the video, Simple Audio Tuning hides those redundant fields and shows a read-only summary instead.",
+            },
+            KbSection {
+                heading: "Built-In Video Audio, Multi-Function Models & Replace / Mix Merging",
+                body: "• Multi-function models like `MiniMaxAI/MiniMax-H3` and `LTX-2 / 2.3 / 2.5` synthesize joint video + audio natively when `Audio` is OFF (`built-in (MiniMax-H3)` / `built-in (LTX-2)` badge), AND also appear in the **Audio** dropdown on *any* Video work item (for example, using `MiniMax-H3` `ref2va` to extract a 32 kHz stereo soundtrack conditioned on a rendered `Wan 2.2` clip).\n\
+• When `Audio` is ON, ligma merges the synthesized WAV into the final MP4 via FFmpeg:\n\
+  - **Replace Audio**: replaces any existing audio stream with the generated track.\n\
+  - **Mix with Video Audio**: blends the generated track with the video's original soundtrack (`amix`), honoring your **Audio Gain (dB)** offset (`-24 dB` to `+12 dB`).",
+            },
+            KbSection {
+                heading: "Audio Prompt Expansion with Video Context",
+                body: "Enabling `Prompt Expansion` inside the `Audio` section instructs the local `llama-server` LLM using ligma's embedded audio prompting guide AND injects the parent video's prompt as visual context—producing rich sonic descriptions (foreground Foley, ambience, acoustic space, and music cues) tailored to your selected audio model.",
+            },
+        ],
+        related: &["models", "work-items", "local-llm", "dependencies"],
     },
     KbArticle {
         id: "diffusion",
@@ -222,14 +259,14 @@ When you run the queue, ligma automatically sorts dependencies in topological or
 • Restoring an Output lets you choose **Restore Entire Chain** vs **Restore Single Work Item** (with optional default preference in Settings).",
             },
             KbSection {
-                heading: "Preview Zoom/Pan, Video Playback, Resource Monitor & Welcome Tour",
+                heading: "Preview Zoom/Pan, Native MP4 Video/Audio Player, Resource Monitor & Welcome Tour",
                 body: "• Preview Zoom & Pan: Scroll the mouse wheel or use the `-` / slider / `+` / `Reset` controls on the Preview bar (`100%`–`600%`). When zoomed in, left-click drag pans around the image or video; at `100%` fit view, dragging links the preview into work items.\n\
-• Video Previews: Generated `.mp4` / `.webm` clips decode off the UI thread with inline Play/Pause, timeline scrubbing, and zoom/pan support.\n\
+• Native MP4 Video & Audio Previews: Generated `.mp4` / `.mov` videos play directly inside the Preview pane via Rune's hardware-accelerated media player (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux) with Play/Pause, click-and-drag timeline scrubbing, Loop On/Off toggle, Mute button, and a 0%–100% volume slider (persisted in Settings). Standalone audio files (`.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`) also play natively in-app, with an `Open in System Player` fallback whenever a codec or GStreamer plugin is missing.\n\
 • Working Queue & Live Resource Monitor: The bottom-right Working Queue hosts Run Queue, live progress, failed Error Reports (selectable/exportable), and a live GPU / VRAM / RAM / CPU utilization bar anchored to the bottom.\n\
-• Welcome Tour, Suggested Models & Hugging Face Sign-In: First-time users are guided through dependencies, browser-assisted Hugging Face Sign In / Account Creation, downloading a lightweight starter model (`FLUX.2-klein-4B`), and scaffolding an \"Orange Cat by the Fireplace\" test project. In the Hugging Face drawer, **Suggested Models** (`None` by default; switch to `Auto` or any VRAM tier) lists curated open-weight image and text models that fit your hardware without requiring a Hugging Face login. Relaunch the tour anytime from Settings → Welcome Tour.",
+• Welcome Tour, Suggested Models & Hugging Face Manager: First-time users are guided through dependencies, browser-assisted Hugging Face Sign In / Account Creation, downloading a lightweight starter model (`FLUX.2-klein-4B`), and scaffolding an \"Orange Cat by the Fireplace\" test project. In the Hugging Face drawer, **Search & Download** defaults to **Supported only** (showing models matching ligma's image/video/audio adapters or `llama-server` GGUF, with a one-click toggle to browse all Hub models including custom-named fine-tunes), **Suggested Models** (`None` by default; switch to `Auto` or any VRAM tier) lists curated ungated picks, and **Downloaded Models** inspects `model_index.json` / `config.json` on disk so custom-named fine-tunes auto-route to the right adapter while unsupported cached checkpoints appear greyed out with an `Unsupported` badge (and remain deletable). Relaunch the tour anytime from Settings → Welcome Tour.",
             },
         ],
-        related: &["models", "diffusion", "system-config"],
+        related: &["models", "audio", "diffusion", "system-config"],
     },
     KbArticle {
         id: "dependencies",
@@ -250,11 +287,13 @@ Fix: Open the Settings menu (top-left gear icon) → scroll to Dependencies → 
 • Transformers (`transformers`): Runs the language/vision encoders (Qwen3, Qwen3-VL, Qwen2.5-VL, UMT5-XXL).\n\
 • Accelerate (`accelerate`): Coordinates CPU/GPU memory offloading.\n\
 • BitsAndBytes & GGUF: Enable 4-bit NF4 and K-quant weight loading for 12–16 GB VRAM.\n\
-• Pillow, OpenCV & FFmpeg (`imageio-ffmpeg`): Handle image resizing, video frame encoding, and lossless clip concatenation.\n\
+• Pillow, OpenCV & FFmpeg (`imageio-ffmpeg`): Handle image resizing, video frame encoding, lossless clip concatenation, and video+audio MP4 muxing.\n\
+• Audio Stack (`torchaudio`, `soundfile`, `scipy`, `torchsde`): Installed automatically in `.venv/` for `Stable Audio`, `AudioLDM 2`, `MusicGen`, and `Bark`. Optional V2A/flow packages (`mmaudio`, `HunyuanVideo-Foley`, `TangoFlux`) can be installed into `.venv/` when using those checkpoints.\n\
+• Native Video Preview (Linux GStreamer): macOS (AVFoundation) and Windows (Media Foundation) work out of the box; on Linux, install GStreamer runtime plugins (`gstreamer`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`, `gst-libav`) for native MP4 playback.\n\
 • `llama.cpp` (`llama-server`): Optional fast C++ server for local GGUF LLM prompt expansion.",
             },
         ],
-        related: &["overview", "hardware", "local-llm", "networking"],
+        related: &["overview", "audio", "hardware", "local-llm", "networking"],
     },
     KbArticle {
         id: "networking",
@@ -336,5 +375,7 @@ mod tests {
         let bf16_hits = search_articles("bfloat16");
         assert!(bf16_hits.iter().any(|a| a.id == "system-config"));
         assert!(bf16_hits.iter().any(|a| a.id == "hardware"));
+        let audio_hits = search_articles("HunyuanVideo-Foley");
+        assert!(audio_hits.iter().any(|a| a.id == "audio"));
     }
 }

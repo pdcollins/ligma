@@ -7,8 +7,8 @@ use std::path::Path;
 use rune::Image;
 
 use crate::project::{
-    InputRole, ModelAdapter, ModelTuning, Project, PromptFormat, SystemConfig, WorkInput, WorkItem,
-    WorkItemKind,
+    AudioTuning, InputRole, ModelAdapter, ModelTuning, Project, PromptFormat, SystemConfig,
+    VideoAudioConfig, WorkInput, WorkItem, WorkItemKind,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,6 +32,15 @@ pub enum TreeSelection {
         work_item_id: String,
         input_idx: usize,
     },
+    WorkItemAudioPrompt(String),
+    WorkItemAudioExpandedPrompt(String),
+    WorkItemAudioNegative(String),
+    WorkItemAudioExpandedNegativePrompt(String),
+    WorkItemAudioConfig(String),
+    WorkItemAudioInput {
+        work_item_id: String,
+        input_idx: usize,
+    },
     PromptFile(String),
     OutputFile(String),
 }
@@ -46,6 +55,14 @@ impl TreeSelection {
             | TreeSelection::WorkItemConfig(id)
             | TreeSelection::WorkItemInput {
                 work_item_id: id, ..
+            }
+            | TreeSelection::WorkItemAudioPrompt(id)
+            | TreeSelection::WorkItemAudioExpandedPrompt(id)
+            | TreeSelection::WorkItemAudioNegative(id)
+            | TreeSelection::WorkItemAudioExpandedNegativePrompt(id)
+            | TreeSelection::WorkItemAudioConfig(id)
+            | TreeSelection::WorkItemAudioInput {
+                work_item_id: id, ..
             } => Some(id.as_str()),
             _ => None,
         }
@@ -54,7 +71,9 @@ impl TreeSelection {
     pub fn supports_simple_mode(&self) -> bool {
         matches!(
             self,
-            TreeSelection::SystemConfig | TreeSelection::WorkItemConfig(_)
+            TreeSelection::SystemConfig
+                | TreeSelection::WorkItemConfig(_)
+                | TreeSelection::WorkItemAudioConfig(_)
         )
     }
 
@@ -107,6 +126,48 @@ impl TreeSelection {
                     .map(|w| w.name.as_str())
                     .unwrap_or(work_item_id.as_str());
                 format!("Reference — {name}")
+            }
+            TreeSelection::WorkItemAudioPrompt(id) => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Audio Prompt — {name}")
+            }
+            TreeSelection::WorkItemAudioExpandedPrompt(id) => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Audio Expanded Prompt — {name}")
+            }
+            TreeSelection::WorkItemAudioNegative(id) => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Audio Negative Prompt — {name}")
+            }
+            TreeSelection::WorkItemAudioExpandedNegativePrompt(id) => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Audio Expanded Negative Prompt — {name}")
+            }
+            TreeSelection::WorkItemAudioConfig(id) => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(id.as_str());
+                format!("Audio Tuning — {name}")
+            }
+            TreeSelection::WorkItemAudioInput { work_item_id, .. } => {
+                let name = project
+                    .and_then(|p| p.work_items.iter().find(|w| w.id == *work_item_id))
+                    .map(|w| w.name.as_str())
+                    .unwrap_or(work_item_id.as_str());
+                format!("Audio Reference — {name}")
             }
             TreeSelection::PromptFile(rel) => format!("File — {rel}"),
             TreeSelection::OutputFile(rel) => format!("Output — {rel}"),
@@ -255,6 +316,10 @@ pub enum PreviewContent {
         rel_path: String,
         bytes_len: u64,
     },
+    Audio {
+        rel_path: String,
+        bytes_len: u64,
+    },
     Report(ExecutionReport),
 }
 
@@ -306,6 +371,49 @@ impl WorkItemConfigPatch {
     }
 }
 
+/// JSON projection edited when a video WorkItem's `Audio -> Tuning` node is selected in Advanced mode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkItemAudioConfigPatch {
+    pub enabled: bool,
+    pub adapter: ModelAdapter,
+    pub model_id: String,
+    pub expand_prompt: bool,
+    pub expand_negative_prompt: bool,
+    pub inputs: Vec<WorkInput>,
+    pub tuning: AudioTuning,
+}
+
+impl Default for WorkItemAudioConfigPatch {
+    fn default() -> Self {
+        Self::from_audio(&VideoAudioConfig::default())
+    }
+}
+
+impl WorkItemAudioConfigPatch {
+    pub fn from_audio(audio: &VideoAudioConfig) -> Self {
+        Self {
+            enabled: audio.enabled,
+            adapter: audio.adapter,
+            model_id: audio.model_id.clone(),
+            expand_prompt: audio.expand_prompt,
+            expand_negative_prompt: audio.expand_negative_prompt,
+            inputs: audio.inputs.clone(),
+            tuning: audio.tuning.clone(),
+        }
+    }
+
+    pub fn apply_to(self, audio: &mut VideoAudioConfig) {
+        audio.enabled = self.enabled;
+        audio.adapter = self.adapter;
+        audio.model_id = self.model_id;
+        audio.expand_prompt = self.expand_prompt;
+        audio.expand_negative_prompt = self.expand_negative_prompt;
+        audio.inputs = self.inputs;
+        audio.tuning = self.tuning;
+    }
+}
+
 /// Produces the initial text for the bottom workspace editor given a `TreeSelection`.
 pub fn serialize_selection_for_editor(project: &Project, sel: &TreeSelection) -> Option<String> {
     match sel {
@@ -343,6 +451,41 @@ pub fn serialize_selection_for_editor(project: &Project, sel: &TreeSelection) ->
             .iter()
             .find(|w| w.id == *work_item_id)
             .map(|w| w.input_description(*input_idx).to_owned()),
+        TreeSelection::WorkItemAudioPrompt(id) => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|w| w.audio.prompt.clone()),
+        TreeSelection::WorkItemAudioExpandedPrompt(id) => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|w| w.audio.expanded_prompt.clone().unwrap_or_default()),
+        TreeSelection::WorkItemAudioNegative(id) => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|w| w.audio.negative_prompt.clone()),
+        TreeSelection::WorkItemAudioExpandedNegativePrompt(id) => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *id)
+            .map(|w| w.audio.expanded_negative_prompt.clone().unwrap_or_default()),
+        TreeSelection::WorkItemAudioConfig(id) => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *id)
+            .and_then(|w| {
+                serde_json::to_string_pretty(&WorkItemAudioConfigPatch::from_audio(&w.audio)).ok()
+            }),
+        TreeSelection::WorkItemAudioInput {
+            work_item_id,
+            input_idx,
+        } => project
+            .work_items
+            .iter()
+            .find(|w| w.id == *work_item_id)
+            .map(|w| w.audio.input_description(*input_idx).to_owned()),
         TreeSelection::None | TreeSelection::PromptFile(_) | TreeSelection::OutputFile(_) => None,
     }
 }
@@ -416,6 +559,62 @@ pub fn apply_editor_text(
                 .find(|w| w.id == *work_item_id)
                 .ok_or_else(|| format!("Work item `{work_item_id}` not found"))?;
             item.set_input_description(*input_idx, text.to_owned());
+            Ok(())
+        }
+        TreeSelection::WorkItemAudioPrompt(id) => {
+            let item = project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == *id)
+                .ok_or_else(|| format!("Work item `{id}` not found"))?;
+            if item.audio.prompt != text {
+                item.audio.prompt = text.to_owned();
+                item.audio.expanded_prompt = None;
+                item.audio.expanded_negative_prompt = None;
+                item.audio.expanded_source_hash = None;
+            }
+            Ok(())
+        }
+        TreeSelection::WorkItemAudioExpandedPrompt(_)
+        | TreeSelection::WorkItemAudioExpandedNegativePrompt(_) => Ok(()),
+        TreeSelection::WorkItemAudioNegative(id) => {
+            let item = project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == *id)
+                .ok_or_else(|| format!("Work item `{id}` not found"))?;
+            if item.audio.negative_prompt != text {
+                item.audio.negative_prompt = text.to_owned();
+                item.audio.expanded_negative_prompt = None;
+                item.audio.expanded_source_hash = None;
+            }
+            Ok(())
+        }
+        TreeSelection::WorkItemAudioConfig(id) => {
+            let patch: WorkItemAudioConfigPatch = serde_json::from_str(text)
+                .map_err(|e| format!("Invalid Audio Tuning JSON: {e}"))?;
+            let mut candidate = project.clone();
+            let item = candidate
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == *id)
+                .ok_or_else(|| format!("Work item `{id}` not found"))?;
+            patch.apply_to(&mut item.audio);
+            candidate.validate().map_err(|e| e.to_string())?;
+            *project = candidate;
+            Ok(())
+        }
+        TreeSelection::WorkItemAudioInput {
+            work_item_id,
+            input_idx,
+        } => {
+            let item = project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == *work_item_id)
+                .ok_or_else(|| format!("Work item `{work_item_id}` not found"))?;
+            item.audio
+                .set_input_description(*input_idx, text.to_owned());
             Ok(())
         }
         TreeSelection::None | TreeSelection::PromptFile(_) | TreeSelection::OutputFile(_) => Ok(()),
@@ -568,6 +767,17 @@ pub fn dimensions_for_preset(
             (Square1x1, Medium) => (704, 704),
             (Square1x1, Large) => (960, 960),
         },
+        ModelAdapter::MiniMaxH3 => match (aspect, size) {
+            (Landscape16x9, Small) => (768, 448),
+            (Landscape16x9, Medium) => (1024, 576),
+            (Landscape16x9, Large) => (1280, 768),
+            (Portrait9x16, Small) => (448, 768),
+            (Portrait9x16, Medium) => (576, 1024),
+            (Portrait9x16, Large) => (768, 1280),
+            (Square1x1, Small) => (640, 640),
+            (Square1x1, Medium) => (768, 768),
+            (Square1x1, Large) => (1024, 1024),
+        },
         ModelAdapter::HunyuanVideo => match (aspect, size) {
             (Landscape16x9, Small) => (640, 368),
             (Landscape16x9, Medium) => (848, 480),
@@ -590,7 +800,15 @@ pub fn dimensions_for_preset(
             (Square1x1, Medium) => (640, 640),
             (Square1x1, Large) => (768, 768),
         },
-        ModelAdapter::VideoConcat | ModelAdapter::Mock => match (aspect, size) {
+        ModelAdapter::VideoConcat
+        | ModelAdapter::Mock
+        | ModelAdapter::StableAudio
+        | ModelAdapter::AudioLdm2
+        | ModelAdapter::MusicGen
+        | ModelAdapter::MmAudio
+        | ModelAdapter::HunyuanFoley
+        | ModelAdapter::TangoFlux
+        | ModelAdapter::Bark => match (aspect, size) {
             (Landscape16x9, Small) => (768, 432),
             (Landscape16x9, Medium) => (1024, 576),
             (Landscape16x9, Large) => (1280, 720),
@@ -635,10 +853,17 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
         ModelAdapter::Sd35 => (0.0, 12.0, 4.5),
         ModelAdapter::HiDreamI1 => (0.0, 10.0, 5.0),
         ModelAdapter::Wan22 => (1.0, 10.0, 3.5),
+        ModelAdapter::MiniMaxH3 => (0.0, 10.0, 1.0),
         ModelAdapter::LtxVideo => (1.0, 10.0, 3.0),
         ModelAdapter::HunyuanVideo => (1.0, 10.0, 6.0),
         ModelAdapter::CogVideoX => (1.0, 12.0, 6.0),
-        ModelAdapter::VideoConcat | ModelAdapter::Mock => (0.0, 10.0, 3.5),
+        ModelAdapter::StableAudio => (1.0, 15.0, 7.0),
+        ModelAdapter::AudioLdm2 => (1.0, 10.0, 3.5),
+        ModelAdapter::MusicGen => (1.0, 10.0, 3.0),
+        ModelAdapter::MmAudio | ModelAdapter::HunyuanFoley | ModelAdapter::TangoFlux => {
+            (1.0, 10.0, 4.5)
+        }
+        ModelAdapter::Bark | ModelAdapter::VideoConcat | ModelAdapter::Mock => (0.0, 10.0, 3.5),
     }
 }
 
@@ -656,11 +881,87 @@ pub fn steps_range(adapter: ModelAdapter) -> (u32, u32, u32) {
         ModelAdapter::Sd35 => (4, 60, 28),
         ModelAdapter::HiDreamI1 => (8, 60, 28),
         ModelAdapter::Wan22 => (10, 60, 30),
+        ModelAdapter::MiniMaxH3 => (10, 60, 50),
         ModelAdapter::LtxVideo => (8, 60, 30),
         ModelAdapter::HunyuanVideo => (10, 60, 30),
         ModelAdapter::CogVideoX => (10, 60, 50),
-        ModelAdapter::VideoConcat | ModelAdapter::Mock => (1, 50, 8),
+        ModelAdapter::StableAudio | ModelAdapter::AudioLdm2 => (10, 200, 100),
+        ModelAdapter::MmAudio | ModelAdapter::TangoFlux => (10, 60, 25),
+        ModelAdapter::HunyuanFoley => (10, 60, 30),
+        ModelAdapter::MusicGen
+        | ModelAdapter::Bark
+        | ModelAdapter::VideoConcat
+        | ModelAdapter::Mock => (1, 50, 8),
     }
+}
+
+/// Audio-model-specific `(min, max, default)` steps range, accounting for fast variants like `stable-audio-open-small`.
+pub fn audio_steps_range(adapter: ModelAdapter, model_id: &str) -> (u32, u32, u32) {
+    let lower = model_id.to_ascii_lowercase();
+    if adapter == ModelAdapter::StableAudio && lower.contains("small") {
+        (4, 24, 8)
+    } else {
+        steps_range(adapter)
+    }
+}
+
+/// Audio-model-specific `(min, max, default)` guidance range.
+pub fn audio_guidance_range(adapter: ModelAdapter, model_id: &str) -> (f32, f32, f32) {
+    let lower = model_id.to_ascii_lowercase();
+    if adapter == ModelAdapter::AudioLdm2 && lower.contains("musicldm") {
+        (1.0, 10.0, 2.0)
+    } else {
+        guidance_range(adapter)
+    }
+}
+
+/// Audio sampling temperature `(min, max, default)` for autoregressive audio models (`MusicGen`, `Bark`).
+pub fn audio_temperature_range(adapter: ModelAdapter) -> (f32, f32, f32) {
+    match adapter {
+        ModelAdapter::Bark => (0.1, 1.5, 0.7),
+        _ => (0.1, 2.0, 1.0),
+    }
+}
+
+/// Audio Top-K `(min, max, default)` for `MusicGen`.
+pub fn audio_top_k_range() -> (u32, u32, u32) {
+    (10, 500, 250)
+}
+
+/// Curated Suno Bark voice presets `(value, label, tooltip)`.
+pub fn bark_voice_presets() -> &'static [(&'static str, &'static str, &'static str)] {
+    &[
+        (
+            "",
+            "Auto (Model Default)",
+            "Let Bark choose voice timbre from prompt context.",
+        ),
+        (
+            "v2/en_speaker_6",
+            "English Narrator (Speaker 6)",
+            "Warm, clear general-purpose English narrator voice.",
+        ),
+        (
+            "v2/en_speaker_9",
+            "English Conversational (Speaker 9)",
+            "Natural female conversational English voice.",
+        ),
+        (
+            "v2/en_speaker_1",
+            "English Deep (Speaker 1)",
+            "Lower-pitched male English voice.",
+        ),
+        (
+            "v2/en_speaker_3",
+            "English Bright (Speaker 3)",
+            "Crisp, expressive English voice.",
+        ),
+        (
+            "v2/en_speaker_7",
+            "English Calm (Speaker 7)",
+            "Measured, calm documentary-style English voice.",
+        ),
+    ]
 }
 
 /// Model-specific Simple Mode `(min, max, default)` flow shift range (snaps to 0.1).
@@ -695,6 +996,18 @@ pub struct VideoTimingSpec {
 /// Returns video frame/FPS preset metadata for video adapters.
 pub fn video_timing_spec(adapter: ModelAdapter) -> VideoTimingSpec {
     match adapter {
+        ModelAdapter::MiniMaxH3 => VideoTimingSpec {
+            frame_label: "Frames (17n+5)",
+            frame_presets: &[
+                (124, "~5.2s"),
+                (175, "~7.3s"),
+                (243, "~10.1s"),
+                (362, "~15.1s"),
+            ],
+            fps_presets: &[24],
+            default_frames: 124,
+            default_fps: 24,
+        },
         ModelAdapter::LtxVideo => VideoTimingSpec {
             frame_label: "Frames (8n+1)",
             frame_presets: &[
@@ -794,6 +1107,19 @@ mod tests {
         let edited = cfg_json.replace("\"seed\": 42", "\"seed\": 999");
         apply_editor_text(&mut p, &cfg_sel, &edited).unwrap();
         assert_eq!(p.work_items[0].tuning.seed, 999);
+
+        // Video Audio prompt + tuning JSON roundtrip.
+        p.work_items.push(WorkItem::new_video("vid-001", "Clip 1"));
+        let ap_sel = TreeSelection::WorkItemAudioPrompt("vid-001".to_owned());
+        apply_editor_text(&mut p, &ap_sel, "soft fireplace crackle").unwrap();
+        assert_eq!(p.work_items[1].audio.prompt, "soft fireplace crackle");
+
+        let ac_sel = TreeSelection::WorkItemAudioConfig("vid-001".to_owned());
+        assert!(ac_sel.supports_simple_mode());
+        let ac_json = serialize_selection_for_editor(&p, &ac_sel).unwrap();
+        let ac_edited = ac_json.replace("\"enabled\": false", "\"enabled\": true");
+        apply_editor_text(&mut p, &ac_sel, &ac_edited).unwrap();
+        assert!(p.work_items[1].audio.enabled);
     }
 
     #[test]
@@ -822,6 +1148,7 @@ mod tests {
             (ModelAdapter::Sd15, 16u32),
             (ModelAdapter::HiDreamI1, 16u32),
             (ModelAdapter::Wan22, 32u32),
+            (ModelAdapter::MiniMaxH3, 32u32),
             (ModelAdapter::LtxVideo, 32u32),
             (ModelAdapter::HunyuanVideo, 16u32),
             (ModelAdapter::CogVideoX, 16u32),

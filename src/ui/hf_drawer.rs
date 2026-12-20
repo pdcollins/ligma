@@ -388,6 +388,7 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
 
     for (idx, item) in models.iter().enumerate() {
         let cached = s.is_model_cached(item.repo_id);
+        let incomplete = s.is_model_incomplete(item.repo_id);
         let downloading_this = s.hf_download.active_repo() == Some(item.repo_id);
         let repo_for_dl = item.repo_id.to_owned();
         let repo_for_ctx = item.repo_id.to_owned();
@@ -399,9 +400,10 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
         } else if downloading_this {
             text("Active").font(type_::MONO_CAPTION).color(accent)
         } else {
+            let btn_label = if incomplete { "Resume" } else { "Get" };
             el().key(format!("hf-suggested-download-{idx}"))
                 .role("button")
-                .label(format!("Download {}", item.repo_id))
+                .label(format!("{btn_label} {}", item.repo_id))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .px(10.0)
@@ -413,7 +415,7 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
                 .press_fill(accent.mix(Color::BLACK, 0.14))
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
-                .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
+                .child(text(btn_label).font(type_::MONO_CAPTION).color(t.knob))
         };
 
         let meta_text = format!(
@@ -559,14 +561,73 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
         ));
     }
 
+    let supported_only = s.hf_search_supported_only;
+    let supported_toggle = tip(
+        el().key("hf-filter-supported")
+            .role("switch")
+            .label("Supported models only")
+            .checked(supported_only)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(7.0)
+            .py(2.0)
+            .radius(radius::SM)
+            .fill(if supported_only {
+                accent.alpha(0.2)
+            } else {
+                t.bg
+            })
+            .hover_fill(if supported_only {
+                accent.alpha(0.3)
+            } else {
+                t.hover
+            })
+            .border(
+                1.0,
+                if supported_only {
+                    accent.alpha(0.6)
+                } else {
+                    t.card_border
+                },
+            )
+            .on_press(|s: &mut State| {
+                s.hf_search_supported_only = !s.hf_search_supported_only;
+            })
+            .child(
+                text(if supported_only {
+                    "Supported only"
+                } else {
+                    "All Hub models"
+                })
+                .font(type_::MONO_CAPTION)
+                .color(if supported_only {
+                    accent
+                } else {
+                    t.text_secondary
+                }),
+            ),
+        tips,
+        "Filter Hub search results to models supported by ligma's adapters or llama-server GGUF. Click to toggle showing all Hub models (including custom-named fine-tunes).",
+    );
+
     let mut section = col()
         .key("hf-search-section")
         .w_full()
         .gap(8.0)
         .child(
-            text("SEARCH & DOWNLOAD")
-                .font(type_::SECTION)
-                .color(t.text_secondary),
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("SEARCH & DOWNLOAD")
+                        .shrink()
+                        .font(type_::SECTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(supported_toggle),
         )
         .child(search_row);
 
@@ -608,6 +669,15 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                 "Video",
                 Some(ModelCategory::VideoGeneration),
                 s.hf_search_filter == Some(ModelCategory::VideoGeneration),
+                tips,
+                t,
+                accent,
+            ))
+            .child(hf_filter_pill(
+                "hf-filter-audio",
+                "Audio",
+                Some(ModelCategory::AudioGeneration),
+                s.hf_search_filter == Some(ModelCategory::AudioGeneration),
                 tips,
                 t,
                 accent,
@@ -692,17 +762,47 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
         );
     }
 
-    let visible = hub::filter_results_by_category(&s.hf_search_results, s.hf_search_filter);
+    let visible = hub::filter_search_results(
+        &s.hf_search_results,
+        s.hf_search_filter,
+        s.hf_search_supported_only,
+    );
+    let hidden_unsupported = if s.hf_search_supported_only {
+        s.hf_search_results.iter().filter(|r| !r.supported).count()
+    } else {
+        0
+    };
     if !visible.is_empty() {
         let mut results_col = col().key("hf-search-results").w_full().gap(6.0);
         for (idx, item) in visible.iter().take(8).enumerate() {
             let cached = s.is_model_cached(&item.repo_id);
+            let incomplete = s.is_model_incomplete(&item.repo_id);
             let downloading_this = s.hf_download.active_repo() == Some(item.repo_id.as_str());
             let repo_for_dl = item.repo_id.clone();
 
-            let mut meta_text = item.category.label().to_owned();
+            let mut meta_text = if item.supported_categories.len() > 1 {
+                item.supported_categories
+                    .iter()
+                    .map(|c| match c {
+                        ModelCategory::VideoGeneration => "Video",
+                        ModelCategory::AudioGeneration => "Audio",
+                        ModelCategory::ImageGeneration => "Image",
+                        ModelCategory::LocalInference => "Local",
+                        ModelCategory::Other => "Other",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            } else {
+                item.category.label().to_owned()
+            };
             if item.gated {
                 meta_text.push_str(" · gated");
+            }
+            if incomplete {
+                meta_text.push_str(" · incomplete");
+            }
+            if !item.supported {
+                meta_text.push_str(" · unsupported");
             }
 
             let right_control = if cached {
@@ -712,24 +812,52 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
             } else if downloading_this {
                 text("Active").font(type_::MONO_CAPTION).color(accent)
             } else {
+                let btn_label = if incomplete { "Resume" } else { "Get" };
                 el().key(format!("hf-download-{idx}"))
                     .role("button")
-                    .label(format!("Download {}", item.repo_id))
+                    .label(format!("{btn_label} {}", item.repo_id))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .px(10.0)
                     .py(4.0)
                     .radius(radius::SM)
                     .center()
-                    .fill(accent)
-                    .hover_fill(accent.mix(Color::WHITE, 0.14))
-                    .press_fill(accent.mix(Color::BLACK, 0.14))
+                    .fill(if item.supported {
+                        accent
+                    } else {
+                        t.control_track
+                    })
+                    .hover_fill(if item.supported {
+                        accent.mix(Color::WHITE, 0.14)
+                    } else {
+                        t.hover
+                    })
+                    .press_fill(if item.supported {
+                        accent.mix(Color::BLACK, 0.14)
+                    } else {
+                        t.press
+                    })
                     .motion(motion::SNAPPY)
                     .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
-                    .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
+                    .child(
+                        text(btn_label)
+                            .font(type_::MONO_CAPTION)
+                            .color(if item.supported { t.knob } else { t.text }),
+                    )
             };
 
             let repo_for_ctx = item.repo_id.clone();
+            let row_tip = if item.supported {
+                format!(
+                    "Right-click `{}` to open on Hugging Face in your browser",
+                    item.repo_id
+                )
+            } else {
+                format!(
+                    "`{}` is not recognized as a supported ligma adapter or GGUF LLM (custom-named fine-tunes of supported architectures may still work once downloaded). Right-click to open on Hugging Face.",
+                    item.repo_id
+                )
+            };
             results_col = results_col.child(tip(
                 row()
                     .key(format!("hf-result-{idx}"))
@@ -741,6 +869,7 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                     .radius(radius::SM)
                     .fill(t.bg)
                     .border(1.0, t.card_border)
+                    .opacity(if item.supported { 1.0 } else { 0.68 })
                     .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
                         s.open_dropdown = None;
                         s.context_menu = Some(ContextMenuState {
@@ -759,7 +888,11 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                             .child(
                                 text(item.repo_id.clone())
                                     .font(type_::MONO_CAPTION)
-                                    .color(t.text)
+                                    .color(if item.supported {
+                                        t.text
+                                    } else {
+                                        t.text_secondary
+                                    })
                                     .truncate(),
                             )
                             .child(
@@ -771,13 +904,20 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                     )
                     .child(right_control),
                 tips,
-                format!(
-                    "Right-click `{}` to open on Hugging Face in your browser",
-                    item.repo_id
-                ),
+                row_tip,
             ));
         }
         section = section.child(results_col);
+    } else if hidden_unsupported > 0 {
+        section = section.child(
+            text(format!(
+                "No supported models matched ({hidden_unsupported} unsupported hidden — click 'Supported only' to view all)."
+            ))
+            .key("hf-search-hidden-note")
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary)
+            .wrap(),
+        );
     }
 
     section
@@ -839,6 +979,7 @@ fn hf_category_group(
         ModelCategory::LocalInference => "hf-cat-local",
         ModelCategory::ImageGeneration => "hf-cat-image",
         ModelCategory::VideoGeneration => "hf-cat-video",
+        ModelCategory::AudioGeneration => "hf-cat-audio",
         ModelCategory::Other => "hf-cat-other",
     };
 
@@ -919,14 +1060,114 @@ fn hf_category_group(
             .child(header_row)
             .child(hairline(t.separator));
 
+        let warn_color = tok::accent(3, true);
         for (idx, model) in items.into_iter().enumerate() {
             let model_for_del = model.clone();
             let model_for_ctx = model.clone();
             let repo_for_ctx = model.repo_id.clone();
+            let repo_for_resume = model.repo_id.clone();
+            let unsupported = !model.supported;
+            let incomplete = model.incomplete;
             let del_tip = format!(
                 "Delete `{}` from your local Hugging Face model cache (asks for confirmation first)",
                 model.repo_id
             );
+            let name_tip = if incomplete {
+                format!(
+                    "{} (Incomplete) · Download was interrupted and weight shards are missing. Click Resume to finish downloading or delete it from cache.",
+                    model.repo_id
+                )
+            } else if unsupported {
+                format!(
+                    "{} (Unsupported) · Not recognized as a supported diffusion/audio adapter or GGUF LLM — kept here so you can inspect disk usage or delete it. Right-click for actions.",
+                    model.repo_id
+                )
+            } else {
+                format!(
+                    "{} · Right-click to open on Hugging Face in browser or delete from cache",
+                    model.repo_id
+                )
+            };
+            let mut name_row = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(4.0)
+                .pr(4.0)
+                .opacity(if unsupported { 0.55 } else { 1.0 })
+                .child(
+                    text(model.repo_id.clone())
+                        .shrink()
+                        .font(type_::MONO_CAPTION)
+                        .color(if unsupported {
+                            t.text_secondary
+                        } else {
+                            t.text
+                        })
+                        .truncate(),
+                );
+            let eff_cats = model.effective_categories();
+            let multi_cat_badge = if eff_cats.len() > 1 && !incomplete && !unsupported {
+                Some(
+                    eff_cats
+                        .iter()
+                        .map(|c| match c {
+                            ModelCategory::VideoGeneration => "Vid",
+                            ModelCategory::AudioGeneration => "Aud",
+                            ModelCategory::ImageGeneration => "Img",
+                            ModelCategory::LocalInference => "LLM",
+                            ModelCategory::Other => "Other",
+                        })
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                )
+            } else {
+                None
+            };
+            if incomplete {
+                name_row = name_row.child(
+                    el().key(format!("hf-incomplete-{group_key}-{idx}"))
+                        .role("button")
+                        .label(format!("Resume incomplete download for {}", model.repo_id))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(warn_color.alpha(0.22))
+                        .hover_fill(warn_color.alpha(0.35))
+                        .on_press(move |s: &mut State| {
+                            s.spawn_hf_download(repo_for_resume.clone());
+                        })
+                        .child(
+                            text("Incomplete · Resume")
+                                .font(type_::MONO_CAPTION)
+                                .color(warn_color),
+                        ),
+                );
+            } else if unsupported {
+                name_row = name_row.child(
+                    el().key(format!("hf-unsupported-{group_key}-{idx}"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(t.control_track)
+                        .child(
+                            text("Unsupported")
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                );
+            } else if let Some(badge) = multi_cat_badge {
+                name_row = name_row.child(
+                    el().key(format!("hf-multicat-{group_key}-{idx}"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(accent.alpha(0.16))
+                        .child(text(badge).font(type_::MONO_CAPTION).color(accent)),
+                );
+            }
             table = table.child(
                 row()
                     .w_full()
@@ -943,24 +1184,7 @@ fn hf_category_group(
                             y: pos.y,
                         });
                     })
-                    .child(
-                        tip(
-                            text(model.repo_id.clone())
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .pr(4.0)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text)
-                                .truncate(),
-                            true,
-                            format!(
-                                "{} · Right-click to open on Hugging Face in browser or delete from cache",
-                                model.repo_id
-                            ),
-                        )
-                        .grow(1.0)
-                        .min_w(0.0),
-                    )
+                    .child(tip(name_row, true, name_tip).grow(1.0).min_w(0.0))
                     .child(
                         el().w(8.0)
                             .h(16.0)
@@ -972,7 +1196,8 @@ fn hf_category_group(
                             .w(size_col_w)
                             .align(Align::End)
                             .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary),
+                            .color(t.text_secondary)
+                            .opacity(if unsupported { 0.55 } else { 1.0 }),
                     )
                     .child(
                         row().w(DELETE_COL_W).h(20.0).center().child(tip(

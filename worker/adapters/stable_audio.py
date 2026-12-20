@@ -1,0 +1,127 @@
+"""Adapter for Stability AI Stable Audio Open (`stabilityai/stable-audio-open-1.0` & `-small`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
+
+from ..common import (
+    CancelledError,
+    apply_offload,
+    configure_torch_runtime,
+    inputs_by_role,
+    load_reference_audio,
+    pick_device,
+    pick_dtype,
+    resolve_audio_negative_prompt,
+    resolve_audio_prompt_text,
+    save_wav,
+    target_audio_duration,
+)
+
+
+def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
+    import torch
+    from diffusers import StableAudioPipeline
+
+    device = pick_device(torch, system)
+    dtype = pick_dtype(torch, system, device)
+    configure_torch_runtime(torch, system, device)
+
+    pipe = StableAudioPipeline.from_pretrained(model_id, torch_dtype=dtype)
+    apply_offload(pipe, torch, system, device)
+    return pipe
+
+
+def run_audio(
+    pipe: Any,
+    project_root: Path,
+    item: dict[str, Any],
+    audio_cfg: dict[str, Any],
+    video_path: Path | None,
+    video_meta: dict[str, Any],
+    audio_resolved_inputs: list[dict[str, Any]],
+    system: dict[str, Any],
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int, str], None],
+    out_wav_path: Path,
+) -> Path:
+    import torch
+
+    tuning = audio_cfg.get("tuning") or {}
+    model_id = str(audio_cfg.get("model_id", ""))
+    is_small = "small" in model_id.lower()
+
+    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    neg = resolve_audio_negative_prompt(audio_cfg)
+    max_dur = 11.0 if is_small else 47.0
+    duration_s = min(max_dur, target_audio_duration(audio_cfg, video_meta))
+
+    default_steps = 8 if is_small else 100
+    steps = max(1, int(tuning.get("steps") or default_steps))
+    guidance = float(7.0 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
+    seed = int(tuning.get("seed", 42))
+
+    def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
+        if is_cancelled():
+            raise CancelledError("cancelled during Stable Audio denoising")
+        on_progress(step_idx + 1, steps, f"Audio (Stable Audio) step {step_idx + 1}/{steps}")
+        return cb_kwargs
+
+    gen = torch.Generator("cpu").manual_seed(seed)
+    call_kwargs: dict[str, Any] = {
+        "prompt": prompt,
+        "num_inference_steps": steps,
+        "guidance_scale": guidance,
+        "audio_end_in_s": float(duration_s),
+        "num_waveforms_per_prompt": 1,
+        "generator": gen,
+        "callback_on_step_end": step_cb,
+    }
+    if neg:
+        call_kwargs["negative_prompt"] = neg
+
+    # Optional Audio-to-Audio conditioning from first audio reference input.
+    ref_paths = inputs_by_role(project_root, audio_resolved_inputs, "audio_reference")
+    if not ref_paths:
+        ref_paths = inputs_by_role(project_root, audio_resolved_inputs, "reference")
+    if ref_paths and ref_paths[0].is_file():
+        sr_target = int(getattr(getattr(pipe, "vae", None), "sampling_rate", 44100))
+        try:
+            ref_arr, ref_sr = load_reference_audio(ref_paths[0], sr_target)
+            call_kwargs["initial_audio_waveforms"] = torch.from_numpy(ref_arr).unsqueeze(0)
+            call_kwargs["initial_audio_sampling_rate"] = ref_sr
+        except Exception:
+            pass
+
+    with torch.inference_mode():
+        result = pipe(**call_kwargs)
+    audio_out = result.audios[0]
+    sample_rate = int(getattr(getattr(pipe, "vae", None), "sampling_rate", 44100))
+    return save_wav(out_wav_path, audio_out, sample_rate)
+
+
+def run_item(
+    pipe: Any,
+    project_root: Path,
+    item: dict[str, Any],
+    resolved_inputs: list[dict[str, Any]],
+    system: dict[str, Any],
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int, str], None],
+) -> Path:
+    out_path = project_root / str(item["output_path"])
+    audio_cfg = item.get("audio") or item
+    return run_audio(
+        pipe=pipe,
+        project_root=project_root,
+        item=item,
+        audio_cfg=audio_cfg,
+        video_path=None,
+        video_meta={"duration_s": 5.0, "fps": 24.0},
+        audio_resolved_inputs=resolved_inputs,
+        system=system,
+        is_cancelled=is_cancelled,
+        on_progress=on_progress,
+        out_wav_path=out_path,
+    )

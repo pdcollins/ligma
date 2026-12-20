@@ -12,8 +12,9 @@ use crate::workspace::{
 };
 use crate::{
     AppEvent, DeleteAssetConfirmState, DeleteOutputConfirmState, DeleteWorkItemConfirmState,
-    LigmaDragItem, RenameOutputSource, RestoreOutputModalState, SimpleSystemEdits,
-    SimpleTuningEdits, State, reveal_path_in_os_file_manager, slugify_folder_name,
+    LigmaDragItem, RenameOutputSource, RestoreOutputModalState, SimpleAudioTuningEdits,
+    SimpleSystemEdits, SimpleTuningEdits, State, reveal_path_in_os_file_manager,
+    slugify_folder_name,
 };
 
 impl State {
@@ -140,6 +141,11 @@ impl State {
                     self.simple_tuning = SimpleTuningEdits::from_item(item);
                 }
             }
+            TreeSelection::WorkItemAudioConfig(id) => {
+                if let Some(item) = handle.project.work_items.iter().find(|w| w.id == *id) {
+                    self.simple_audio_tuning = SimpleAudioTuningEdits::from_audio(&item.audio);
+                }
+            }
             _ => {}
         }
     }
@@ -169,6 +175,17 @@ impl State {
                 let mut candidate = handle.project.clone();
                 if let Some(item) = candidate.work_items.iter_mut().find(|w| w.id == *id) {
                     self.simple_tuning.apply_to(item)?;
+                    candidate.validate().map_err(|e| e.to_string())?;
+                    handle.project = candidate;
+                    Ok(())
+                } else {
+                    Ok(())
+                }
+            }
+            TreeSelection::WorkItemAudioConfig(id) => {
+                let mut candidate = handle.project.clone();
+                if let Some(item) = candidate.work_items.iter_mut().find(|w| w.id == *id) {
+                    self.simple_audio_tuning.apply_to(&mut item.audio)?;
                     candidate.validate().map_err(|e| e.to_string())?;
                     handle.project = candidate;
                     Ok(())
@@ -242,7 +259,10 @@ impl State {
         if let Some((text, out_path)) = editor_and_preview {
             self.editor_text = TextEdit::new(&text);
             self.sync_simple_edits_from_selection();
-            if !matches!(sel, TreeSelection::WorkItemInput { .. }) {
+            if !matches!(
+                sel,
+                TreeSelection::WorkItemInput { .. } | TreeSelection::WorkItemAudioInput { .. }
+            ) {
                 if let Some(id) = sel.work_item_id() {
                     if let Some(report) = self.work_item_reports.get(id).cloned() {
                         self.preview = PreviewContent::Report(report);
@@ -256,8 +276,13 @@ impl State {
             }
         }
         if let Some(handle) = self.active_project.clone() {
+            let is_audio_sel = matches!(sel, TreeSelection::WorkItemAudioInput { .. });
             match sel {
                 TreeSelection::WorkItemInput {
+                    work_item_id,
+                    input_idx,
+                }
+                | TreeSelection::WorkItemAudioInput {
                     work_item_id,
                     input_idx,
                 } => {
@@ -266,7 +291,11 @@ impl State {
                         .work_items
                         .iter()
                         .find(|w| w.id == work_item_id)
-                        && let Some(inp) = item.inputs.get(input_idx)
+                        && let Some(inp) = if is_audio_sel {
+                            item.audio.inputs.get(input_idx)
+                        } else {
+                            item.inputs.get(input_idx)
+                        }
                     {
                         match inp {
                             WorkInput::AssetFile { path, .. } => {
@@ -374,19 +403,67 @@ impl State {
         });
     }
 
+    pub(crate) fn open_audio_reference_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let filters = vec![(
+            "Audio & Media".to_owned(),
+            vec![
+                "wav".to_owned(),
+                "mp3".to_owned(),
+                "flac".to_owned(),
+                "ogg".to_owned(),
+                "m4a".to_owned(),
+                "mp4".to_owned(),
+                "png".to_owned(),
+                "jpg".to_owned(),
+                "jpeg".to_owned(),
+            ],
+        )];
+        let opts = FileDialogOptions {
+            title: "Select audio reference file(s) to copy into project".to_owned(),
+            directory: Some(handle.root.join(&handle.project.assets_dir)),
+            filters,
+            ..FileDialogOptions::default()
+        };
+        tx.open_files::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.spawn_import_audio_reference_files(work_item_id.clone(), paths);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("File picker unavailable: {err}");
+            }
+        });
+    }
+
     pub(crate) fn spawn_import_reference_files(
         &mut self,
         work_item_id: String,
         src_paths: Vec<PathBuf>,
     ) {
-        self.spawn_import_assets_inner(Some(work_item_id), src_paths);
+        self.spawn_import_assets_inner(Some(work_item_id), false, src_paths);
+    }
+
+    pub(crate) fn spawn_import_audio_reference_files(
+        &mut self,
+        work_item_id: String,
+        src_paths: Vec<PathBuf>,
+    ) {
+        self.spawn_import_assets_inner(Some(work_item_id), true, src_paths);
     }
 
     pub(crate) fn spawn_import_assets_to_project(&mut self, src_paths: Vec<PathBuf>) {
-        self.spawn_import_assets_inner(None, src_paths);
+        self.spawn_import_assets_inner(None, false, src_paths);
     }
 
-    fn spawn_import_assets_inner(&mut self, work_item_id: Option<String>, src_paths: Vec<PathBuf>) {
+    fn spawn_import_assets_inner(
+        &mut self,
+        work_item_id: Option<String>,
+        is_audio: bool,
+        src_paths: Vec<PathBuf>,
+    ) {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
@@ -401,6 +478,7 @@ impl State {
             }
             self.apply_event(AppEvent::AssetImported {
                 work_item_id,
+                is_audio,
                 result: Ok(imported),
             });
             return;
@@ -415,6 +493,7 @@ impl State {
                     Err(err) => {
                         let _ = tx.send(AppEvent::AssetImported {
                             work_item_id,
+                            is_audio,
                             result: Err(format!("Failed copying {}: {err}", src.display())),
                         });
                         waker();
@@ -424,10 +503,70 @@ impl State {
             }
             let _ = tx.send(AppEvent::AssetImported {
                 work_item_id,
+                is_audio,
                 result: Ok(imported),
             });
             waker();
         });
+    }
+
+    /// Attaches an in-app dragged output, asset, or work item as an audio reference to `target_work_item_id`.
+    pub(crate) fn attach_dropped_item_to_work_item_audio(
+        &mut self,
+        target_work_item_id: &str,
+        dragged: &LigmaDragItem,
+    ) {
+        self.drag_hover_target = None;
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let Some(item) = handle
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.id == target_work_item_id)
+        else {
+            return;
+        };
+        let role = InputRole::AudioReference;
+        let next_input = match dragged {
+            LigmaDragItem::Output {
+                output_id: Some(oid),
+                ..
+            } => WorkInput::OutputRef {
+                output_id: oid.clone(),
+                role,
+            },
+            LigmaDragItem::Output {
+                output_id: None,
+                rel_path,
+            }
+            | LigmaDragItem::Asset { rel_path } => WorkInput::AssetFile {
+                path: rel_path.clone(),
+                role,
+            },
+            LigmaDragItem::WorkItem { work_item_id } => {
+                if work_item_id == target_work_item_id {
+                    self.status_text = "Cannot chain a work item into itself".to_owned();
+                    return;
+                }
+                WorkInput::WorkItemOutput {
+                    work_item_id: work_item_id.clone(),
+                    role,
+                }
+            }
+        };
+        let target_name = item.name.clone();
+        if !item.audio.inputs.contains(&next_input) {
+            item.audio.inputs.push(next_input);
+        }
+        self.expanded_items.insert(target_work_item_id.to_owned());
+        self.expanded_audio_sections
+            .insert(target_work_item_id.to_owned());
+        self.sync_json_editor_from_selection();
+        self.status_text = format!("Attached audio reference to '{target_name}'");
+        self.mark_project_dirty();
+        self.spawn_save_project();
     }
 
     /// Attaches an in-app dragged output, asset, or work item as an input to `target_work_item_id`.
@@ -766,9 +905,11 @@ impl State {
         match &self.preview {
             PreviewContent::Image { rel_path: p, .. }
             | PreviewContent::Video { rel_path: p, .. }
+            | PreviewContent::Audio { rel_path: p, .. }
             | PreviewContent::Missing(p)
                 if *p == rel_path =>
             {
+                self.clear_media_preview();
                 self.preview = PreviewContent::Empty;
             }
             _ => {}
@@ -936,10 +1077,14 @@ impl State {
                 match &mut self.preview {
                     PreviewContent::Image { rel_path, .. }
                     | PreviewContent::Video { rel_path, .. }
+                    | PreviewContent::Audio { rel_path, .. }
                     | PreviewContent::Missing(rel_path)
                         if *rel_path == old_path =>
                     {
                         *rel_path = new_path.clone();
+                        if self.media_player_path.as_deref() == Some(old_path.as_str()) {
+                            self.media_player_path = Some(new_path.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -1105,12 +1250,11 @@ impl State {
         self.config.preview_enabled = !self.config.preview_enabled;
         if self.config.preview_enabled {
             self.status_text = "Previews enabled".to_owned();
-            if self.video_preview_playing && self.video_preview_frames.len() > 1 {
-                self.start_video_playback_timer();
-            }
         } else {
             self.status_text = "Previews disabled".to_owned();
-            self.stop_video_playback_timer();
+            if let Some(player) = self.media_player.as_ref() {
+                player.pause();
+            }
         }
         self.spawn_save_config();
     }

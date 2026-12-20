@@ -32,6 +32,7 @@ impl SuggestedModel {
             ModelCategory::ImageGeneration => "Image",
             ModelCategory::LocalInference => "Text",
             ModelCategory::VideoGeneration => "Video",
+            ModelCategory::AudioGeneration => "Audio",
             ModelCategory::Other => "Other",
         }
     }
@@ -50,6 +51,13 @@ const UNSUPPORTED_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::LocalInference,
         summary: "Qwen3 1.7B GGUF · fast CPU prompt expansion",
         size_hint: "~1.3 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "facebook/musicgen-small",
+        category: ModelCategory::AudioGeneration,
+        summary: "MusicGen Small · 300M lightweight music generation",
+        size_hint: "~1.5 GB",
         requires_login: false,
     },
 ];
@@ -76,6 +84,20 @@ const LOW_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         size_hint: "~2.5 GB",
         requires_login: false,
     },
+    SuggestedModel {
+        repo_id: "cvssp/audioldm2",
+        category: ModelCategory::AudioGeneration,
+        summary: "AudioLDM 2 · open SFX, ambience & audio",
+        size_hint: "~3 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "facebook/musicgen-small",
+        category: ModelCategory::AudioGeneration,
+        summary: "MusicGen Small · fast instrumental scores",
+        size_hint: "~1.5 GB",
+        requires_login: false,
+    },
 ];
 
 const MID_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
@@ -98,6 +120,27 @@ const MID_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::LocalInference,
         summary: "Qwen3 8B GGUF · balanced prompt expansion",
         size_hint: "~5 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "cvssp/audioldm2-large",
+        category: ModelCategory::AudioGeneration,
+        summary: "AudioLDM 2 Large · rich SFX, Foley & ambience",
+        size_hint: "~5 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "facebook/musicgen-stereo-medium",
+        category: ModelCategory::AudioGeneration,
+        summary: "MusicGen Stereo Medium · 32 kHz stereo scores",
+        size_hint: "~3.5 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "hkchengrex/MMAudio",
+        category: ModelCategory::AudioGeneration,
+        summary: "MMAudio · frame-synced Video-to-Audio Foley",
+        size_hint: "~2.5 GB",
         requires_login: false,
     },
 ];
@@ -124,6 +167,20 @@ const HIGH_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         size_hint: "~9 GB",
         requires_login: false,
     },
+    SuggestedModel {
+        repo_id: "facebook/musicgen-stereo-large",
+        category: ModelCategory::AudioGeneration,
+        summary: "MusicGen Stereo Large · flagship 3.3B stereo music",
+        size_hint: "~7 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "hkchengrex/MMAudio",
+        category: ModelCategory::AudioGeneration,
+        summary: "MMAudio · frame-synced Video-to-Audio Foley",
+        size_hint: "~2.5 GB",
+        requires_login: false,
+    },
 ];
 
 const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
@@ -146,6 +203,27 @@ const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::LocalInference,
         summary: "Qwen3 32B GGUF · flagship prompt expansion",
         size_hint: "~19 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "facebook/musicgen-stereo-large",
+        category: ModelCategory::AudioGeneration,
+        summary: "MusicGen Stereo Large · flagship 3.3B stereo music",
+        size_hint: "~7 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "hkchengrex/MMAudio",
+        category: ModelCategory::AudioGeneration,
+        summary: "MMAudio · frame-synced Video-to-Audio Foley",
+        size_hint: "~2.5 GB",
+        requires_login: false,
+    },
+    SuggestedModel {
+        repo_id: "declare-lab/TangoFlux",
+        category: ModelCategory::AudioGeneration,
+        summary: "TangoFlux · fast 44.1 kHz rectified-flow SFX",
+        size_hint: "~2.5 GB",
         requires_login: false,
     },
 ];
@@ -202,6 +280,12 @@ mod tests {
                     .iter()
                     .any(|m| m.category == ModelCategory::LocalInference),
                 "tier {tier:?} must include at least 1 text model"
+            );
+            assert!(
+                models
+                    .iter()
+                    .any(|m| m.category == ModelCategory::AudioGeneration),
+                "tier {tier:?} must include at least 1 audio model"
             );
             for m in models {
                 assert!(

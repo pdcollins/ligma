@@ -987,6 +987,17 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
         .fill(t.bg)
         .border(1.0, t.card_border);
 
+    let outdated_count = s.deps.outdated_count();
+    let install_label = if s.deps.has_missing_required() || !s.deps.checked {
+        "Install Required Dependencies".to_owned()
+    } else if outdated_count > 0 {
+        format!("Update Dependencies ({outdated_count})")
+    } else if s.deps.has_missing_optional_python() {
+        "Install Optional & Update Deps".to_owned()
+    } else {
+        "Reinstall / Update Dependencies".to_owned()
+    };
+
     let install_btn = if s.dep_installing {
         tip(
             secondary_button(
@@ -1004,14 +1015,40 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
         tip(
             primary_button(
                 "deps-install-btn",
-                "Install Required Dependencies",
+                install_label,
                 accent,
                 t.knob,
                 |s: &mut State| s.spawn_install_dependencies(),
             )
             .grow(1.0),
             tips,
-            "Creates .venv/ and installs PyTorch (matching your GPU), Diffusers, Transformers, Accelerate, Pillow, GGUF, OpenCV, and ImageIO-FFmpeg",
+            "Creates/updates .venv/ and installs or upgrades PyTorch, Diffusers (git HEAD), Transformers, Accelerate, Pillow, GGUF, OpenCV, ImageIO-FFmpeg, Audio I/O, PyAV, and optional MMAudio",
+        )
+    };
+
+    let check_btn = if s.dep_checking {
+        el().key("deps-recheck-btn")
+            .role("button")
+            .label("Checking dependencies and updates")
+            .aria_disabled(true)
+            .px(10.0)
+            .py(5.0)
+            .radius(radius::SM)
+            .fill(t.control_track)
+            .opacity(0.7)
+            .child(
+                text("Checking...")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+    } else {
+        tip(
+            secondary_button("deps-recheck-btn", "Check", t, accent, |s: &mut State| {
+                s.spawn_check_dependencies_with_updates(true);
+                s.spawn_detect_hardware();
+            }),
+            tips,
+            "Rescan installed Python packages, check PyPI & git upstreams for available updates, and refresh GPU hardware",
         )
     };
 
@@ -1021,14 +1058,7 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
             .gap(6.0)
             .items_center()
             .child(install_btn)
-            .child(tip(
-                secondary_button("deps-recheck-btn", "Check", t, accent, |s: &mut State| {
-                    s.spawn_check_dependencies();
-                    s.spawn_detect_hardware();
-                }),
-                tips,
-                "Rescan installed Python packages, FFmpeg, llama-server, and GPU hardware",
-            )),
+            .child(check_btn),
     );
 
     if !s.dep_install_status.is_empty() {
@@ -1070,12 +1100,25 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
         );
     } else {
         for dep in &s.deps.items {
-            let (badge, badge_color) = if dep.installed {
+            let (badge, badge_color) = if dep.installed && dep.update_available.is_some() {
+                ("UPDATE", accent)
+            } else if dep.installed {
                 ("OK", ok_color)
             } else if dep.required {
                 ("MISSING", warn_color)
             } else {
                 ("OPT", t.text_secondary)
+            };
+            let detail_line = match &dep.update_available {
+                Some(latest) if dep.installed => format!("{} -> {latest}", dep.detail),
+                _ => dep.detail.clone(),
+            };
+            let row_tip = match &dep.update_available {
+                Some(latest) if dep.installed => format!(
+                    "Update available ({latest}) — click Update Dependencies above. {}",
+                    dep.tooltip
+                ),
+                _ => dep.tooltip.to_string(),
             };
             deps_card = deps_card.child(tip(
                 row()
@@ -1095,21 +1138,26 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
                                     .truncate(),
                             )
                             .child(
-                                text(dep.detail.clone())
+                                text(detail_line)
                                     .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
+                                    .color(if dep.update_available.is_some() && dep.installed {
+                                        accent
+                                    } else {
+                                        t.text_secondary
+                                    })
                                     .truncate(),
                             ),
                     )
                     .child(
-                        el().px(6.0)
+                        el().key(format!("dep-badge-{}", dep.id))
+                            .px(6.0)
                             .py(2.0)
                             .radius(4.0)
                             .fill(badge_color.alpha(0.16))
                             .child(text(badge).font(type_::MONO_CAPTION).color(badge_color)),
                     ),
                 tips,
-                dep.tooltip.as_ref(),
+                row_tip,
             ));
         }
     }

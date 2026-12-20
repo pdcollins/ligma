@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 
-use rune::{Icon, Image, ImageCache, Latest, Pixels, SecretInput, TextEdit, Waker};
+use rune::{Icon, Image, ImageCache, Latest, Player, SecretInput, TextEdit, Waker};
 
 use crate::config::{self, AppConfig};
 use crate::deps::{DepInstallEvent, DependencyReport};
@@ -67,6 +67,13 @@ impl MenuTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewMediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
 pub(crate) enum AppEvent {
     ConfigLoaded(Result<AppConfig, String>),
     ConfigSaved(Result<(), String>),
@@ -89,6 +96,7 @@ pub(crate) enum AppEvent {
     PromptFileSaved(Result<String, String>),
     AssetImported {
         work_item_id: Option<String>,
+        is_audio: bool,
         result: Result<Vec<String>, String>,
     },
     FileExported(Result<PathBuf, String>),
@@ -97,18 +105,7 @@ pub(crate) enum AppEvent {
     PreviewLoaded {
         rel_path: String,
         abs_path: PathBuf,
-        result: Result<Option<(u64, u128, bool)>, String>,
-    },
-    VideoFramesLoaded {
-        rel_path: String,
-        width: u32,
-        height: u32,
-        fps: f32,
-        frames: Vec<Arc<[u8]>>,
-        error: Option<String>,
-    },
-    VideoPlaybackTick {
-        rel_path: String,
+        result: Result<Option<(u64, u128, PreviewMediaKind)>, String>,
     },
     QueueEvent(QueueRunEvent),
     OnDemandReferenceDescribed {
@@ -118,6 +115,13 @@ pub(crate) enum AppEvent {
         result: Result<String, crate::prompt_expand::ExpansionFailure>,
     },
     OnDemandPromptExpanded {
+        work_item_id: String,
+        result: Result<
+            crate::prompt_expand::ExpandedPromptResult,
+            crate::prompt_expand::ExpansionFailure,
+        >,
+    },
+    OnDemandAudioPromptExpanded {
         work_item_id: String,
         result: Result<
             crate::prompt_expand::ExpandedPromptResult,
@@ -280,6 +284,32 @@ impl SimpleTuningEdits {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SimpleAudioTuningEdits {
+    pub(crate) seed: TextEdit,
+}
+
+impl SimpleAudioTuningEdits {
+    pub(crate) fn from_audio(audio: &crate::project::VideoAudioConfig) -> Self {
+        Self {
+            seed: TextEdit::new(audio.tuning.seed.to_string()),
+        }
+    }
+
+    pub(crate) fn apply_to(
+        &self,
+        audio: &mut crate::project::VideoAudioConfig,
+    ) -> Result<(), String> {
+        audio.tuning.seed = self
+            .seed
+            .text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Audio seed must be a non-negative integer".to_owned())?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ContextMenuTarget {
     WorkItem {
@@ -294,6 +324,7 @@ pub(crate) enum ContextMenuTarget {
         work_item_id: String,
         input_idx: usize,
         rel_path: Option<String>,
+        is_audio: bool,
     },
     PreviewArea,
     Asset {
@@ -426,12 +457,14 @@ pub(crate) struct State {
     pub(crate) autosave_in_flight: bool,
     pub(crate) tree_selection: TreeSelection,
     pub(crate) expanded_items: ExpandedWorkItems,
+    pub(crate) expanded_audio_sections: BTreeSet<String>,
     pub(crate) editor_config_mode: ConfigEditMode,
     pub(crate) open_dropdown: Option<String>,
     pub(crate) editor_text: TextEdit,
     pub(crate) editor_error: Option<String>,
     pub(crate) simple_sys: SimpleSystemEdits,
     pub(crate) simple_tuning: SimpleTuningEdits,
+    pub(crate) simple_audio_tuning: SimpleAudioTuningEdits,
     pub(crate) renaming_work_item_id: Option<String>,
     pub(crate) rename_edit: TextEdit,
     pub(crate) renaming_output_rel_path: Option<String>,
@@ -444,6 +477,7 @@ pub(crate) struct State {
     pub(crate) hardware: Option<HardwareProfile>,
     pub(crate) system_usage: SystemUsageSnapshot,
     pub(crate) deps: DependencyReport,
+    pub(crate) dep_checking: bool,
     pub(crate) dep_installing: bool,
     pub(crate) dep_install_cancel: Option<Arc<AtomicBool>>,
     pub(crate) dep_install_status: String,
@@ -477,16 +511,13 @@ pub(crate) struct State {
     pub(crate) preview_pan: (f32, f32),
     pub(crate) preview_pan_start: (f32, f32),
     pub(crate) preview_viewport_size: (f32, f32),
-    pub(crate) video_preview_path: Option<String>,
-    pub(crate) video_preview_surface: Pixels,
-    pub(crate) video_preview_frames: Vec<Arc<[u8]>>,
-    pub(crate) video_preview_dims: (u32, u32),
-    pub(crate) video_preview_fps: f32,
-    pub(crate) video_preview_frame_idx: usize,
-    pub(crate) video_preview_playing: bool,
-    pub(crate) video_preview_loading: bool,
-    pub(crate) video_preview_error: Option<String>,
-    pub(crate) video_playback_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) media_player_path: Option<String>,
+    pub(crate) media_player: Option<Player>,
+    pub(crate) media_player_last_mtime: u128,
+    pub(crate) media_last_non_zero_vol_pct: u8,
+    pub(crate) media_scrubbing_frac: Option<f32>,
+    pub(crate) media_scrub_w: f32,
+    pub(crate) media_poll_accum_s: f64,
     pub(crate) hf_auth: HfAuthState,
     pub(crate) hf_token_input: SecretInput,
     pub(crate) hf_cached_models: Vec<CachedModel>,
@@ -495,6 +526,7 @@ pub(crate) struct State {
     pub(crate) hf_confirm_delete: Option<CachedModel>,
     pub(crate) hf_search_input: TextEdit,
     pub(crate) hf_search_filter: Option<ModelCategory>,
+    pub(crate) hf_search_supported_only: bool,
     pub(crate) hf_search_results: Vec<HubModelResult>,
     pub(crate) hf_search_error: Option<String>,
     pub(crate) hf_search_latest: Option<Latest<SearchReply>>,
@@ -564,12 +596,14 @@ impl Default for State {
             autosave_in_flight: false,
             tree_selection: TreeSelection::None,
             expanded_items: ExpandedWorkItems::new(),
+            expanded_audio_sections: BTreeSet::new(),
             editor_config_mode: ConfigEditMode::Simple,
             open_dropdown: None,
             editor_text: TextEdit::default(),
             editor_error: None,
             simple_sys: SimpleSystemEdits::from_system(&SystemConfig::default()),
             simple_tuning: SimpleTuningEdits::default(),
+            simple_audio_tuning: SimpleAudioTuningEdits::default(),
             renaming_work_item_id: None,
             rename_edit: TextEdit::default(),
             renaming_output_rel_path: None,
@@ -582,6 +616,7 @@ impl Default for State {
             hardware: None,
             system_usage: SystemUsageSnapshot::default(),
             deps: DependencyReport::default(),
+            dep_checking: false,
             dep_installing: false,
             dep_install_cancel: None,
             dep_install_status: String::new(),
@@ -615,16 +650,13 @@ impl Default for State {
             preview_pan: (0.0, 0.0),
             preview_pan_start: (0.0, 0.0),
             preview_viewport_size: (480.0, 360.0),
-            video_preview_path: None,
-            video_preview_surface: Pixels::new(),
-            video_preview_frames: Vec::new(),
-            video_preview_dims: (0, 0),
-            video_preview_fps: 10.0,
-            video_preview_frame_idx: 0,
-            video_preview_playing: false,
-            video_preview_loading: false,
-            video_preview_error: None,
-            video_playback_cancel: None,
+            media_player_path: None,
+            media_player: None,
+            media_player_last_mtime: 0,
+            media_last_non_zero_vol_pct: 100,
+            media_scrubbing_frac: None,
+            media_scrub_w: 180.0,
+            media_poll_accum_s: 0.0,
             hf_auth: HfAuthState::SignedOut,
             hf_token_input: SecretInput::empty().single_line(),
             hf_cached_models: Vec::new(),
@@ -633,6 +665,7 @@ impl Default for State {
             hf_confirm_delete: None,
             hf_search_input: TextEdit::default(),
             hf_search_filter: None,
+            hf_search_supported_only: true,
             hf_search_results: Vec::new(),
             hf_search_error: None,
             hf_search_latest: None,

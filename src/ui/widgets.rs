@@ -514,14 +514,15 @@ pub(crate) fn field_input(
 
 pub(crate) fn primary_button(
     key: &'static str,
-    label: &'static str,
+    label: impl Into<String>,
     accent: Color,
     fg: Color,
     on_press: fn(&mut State),
 ) -> El {
+    let label = label.into();
     el().key(key)
         .role("button")
-        .label(label)
+        .label(label.clone())
         .focusable(true)
         .cursor(Cursor::Pointer)
         .px(12.0)

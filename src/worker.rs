@@ -39,6 +39,11 @@ pub enum QueueRunEvent {
         expanded_prompt: String,
         expanded_negative_prompt: Option<String>,
     },
+    ItemAudioPromptExpanded {
+        work_item_id: String,
+        expanded_prompt: String,
+        expanded_negative_prompt: Option<String>,
+    },
     ItemProgress {
         work_item_id: String,
         step: u32,
@@ -74,6 +79,7 @@ struct RunItemCommand<'a> {
     system: &'a SystemConfig,
     item: &'a crate::project::WorkItem,
     resolved_inputs: &'a [ResolvedInput],
+    audio_resolved_inputs: &'a [ResolvedInput],
 }
 
 /// Resolves the Python executable path from `SystemConfig`, falling back to the local `.venv`
@@ -133,6 +139,7 @@ struct ManagedWorker {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout_rx: std::sync::mpsc::Receiver<String>,
+    stderr_status_rx: std::sync::mpsc::Receiver<String>,
     stderr_log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -175,17 +182,58 @@ impl ManagedWorker {
             .ok_or_else(|| "failed to open worker stdout pipe".to_owned())?;
 
         let stderr_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (stderr_status_tx, stderr_status_rx) = std::sync::mpsc::channel::<String>();
         if let Some(stderr) = child.stderr.take() {
             let buf = Arc::clone(&stderr_log);
             std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Ok(mut guard) = buf.lock() {
-                        guard.push(line);
+                use std::io::Read;
+                let mut reader = BufReader::new(stderr);
+                let mut pending = Vec::<u8>::with_capacity(256);
+                let mut chunk = [0u8; 512];
+                let flush_segment = |bytes: &[u8],
+                                     buf: &Arc<Mutex<Vec<String>>>,
+                                     status_tx: &std::sync::mpsc::Sender<String>,
+                                     is_newline: bool| {
+                    let text = String::from_utf8_lossy(bytes);
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    if let Some(pretty) = parse_worker_stderr_progress(trimmed) {
+                        let _ = status_tx.send(pretty);
+                    }
+                    if is_newline && let Ok(mut guard) = buf.lock() {
+                        guard.push(trimmed.to_owned());
                         if guard.len() > 250 {
                             let drain = guard.len() - 250;
                             guard.drain(0..drain);
                         }
+                    }
+                };
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => {
+                            if !pending.is_empty() {
+                                flush_segment(&pending, &buf, &stderr_status_tx, true);
+                                pending.clear();
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            for &b in &chunk[..n] {
+                                if b == b'\n' || b == b'\r' {
+                                    flush_segment(&pending, &buf, &stderr_status_tx, b == b'\n');
+                                    pending.clear();
+                                } else {
+                                    pending.push(b);
+                                    if pending.len() > 4096 {
+                                        flush_segment(&pending, &buf, &stderr_status_tx, true);
+                                        pending.clear();
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
             });
@@ -205,6 +253,7 @@ impl ManagedWorker {
             child,
             stdin: Some(stdin),
             stdout_rx,
+            stderr_status_rx,
             stderr_log,
         })
     }
@@ -290,6 +339,11 @@ pub fn run_queue_blocking<F>(
         if step.item.adapter != crate::project::ModelAdapter::Mock {
             step.item.adapter =
                 crate::project::ModelAdapter::infer_for_model(step.item.kind, &step.item.model_id);
+        }
+        if step.item.audio.enabled && step.item.audio.adapter != crate::project::ModelAdapter::Mock
+        {
+            step.item.audio.adapter =
+                crate::project::ModelAdapter::infer_for_audio_model(&step.item.audio.model_id);
         }
     }
     let mut failed_ids: HashSet<String> = HashSet::new();
@@ -379,6 +433,14 @@ pub fn run_queue_blocking<F>(
                 work_item_id,
                 result,
             } => on_event(QueueRunEvent::ItemPromptExpanded {
+                work_item_id,
+                expanded_prompt: result.prompt,
+                expanded_negative_prompt: result.negative_prompt,
+            }),
+            ExpansionEvent::AudioExpanded {
+                work_item_id,
+                result,
+            } => on_event(QueueRunEvent::ItemAudioPromptExpanded {
                 work_item_id,
                 expanded_prompt: result.prompt,
                 expanded_negative_prompt: result.negative_prompt,
@@ -512,6 +574,19 @@ pub fn run_queue_blocking<F>(
                 next
             })
             .collect();
+        let effective_audio_inputs: Vec<ResolvedInput> = step
+            .audio_resolved_inputs
+            .iter()
+            .map(|inp| {
+                let mut next = inp.clone();
+                if let Some(up_id) = &inp.from_work_item
+                    && let Some(actual) = produced_outputs.get(up_id)
+                {
+                    next.path = actual.clone();
+                }
+                next
+            })
+            .collect();
 
         // If `skip_existing_outputs` is enabled AND Rust verified this work item (plus all
         // upstream inputs) is identical to a prior recorded run whose output file still exists
@@ -631,6 +706,7 @@ pub fn run_queue_blocking<F>(
             system: &worker_system,
             item: &effective_item,
             resolved_inputs: &effective_inputs,
+            audio_resolved_inputs: &effective_audio_inputs,
         };
         let Ok(line) = serde_json::to_string(&payload) else {
             failed += 1;
@@ -682,8 +758,28 @@ pub fn run_queue_blocking<F>(
 
         let mut cancel_sent_at: Option<Instant> = None;
         let mut worker_crashed = false;
+        let mut last_stderr_emit = Instant::now() - Duration::from_secs(1);
+        let mut last_stderr_msg = String::new();
+        // Discard any stale stderr progress lines left over from a previous item.
+        while w.stderr_status_rx.try_recv().is_ok() {}
 
         loop {
+            let mut latest_stderr: Option<String> = None;
+            while let Ok(msg) = w.stderr_status_rx.try_recv() {
+                latest_stderr = Some(msg);
+            }
+            if let Some(msg) = latest_stderr
+                && msg != last_stderr_msg
+                && last_stderr_emit.elapsed() >= Duration::from_millis(250)
+            {
+                last_stderr_msg = msg.clone();
+                last_stderr_emit = Instant::now();
+                on_event(QueueRunEvent::ItemStatus {
+                    work_item_id: item_id.clone(),
+                    message: msg,
+                });
+            }
+
             if cancel.load(Ordering::Relaxed) {
                 if cancel_sent_at.is_none() {
                     cancel_sent_at = Some(Instant::now());
@@ -862,6 +958,63 @@ pub fn run_queue_blocking<F>(
         on_event(QueueRunEvent::QueueCancelled);
     } else {
         on_event(QueueRunEvent::QueueFinished { completed, failed });
+    }
+}
+
+/// Parses a single `tqdm` / `huggingface_hub` / `diffusers` progress line emitted on worker
+/// `stderr` (such as checkpoint shard loading or missing-weight downloads during `from_pretrained`)
+/// into a concise, ASCII-clean UI status message.
+fn parse_worker_stderr_progress(line: &str) -> Option<String> {
+    // Expect tqdm pattern: `<label>: <pct>%|<bar>| <counts> [...]`
+    let (label_raw, rest) = line.split_once(':')?;
+    let label = label_raw.trim();
+    if label.is_empty() || label.len() > 80 {
+        return None;
+    }
+    let lower_label = label.to_ascii_lowercase();
+    let is_load_or_dl = lower_label.contains("loading ")
+        || lower_label.contains("fetching ")
+        || lower_label.contains("downloading")
+        || lower_label.ends_with(".safetensors")
+        || lower_label.ends_with(".bin")
+        || lower_label.ends_with(".gguf")
+        || lower_label.ends_with(".pt")
+        || lower_label.ends_with(".ckpt");
+    if !is_load_or_dl {
+        return None;
+    }
+
+    let pct_pos = rest.find('%')?;
+    let pct_str = rest[..pct_pos].trim();
+    let pct: u32 = pct_str.parse().ok()?;
+    if pct > 100 {
+        return None;
+    }
+
+    // Extract optional `<done>/<total>` counter after the closing `|` of the progress bar.
+    let counter = rest[pct_pos + 1..]
+        .split('|')
+        .nth(2)
+        .map(str::trim)
+        .and_then(|tail| tail.split_whitespace().next())
+        .filter(|tok| tok.contains('/'));
+
+    let clean_label = if lower_label.ends_with(".safetensors")
+        || lower_label.ends_with(".bin")
+        || lower_label.ends_with(".gguf")
+        || lower_label.ends_with(".pt")
+        || lower_label.ends_with(".ckpt")
+    {
+        format!("Downloading {label}")
+    } else if lower_label.starts_with("fetching ") {
+        "Downloading model files".to_owned()
+    } else {
+        label.trim_end_matches('.').to_owned()
+    };
+
+    match counter {
+        Some(c) => Some(format!("{clean_label}: {pct}% ({c})")),
+        None => Some(format!("{clean_label}: {pct}%")),
     }
 }
 
@@ -1157,5 +1310,30 @@ mod tests {
         assert!(dir.join("outputs/img-1_r2.png").is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_diffusers_and_hf_download_stderr_progress_lines() {
+        assert_eq!(
+            parse_worker_stderr_progress(
+                "Loading pipeline components...:  60%|██████    | 3/5 [00:02<00:01,  1.42it/s]"
+            ),
+            Some("Loading pipeline components: 60% (3/5)".to_owned())
+        );
+        assert_eq!(
+            parse_worker_stderr_progress(
+                "diffusion_pytorch_model.safetensors:  42%|████▏     | 3.15G/7.50G [00:40<00:55, 78.2MB/s]"
+            ),
+            Some("Downloading diffusion_pytorch_model.safetensors: 42% (3.15G/7.50G)".to_owned())
+        );
+        assert_eq!(
+            parse_worker_stderr_progress("Fetching 12 files:  75%|███████▌  | 9/12 [00:32<00:10]"),
+            Some("Downloading model files: 75% (9/12)".to_owned())
+        );
+        // Unrelated denoising bars or random warnings should not hijack status.
+        assert_eq!(
+            parse_worker_stderr_progress("100%|██████████| 4/4 [00:05<00:00]"),
+            None
+        );
     }
 }

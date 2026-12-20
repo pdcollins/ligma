@@ -430,6 +430,8 @@ pub struct RemoteJobStatus {
     #[serde(default)]
     pub reference_descriptions: Vec<RemoteReferenceDescription>,
     pub expanded_prompts: BTreeMap<String, (String, Option<String>)>,
+    #[serde(default)]
+    pub expanded_audio_prompts: BTreeMap<String, (String, Option<String>)>,
     pub reports: BTreeMap<String, ExecutionReport>,
     pub outputs: Vec<RemoteOutputMeta>,
 }
@@ -505,6 +507,7 @@ struct JobRecord {
     item_states: BTreeMap<String, WorkItemRunState>,
     reference_descriptions: Vec<RemoteReferenceDescription>,
     expanded_prompts: BTreeMap<String, (String, Option<String>)>,
+    expanded_audio_prompts: BTreeMap<String, (String, Option<String>)>,
     reports: BTreeMap<String, ExecutionReport>,
     outputs: Vec<RemoteOutputMeta>,
     cancel: Arc<AtomicBool>,
@@ -629,6 +632,7 @@ impl JobCoordinator {
                     item_states,
                     reference_descriptions: Vec::new(),
                     expanded_prompts: BTreeMap::new(),
+                    expanded_audio_prompts: BTreeMap::new(),
                     reports: BTreeMap::new(),
                     outputs: Vec::new(),
                     cancel: Arc::clone(&cancel),
@@ -703,6 +707,7 @@ impl JobCoordinator {
                     item_states,
                     reference_descriptions: Vec::new(),
                     expanded_prompts: BTreeMap::new(),
+                    expanded_audio_prompts: BTreeMap::new(),
                     reports: BTreeMap::new(),
                     outputs: Vec::new(),
                     cancel: Arc::clone(&cancel),
@@ -802,6 +807,7 @@ impl JobCoordinator {
             item_states: rec.item_states.clone(),
             reference_descriptions: rec.reference_descriptions.clone(),
             expanded_prompts: rec.expanded_prompts.clone(),
+            expanded_audio_prompts: rec.expanded_audio_prompts.clone(),
             reports: rec.reports.clone(),
             outputs: rec.outputs.clone(),
         })
@@ -942,6 +948,16 @@ impl JobCoordinator {
                                 expanded_negative_prompt,
                             } => {
                                 rec.expanded_prompts.insert(
+                                    work_item_id.clone(),
+                                    (expanded_prompt.clone(), expanded_negative_prompt.clone()),
+                                );
+                            }
+                            QueueRunEvent::ItemAudioPromptExpanded {
+                                work_item_id,
+                                expanded_prompt,
+                                expanded_negative_prompt,
+                            } => {
+                                rec.expanded_audio_prompts.insert(
                                     work_item_id.clone(),
                                     (expanded_prompt.clone(), expanded_negative_prompt.clone()),
                                 );
@@ -1624,13 +1640,23 @@ fn handle_http_connection(
             let snap = node.read().map(|g| g.clone()).unwrap_or_default();
             let hub_dir = crate::hf::cache::resolve_hf_hub_dir(snap.hf_home.as_deref());
             let cancel = Arc::new(AtomicBool::new(false));
-            let res = crate::prompt_expand::expand_single_work_item_prompt(
-                &req.local_llm,
-                &hub_dir,
-                snap.hf_token.as_deref(),
-                &req.item,
-                &cancel,
-            );
+            let res = if req.is_audio {
+                crate::prompt_expand::expand_single_audio_prompt(
+                    &req.local_llm,
+                    &hub_dir,
+                    snap.hf_token.as_deref(),
+                    &req.item,
+                    &cancel,
+                )
+            } else {
+                crate::prompt_expand::expand_single_work_item_prompt(
+                    &req.local_llm,
+                    &hub_dir,
+                    snap.hf_token.as_deref(),
+                    &req.item,
+                    &cancel,
+                )
+            };
             match res {
                 Ok(exp) => {
                     let resp = RemoteExpandPromptResponse {
@@ -1875,6 +1901,8 @@ struct RemoteVisionDescribeResponse {
 struct RemoteExpandPromptRequest {
     local_llm: crate::project::LocalLlmConfig,
     item: crate::project::WorkItem,
+    #[serde(default)]
+    is_audio: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1975,9 +2003,29 @@ pub fn remote_expand_prompt(
     local_llm: &crate::project::LocalLlmConfig,
     item: &crate::project::WorkItem,
 ) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
+    remote_expand_prompt_inner(host, port, local_llm, item, false)
+}
+
+pub fn remote_expand_audio_prompt(
+    host: &str,
+    port: u16,
+    local_llm: &crate::project::LocalLlmConfig,
+    item: &crate::project::WorkItem,
+) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
+    remote_expand_prompt_inner(host, port, local_llm, item, true)
+}
+
+fn remote_expand_prompt_inner(
+    host: &str,
+    port: u16,
+    local_llm: &crate::project::LocalLlmConfig,
+    item: &crate::project::WorkItem,
+    is_audio: bool,
+) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
     let req = RemoteExpandPromptRequest {
         local_llm: local_llm.clone(),
         item: item.clone(),
+        is_audio,
     };
     let req_json =
         serde_json::to_string(&req).map_err(|e| crate::prompt_expand::ExpansionFailure {
@@ -2485,6 +2533,7 @@ pub fn attach_remote_job_blocking<F>(
     let mut last_states: BTreeMap<String, WorkItemRunState> = BTreeMap::new();
     let mut emitted_ref_descs: BTreeSet<(String, usize, String)> = BTreeSet::new();
     let mut emitted_expanded: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_audio_expanded: BTreeSet<String> = BTreeSet::new();
     let mut emitted_failed: BTreeSet<String> = BTreeSet::new();
     let mut downloaded_outputs: BTreeSet<String> =
         pending.downloaded_keys.iter().cloned().collect();
@@ -2644,6 +2693,15 @@ pub fn attach_remote_job_blocking<F>(
         for (id, (exp, exp_neg)) in &status.expanded_prompts {
             if emitted_expanded.insert(id.clone()) {
                 on_event(QueueRunEvent::ItemPromptExpanded {
+                    work_item_id: id.clone(),
+                    expanded_prompt: exp.clone(),
+                    expanded_negative_prompt: exp_neg.clone(),
+                });
+            }
+        }
+        for (id, (exp, exp_neg)) in &status.expanded_audio_prompts {
+            if emitted_audio_expanded.insert(id.clone()) {
+                on_event(QueueRunEvent::ItemAudioPromptExpanded {
                     work_item_id: id.clone(),
                     expanded_prompt: exp.clone(),
                     expanded_negative_prompt: exp_neg.clone(),

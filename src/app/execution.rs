@@ -268,6 +268,91 @@ impl State {
         });
     }
 
+    pub(crate) fn spawn_expand_single_audio_prompt(&mut self, work_item_id: String) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is already running — wait for it to finish or cancel it."
+                    .to_owned();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let llm_cfg = handle.project.system.local_llm.clone();
+        if !llm_cfg.enabled || llm_cfg.model_id.trim().is_empty() {
+            self.status_text =
+                "Enable Local LLM and select a GGUF model in System Config first.".to_owned();
+            return;
+        }
+        let Some(mut wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+            .cloned()
+        else {
+            return;
+        };
+        if wi.audio.adapter != crate::project::ModelAdapter::Mock {
+            wi.audio.adapter =
+                crate::project::ModelAdapter::infer_for_audio_model(&wi.audio.model_id);
+        }
+        let remote_target = handle
+            .project
+            .system
+            .execution_server_id
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .remembered_servers
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+            });
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let target_label = remote_target
+            .as_ref()
+            .map(|(_, _, n)| format!(" on {n}"))
+            .unwrap_or_default();
+        self.on_demand_gpu_task = Some(format!(
+            "Expanding audio prompt for {}{target_label}...",
+            wi.name
+        ));
+        self.on_demand_gpu_cancel = Some(cancel.clone());
+        self.status_text = format!(
+            "Expanding audio prompt for {} with Local LLM{target_label}...",
+            wi.name
+        );
+        let hf_home = self.config.hf_cache_dir.clone();
+
+        let _ = rune::task::spawn("llm-expand-single-audio", move || {
+            let result = if let Some((host, port, _)) = remote_target {
+                network::remote_expand_audio_prompt(&host, port, &llm_cfg, &wi)
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+                let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::prompt_expand::expand_single_audio_prompt(
+                    &llm_cfg,
+                    &hub_dir,
+                    hf_token.as_deref(),
+                    &wi,
+                    &cancel,
+                )
+            };
+            let _ = tx.send(AppEvent::OnDemandAudioPromptExpanded {
+                work_item_id,
+                result,
+            });
+            waker();
+        });
+    }
+
     pub(crate) fn spawn_run_queue(&mut self) {
         if self.is_gpu_busy() {
             self.status_text =
@@ -343,6 +428,11 @@ impl State {
                     | ModelAdapter::VideoConcat
             )
         });
+        let has_real_audio_work = steps.iter().any(|s| {
+            s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                && s.item.audio.enabled
+                && s.item.audio.effective_adapter() != ModelAdapter::Mock
+        });
 
         let targeting_remote = handle.project.system.execution_server_id.is_some();
         let remote_connected = self.connected_remote_info().is_some();
@@ -391,7 +481,10 @@ impl State {
                     },
                 });
             }
-            if eff_deps.checked && has_video_work && !eff_deps.is_installed("ffmpeg") {
+            if eff_deps.checked
+                && (has_video_work || has_real_audio_work)
+                && !eff_deps.is_installed("ffmpeg")
+            {
                 missing_deps = !targeting_remote;
                 warnings.push(PreflightWarning {
                     severity: WarningSeverity::Warning,
@@ -400,7 +493,20 @@ impl State {
                     suggestion: if targeting_remote {
                         "Install ffmpeg or imageio-ffmpeg on the remote server machine.".to_owned()
                     } else {
-                        "Video export and concatenation need ffmpeg or imageio-ffmpeg. Click 'Install Deps' to install it.".to_owned()
+                        "Video export, audio muxing, and concatenation need ffmpeg or imageio-ffmpeg. Click 'Install Deps' to install it.".to_owned()
+                    },
+                });
+            }
+            if eff_deps.checked && has_real_audio_work && !eff_deps.is_installed("audio_io") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("Audio I/O packages (soundfile/scipy) are not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install soundfile, scipy, and torchsde on the remote server machine.".to_owned()
+                    } else {
+                        "Audio generation models require soundfile & scipy (and torchsde for Stable Audio). Click 'Install Deps' to install them.".to_owned()
                     },
                 });
             }
@@ -481,6 +587,27 @@ impl State {
             && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id)
         {
             match self.simple_tuning.apply_to(wi) {
+                Ok(()) => {
+                    self.editor_error = None;
+                    self.mark_project_dirty();
+                    self.spawn_save_project();
+                }
+                Err(err) => {
+                    self.editor_error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Attempts to apply the currently edited Simple Audio Tuning text fields immediately on edit.
+    pub(crate) fn autosave_simple_audio_tuning_from_edits(&mut self) {
+        let TreeSelection::WorkItemAudioConfig(id) = self.tree_selection.clone() else {
+            return;
+        };
+        if let Some(h) = self.active_project.as_mut()
+            && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id)
+        {
+            match self.simple_audio_tuning.apply_to(&mut wi.audio) {
                 Ok(()) => {
                     self.editor_error = None;
                     self.mark_project_dirty();

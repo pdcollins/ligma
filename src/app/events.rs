@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use rune::TextEdit;
 
 use crate::config::RememberedServer;
@@ -10,7 +8,7 @@ use crate::project::WorkInput;
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
 use crate::workspace::{self, PreviewContent, TreeSelection};
-use crate::{AppEvent, RemoteServerState, State};
+use crate::{AppEvent, PreviewMediaKind, RemoteServerState, State};
 
 impl State {
     pub(crate) fn apply_event(&mut self, event: AppEvent) -> bool {
@@ -66,7 +64,28 @@ impl State {
                 true
             }
             AppEvent::DepsChecked(report) => {
-                if let Some((short, _)) = report.title_bar_warning()
+                let was_checking_updates = self.dep_checking;
+                self.dep_checking = false;
+                let outdated = report.outdated_count();
+                if was_checking_updates {
+                    let msg = if report.has_missing_required() {
+                        format!(
+                            "Check complete: {} required dependency(ies) missing",
+                            report.missing_required().len()
+                        )
+                    } else if outdated > 0 {
+                        format!(
+                            "Check complete: {outdated} package update(s) available — click Update Dependencies"
+                        )
+                    } else if report.has_missing_optional_python() {
+                        "Check complete: required deps up to date (optional Python deps available)"
+                            .to_owned()
+                    } else {
+                        "Check complete: all installed dependencies are up to date".to_owned()
+                    };
+                    self.dep_install_status = msg.clone();
+                    self.status_text = msg;
+                } else if let Some((short, _)) = report.title_bar_warning()
                     && self.status_text == "Ready"
                     && self.connected_remote_info().is_none()
                 {
@@ -193,6 +212,7 @@ impl State {
             }
             AppEvent::AssetImported {
                 work_item_id,
+                is_audio,
                 result,
             } => match result {
                 Ok(rels) => {
@@ -205,20 +225,41 @@ impl State {
                                 handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
                         {
                             for rel in rels {
-                                let role = workspace::default_chain_role(item);
-                                let input = WorkInput::AssetFile { path: rel, role };
-                                if !item.inputs.contains(&input) {
-                                    item.inputs.push(input);
+                                if is_audio {
+                                    let input = WorkInput::AssetFile {
+                                        path: rel,
+                                        role: crate::project::InputRole::AudioReference,
+                                    };
+                                    if !item.audio.inputs.contains(&input) {
+                                        item.audio.inputs.push(input);
+                                    }
+                                    last_idx = item.audio.inputs.len().checked_sub(1);
+                                } else {
+                                    let role = workspace::default_chain_role(item);
+                                    let input = WorkInput::AssetFile { path: rel, role };
+                                    if !item.inputs.contains(&input) {
+                                        item.inputs.push(input);
+                                    }
+                                    last_idx = item.inputs.len().checked_sub(1);
                                 }
-                                last_idx = item.inputs.len().checked_sub(1);
                             }
                         }
                         self.expanded_items.insert(wi_id.clone());
+                        if is_audio {
+                            self.expanded_audio_sections.insert(wi_id.clone());
+                        }
                         if let Some(idx) = last_idx {
-                            self.select_tree_node(TreeSelection::WorkItemInput {
-                                work_item_id: wi_id,
-                                input_idx: idx,
-                            });
+                            if is_audio {
+                                self.select_tree_node(TreeSelection::WorkItemAudioInput {
+                                    work_item_id: wi_id,
+                                    input_idx: idx,
+                                });
+                            } else {
+                                self.select_tree_node(TreeSelection::WorkItemInput {
+                                    work_item_id: wi_id,
+                                    input_idx: idx,
+                                });
+                            }
                         }
                         self.mark_project_dirty();
                         self.spawn_save_project();
@@ -252,8 +293,10 @@ impl State {
                     self.preview,
                     PreviewContent::Image { .. }
                         | PreviewContent::Video { .. }
+                        | PreviewContent::Audio { .. }
                         | PreviewContent::Missing(_)
                 ) {
+                    self.clear_media_preview();
                     self.preview = PreviewContent::Empty;
                 }
                 if matches!(self.tree_selection, TreeSelection::OutputFile(_)) {
@@ -284,7 +327,8 @@ impl State {
             } => {
                 let prev_rel = match &self.preview {
                     PreviewContent::Image { rel_path, .. }
-                    | PreviewContent::Video { rel_path, .. } => Some(rel_path.clone()),
+                    | PreviewContent::Video { rel_path, .. }
+                    | PreviewContent::Audio { rel_path, .. } => Some(rel_path.clone()),
                     _ => None,
                 };
                 if prev_rel.as_deref() != Some(rel_path.as_str()) {
@@ -292,11 +336,11 @@ impl State {
                 }
                 match result {
                     Ok(None) => {
-                        self.clear_video_preview();
+                        self.clear_media_preview();
                         self.preview = PreviewContent::Missing(rel_path);
                     }
-                    Ok(Some((bytes_len, mtime_nanos, true))) => {
-                        self.clear_video_preview();
+                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Image))) => {
+                        self.clear_media_preview();
                         if let Some(img) =
                             self.lookup_or_load_preview_image(&abs_path, bytes_len, mtime_nanos)
                         {
@@ -309,78 +353,27 @@ impl State {
                             self.preview = PreviewContent::Missing(rel_path);
                         }
                     }
-                    Ok(Some((bytes_len, _, false))) => {
+                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Video))) => {
                         self.preview = PreviewContent::Video {
                             rel_path: rel_path.clone(),
                             bytes_len,
                         };
-                        self.spawn_decode_video_preview(rel_path, abs_path);
+                        self.open_native_media_preview(rel_path, abs_path, mtime_nanos, false);
+                    }
+                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Audio))) => {
+                        self.preview = PreviewContent::Audio {
+                            rel_path: rel_path.clone(),
+                            bytes_len,
+                        };
+                        self.open_native_media_preview(rel_path, abs_path, mtime_nanos, true);
                     }
                     Err(err) => {
-                        self.clear_video_preview();
+                        self.clear_media_preview();
                         self.status_text = format!("Preview load failed: {err}");
                         self.preview = PreviewContent::Missing(rel_path);
                     }
                 }
                 true
-            }
-            AppEvent::VideoFramesLoaded {
-                rel_path,
-                width,
-                height,
-                fps,
-                frames,
-                error,
-            } => {
-                if self.video_preview_path.as_deref() != Some(rel_path.as_str()) {
-                    return false;
-                }
-                self.video_preview_loading = false;
-                self.video_preview_fps = fps;
-                self.video_preview_error = error;
-                self.video_preview_dims = (width, height);
-                self.video_preview_frames = frames;
-                self.video_preview_frame_idx = 0;
-                if let Some(first) = self.video_preview_frames.first()
-                    && width > 0
-                    && height > 0
-                {
-                    self.video_preview_surface
-                        .set_shared(width, height, Arc::clone(first));
-                }
-                if self.video_preview_frames.len() > 1 {
-                    self.video_preview_playing = true;
-                    self.start_video_playback_timer();
-                } else {
-                    self.video_preview_playing = false;
-                }
-                true
-            }
-            AppEvent::VideoPlaybackTick { rel_path } => {
-                let still_viewing = self.config.preview_enabled
-                    && self.video_preview_playing
-                    && self.video_preview_path.as_deref() == Some(rel_path.as_str())
-                    && self.video_preview_frames.len() > 1
-                    && matches!(
-                        &self.preview,
-                        PreviewContent::Video { rel_path: cur, .. } if cur == &rel_path
-                    );
-                if still_viewing {
-                    let next = (self.video_preview_frame_idx + 1) % self.video_preview_frames.len();
-                    self.video_preview_frame_idx = next;
-                    let (w, h) = self.video_preview_dims;
-                    if w > 0 && h > 0 {
-                        self.video_preview_surface.set_shared(
-                            w,
-                            h,
-                            Arc::clone(&self.video_preview_frames[next]),
-                        );
-                    }
-                    true
-                } else {
-                    self.stop_video_playback_timer();
-                    false
-                }
             }
             AppEvent::QueueEvent(ev) => {
                 // Mirror live progress/status into the client-side remote queue entry when
@@ -423,6 +416,10 @@ impl State {
                         QueueRunEvent::ItemPromptExpanded { work_item_id, .. } => {
                             job.active_item_name = lookup_name(work_item_id);
                             job.active_message = "Expanded prompt".to_owned();
+                        }
+                        QueueRunEvent::ItemAudioPromptExpanded { work_item_id, .. } => {
+                            job.active_item_name = lookup_name(work_item_id);
+                            job.active_message = "Expanded audio prompt".to_owned();
                         }
                         QueueRunEvent::ItemProgress {
                             work_item_id,
@@ -566,6 +563,45 @@ impl State {
                             }
                         }
                         self.status_text = format!("Expanded prompt saved for {work_item_id}");
+                        true
+                    }
+                    QueueRunEvent::ItemAudioPromptExpanded {
+                        work_item_id,
+                        expanded_prompt,
+                        expanded_negative_prompt,
+                    } => {
+                        if let Some(handle) = self.active_project.as_mut() {
+                            let llm_model = handle.project.system.local_llm.model_id.clone();
+                            if let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                            {
+                                let video_ctx = item.composite_prompt();
+                                item.audio.expanded_prompt = Some(expanded_prompt);
+                                if let Some(neg) = expanded_negative_prompt {
+                                    item.audio.expanded_negative_prompt = Some(neg);
+                                }
+                                item.audio.expanded_source_hash =
+                                    Some(item.audio.expansion_fingerprint(&video_ctx, &llm_model));
+                                if self.tree_selection
+                                    == TreeSelection::WorkItemAudioExpandedPrompt(
+                                        work_item_id.clone(),
+                                    )
+                                    || self.tree_selection
+                                        == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                            work_item_id.clone(),
+                                        )
+                                {
+                                    self.sync_json_editor_from_selection();
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
+                            }
+                        }
+                        self.status_text =
+                            format!("Expanded audio prompt saved for {work_item_id}");
                         true
                     }
                     QueueRunEvent::ItemProgress {
@@ -755,6 +791,58 @@ impl State {
                         self.status_text = format!("Prompt expansion failed: {}", failure.summary);
                         self.notice_modal = Some((
                             "Prompt Expansion Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
+            AppEvent::OnDemandAudioPromptExpanded {
+                work_item_id,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                match result {
+                    Ok(exp) => {
+                        if let Some(handle) = self.active_project.as_mut() {
+                            let llm_model = handle.project.system.local_llm.model_id.clone();
+                            if let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                            {
+                                let video_ctx = item.composite_prompt();
+                                item.audio.expanded_prompt = Some(exp.prompt);
+                                if let Some(neg) = exp.negative_prompt {
+                                    item.audio.expanded_negative_prompt = Some(neg);
+                                }
+                                item.audio.expanded_source_hash =
+                                    Some(item.audio.expansion_fingerprint(&video_ctx, &llm_model));
+                                if self.tree_selection
+                                    == TreeSelection::WorkItemAudioExpandedPrompt(
+                                        work_item_id.clone(),
+                                    )
+                                    || self.tree_selection
+                                        == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                            work_item_id.clone(),
+                                        )
+                                {
+                                    self.sync_json_editor_from_selection();
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
+                            }
+                        }
+                        self.status_text =
+                            format!("Expanded audio prompt ready for {work_item_id}");
+                    }
+                    Err(failure) => {
+                        self.status_text =
+                            format!("Audio prompt expansion failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Audio Prompt Expansion Failed".to_owned(),
                             format!("{}\n\n{}", failure.summary, failure.details),
                         ));
                     }

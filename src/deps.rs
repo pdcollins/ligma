@@ -20,6 +20,9 @@ pub struct DependencyItem {
     pub installed: bool,
     pub detail: String,
     pub tooltip: Cow<'static, str>,
+    /// Populated by `Check` when a newer PyPI version or upstream git commit is available.
+    #[serde(default)]
+    pub update_available: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +48,22 @@ impl DependencyReport {
 
     pub fn is_installed(&self, id: &str) -> bool {
         self.items.iter().any(|d| d.id == id && d.installed)
+    }
+
+    pub fn outdated_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|d| d.installed && d.update_available.is_some())
+            .count()
+    }
+
+    pub fn has_missing_optional_python(&self) -> bool {
+        self.checked
+            && self.items.iter().any(|d| {
+                !d.required
+                    && !d.installed
+                    && matches!(d.id.as_ref(), "gguf" | "opencv" | "audio_io" | "mmaudio")
+            })
     }
 
     /// Short title-bar warning badge when critical runtime dependencies are missing.
@@ -117,11 +136,12 @@ fn command_version(bin: &str, args: &[&str]) -> Option<String> {
 
 fn probe_python_modules(python_bin: &str) -> serde_json::Map<String, serde_json::Value> {
     let script = r#"
-import importlib.util, json
+import importlib.metadata, importlib.util, json
 mods = [
-    "torch", "diffusers", "transformers", "accelerate",
+    "torch", "torchaudio", "diffusers", "transformers", "accelerate",
     "PIL", "gguf", "cv2", "imageio", "imageio_ffmpeg",
-    "huggingface_hub", "bitsandbytes", "ftfy"
+    "huggingface_hub", "bitsandbytes", "ftfy",
+    "soundfile", "scipy", "torchsde", "mmaudio", "av"
 ]
 out = {}
 for m in mods:
@@ -132,7 +152,13 @@ for m in mods:
     try:
         mod = __import__(m)
         ver = getattr(mod, "__version__", "installed")
-        if m == "torch":
+        if m == "mmaudio":
+            __import__("mmaudio.eval_utils")
+            __import__("mmaudio.model.flow_matching")
+            __import__("mmaudio.model.networks")
+            __import__("mmaudio.model.utils.features_utils")
+            out[m] = str(ver)
+        elif m == "torch":
             cuda = getattr(mod.cuda, "is_available", lambda: False)()
             mps = hasattr(mod.backends, "mps") and mod.backends.mps.is_available()
             tag = "cuda" if cuda else ("mps" if mps else "cpu")
@@ -141,6 +167,19 @@ for m in mods:
             out[m] = str(ver)
     except Exception as exc:
         out[m] = f"error: {exc}"
+git_pkgs = {}
+for dist_name in ("diffusers", "mmaudio"):
+    try:
+        dist = importlib.metadata.distribution(dist_name)
+        raw = dist.read_text("direct_url.json")
+        if raw:
+            info = json.loads(raw)
+            vcs = info.get("vcs_info") or {}
+            if info.get("url") and vcs.get("commit_id"):
+                git_pkgs[dist_name] = {"url": info["url"], "commit": vcs["commit_id"]}
+    except Exception:
+        pass
+out["__git_pkgs__"] = git_pkgs
 print(json.dumps(out))
 "#;
 
@@ -157,9 +196,86 @@ print(json.dumps(out))
         .unwrap_or_default()
 }
 
-/// Checks all required and optional runtime dependencies (Python `.venv`, PyTorch, Diffusers,
-/// FFmpeg, `llama-server`, etc.). Always invoke off the Rune UI thread.
+/// Parses `pip list --outdated --format=json` output into a lowercased `package -> latest_version` map.
+pub fn parse_pip_outdated_json(stdout: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(stdout.trim()) else {
+        return map;
+    };
+    for item in items {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(latest) = item.get("latest_version").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let norm = name.trim().to_ascii_lowercase().replace('_', "-");
+        if !norm.is_empty() && !latest.trim().is_empty() {
+            map.insert(norm, latest.trim().to_owned());
+        }
+    }
+    map
+}
+
+/// Parses `git ls-remote <url> HEAD` stdout and returns the 40-char commit SHA.
+pub fn parse_git_ls_remote_head(stdout: &str) -> Option<String> {
+    let first = stdout.lines().find(|l| !l.trim().is_empty())?;
+    let sha = first.split_whitespace().next()?.trim();
+    if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(sha.to_owned())
+    } else {
+        None
+    }
+}
+
+fn check_pip_outdated(python_bin: &str) -> std::collections::BTreeMap<String, String> {
+    let Ok(out) = Command::new(python_bin)
+        .args(["-m", "pip", "list", "--outdated", "--format=json"])
+        .output()
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    if !out.status.success() {
+        return std::collections::BTreeMap::new();
+    }
+    parse_pip_outdated_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn check_git_package_update(
+    mods: &serde_json::Map<String, serde_json::Value>,
+    pkg: &str,
+) -> Option<String> {
+    let entry = mods.get("__git_pkgs__")?.get(pkg)?;
+    let url = entry.get("url")?.as_str()?;
+    let installed_sha = entry.get("commit")?.as_str()?;
+    let out = Command::new("git")
+        .args(["ls-remote", url, "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let remote_sha = parse_git_ls_remote_head(&String::from_utf8_lossy(&out.stdout))?;
+    if !remote_sha.eq_ignore_ascii_case(installed_sha) {
+        let short: String = remote_sha.chars().take(7).collect();
+        Some(format!("git {short}"))
+    } else {
+        None
+    }
+}
+
+/// Fast local check of all required and optional runtime dependencies (used at startup).
 pub fn check_dependencies(configured_python: &str) -> DependencyReport {
+    check_dependencies_with_updates(configured_python, false)
+}
+
+/// Checks all required and optional runtime dependencies, optionally querying PyPI & git
+/// upstreams (`check_updates = true`) to flag packages with newer releases available.
+/// Always invoke off the Rune UI thread.
+pub fn check_dependencies_with_updates(
+    configured_python: &str,
+    check_updates: bool,
+) -> DependencyReport {
     let venv_py = find_venv_python();
     let venv_exists = venv_py.is_some();
 
@@ -198,6 +314,48 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
     let (imageio_ff_ok, imageio_ff_det) = mod_status("imageio_ffmpeg");
     let (bnb_ok, bnb_det) = mod_status("bitsandbytes");
     let (ftfy_ok, ftfy_det) = mod_status("ftfy");
+    let (sf_ok, sf_det) = mod_status("soundfile");
+    let (scipy_ok, scipy_det) = mod_status("scipy");
+    let (sde_ok, _sde_det) = mod_status("torchsde");
+    let (av_ok, av_det) = mod_status("av");
+    let (mmaudio_ok, mmaudio_det) = mod_status("mmaudio");
+    let audio_io_ok = sf_ok && scipy_ok;
+    let audio_io_det = if audio_io_ok {
+        let mut parts = vec![format!("soundfile {sf_det}"), format!("scipy {scipy_det}")];
+        if sde_ok {
+            parts.push("torchsde".to_owned());
+        }
+        if av_ok {
+            parts.push(format!("av {av_det}"));
+        }
+        parts.join(", ")
+    } else {
+        "missing soundfile/scipy (click Install)".to_owned()
+    };
+
+    let outdated_pypi = if check_updates && py_ver.is_some() {
+        check_pip_outdated(&python_bin)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let find_pypi_update = |pkgs: &[&str]| -> Option<String> {
+        for &p in pkgs {
+            if let Some(ver) = outdated_pypi.get(p) {
+                return Some(ver.clone());
+            }
+        }
+        None
+    };
+    let diffusers_update = if check_updates && diffusers_ok {
+        check_git_package_update(&mods, "diffusers").or_else(|| find_pypi_update(&["diffusers"]))
+    } else {
+        None
+    };
+    let mmaudio_update = if check_updates && mmaudio_ok {
+        check_git_package_update(&mods, "mmaudio").or_else(|| find_pypi_update(&["mmaudio"]))
+    } else {
+        None
+    };
 
     let sys_ffmpeg = command_version("ffmpeg", &["-version"])
         .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
@@ -227,6 +385,7 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Isolated repo-local Python virtual environment (.venv/) holding PyTorch and diffusers without polluting your system Python.",
             ),
+            update_available: None,
         },
         DependencyItem {
             id: Cow::Borrowed("torch"),
@@ -237,6 +396,11 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Core GPU tensor engine powering all local image and video diffusion models (CUDA on Linux, MPS on Apple Silicon).",
             ),
+            update_available: if torch_ok {
+                find_pypi_update(&["torch", "torchaudio"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("diffusers"),
@@ -245,8 +409,9 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             installed: diffusers_ok,
             detail: diffusers_det,
             tooltip: Cow::Borrowed(
-                "Hugging Face diffusion pipeline library (FLUX.2, FLUX.1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1, Wan 2.2, LTX-2/LTX-Video, HunyuanVideo, CogVideoX).",
+                "Hugging Face diffusion pipeline library (FLUX.2, FLUX.1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1, Wan 2.2, MiniMax-H3, LTX-2/LTX-Video, HunyuanVideo, CogVideoX).",
             ),
+            update_available: diffusers_update,
         },
         DependencyItem {
             id: Cow::Borrowed("transformers"),
@@ -255,8 +420,13 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             installed: transformers_ok,
             detail: transformers_det,
             tooltip: Cow::Borrowed(
-                "Text and Vision-Language encoders (Qwen3, Qwen3-VL, Qwen2.5-VL, UMT5-XXL) used inside diffusion pipelines.",
+                "Text and Vision-Language encoders (Qwen3, Qwen3-VL, Qwen2.5-VL, UMT5-XXL) and MusicGen/Bark audio models.",
             ),
+            update_available: if transformers_ok {
+                find_pypi_update(&["transformers"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("accelerate"),
@@ -267,6 +437,11 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Handles CPU/GPU offloading (Sequential, Group Leaf, Model CPU Offload) so large models fit on 12–16 GB GPUs.",
             ),
+            update_available: if accel_ok {
+                find_pypi_update(&["accelerate"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("pillow"),
@@ -277,6 +452,11 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Loads, converts to RGB, resizes reference images to 16/32 px grids, and saves PNG outputs.",
             ),
+            update_available: if pil_ok {
+                find_pypi_update(&["pillow"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("ffmpeg"),
@@ -289,8 +469,13 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
                 ffmpeg_det
             },
             tooltip: Cow::Borrowed(
-                "Encodes Wan 2.2 frame sequences to MP4 (via imageio + imageio-ffmpeg) and performs lossless video concatenation.",
+                "Encodes video frame sequences to MP4 (via imageio + imageio-ffmpeg), performs lossless clip concatenation, and muxes video + audio.",
             ),
+            update_available: if ffmpeg_ok && imageio_ok {
+                find_pypi_update(&["imageio", "imageio-ffmpeg"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("ftfy"),
@@ -301,6 +486,11 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Unicode text cleaner required by Diffusers Wan 2.2 / Wan 2.1 video pipelines (avoids NameError: name 'ftfy' is not defined).",
             ),
+            update_available: if ftfy_ok {
+                find_pypi_update(&["ftfy"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("gguf"),
@@ -311,6 +501,11 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Required for quantized GGUF diffusion checkpoints such as Qwen-Image-Edit-2511-GGUF and Wan2.2-GGUF.",
             ),
+            update_available: if gguf_ok {
+                find_pypi_update(&["gguf"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("opencv"),
@@ -321,6 +516,11 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Required by Ideogram 4.6 image preprocessing and video frame utilities.",
             ),
+            update_available: if cv2_ok {
+                find_pypi_update(&["opencv-python"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("bitsandbytes"),
@@ -331,6 +531,11 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Optional 4-bit NF4 quantization library for fitting Ideogram 4.6 and FLUX.2 comfortably into 12–16 GB NVIDIA VRAM.",
             ),
+            update_available: if bnb_ok {
+                find_pypi_update(&["bitsandbytes"])
+            } else {
+                None
+            },
         },
         DependencyItem {
             id: Cow::Borrowed("llama_server"),
@@ -341,8 +546,68 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             tooltip: Cow::Borrowed(
                 "Optional local GGUF LLM server used for Phase 1 prompt expansion before image/video generation.",
             ),
+            update_available: None,
+        },
+        DependencyItem {
+            id: Cow::Borrowed("audio_io"),
+            name: Cow::Borrowed("Audio I/O (soundfile + scipy)"),
+            required: false,
+            installed: audio_io_ok,
+            detail: audio_io_det,
+            tooltip: Cow::Borrowed(
+                "Required for audio generation adapters (Stable Audio Open, AudioLDM 2, MusicGen, Bark), PyAV MiniMax-H3 refs, and WAV loading.",
+            ),
+            update_available: if audio_io_ok {
+                find_pypi_update(&["soundfile", "scipy", "torchsde", "av"])
+            } else {
+                None
+            },
+        },
+        DependencyItem {
+            id: Cow::Borrowed("mmaudio"),
+            name: Cow::Borrowed("MMAudio (V2A Foley)"),
+            required: false,
+            installed: mmaudio_ok,
+            detail: if mmaudio_ok {
+                mmaudio_det
+            } else {
+                "optional (installed via Install/Update button)".to_owned()
+            },
+            tooltip: Cow::Borrowed(
+                "Optional Video-to-Audio Foley package for frame-synced sound generation (`hkchengrex/MMAudio`). Installed cleanly with `--no-deps` so NumPy/PyTorch versions stay intact.",
+            ),
+            update_available: mmaudio_update,
         },
     ];
+
+    #[cfg(target_os = "linux")]
+    let mut items = items;
+    #[cfg(target_os = "linux")]
+    {
+        let gst_ver = command_version("gst-inspect-1.0", &["--version"]);
+        let gst_h264 = command_version("gst-inspect-1.0", &["avdec_h264"]).is_some()
+            || command_version("gst-inspect-1.0", &["vah264dec"]).is_some()
+            || command_version("gst-inspect-1.0", &["nvh264dec"]).is_some();
+        let gst_ok = gst_ver.is_some() && gst_h264;
+        let gst_det = match (gst_ver, gst_h264) {
+            (Some(v), true) => format!("{v} (H.264 ready)"),
+            (Some(v), false) => format!("{v} (missing gst-libav / H.264 plugin)"),
+            (None, _) => {
+                "missing (install gstreamer + gst-plugins-good/bad + gst-libav)".to_owned()
+            }
+        };
+        items.push(DependencyItem {
+            id: Cow::Borrowed("gstreamer"),
+            name: Cow::Borrowed("GStreamer 1.0 (Video Preview)"),
+            required: false,
+            installed: gst_ok,
+            detail: gst_det,
+            tooltip: Cow::Borrowed(
+                "Runtime-loaded via dlopen on Linux for hardware-accelerated native MP4 video + audio preview inside ligma.",
+            ),
+            update_available: None,
+        });
+    }
 
     DependencyReport {
         checked: true,
@@ -451,7 +716,7 @@ pub fn install_dependencies_blocking<F>(
 ) where
     F: FnMut(DepInstallEvent),
 {
-    let total_steps = 5usize;
+    let total_steps = 6usize;
     let emit_progress = |step: usize, msg: &str, cb: &mut F| {
         cb(DepInstallEvent::Progress {
             step,
@@ -525,7 +790,15 @@ pub fn install_dependencies_blocking<F>(
         &mut on_event,
     );
     let torch_args: Vec<&str> = match hw.backend {
-        GpuBackend::Cuda => vec!["-m", "pip", "install", "--upgrade", "torch", "torchvision"],
+        GpuBackend::Cuda => vec![
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "torch",
+            "torchvision",
+            "torchaudio",
+        ],
         GpuBackend::Rocm => vec![
             "-m",
             "pip",
@@ -533,11 +806,20 @@ pub fn install_dependencies_blocking<F>(
             "--upgrade",
             "torch",
             "torchvision",
+            "torchaudio",
             "--index-url",
             "https://download.pytorch.org/whl/rocm6.2",
         ],
         GpuBackend::Mps | GpuBackend::CpuOnly => {
-            vec!["-m", "pip", "install", "--upgrade", "torch", "torchvision"]
+            vec![
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "torch",
+                "torchvision",
+                "torchaudio",
+            ]
         }
     };
     if let Err(err) = run_streaming_step(&py, &torch_args, cancel, &mut |line| {
@@ -552,10 +834,10 @@ pub fn install_dependencies_blocking<F>(
         return;
     }
 
-    // Step 4: Install core diffusion, vision, GGUF, and video/FFmpeg packages.
+    // Step 4: Install / upgrade core diffusion, vision, GGUF, audio, and video/FFmpeg packages.
     emit_progress(
         4,
-        "Installing diffusers, transformers, accelerate, GGUF, OpenCV, and imageio-ffmpeg...",
+        "Installing/updating diffusers, transformers, accelerate, GGUF, OpenCV, audio I/O, and imageio-ffmpeg...",
         &mut on_event,
     );
     let mut pkg_args = vec![
@@ -563,7 +845,6 @@ pub fn install_dependencies_blocking<F>(
         "pip",
         "install",
         "--upgrade",
-        "git+https://github.com/huggingface/diffusers.git",
         "transformers",
         "accelerate",
         "pillow",
@@ -577,6 +858,10 @@ pub fn install_dependencies_blocking<F>(
         "protobuf",
         "peft",
         "ftfy",
+        "soundfile",
+        "scipy",
+        "torchsde",
+        "av",
     ];
     if hw.backend == GpuBackend::Cuda && cfg!(target_os = "linux") {
         pkg_args.push("bitsandbytes");
@@ -588,13 +873,102 @@ pub fn install_dependencies_blocking<F>(
         on_event(DepInstallEvent::Finished {
             report,
             ok: false,
-            summary: format!("Diffusers/runtime packages install failed: {err}"),
+            summary: format!("Runtime packages install/update failed: {err}"),
         });
         return;
     }
 
-    // Step 5: Optional macOS Homebrew install for system ffmpeg / llama.cpp if missing.
-    emit_progress(5, "Verifying installed dependencies...", &mut on_event);
+    // Force-upgrade `diffusers` from git HEAD (`--force-reinstall --no-deps` guarantees pip
+    // actually pulls newer upstream commits even when the `.dev0` version string is unchanged).
+    let diffusers_already = probe_python_modules(&py)
+        .get("diffusers")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.starts_with("error:"));
+    let diffusers_args: Vec<&str> = if diffusers_already {
+        vec![
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--force-reinstall",
+            "--no-deps",
+            "git+https://github.com/huggingface/diffusers.git",
+        ]
+    } else {
+        vec![
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "git+https://github.com/huggingface/diffusers.git",
+        ]
+    };
+    if let Err(err) = run_streaming_step(&py, &diffusers_args, cancel, &mut |line| {
+        on_event(DepInstallEvent::LogLine(line))
+    }) {
+        let report = check_dependencies(&py);
+        on_event(DepInstallEvent::Finished {
+            report,
+            ok: false,
+            summary: format!("Diffusers git install/update failed: {err}"),
+        });
+        return;
+    }
+
+    // Step 5: Install / upgrade optional V2A Foley package (`MMAudio`) cleanly using `--no-deps`
+    // alongside its safe runtime libraries so `MMAudio`'s older `numpy<2.1` / `torchcodec` pins
+    // cannot downgrade or break modern Python/NumPy/PyTorch environments.
+    emit_progress(
+        5,
+        "Installing/updating optional MMAudio (V2A Foley)...",
+        &mut on_event,
+    );
+    let mut optional_note: Option<String> = None;
+    let mmaudio_runtime_deps = [
+        "-m",
+        "pip",
+        "install",
+        "--upgrade",
+        "colorlog",
+        "omegaconf",
+        "einops",
+        "open-clip-torch",
+        "timm",
+        "torchdiffeq",
+        "tensordict",
+        "python-dotenv",
+        "gitpython",
+        "librosa",
+    ];
+    if let Err(err) = run_streaming_step(&py, &mmaudio_runtime_deps, cancel, &mut |line| {
+        on_event(DepInstallEvent::LogLine(line))
+    }) {
+        on_event(DepInstallEvent::LogLine(format!(
+            "Warning: optional MMAudio runtime deps failed ({err}); continuing..."
+        )));
+        optional_note = Some("optional MMAudio deps failed (see log)".to_owned());
+    } else if let Err(err) = run_streaming_step(
+        &py,
+        &[
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--force-reinstall",
+            "--no-deps",
+            "git+https://github.com/hkchengrex/MMAudio.git",
+        ],
+        cancel,
+        &mut |line| on_event(DepInstallEvent::LogLine(line)),
+    ) {
+        on_event(DepInstallEvent::LogLine(format!(
+            "Warning: optional MMAudio git install failed ({err}); continuing..."
+        )));
+        optional_note = Some("optional MMAudio install failed (see log)".to_owned());
+    }
+
+    // Step 6: Optional macOS Homebrew install for system ffmpeg if missing + final verification.
+    emit_progress(6, "Verifying installed dependencies...", &mut on_event);
     #[cfg(target_os = "macos")]
     {
         if command_version("ffmpeg", &["-version"]).is_none()
@@ -609,11 +983,17 @@ pub fn install_dependencies_blocking<F>(
     let report = check_dependencies(&py);
     let missing_count = report.missing_required().len();
     let (ok, summary) = if missing_count == 0 {
-        (
-            true,
-            "All required Python, PyTorch, Diffusers, and FFmpeg dependencies are installed!"
-                .to_owned(),
-        )
+        match optional_note {
+            Some(note) => (
+                true,
+                format!("Required dependencies installed/updated ({note})."),
+            ),
+            None => (
+                true,
+                "All Python, PyTorch, Diffusers, Audio/MMAudio, and FFmpeg dependencies are installed & up to date!"
+                    .to_owned(),
+            ),
+        }
     } else {
         (
             false,
@@ -647,6 +1027,7 @@ mod tests {
                     installed: false,
                     detail: "not installed".to_owned(),
                     tooltip: Cow::Borrowed(""),
+                    update_available: None,
                 },
                 DependencyItem {
                     id: Cow::Borrowed("llama_server"),
@@ -655,6 +1036,7 @@ mod tests {
                     installed: false,
                     detail: "not installed".to_owned(),
                     tooltip: Cow::Borrowed(""),
+                    update_available: None,
                 },
             ],
         };
@@ -662,5 +1044,51 @@ mod tests {
         let (badge, tip) = report.title_bar_warning().unwrap();
         assert!(badge.contains("PyTorch"));
         assert!(tip.contains("Settings"));
+    }
+
+    #[test]
+    fn parses_pip_outdated_and_git_ls_remote_and_counts_updates() {
+        let pip_json = r#"[
+            {"name": "transformers", "version": "5.27.1", "latest_version": "5.28.0"},
+            {"name": "opencv_python", "version": "4.10.0", "latest_version": "4.11.0"}
+        ]"#;
+        let map = parse_pip_outdated_json(pip_json);
+        assert_eq!(map.get("transformers").map(String::as_str), Some("5.28.0"));
+        assert_eq!(map.get("opencv-python").map(String::as_str), Some("4.11.0"));
+
+        let ls_out = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\tHEAD\n";
+        assert_eq!(
+            parse_git_ls_remote_head(ls_out).as_deref(),
+            Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678")
+        );
+        assert_eq!(parse_git_ls_remote_head("not-a-sha\tHEAD"), None);
+
+        let report = DependencyReport {
+            checked: true,
+            venv_exists: true,
+            python_bin_used: ".venv/bin/python".to_owned(),
+            items: vec![
+                DependencyItem {
+                    id: Cow::Borrowed("transformers"),
+                    name: Cow::Borrowed("Transformers"),
+                    required: true,
+                    installed: true,
+                    detail: "5.27.1".to_owned(),
+                    tooltip: Cow::Borrowed(""),
+                    update_available: Some("5.28.0".to_owned()),
+                },
+                DependencyItem {
+                    id: Cow::Borrowed("mmaudio"),
+                    name: Cow::Borrowed("MMAudio (V2A Foley)"),
+                    required: false,
+                    installed: false,
+                    detail: "optional".to_owned(),
+                    tooltip: Cow::Borrowed(""),
+                    update_available: None,
+                },
+            ],
+        };
+        assert_eq!(report.outdated_count(), 1);
+        assert!(report.has_missing_optional_python());
     }
 }

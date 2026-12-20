@@ -18,6 +18,8 @@ pub struct ResolvedInput {
 pub struct PlannedStep {
     pub item: WorkItem,
     pub resolved_inputs: Vec<ResolvedInput>,
+    #[serde(default)]
+    pub audio_resolved_inputs: Vec<ResolvedInput>,
     /// Populated when `skip_existing_outputs` is enabled and this work item (plus all its
     /// upstream dependencies) matches the latest recorded output file still present on disk.
     #[serde(default)]
@@ -142,7 +144,12 @@ pub fn plan_execution_with_history(
 
     while let Some(id) = frontier.pop_front() {
         let (_, item) = by_id[id.as_str()];
-        for input in &item.inputs {
+        let audio_inputs_slice: &[WorkInput] = if item.audio.enabled {
+            &item.audio.inputs
+        } else {
+            &[]
+        };
+        for input in item.inputs.iter().chain(audio_inputs_slice.iter()) {
             if let WorkInput::WorkItemOutput { work_item_id, .. } = input {
                 if !by_id.contains_key(work_item_id.as_str()) {
                     return Err(QueueError::MissingWorkItem {
@@ -166,7 +173,12 @@ pub fn plan_execution_with_history(
     for id in &selected {
         let (_, item) = by_id[id.as_str()];
         let mut unique_deps: BTreeSet<&str> = BTreeSet::new();
-        for input in &item.inputs {
+        let audio_inputs_slice: &[WorkInput] = if item.audio.enabled {
+            &item.audio.inputs
+        } else {
+            &[]
+        };
+        for input in item.inputs.iter().chain(audio_inputs_slice.iter()) {
             if let WorkInput::WorkItemOutput { work_item_id, .. } = input
                 && selected.contains(work_item_id.as_str())
                 && unique_deps.insert(work_item_id.as_str())
@@ -229,28 +241,27 @@ pub fn plan_execution_with_history(
         return Err(QueueError::CycleDetected(stuck));
     }
 
-    let mut steps = Vec::with_capacity(ordered_ids.len());
-    for id in ordered_ids {
-        let (_, item) = by_id[id];
-        let mut resolved_inputs = Vec::with_capacity(item.inputs.len());
-        for input in &item.inputs {
+    let resolve_list = |inputs: &[WorkInput]| -> Vec<ResolvedInput> {
+        let mut out = Vec::with_capacity(inputs.len());
+        for input in inputs {
             match input {
-                WorkInput::AssetFile { path, role } => resolved_inputs.push(ResolvedInput {
+                WorkInput::AssetFile { path, role } => out.push(ResolvedInput {
                     path: path.clone(),
                     role: *role,
                     from_work_item: None,
                 }),
                 WorkInput::WorkItemOutput { work_item_id, role } => {
-                    let (_, upstream) = by_id[work_item_id.as_str()];
-                    resolved_inputs.push(ResolvedInput {
-                        path: upstream.output_path.clone(),
-                        role: *role,
-                        from_work_item: Some(work_item_id.clone()),
-                    });
+                    if let Some((_, upstream)) = by_id.get(work_item_id.as_str()) {
+                        out.push(ResolvedInput {
+                            path: upstream.output_path.clone(),
+                            role: *role,
+                            from_work_item: Some(work_item_id.clone()),
+                        });
+                    }
                 }
                 WorkInput::OutputRef { output_id, role } => {
                     if let Some(rec) = output_history.iter().find(|r| r.id == *output_id) {
-                        resolved_inputs.push(ResolvedInput {
+                        out.push(ResolvedInput {
                             path: rec.path.clone(),
                             role: *role,
                             from_work_item: None,
@@ -259,9 +270,22 @@ pub fn plan_execution_with_history(
                 }
             }
         }
+        out
+    };
+
+    let mut steps = Vec::with_capacity(ordered_ids.len());
+    for id in ordered_ids {
+        let (_, item) = by_id[id];
+        let resolved_inputs = resolve_list(&item.inputs);
+        let audio_resolved_inputs = if item.audio.enabled {
+            resolve_list(&item.audio.inputs)
+        } else {
+            Vec::new()
+        };
         steps.push(PlannedStep {
             item: item.clone(),
             resolved_inputs,
+            audio_resolved_inputs,
             skip_unchanged_output: None,
         });
     }
@@ -290,11 +314,15 @@ pub fn annotate_unchanged_steps(
 
     let mut regenerated_ids: HashSet<String> = HashSet::new();
     for step in steps.iter_mut() {
-        let upstream_regenerated = step.resolved_inputs.iter().any(|inp| {
-            inp.from_work_item
-                .as_ref()
-                .is_some_and(|up| regenerated_ids.contains(up))
-        });
+        let upstream_regenerated = step
+            .resolved_inputs
+            .iter()
+            .chain(step.audio_resolved_inputs.iter())
+            .any(|inp| {
+                inp.from_work_item
+                    .as_ref()
+                    .is_some_and(|up| regenerated_ids.contains(up))
+            });
 
         let reusable = if upstream_regenerated {
             None
@@ -499,5 +527,40 @@ mod tests {
                 serde_json::from_str(&json).expect("WorkItemRunState must deserialize from JSON");
             assert_eq!(back, v);
         }
+    }
+
+    #[test]
+    fn audio_inputs_participate_in_dag_ordering_and_skip_invalidation() {
+        let mut upstream = WorkItem::new_video("vid-src", "Source Clip");
+        upstream.output_path = "outputs/src.mp4".to_owned();
+
+        let mut target = WorkItem::new_video("vid-main", "Main Clip");
+        target.output_path = "outputs/main.mp4".to_owned();
+        target.audio.enabled = true;
+        target
+            .audio
+            .select_model("facebook/musicgen-melody".to_owned());
+        target.audio.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "vid-src".to_owned(),
+            role: InputRole::AudioReference,
+        });
+        target.audio.inputs.push(WorkInput::AssetFile {
+            path: "assets/melody.wav".to_owned(),
+            role: InputRole::AudioReference,
+        });
+
+        let steps = plan_execution(&[target.clone(), upstream], &["vid-main".to_owned()], true)
+            .expect("audio upstream dependency should plan cleanly");
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].item.id, "vid-src");
+        assert_eq!(steps[1].item.id, "vid-main");
+        assert_eq!(steps[1].audio_resolved_inputs.len(), 2);
+        assert_eq!(steps[1].audio_resolved_inputs[0].path, "outputs/src.mp4");
+        assert_eq!(steps[1].audio_resolved_inputs[1].path, "assets/melody.wav");
+
+        // Changing audio prompt invalidates prior run match.
+        let mut modified = target.clone();
+        modified.audio.prompt = "warm acoustic guitar soundtrack".to_owned();
+        assert!(!modified.matches_prior_run(&target));
     }
 }

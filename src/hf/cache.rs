@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::hf::auth::default_hf_home;
+use crate::project::ModelAdapter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,14 +17,16 @@ pub enum ModelCategory {
     LocalInference,
     ImageGeneration,
     VideoGeneration,
+    AudioGeneration,
     Other,
 }
 
 impl ModelCategory {
-    pub const PRIMARY: [ModelCategory; 3] = [
+    pub const PRIMARY: [ModelCategory; 4] = [
         ModelCategory::LocalInference,
         ModelCategory::ImageGeneration,
         ModelCategory::VideoGeneration,
+        ModelCategory::AudioGeneration,
     ];
 
     pub fn label(self) -> &'static str {
@@ -31,9 +34,14 @@ impl ModelCategory {
             ModelCategory::LocalInference => "Local Inference",
             ModelCategory::ImageGeneration => "Image Generation",
             ModelCategory::VideoGeneration => "Video Generation",
+            ModelCategory::AudioGeneration => "Audio Generation",
             ModelCategory::Other => "Other",
         }
     }
+}
+
+fn default_supported() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +54,49 @@ pub struct CachedModel {
     pub path: PathBuf,
     #[serde(default)]
     pub gguf_files: Vec<String>,
+    /// Whether ligma has a compatible pipeline adapter or `llama-server` GGUF support for this model.
+    #[serde(default = "default_supported")]
+    pub supported: bool,
+    /// Exact diffusion/audio adapter detected from `model_index.json` / `modular_model_index.json` / `config.json` or repo ID.
+    #[serde(default)]
+    pub detected_adapter: Option<ModelAdapter>,
+    /// All categories this model can serve (e.g., `[VideoGeneration, AudioGeneration]` for `MiniMax-H3` & `LTX-2.x`).
+    /// When empty (legacy/synthetic), falls back to `detected_adapter.supported_categories()` or `[category]`.
+    #[serde(default)]
+    pub supported_categories: Vec<ModelCategory>,
+    /// True when unresolved `.incomplete` blobs or missing sharded weights were detected in this cache entry.
+    #[serde(default)]
+    pub incomplete: bool,
+}
+
+impl CachedModel {
+    /// Returns all media categories this cached model can serve.
+    pub fn effective_categories(&self) -> Vec<ModelCategory> {
+        if !self.supported_categories.is_empty() {
+            return self.supported_categories.clone();
+        }
+        if let Some(adapter) = self.detected_adapter {
+            let mut cats = adapter.supported_categories(&self.repo_id);
+            if !cats.contains(&self.category) {
+                cats.insert(0, self.category);
+            }
+            return cats;
+        }
+        vec![self.category]
+    }
+
+    /// Returns true if this model can be used for `cat` (supports multi-function models like Video+Audio).
+    pub fn supports_category(&self, cat: ModelCategory) -> bool {
+        if !self.supported_categories.is_empty() {
+            return self.supported_categories.contains(&cat);
+        }
+        if let Some(adapter) = self.detected_adapter
+            && adapter.supported_categories(&self.repo_id).contains(&cat)
+        {
+            return true;
+        }
+        self.category == cat
+    }
 }
 
 #[derive(Debug)]
@@ -92,6 +143,31 @@ pub fn parse_cache_repo_id(dir_name: &str) -> Option<String> {
 pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory {
     let lower = repo_id.to_ascii_lowercase();
 
+    // Check audio markers before video markers so V2A Foley models like `tencent/HunyuanVideo-Foley`
+    // classify under AudioGeneration rather than VideoGeneration.
+    let audio_markers = [
+        "foley",
+        "mmaudio",
+        "stable-audio",
+        "stable_audio",
+        "audioldm",
+        "musicldm",
+        "musicgen",
+        "audiogen",
+        "tangoflux",
+        "thinksound",
+        "ace-step",
+        "ace-music",
+        "riffusion",
+        "suno/bark",
+        "/bark-",
+        "bark-small",
+        "text-to-audio",
+    ];
+    if audio_markers.iter().any(|m| lower.contains(m)) || lower.ends_with("/bark") {
+        return ModelCategory::AudioGeneration;
+    }
+
     let video_markers = [
         "wan2",
         "wan-",
@@ -104,6 +180,9 @@ pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory
         "cogvideo",
         "hunyuanvideo",
         "hunyuan-video",
+        "minimax-h3",
+        "minimax_h3",
+        "minimaxh3",
         "mochi",
     ];
     if video_markers.iter().any(|m| lower.contains(m)) {
@@ -171,6 +250,257 @@ pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory
     ModelCategory::Other
 }
 
+/// Maps a Hugging Face Diffusers `_class_name` (from `model_index.json` or `diffusers:<Class>`
+/// Hub tag) or Transformers `architectures` / `model_type` (from `config.json`) to a supported
+/// `(ModelCategory, ModelAdapter)`.
+pub fn adapter_from_pipeline_class(class_name: &str) -> Option<(ModelCategory, ModelAdapter)> {
+    let trimmed = class_name.trim();
+    let stripped = trimmed
+        .strip_prefix("diffusers:")
+        .or_else(|| trimmed.strip_prefix("transformers:"))
+        .unwrap_or(trimmed);
+    let lower = stripped.to_ascii_lowercase();
+    match lower.as_str() {
+        // Image pipelines
+        "flux2kleinkvpipeline" | "flux2kleinpipeline" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2KleinKv))
+        }
+        "flux2pipeline" | "flux2img2imgpipeline" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2Dev))
+        }
+        "fluxpipeline"
+        | "fluximg2imgpipeline"
+        | "fluxkontextpipeline"
+        | "fluxfillpipeline"
+        | "fluxinpaintpipeline" => Some((ModelCategory::ImageGeneration, ModelAdapter::Flux1)),
+        "ideogram46pipeline" => Some((ModelCategory::ImageGeneration, ModelAdapter::Ideogram46)),
+        "qwenimageeditpluspipeline" | "qwenimageeditpipeline" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::QwenImageEdit))
+        }
+        "qwenimage21pipeline" | "qwenimagepipeline" | "qwenimageimg2imgpipeline" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::QwenImage))
+        }
+        "zimagepipeline" | "zimageimg2imgpipeline" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::ZImage))
+        }
+        "hidreamimagepipeline" => Some((ModelCategory::ImageGeneration, ModelAdapter::HiDreamI1)),
+        "stablediffusion3pipeline"
+        | "stablediffusion3img2imgpipeline"
+        | "stablediffusion3inpaintpipeline" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::Sd35))
+        }
+        "stablediffusionxlpipeline"
+        | "stablediffusionxlimg2imgpipeline"
+        | "stablediffusionxlinpaintpipeline" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::Sdxl))
+        }
+        "stablediffusionpipeline"
+        | "stablediffusionimg2imgpipeline"
+        | "stablediffusioninpaintpipeline" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::Sd15))
+        }
+        // Video pipelines
+        "wanimagetovideopipeline" | "wanpipeline" | "wanvacepipeline" => {
+            Some((ModelCategory::VideoGeneration, ModelAdapter::Wan22))
+        }
+        "minimaxh3modularpipeline" | "minimaxh3blocks" => {
+            Some((ModelCategory::VideoGeneration, ModelAdapter::MiniMaxH3))
+        }
+        "ltx2pipeline"
+        | "ltx2imagetovideopipeline"
+        | "ltxpipeline"
+        | "ltximagetovideopipeline"
+        | "ltxconditionpipeline" => Some((ModelCategory::VideoGeneration, ModelAdapter::LtxVideo)),
+        "hunyuanvideo15pipeline"
+        | "hunyuanvideo15imagetovideopipeline"
+        | "hunyuanvideopipeline"
+        | "hunyuanvideoimagetovideopipeline" => {
+            Some((ModelCategory::VideoGeneration, ModelAdapter::HunyuanVideo))
+        }
+        "cogvideoxpipeline" | "cogvideoximagetovideopipeline" | "cogvideoxvideotovideopipeline" => {
+            Some((ModelCategory::VideoGeneration, ModelAdapter::CogVideoX))
+        }
+        // Audio pipelines & transformers audio models
+        "stableaudiopipeline" => Some((ModelCategory::AudioGeneration, ModelAdapter::StableAudio)),
+        "audioldm2pipeline" | "audioldmpipeline" | "musicldmpipeline" => {
+            Some((ModelCategory::AudioGeneration, ModelAdapter::AudioLdm2))
+        }
+        "musicgenforconditionalgeneration"
+        | "musicgenmelodyforconditionalgeneration"
+        | "musicgen"
+        | "musicgen_melody" => Some((ModelCategory::AudioGeneration, ModelAdapter::MusicGen)),
+        "barkmodel" | "bark" => Some((ModelCategory::AudioGeneration, ModelAdapter::Bark)),
+        _ => None,
+    }
+}
+
+/// Strictly matches a repo ID against ligma's supported image, video, and audio model families
+/// (no blind fallback). Used for HF Hub search filtering and for cached models that do not
+/// ship a standard `model_index.json` (such as GGUF diffusion quants or V2A Foley repos).
+pub fn detect_supported_repo_id(repo_id: &str) -> Option<(ModelCategory, ModelAdapter)> {
+    let lower = repo_id.to_ascii_lowercase();
+    // Audio (checked before video so `HunyuanVideo-Foley` routes to Audio).
+    if lower.contains("mmaudio") {
+        return Some((ModelCategory::AudioGeneration, ModelAdapter::MmAudio));
+    }
+    if lower.contains("foley") {
+        return Some((ModelCategory::AudioGeneration, ModelAdapter::HunyuanFoley));
+    }
+    if lower.contains("tangoflux") {
+        return Some((ModelCategory::AudioGeneration, ModelAdapter::TangoFlux));
+    }
+    if lower.contains("stable-audio") || lower.contains("stable_audio") {
+        return Some((ModelCategory::AudioGeneration, ModelAdapter::StableAudio));
+    }
+    if lower.contains("audioldm") || lower.contains("musicldm") {
+        return Some((ModelCategory::AudioGeneration, ModelAdapter::AudioLdm2));
+    }
+    if lower.contains("musicgen") {
+        return Some((ModelCategory::AudioGeneration, ModelAdapter::MusicGen));
+    }
+    if lower.contains("suno/bark") || lower.contains("/bark-") || lower.ends_with("/bark") {
+        return Some((ModelCategory::AudioGeneration, ModelAdapter::Bark));
+    }
+
+    // Video
+    if lower.contains("minimax-h3")
+        || lower.contains("minimax_h3")
+        || lower.contains("minimaxh3")
+        || (lower.contains("minimax") && lower.contains("h3"))
+    {
+        return Some((ModelCategory::VideoGeneration, ModelAdapter::MiniMaxH3));
+    }
+    if lower.contains("wan2") || lower.contains("wan-ai/wan") {
+        return Some((ModelCategory::VideoGeneration, ModelAdapter::Wan22));
+    }
+    if lower.contains("ltx-2")
+        || lower.contains("ltx2")
+        || lower.contains("ltx-video")
+        || lower.contains("ltx_video")
+    {
+        return Some((ModelCategory::VideoGeneration, ModelAdapter::LtxVideo));
+    }
+    if lower.contains("hunyuanvideo") || lower.contains("hunyuan-video") {
+        return Some((ModelCategory::VideoGeneration, ModelAdapter::HunyuanVideo));
+    }
+    if lower.contains("cogvideo") {
+        return Some((ModelCategory::VideoGeneration, ModelAdapter::CogVideoX));
+    }
+
+    // Image
+    if lower.contains("ideogram-4.6")
+        || lower.contains("ideogram_4.6")
+        || lower.contains("ideogram")
+    {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::Ideogram46));
+    }
+    if lower.contains("qwen-image-edit") || lower.contains("qwen_image_edit") {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::QwenImageEdit));
+    }
+    if lower.contains("qwen-image") || lower.contains("qwen_image") {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::QwenImage));
+    }
+    if lower.contains("z-image") || lower.contains("z_image") || lower.contains("zimage") {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::ZImage));
+    }
+    if lower.contains("hidream") {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::HiDreamI1));
+    }
+    if lower.contains("flux.2") || lower.contains("flux2") || lower.contains("flux-2") {
+        if lower.contains("klein") {
+            return Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2KleinKv));
+        }
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2Dev));
+    }
+    if lower.contains("flux.1")
+        || lower.contains("flux1")
+        || lower.contains("flux-1")
+        || lower.contains("kontext")
+        || lower.contains("/flux-")
+    {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::Flux1));
+    }
+    if lower.contains("stable-diffusion-3")
+        || lower.contains("sd3.5")
+        || lower.contains("sd35")
+        || lower.contains("sd3-")
+    {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::Sd35));
+    }
+    if lower.contains("sdxl")
+        || lower.contains("realvisxl")
+        || lower.contains("juggernaut-xl")
+        || lower.contains("juggernautxl")
+        || lower.contains("animagine-xl")
+        || lower.contains("pony-diffusion")
+        || lower.contains("xl-base")
+        || lower.contains("xl-turbo")
+    {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::Sdxl));
+    }
+    if lower.contains("stable-diffusion-v1")
+        || lower.contains("sd-v1")
+        || lower.contains("sd1.5")
+        || lower.contains("sd15")
+        || lower.contains("dreamshaper")
+        || lower.contains("realistic_vision")
+    {
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::Sd15));
+    }
+
+    None
+}
+
+#[derive(Default)]
+struct SnapshotMeta {
+    pipeline_class: Option<String>,
+    config_classes: Vec<String>,
+    missing_weights: bool,
+}
+
+fn resolve_cached_model_support(
+    repo_id: &str,
+    snapshot_files: &[String],
+    gguf_files: &[String],
+    meta: &SnapshotMeta,
+    override_cat: Option<ModelCategory>,
+) -> (ModelCategory, bool, Option<ModelAdapter>) {
+    // 1. Authoritative Diffusers `model_index.json` `_class_name` — supports custom-named fine-tunes!
+    if let Some(ref cls) = meta.pipeline_class {
+        if let Some((cat, adapter)) = adapter_from_pipeline_class(cls) {
+            return (override_cat.unwrap_or(cat), true, Some(adapter));
+        }
+        // Known Diffusers repo whose pipeline class has no adapter in ligma.
+        let fallback_cat = override_cat.unwrap_or_else(|| classify_model(repo_id, snapshot_files));
+        return (fallback_cat, false, None);
+    }
+
+    // 2. Transformers `config.json` `architectures` / `model_type` (e.g., MusicGen, Bark).
+    for cls in &meta.config_classes {
+        if let Some((cat, adapter)) = adapter_from_pipeline_class(cls) {
+            return (override_cat.unwrap_or(cat), true, Some(adapter));
+        }
+    }
+
+    // 3. Repo ID matches a known supported non-`model_index.json` family (GGUF diffusion, V2A Foley).
+    if let Some((cat, adapter)) = detect_supported_repo_id(repo_id) {
+        return (override_cat.unwrap_or(cat), true, Some(adapter));
+    }
+
+    // 4. Local GGUF LLM / Vision LLM (`llama-server` runs any GGUF repo).
+    if !gguf_files.is_empty() {
+        return (
+            override_cat.unwrap_or(ModelCategory::LocalInference),
+            true,
+            None,
+        );
+    }
+
+    // 5. Unrecognized / incompatible checkpoint (kept visible in HF cache so user can inspect/delete).
+    let cat = override_cat.unwrap_or_else(|| classify_model(repo_id, snapshot_files));
+    (cat, false, None)
+}
+
 /// Scans `hub_dir` for cached `models--*` entries. Returns an empty list if `hub_dir` does not exist.
 pub fn scan_hf_cache(
     hub_dir: &Path,
@@ -199,14 +529,29 @@ pub fn scan_hf_cache(
         };
 
         let snapshots_dir = path.join("snapshots");
-        let (snapshot_count, snapshot_files, gguf_files) = inspect_snapshots(&snapshots_dir);
+        let (snapshot_count, snapshot_files, gguf_files, meta) = inspect_snapshots(&snapshots_dir);
+        let has_incomplete_blobs = has_incomplete_blob_files(&path.join("blobs"));
+        let incomplete = has_incomplete_blobs || meta.missing_weights;
 
         let (_, size_bytes) = collect_model_files(&path);
 
-        let category = overrides
-            .get(&repo_id)
-            .copied()
-            .unwrap_or_else(|| classify_model(&repo_id, &snapshot_files));
+        let (category, supported, detected_adapter) = resolve_cached_model_support(
+            &repo_id,
+            &snapshot_files,
+            &gguf_files,
+            &meta,
+            overrides.get(&repo_id).copied(),
+        );
+        let supported_categories = match detected_adapter {
+            Some(adapter) => {
+                let mut cats = adapter.supported_categories(&repo_id);
+                if !cats.contains(&category) {
+                    cats.insert(0, category);
+                }
+                cats
+            }
+            None => vec![category],
+        };
 
         models.push(CachedModel {
             repo_id,
@@ -215,6 +560,10 @@ pub fn scan_hf_cache(
             snapshot_count,
             path,
             gguf_files,
+            supported,
+            detected_adapter,
+            supported_categories,
+            incomplete,
         });
     }
 
@@ -263,14 +612,138 @@ pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), Cach
     Ok(())
 }
 
-fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>) {
+/// Returns `true` only when `blobs_dir` contains a `.incomplete` blob whose finished `<etag>`
+/// file does NOT exist yet. Interrupted `huggingface_hub` attempts leave behind stale
+/// `<etag>.<rand>.incomplete` files even after a subsequent run completes `<etag>` — those
+/// superseded temp files must NOT falsely mark a working model as incomplete.
+fn has_incomplete_blob_files(blobs_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(blobs_dir) else {
+        return false;
+    };
+    let mut completed = HashSet::<String>::new();
+    let mut incomplete_etags = Vec::<String>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(prefix) = s.strip_suffix(".incomplete") {
+            let etag = prefix.split('.').next().unwrap_or(prefix);
+            if !etag.is_empty() {
+                incomplete_etags.push(etag.to_owned());
+            }
+        } else if !s.ends_with(".lock") {
+            completed.insert(s.to_owned());
+        }
+    }
+    incomplete_etags
+        .into_iter()
+        .any(|etag| !completed.contains(&etag))
+}
+
+/// Removes stale `<etag>.*.incomplete` files inside `blobs_dir` whose completed `<etag>` blob
+/// already exists (reclaiming gigabytes of orphaned partial downloads after a resume succeeds).
+pub fn prune_superseded_incomplete_blobs(blobs_dir: &Path) {
+    let Ok(entries) = fs::read_dir(blobs_dir) else {
+        return;
+    };
+    let mut completed = HashSet::<String>::new();
+    let mut candidates = Vec::<(String, PathBuf)>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(prefix) = s.strip_suffix(".incomplete") {
+            let etag = prefix.split('.').next().unwrap_or(prefix);
+            if !etag.is_empty() {
+                candidates.push((etag.to_owned(), entry.path()));
+            }
+        } else if !s.ends_with(".lock") {
+            completed.insert(s.to_owned());
+        }
+    }
+    for (etag, path) in candidates {
+        if completed.contains(&etag) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn snapshot_has_missing_weights(snap_root: &Path) -> bool {
+    let weight_subdirs = [
+        "transformer",
+        "unet",
+        "text_encoder",
+        "text_encoder_2",
+        "vae",
+    ];
+    for sub in weight_subdirs {
+        let dir = snap_root.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        // Check sharded safetensors index files for missing shard symlinks/files.
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut has_config = false;
+        let mut has_weight_file = false;
+        for item in entries.flatten() {
+            let name = item.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            let lower = s.to_ascii_lowercase();
+            if lower == "config.json" {
+                has_config = true;
+            }
+            if lower.ends_with(".safetensors.index.json")
+                && let Some(idx_val) = read_json_small(&item.path())
+                && let Some(map) = idx_val.get("weight_map").and_then(|v| v.as_object())
+            {
+                let mut checked = HashSet::new();
+                for shard in map.values().filter_map(|v| v.as_str()) {
+                    if checked.insert(shard) && !dir.join(shard).exists() {
+                        return true;
+                    }
+                }
+            }
+            if (lower.ends_with(".safetensors")
+                || lower.ends_with(".bin")
+                || lower.ends_with(".gguf")
+                || lower.ends_with(".pt")
+                || lower.ends_with(".ckpt"))
+                && item.path().exists()
+            {
+                has_weight_file = true;
+            }
+        }
+        if has_config && !has_weight_file {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_json_small(path: &Path) -> Option<serde_json::Value> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, SnapshotMeta) {
     let Ok(entries) = fs::read_dir(snapshots_dir) else {
-        return (0, Vec::new(), Vec::new());
+        return (0, Vec::new(), Vec::new(), SnapshotMeta::default());
     };
     let mut count = 0usize;
     let mut files = Vec::new();
     let mut gguf_files = Vec::new();
     let mut seen_gguf = HashSet::new();
+    let mut meta = SnapshotMeta::default();
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             count += 1;
@@ -284,11 +757,36 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>) 
                     }
                 }
             }
+            if meta.pipeline_class.is_none()
+                && let Some(val) = read_json_small(&snap_root.join("model_index.json"))
+                    .or_else(|| read_json_small(&snap_root.join("modular_model_index.json")))
+                && let Some(cls) = val
+                    .get("_class_name")
+                    .or_else(|| val.get("_blocks_name"))
+                    .and_then(|v| v.as_str())
+            {
+                meta.pipeline_class = Some(cls.to_owned());
+            }
+            if meta.config_classes.is_empty()
+                && let Some(val) = read_json_small(&snap_root.join("config.json"))
+            {
+                if let Some(archs) = val.get("architectures").and_then(|v| v.as_array()) {
+                    for a in archs.iter().filter_map(|v| v.as_str()) {
+                        meta.config_classes.push(a.to_owned());
+                    }
+                }
+                if let Some(mt) = val.get("model_type").and_then(|v| v.as_str()) {
+                    meta.config_classes.push(mt.to_owned());
+                }
+            }
+            if !meta.missing_weights && snapshot_has_missing_weights(&snap_root) {
+                meta.missing_weights = true;
+            }
             collect_gguf_entries(&snap_root, &snap_root, &mut seen_gguf, &mut gguf_files);
         }
     }
     gguf_files.sort();
-    (count, files, gguf_files)
+    (count, files, gguf_files, meta)
 }
 
 fn is_selectable_gguf_entry(rel_path: &str) -> bool {
@@ -615,6 +1113,34 @@ mod tests {
             classify_model("HiDream-ai/HiDream-I1-Full", &[]),
             ModelCategory::ImageGeneration
         );
+        assert_eq!(
+            classify_model("stabilityai/stable-audio-open-1.0", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("cvssp/audioldm2-large", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("facebook/musicgen-stereo-medium", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("hkchengrex/MMAudio", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("tencent/HunyuanVideo-Foley", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("declare-lab/TangoFlux", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("suno/bark-small", &[]),
+            ModelCategory::AudioGeneration
+        );
 
         let mut overrides = BTreeMap::new();
         overrides.insert("Qwen/Qwen3-8B-GGUF".to_owned(), ModelCategory::Other);
@@ -743,6 +1269,157 @@ mod tests {
             "shared blob still referenced by model-b must be preserved"
         );
         assert!(model_b.exists());
+
+        let _ = fs::remove_dir_all(&hub);
+    }
+
+    #[test]
+    fn inspects_model_index_and_config_for_finetunes_and_unsupported_models() {
+        let hub = temp_hub("support-inspect");
+
+        // 1. Custom-named SDXL fine-tune with no "sdxl" in repo name -> detected via model_index.json!
+        let ft_snap = hub
+            .join("models--studio--CyberPortraitV5")
+            .join("snapshots")
+            .join("rev1");
+        fs::create_dir_all(&ft_snap).unwrap();
+        fs::write(
+            ft_snap.join("model_index.json"),
+            r#"{"_class_name": "StableDiffusionXLPipeline"}"#,
+        )
+        .unwrap();
+
+        // 2. Unsupported diffusers architecture -> supported = false
+        let aura_snap = hub
+            .join("models--fal--AuraFlow-v0.3")
+            .join("snapshots")
+            .join("rev1");
+        fs::create_dir_all(&aura_snap).unwrap();
+        fs::write(
+            aura_snap.join("model_index.json"),
+            r#"{"_class_name": "AuraFlowPipeline"}"#,
+        )
+        .unwrap();
+
+        // 3. Transformers audio model detected via config.json (even with custom name)
+        let mg_snap = hub
+            .join("models--custom--ambient-composer")
+            .join("snapshots")
+            .join("rev1");
+        fs::create_dir_all(&mg_snap).unwrap();
+        fs::write(
+            mg_snap.join("config.json"),
+            r#"{"architectures": ["MusicgenForConditionalGeneration"], "model_type": "musicgen"}"#,
+        )
+        .unwrap();
+
+        // 4. Local GGUF LLM -> supported = true
+        let gguf_snap = hub
+            .join("models--org--MyLocalLLM-GGUF")
+            .join("snapshots")
+            .join("rev1");
+        fs::create_dir_all(&gguf_snap).unwrap();
+        fs::write(gguf_snap.join("model-Q4_K_M.gguf"), b"gguf").unwrap();
+
+        // 5. Non-GGUF safetensors LLM / Whisper -> supported = false
+        let whisper_snap = hub
+            .join("models--openai--whisper-large-v3")
+            .join("snapshots")
+            .join("rev1");
+        fs::create_dir_all(&whisper_snap).unwrap();
+        fs::write(
+            whisper_snap.join("config.json"),
+            r#"{"architectures": ["WhisperForConditionalGeneration"], "model_type": "whisper"}"#,
+        )
+        .unwrap();
+
+        let models = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        let by_id = |id: &str| models.iter().find(|m| m.repo_id == id).unwrap();
+
+        let ft = by_id("studio/CyberPortraitV5");
+        assert!(ft.supported);
+        assert_eq!(ft.category, ModelCategory::ImageGeneration);
+        assert_eq!(ft.detected_adapter, Some(ModelAdapter::Sdxl));
+
+        let aura = by_id("fal/AuraFlow-v0.3");
+        assert!(!aura.supported);
+        assert_eq!(aura.detected_adapter, None);
+
+        let mg = by_id("custom/ambient-composer");
+        assert!(mg.supported);
+        assert_eq!(mg.category, ModelCategory::AudioGeneration);
+        assert_eq!(mg.detected_adapter, Some(ModelAdapter::MusicGen));
+
+        let llm = by_id("org/MyLocalLLM-GGUF");
+        assert!(llm.supported);
+        assert_eq!(llm.category, ModelCategory::LocalInference);
+
+        let wh = by_id("openai/whisper-large-v3");
+        assert!(!wh.supported);
+
+        // 6. Partial download with `.incomplete` blob or missing shard -> incomplete = true!
+        let partial_root = hub.join("models--black-forest-labs--FLUX.2-klein-4B");
+        let partial_blobs = partial_root.join("blobs");
+        let partial_snap = partial_root.join("snapshots").join("rev1");
+        fs::create_dir_all(&partial_blobs).unwrap();
+        fs::create_dir_all(partial_snap.join("transformer")).unwrap();
+        fs::write(partial_blobs.join("abc123.incomplete"), b"partial").unwrap();
+        fs::write(
+            partial_snap.join("model_index.json"),
+            r#"{"_class_name": "Flux2KleinPipeline"}"#,
+        )
+        .unwrap();
+        fs::write(partial_snap.join("transformer/config.json"), r#"{}"#).unwrap();
+
+        let models2 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        let klein = models2
+            .iter()
+            .find(|m| m.repo_id == "black-forest-labs/FLUX.2-klein-4B")
+            .unwrap();
+        assert!(klein.supported);
+        assert!(klein.incomplete);
+
+        // Once the finished blob & weight file arrive, stale `.incomplete` siblings must NOT
+        // keep flagging the model as incomplete!
+        fs::write(partial_blobs.join("abc123"), b"complete-weight").unwrap();
+        fs::write(
+            partial_snap.join("transformer/diffusion_pytorch_model.safetensors"),
+            b"complete-weight",
+        )
+        .unwrap();
+        let models3 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        let klein_done = models3
+            .iter()
+            .find(|m| m.repo_id == "black-forest-labs/FLUX.2-klein-4B")
+            .unwrap();
+        assert!(klein_done.supported);
+        assert!(!klein_done.incomplete);
+
+        prune_superseded_incomplete_blobs(&partial_blobs);
+        assert!(!partial_blobs.join("abc123.incomplete").exists());
+        assert!(partial_blobs.join("abc123").exists());
+
+        // 7. ModularPipeline (`modular_model_index.json`) multi-capability Video+Audio detection!
+        let h3_snap = hub
+            .join("models--MiniMaxAI--MiniMax-H3")
+            .join("snapshots")
+            .join("rev1");
+        fs::create_dir_all(&h3_snap).unwrap();
+        fs::write(
+            h3_snap.join("modular_model_index.json"),
+            r#"{"_class_name": "MiniMaxH3ModularPipeline", "_blocks_name": "MiniMaxH3Blocks"}"#,
+        )
+        .unwrap();
+        let models4 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        let h3 = models4
+            .iter()
+            .find(|m| m.repo_id == "MiniMaxAI/MiniMax-H3")
+            .unwrap();
+        assert!(h3.supported);
+        assert_eq!(h3.detected_adapter, Some(ModelAdapter::MiniMaxH3));
+        assert!(h3.supports_category(ModelCategory::VideoGeneration));
+        assert!(h3.supports_category(ModelCategory::AudioGeneration));
+        assert!(!h3.supports_category(ModelCategory::ImageGeneration));
 
         let _ = fs::remove_dir_all(&hub);
     }

@@ -25,7 +25,14 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from worker.adapters import get_adapter
-from worker.common import CancelledError, cleanup_gpu, configure_cuda_env, emit_event
+from worker.common import (
+    CancelledError,
+    cleanup_gpu,
+    configure_cuda_env,
+    emit_event,
+    mux_video_and_audio,
+    probe_video_metadata,
+)
 
 
 class PipelineManager:
@@ -130,6 +137,7 @@ def execute_run_item(
     system = dict(cmd.get("system", {}))
     item = dict(cmd["item"])
     resolved_inputs = list(cmd.get("resolved_inputs", []))
+    audio_resolved_inputs = list(cmd.get("audio_resolved_inputs", []))
 
     # Use expanded prompts when prompt expansion is enabled and present, without mutating
     # the user's saved original prompts.
@@ -164,6 +172,15 @@ def execute_run_item(
     tuning = dict(item.get("tuning", {}))
     adapter = get_adapter(adapter_name)
 
+    audio_cfg = item.get("audio") if isinstance(item.get("audio"), dict) else None
+    run_post_audio = (
+        str(item.get("kind", "")) == "video_generate"
+        and audio_cfg is not None
+        and bool(audio_cfg.get("enabled", False))
+    )
+
+    video_tmp_abs: Path | None = None
+    audio_tmp_wav: Path | None = None
     t0 = time.monotonic()
     try:
         pipe = manager.acquire(adapter_name, model_id, system, tuning, job_id)
@@ -179,15 +196,99 @@ def execute_run_item(
                 }
             )
 
-        adapter.run_item(
-            pipe=pipe,
-            project_root=project_root,
-            item=item,
-            resolved_inputs=resolved_inputs,
-            system=system,
-            is_cancelled=cancel_flag.is_set,
-            on_progress=on_progress,
-        )
+        if run_post_audio and audio_cfg is not None:
+            # Render video into a sibling temp file first, then run post-video audio model
+            # (with video pipeline unloaded cleanly) and mux into final `output_abs`.
+            video_tmp_name = f".{output_abs.stem}.video_only{output_abs.suffix or '.mp4'}"
+            video_tmp_abs = output_abs.with_name(video_tmp_name)
+            video_tmp_rel = str(video_tmp_abs.relative_to(project_root)).replace("\\", "/")
+            video_item = dict(item)
+            video_item["output_path"] = video_tmp_rel
+
+            adapter.run_item(
+                pipe=pipe,
+                project_root=project_root,
+                item=video_item,
+                resolved_inputs=resolved_inputs,
+                system=system,
+                is_cancelled=cancel_flag.is_set,
+                on_progress=on_progress,
+            )
+
+            if cancel_flag.is_set():
+                raise CancelledError("cancelled before audio generation")
+
+            video_meta = probe_video_metadata(video_tmp_abs, tuning)
+            audio_adapter_name = str(audio_cfg.get("adapter") or "audioldm2")
+            audio_model_id = str(audio_cfg.get("model_id") or "")
+            audio_tuning = dict(audio_cfg.get("tuning") or {})
+            audio_adapter = get_adapter(audio_adapter_name)
+
+            emit_event(
+                {
+                    "id": job_id,
+                    "event": "status",
+                    "message": f"Generating audio ({audio_model_id}, ~{video_meta['duration_s']:.1f}s)...",
+                }
+            )
+            audio_pipe = manager.acquire(
+                audio_adapter_name, audio_model_id, system, audio_tuning, job_id
+            )
+            audio_tmp_wav = output_abs.with_name(f".{output_abs.stem}.audio_only.wav")
+            audio_adapter.run_audio(
+                pipe=audio_pipe,
+                project_root=project_root,
+                item=item,
+                audio_cfg=audio_cfg,
+                video_path=video_tmp_abs,
+                video_meta=video_meta,
+                audio_resolved_inputs=audio_resolved_inputs,
+                system=system,
+                is_cancelled=cancel_flag.is_set,
+                on_progress=on_progress,
+                out_wav_path=audio_tmp_wav,
+            )
+
+            if cancel_flag.is_set():
+                raise CancelledError("cancelled before audio/video merge")
+
+            emit_event(
+                {
+                    "id": job_id,
+                    "event": "status",
+                    "message": "Merging video and audio tracks...",
+                }
+            )
+            if adapter_name == "mock":
+                # Mock video output is a synthetic text header stub rather than an H.264 stream.
+                stub = video_tmp_abs.read_bytes()
+                wav_len = audio_tmp_wav.stat().st_size if audio_tmp_wav.is_file() else 0
+                output_abs.parent.mkdir(parents=True, exist_ok=True)
+                output_abs.write_bytes(
+                    stub
+                    + f"ligma-mock-audio:{audio_adapter_name}:wav_bytes={wav_len}:dur={video_meta['duration_s']:.2f}\n".encode(
+                        "utf-8"
+                    )
+                )
+            else:
+                mux_video_and_audio(
+                    video_path=video_tmp_abs,
+                    audio_path=audio_tmp_wav,
+                    out_path=output_abs,
+                    mix_mode=str(audio_tuning.get("mix_mode") or "replace"),
+                    gain_db=float(audio_tuning.get("gain_db") or 0.0),
+                    video_has_audio=bool(video_meta.get("has_audio", False)),
+                )
+        else:
+            adapter.run_item(
+                pipe=pipe,
+                project_root=project_root,
+                item=item,
+                resolved_inputs=resolved_inputs,
+                system=system,
+                is_cancelled=cancel_flag.is_set,
+                on_progress=on_progress,
+            )
 
         if not system.get("reuse_pipeline_across_items", True):
             manager.unload()
@@ -220,6 +321,13 @@ def execute_run_item(
                 "'Install Required Dependencies' to set up .venv with PyTorch & diffusers."
             )
         emit_event({"id": job_id, "event": "error", "message": msg, "details": tb})
+    finally:
+        for tmp_p in (video_tmp_abs, audio_tmp_wav):
+            if tmp_p is not None and tmp_p.exists():
+                try:
+                    tmp_p.unlink()
+                except OSError:
+                    pass
 
 
 def main() -> int:

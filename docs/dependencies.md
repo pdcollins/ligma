@@ -24,7 +24,8 @@ Status legend: **Required** (needed to build/run) · **Optional** (extra feature
 | C compiler / linker | Required | Xcode Command Line Tools | `sudo pacman -S base-devel` | `sudo apt install build-essential` | Visual Studio Build Tools (MSVC) | Compiling/linking Rust binaries |
 | `libxkbcommon` | Required (Linux windowed) | — | `sudo pacman -S libxkbcommon` | `sudo apt install libxkbcommon0` | — | Loaded via `dlopen` by Rune on Linux (not needed for `--snap`) |
 | `wayland` | Required (Linux windowed) | — | `sudo pacman -S wayland` | `sudo apt install libwayland-client0` | — | Loaded via `dlopen` by Rune on Linux (not needed for `--snap`) |
-| `ffmpeg` | Required (video / concat) | `brew install ffmpeg` | `sudo pacman -S ffmpeg` | `sudo apt install ffmpeg` | `winget install Gyan.FFmpeg` | Video preview decoding, lossless clip concatenation, MP4 inspection |
+| `ffmpeg` | Required (video / audio mux / concat) | `brew install ffmpeg` | `sudo pacman -S ffmpeg` | `sudo apt install ffmpeg` | `winget install Gyan.FFmpeg` | Video + audio MP4 muxing (`Replace`/`Mix`), lossless clip concatenation, `ffprobe` duration/fps inspection |
+| `gstreamer` + plugins | Optional (Linux native MP4 preview) | — (built-in `AVFoundation`) | `sudo pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav` | `sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav` | — (built-in `Media Foundation`) | Loaded via `dlopen` by Rune on Linux for native hardware-accelerated MP4 video+audio preview |
 | `llama.cpp` (`llama-server`) | Optional (Prompt Expansion & Vision I2T) | `brew install llama.cpp` | Build with `-DGGML_CUDA=ON` / `HIP` / `VULKAN`, or AUR `llama.cpp-*` | Build from `llama.cpp` or download release binary | Download release binary from `ggml-org/llama.cpp` | Local GGUF LLM server spawned per Vision I2T / prompt-expansion task |
 | Ollama *(alternative)* | Optional | `brew install ollama` | `sudo pacman -S ollama` | `curl -fsSL https://ollama.com/install.sh \| sh` | [ollama.com](https://ollama.com) | Alternative local LLM runner (`keep_alive: 0`) |
 
@@ -59,7 +60,7 @@ rustup component add clippy rustfmt
 
 | Crate | Version / Pin | Status | Notes |
 | --- | --- | --- | --- |
-| `rune` | `git = "https://github.com/anomalyco/rune"`, `rev = "477074258972d2fed0321a2c11b7a625d91f47d7"`, `default-features = true`, `features = ["native-file-dialog"]` | Required | GPU UI framework, layout, text, OS native folder/file dialogs (`NSOpenPanel` / XDG FileChooser portal / Win32), app icon, headless CLI (`--snap`/`--tree`). No `[patch.crates-io]` needed. |
+| `rune` | `git = "https://github.com/anomalyco/rune"`, `rev = "477074258972d2fed0321a2c11b7a625d91f47d7"`, `default-features = true`, `features = ["native-file-dialog", "ogg-audio"]` | Required | GPU UI framework, layout, text, OS native folder/file dialogs (`NSOpenPanel` / XDG FileChooser portal / Win32), native MP4 video & audio player (`rune::Player`, `AVFoundation` / `Media Foundation` / `GStreamer` + `ogg-audio`), app icon, headless CLI (`--snap`/`--tree`). No `[patch.crates-io]` needed. |
 | `serde` | `1` (`features = ["derive"]`) | Required | Serialization/deserialization for `AppConfig`, `project.json` manifests, and LAN API payloads. |
 | `serde_json` | `1` | Required | JSON reading/writing for `AppConfig`, `Project`, Hugging Face API, and JSONL worker IPC. |
 | `ureq` | `3` | Required | Blocking pure-Rust HTTP/TLS client (run off UI thread) for Hugging Face Hub `whoami`, model search, downloads, `llama-server` calls, and LAN client↔server job streaming. |
@@ -76,7 +77,7 @@ cargo run -- --snap target/ligma.png
 
 ## 3. Python Worker Environment (Required for Local Generation)
 
-Lives in repo-local `.venv/` (gitignored). You can install everything automatically from inside **ligma** via **Settings → Runtime Dependencies → Install Required Dependencies** (which creates `.venv/`, detects CUDA/ROCm/MPS, installs PyTorch + `diffusers` + `transformers` + `accelerate` + `pillow` + `gguf` + `opencv-python` + `imageio` + `imageio-ffmpeg` + `ftfy` + `bitsandbytes`, and verifies each package), or install manually below:
+Lives in repo-local `.venv/` (gitignored). You can install everything automatically from inside **ligma** via **Settings → Runtime Dependencies → Install Required Dependencies** (which creates `.venv/`, detects CUDA/ROCm/MPS, installs PyTorch + `diffusers` + `transformers` + `accelerate` + `pillow` + `gguf` + `opencv-python` + `imageio` + `imageio-ffmpeg` + `ftfy` + `bitsandbytes` + `torchaudio` + `soundfile` + `scipy` + `torchsde`, and verifies each package), or install manually below:
 
 - **Python:** `3.10+` (macOS: `brew install python` or system Python; Arch: `sudo pacman -S python`; Ubuntu: `sudo apt install python3 python3-venv`; Windows: `winget install Python.Python.3.12`).
 
@@ -90,8 +91,10 @@ pip install --upgrade pip
 | --- | --- | --- |
 | `torch` | Required (local gen) | Tensor & GPU backend (`mps` on macOS Apple Silicon; `cuda` or `rocm` on Linux; `cuda` on Windows) |
 | `huggingface_hub[cli]` | Required (local gen) | Model downloads (`snapshot_download`, `hf_hub_download`), `hf` CLI, user auth |
-| `diffusers` (`main` git) | Required (local gen) | Image & video pipelines: `Flux2KleinKVPipeline`, `Flux2Pipeline`, `FluxPipeline`, `FluxKontextPipeline`, `Ideogram46Pipeline`, `QwenImageEditPlusPipeline`, `QwenImage21Pipeline`, `QwenImagePipeline`, `ZImagePipeline`, `StableDiffusionXLPipeline`, `StableDiffusion3Pipeline`, `StableDiffusionPipeline`, `HiDreamImagePipeline`, `WanImageToVideoPipeline`, `LTX2Pipeline`, `LTXPipeline`, `HunyuanVideo15Pipeline`, `CogVideoXPipeline` (`pip install git+https://github.com/huggingface/diffusers.git`) |
-| `transformers` (`>=5.18.0` for Ideogram 4.6 / Qwen-Image-2.1; `>=4.51.3` for Qwen-Image-Edit) | Required (local gen) | Text/VLM encoders (`Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `Mistral 3`, `Llama-3.1`, `UMT5-XXL`, `T5-XXL`, `CLIP`) |
+| `diffusers` (`main` git) | Required (local gen) | Image, video & audio pipelines: `Flux2KleinKVPipeline`, `Flux2Pipeline`, `FluxPipeline`, `FluxKontextPipeline`, `Ideogram46Pipeline`, `QwenImageEditPlusPipeline`, `QwenImage21Pipeline`, `QwenImagePipeline`, `ZImagePipeline`, `StableDiffusionXLPipeline`, `StableDiffusion3Pipeline`, `StableDiffusionPipeline`, `HiDreamImagePipeline`, `WanImageToVideoPipeline`, `LTX2Pipeline`, `LTXPipeline`, `HunyuanVideo15Pipeline`, `CogVideoXPipeline`, `StableAudioPipeline`, `AudioLDM2Pipeline`, `MusicLDMPipeline` (`pip install git+https://github.com/huggingface/diffusers.git`) |
+| `transformers` (`>=5.18.0` for Ideogram 4.6 / Qwen-Image-2.1; `>=4.51.3` for Qwen-Image-Edit) | Required (local gen) | Text/VLM encoders (`Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `Mistral 3`, `Llama-3.1`, `UMT5-XXL`, `T5-XXL`, `CLIP`) and native audio models (`MusicgenForConditionalGeneration`, `BarkModel`) |
+| `torchaudio` + `soundfile` + `scipy` + `torchsde` + `av` | Required (audio / omni-ref) | Audio tensor I/O, WAV writing, reference resampling, `StableAudioPipeline` SDE sampling, and `PyAV` (`av`) media decoding for `MiniMax-H3` video/audio references (installed automatically by one-click `.venv` installer) |
+| `mmaudio` / `hunyuanvideo_foley` / `tangoflux` | Optional (V2A Foley / Flow Audio) | Optional upstream packages for `hkchengrex/MMAudio`, `tencent/HunyuanVideo-Foley`, and `declare-lab/TangoFlux` (`pip install git+https://github.com/hkchengrex/MMAudio.git`, etc.) |
 | `peft` | Optional (LoRA) | Required by Diffusers `load_lora_weights()` for LoRA adapters |
 | `accelerate` | Required (local gen) | Device placement, `enable_model_cpu_offload()`, `enable_group_offload()`, `enable_sequential_cpu_offload()` |
 | `Pillow` | Required (local gen) | RGB image loading, resizing to 16/32 px grids, and saving PNG outputs |
@@ -135,10 +138,18 @@ Keep weights outside Git (default `~/.cache/huggingface` or custom `HF_HOME`).
 | `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | Video (T2V, I2V & FLF2V) | Supported | 5B dense, 720p (`704x1280`), 121 frames / 24 fps (`WanImageToVideoPipeline` / `WanPipeline`, FP32 `AutoencoderKLWan`). |
 | `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | Video (I2V MoE) | Supported | 14B active MoE (dual `guidance_scale` / `guidance_scale_2`), 480p/720p, 81 frames / 16 fps. |
 | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | Video (dev starter) | Supported | Lightweight 1.3B T2V checkpoint for smoke tests (`480x832`, 81 frames / 16 fps). |
-| `Lightricks/LTX-2.5-Diffusers` / `diffusers/LTX-2.3-Diffusers` / `Lightricks/LTX-Video` | Video & Audio-Video (T2V, I2V) | Supported | Fast `8n+1` frames on 32 px grid (`LTX2Pipeline` synchronized video + stereo audio MP4; lightweight 2B `LTXPipeline`). |
+| `MiniMaxAI/MiniMax-H3` | Video + Audio (`t2va`, `fl2va`, `ref2va`) | Supported (Community License) | Omni-modal `ModularPipeline` (`17n+5` frames @ 24 fps, 5–15s, 32 px grid, 32 kHz stereo audio, guidance-distilled). Selectable for both Video generation and post-video Audio extraction (`ref2va`). Requires `diffusers >= 0.44` & `av`; 24+ GB VRAM + 64+ GB RAM recommended with `ComponentsManager` CPU offload. |
+| `Lightricks/LTX-2.5-Diffusers` / `diffusers/LTX-2.3-Diffusers` / `Lightricks/LTX-Video` | Video & Audio-Video (T2V, I2V) | Supported | Fast `8n+1` frames on 32 px grid (`LTX2Pipeline` synchronized video + stereo audio MP4, also selectable in Audio dropdowns; lightweight 2B `LTXPipeline`). |
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-*` / `tencent/HunyuanVideo` | Video (T2V, I2V) | Supported | `HunyuanVideo15Pipeline` / `HunyuanVideoPipeline`, `4n+1` frames, 480p/720p, VAE tiling, 4-bit NF4. |
 | `zai-org/CogVideoX-5b` / `CogVideoX-5b-I2V` / `CogVideoX-2b` / `CogVideoX1.5-5B` | Video (T2V, I2V) | Supported | `CogVideoXPipeline` / `CogVideoXImageToVideoPipeline`, `4n+1` frames, 8/16 fps, 12–16 GB VRAM friendly. |
-| Local GGUF Prompt Expansion LLM | Prompt Expansion (Phase 1) | Optional | GGUF via `llama-server`; unloaded before diffusion loads. |
+| `stabilityai/stable-audio-open-1.0` / `stable-audio-open-small` | Audio (SFX, Ambience & Music) | Supported (**Gated**) | `StableAudioPipeline`, 44.1 kHz stereo, negative prompts, up to 47s (`1.0`) or 11s (`small`), video-inferred duration. |
+| `cvssp/audioldm2` / `audioldm2-large` / `audioldm2-music` / `ucsd-reach/musicldm` | Audio (SFX, Ambience & Music) | Supported (Ungated) | `AudioLDM2Pipeline` / `MusicLDMPipeline`, 16 kHz, negative prompts, 4–8 GB VRAM friendly. |
+| `facebook/musicgen-small` / `medium` / `large` / `stereo-*` / `melody` | Audio (Music & Melody Ref) | Supported (Ungated) | `MusicgenForConditionalGeneration` / `MusicgenMelodyForConditionalGeneration`, 32 kHz, optional audio melody reference. |
+| `hkchengrex/MMAudio` | Audio (Video-to-Audio Foley) | Supported (Optional `mmaudio` pkg) | Synchronizes Foley directly to rendered video frames + text + negative prompt (`44.1 kHz`). |
+| `tencent/HunyuanVideo-Foley` | Audio (Video-to-Audio Foley) | Supported (Optional pkg) | High-fidelity 48 kHz video-synchronized Foley (`hunyuanvideo_foley`). |
+| `declare-lab/TangoFlux` | Audio (Fast Flow SFX) | Supported (Optional `tangoflux` pkg) | 44.1 kHz rectified-flow text-to-audio in ~25–50 steps. |
+| `suno/bark-small` / `suno/bark` | Audio (Speech & Vocals) | Supported (Ungated) | `BarkModel`, 24 kHz expressive speech, voice presets (`v2/en_speaker_*`), non-verbal cues (`[laughter]`, `[sighs]`). |
+| Local GGUF Prompt Expansion LLM | Prompt Expansion (Phase 1) | Optional | GGUF via `llama-server`; expands image, video, and audio prompts (with parent video visual context); unloaded before diffusion loads. |
 | Local GGUF Vision I2T LLM (`*mmproj*.gguf`) | Reference Description (Phase 0) | Optional | Multimodal GGUF + projector via `llama-server --mmproj`; unloaded before Phase 1 / diffusion. |
 
 ---
