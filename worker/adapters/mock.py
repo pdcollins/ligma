@@ -94,3 +94,45 @@ def run_item(
         summary = f"ligma-mock-video:{item.get('id')}:inputs={len(resolved_inputs)}\n".encode("utf-8")
         out_path.write_bytes(summary)
     return out_path
+
+
+def run_audio(
+    pipe: Any,
+    project_root: Path,
+    item: dict[str, Any],
+    audio_cfg: dict[str, Any],
+    video_path: Path | None,
+    video_meta: dict[str, Any],
+    audio_resolved_inputs: list[dict[str, Any]],
+    system: dict[str, Any],
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int, str], None],
+    out_wav_path: Path,
+) -> Path:
+    import math
+    from ..common import save_wav, target_audio_duration
+
+    model_id = str(audio_cfg.get("model_id", ""))
+    if model_id == "mock/fail":
+        raise RuntimeError(f"Simulated audio failure for work item `{item.get('id')}`")
+
+    for entry in audio_resolved_inputs:
+        input_path = project_root / str(entry["path"])
+        if not input_path.is_file():
+            raise FileNotFoundError(f"missing chained/asset audio input: {entry['path']}")
+
+    tuning = audio_cfg.get("tuning") or {}
+    steps = max(1, min(int(tuning.get("steps", 2)), 4))
+    seed = int(tuning.get("seed", 42))
+    duration_s = min(10.0, target_audio_duration(audio_cfg, video_meta))
+
+    for step in range(1, steps + 1):
+        if is_cancelled():
+            raise CancelledError("cancelled during mock audio run")
+        on_progress(step, steps, f"Audio (Mock) step {step}/{steps}")
+
+    sr = 16000
+    n_samples = max(sr // 4, int(round(duration_s * sr)))
+    freq = 220.0 + float((seed % 12) * 30)
+    samples = [0.25 * math.sin(2.0 * math.pi * freq * i / sr) for i in range(n_samples)]
+    return save_wav(out_wav_path, samples, sr)

@@ -1,0 +1,140 @@
+"""Adapter for Meta MusicGen & MusicGen-Melody via Hugging Face transformers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
+
+from ..common import (
+    CancelledError,
+    configure_torch_runtime,
+    inputs_by_role,
+    load_reference_audio,
+    pick_device,
+    pick_dtype,
+    resolve_audio_prompt_text,
+    save_wav,
+    target_audio_duration,
+)
+
+
+def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
+    import torch
+    from transformers import AutoProcessor, MusicgenForConditionalGeneration
+
+    device = pick_device(torch, system)
+    dtype = pick_dtype(torch, system, device)
+    configure_torch_runtime(torch, system, device)
+
+    processor = AutoProcessor.from_pretrained(model_id)
+    if "melody" in model_id.lower():
+        from transformers import MusicgenMelodyForConditionalGeneration
+
+        model = MusicgenMelodyForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype)
+    else:
+        model = MusicgenForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype)
+    model.to(device)
+    return {"processor": processor, "model": model, "device": device, "model_id": model_id}
+
+
+def run_audio(
+    pipe: Any,
+    project_root: Path,
+    item: dict[str, Any],
+    audio_cfg: dict[str, Any],
+    video_path: Path | None,
+    video_meta: dict[str, Any],
+    audio_resolved_inputs: list[dict[str, Any]],
+    system: dict[str, Any],
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int, str], None],
+    out_wav_path: Path,
+) -> Path:
+    import torch
+
+    if is_cancelled():
+        raise CancelledError("cancelled before MusicGen generation")
+
+    processor = pipe["processor"]
+    model = pipe["model"]
+    device = pipe["device"]
+    tuning = audio_cfg.get("tuning") or {}
+
+    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    duration_s = min(30.0, target_audio_duration(audio_cfg, video_meta))
+    guidance = float(3.0 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
+    temperature = float(1.0 if tuning.get("temperature") is None else tuning["temperature"])
+    top_k = int(250 if tuning.get("top_k") is None else tuning["top_k"])
+    seed = int(tuning.get("seed", 42))
+
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    # Infer codec token count directly from rendered video duration.
+    frame_rate = float(getattr(getattr(model.config, "audio_encoder", None), "frame_rate", 50.0) or 50.0)
+    max_new_tokens = max(16, min(1503, int(round(duration_s * frame_rate))))
+    sample_rate = int(
+        getattr(getattr(model.config, "audio_encoder", None), "sampling_rate", 32000) or 32000
+    )
+
+    on_progress(1, 2, f"Audio (MusicGen) generating ~{duration_s:.1f}s ({max_new_tokens} tokens)...")
+
+    proc_kwargs: dict[str, Any] = {"text": [prompt], "padding": True, "return_tensors": "pt"}
+    if "melody" in str(audio_cfg.get("model_id", "")).lower():
+        ref_paths = inputs_by_role(project_root, audio_resolved_inputs, "audio_reference")
+        if not ref_paths:
+            ref_paths = inputs_by_role(project_root, audio_resolved_inputs, "reference")
+        if ref_paths and ref_paths[0].is_file():
+            try:
+                ref_arr, ref_sr = load_reference_audio(ref_paths[0], sample_rate)
+                mono = ref_arr.mean(axis=0) if ref_arr.ndim == 2 else ref_arr
+                proc_kwargs["audio"] = mono
+                proc_kwargs["sampling_rate"] = ref_sr
+            except Exception:
+                pass
+
+    inputs = processor(**proc_kwargs)
+    inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
+
+    with torch.inference_mode():
+        audio_values = model.generate(
+            **inputs,
+            do_sample=True,
+            guidance_scale=guidance,
+            temperature=temperature,
+            top_k=top_k,
+            max_new_tokens=max_new_tokens,
+        )
+
+    if is_cancelled():
+        raise CancelledError("cancelled after MusicGen generation")
+
+    on_progress(2, 2, "Audio (MusicGen) encoding WAV...")
+    return save_wav(out_wav_path, audio_values[0], sample_rate)
+
+
+def run_item(
+    pipe: Any,
+    project_root: Path,
+    item: dict[str, Any],
+    resolved_inputs: list[dict[str, Any]],
+    system: dict[str, Any],
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int, str], None],
+) -> Path:
+    out_path = project_root / str(item["output_path"])
+    audio_cfg = item.get("audio") or item
+    return run_audio(
+        pipe=pipe,
+        project_root=project_root,
+        item=item,
+        audio_cfg=audio_cfg,
+        video_path=None,
+        video_meta={"duration_s": 5.0, "fps": 24.0},
+        audio_resolved_inputs=resolved_inputs,
+        system=system,
+        is_cancelled=is_cancelled,
+        on_progress=on_progress,
+        out_wav_path=out_path,
+    )

@@ -79,6 +79,7 @@ struct RunItemCommand<'a> {
     system: &'a SystemConfig,
     item: &'a crate::project::WorkItem,
     resolved_inputs: &'a [ResolvedInput],
+    audio_resolved_inputs: &'a [ResolvedInput],
 }
 
 /// Resolves the Python executable path from `SystemConfig`, falling back to the local `.venv`
@@ -295,6 +296,11 @@ pub fn run_queue_blocking<F>(
         if step.item.adapter != crate::project::ModelAdapter::Mock {
             step.item.adapter =
                 crate::project::ModelAdapter::infer_for_model(step.item.kind, &step.item.model_id);
+        }
+        if step.item.audio.enabled && step.item.audio.adapter != crate::project::ModelAdapter::Mock
+        {
+            step.item.audio.adapter =
+                crate::project::ModelAdapter::infer_for_audio_model(&step.item.audio.model_id);
         }
     }
     let mut failed_ids: HashSet<String> = HashSet::new();
@@ -525,6 +531,19 @@ pub fn run_queue_blocking<F>(
                 next
             })
             .collect();
+        let effective_audio_inputs: Vec<ResolvedInput> = step
+            .audio_resolved_inputs
+            .iter()
+            .map(|inp| {
+                let mut next = inp.clone();
+                if let Some(up_id) = &inp.from_work_item
+                    && let Some(actual) = produced_outputs.get(up_id)
+                {
+                    next.path = actual.clone();
+                }
+                next
+            })
+            .collect();
 
         // If `skip_existing_outputs` is enabled AND Rust verified this work item (plus all
         // upstream inputs) is identical to a prior recorded run whose output file still exists
@@ -644,6 +663,7 @@ pub fn run_queue_blocking<F>(
             system: &worker_system,
             item: &effective_item,
             resolved_inputs: &effective_inputs,
+            audio_resolved_inputs: &effective_audio_inputs,
         };
         let Ok(line) = serde_json::to_string(&payload) else {
             failed += 1;

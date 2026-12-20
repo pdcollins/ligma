@@ -7,19 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-from ..common import CancelledError, inputs_by_role
-
-
-def _resolve_ffmpeg_bin() -> str:
-    sys_bin = shutil.which("ffmpeg")
-    if sys_bin:
-        return sys_bin
-    try:
-        import imageio_ffmpeg
-
-        return str(imageio_ffmpeg.get_ffmpeg_exe())
-    except Exception:
-        return "ffmpeg"
+from ..common import CancelledError, inputs_by_role, probe_video_metadata, resolve_ffmpeg_bin
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
@@ -47,31 +35,79 @@ def run_item(
 
     out_path = project_root / str(item["output_path"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    concat_list = out_path.with_suffix(".concat.txt")
-    with open(concat_list, "w", encoding="utf-8") as fh:
-        for clip in clips:
-            escaped = str(clip.resolve()).replace("'", "'\\''")
-            fh.write(f"file '{escaped}'\n")
-
-    ffmpeg_bin = _resolve_ffmpeg_bin()
+    ffmpeg_bin = resolve_ffmpeg_bin()
     on_progress(1, 2, f"Concatenating {len(clips)} clips with ffmpeg...")
-    subprocess.run(
-        [
-            ffmpeg_bin,
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(concat_list),
-            "-c",
-            "copy",
+
+    audio_flags = [probe_video_metadata(c).get("has_audio", False) for c in clips]
+    all_same_audio = len(set(audio_flags)) <= 1
+
+    if all_same_audio:
+        concat_list = out_path.with_suffix(".concat.txt")
+        with open(concat_list, "w", encoding="utf-8") as fh:
+            for clip in clips:
+                escaped = str(clip.resolve()).replace("'", "'\\''")
+                fh.write(f"file '{escaped}'\n")
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    else:
+        # Mixed silent and audio-bearing clips: synthesize silent audio for silent clips so
+        # audio tracks from audio-bearing clips are preserved cleanly across the concatenation.
+        cmd: list[str] = [ffmpeg_bin, "-y"]
+        filter_parts: list[str] = []
+        concat_inputs: list[str] = []
+        for idx, (clip, has_aud) in enumerate(zip(clips, audio_flags)):
+            cmd += ["-i", str(clip)]
+            if has_aud:
+                filter_parts.append(
+                    f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]"
+                )
+            else:
+                dur = max(0.1, float(probe_video_metadata(clip).get("duration_s") or 1.0))
+                filter_parts.append(
+                    f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{dur:.3f}[a{idx}]"
+                )
+            concat_inputs.append(f"[{idx}:v][a{idx}]")
+        filter_parts.append(
+            f"{''.join(concat_inputs)}concat=n={len(clips)}:v=1:a=1[vout][aout]"
+        )
+        cmd += [
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
             str(out_path),
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
     on_progress(2, 2, "Concatenation complete")
     return out_path

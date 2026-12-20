@@ -146,6 +146,13 @@ class WorkerProtocolTests(unittest.TestCase):
             "ltx_video",
             "hunyuan_video",
             "cogvideox",
+            "stable_audio",
+            "audioldm2",
+            "musicgen",
+            "mmaudio",
+            "hunyuan_foley",
+            "tangoflux",
+            "bark",
             "video_concat",
             "mock",
         }
@@ -154,6 +161,80 @@ class WorkerProtocolTests(unittest.TestCase):
             mod = get_adapter(name)
             self.assertTrue(callable(getattr(mod, "load_pipeline", None)), name)
             self.assertTrue(callable(getattr(mod, "run_item", None)), name)
+
+    def test_video_item_with_mock_audio_runs_post_video_and_cleans_temps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ref_wav = root / "assets" / "melody.wav"
+            ref_wav.parent.mkdir(parents=True, exist_ok=True)
+            ref_wav.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+
+            item = {
+                "id": "vid-audio-1",
+                "kind": "video_generate",
+                "adapter": "mock",
+                "model_id": "mock/video-v1",
+                "output_path": "outputs/clip.mp4",
+                "tuning": {"steps": 2, "num_frames": 49, "fps": 24, "seed": 5},
+                "audio": {
+                    "enabled": True,
+                    "adapter": "mock",
+                    "model_id": "mock/audio-v1",
+                    "prompt": "crackling fireplace",
+                    "tuning": {"steps": 2, "seed": 9},
+                },
+            }
+            events = self._run_session(
+                [
+                    {
+                        "id": 1,
+                        "op": "run_item",
+                        "project_root": str(root),
+                        "system": {"skip_existing_outputs": False},
+                        "item": item,
+                        "resolved_inputs": [],
+                        "audio_resolved_inputs": [
+                            {
+                                "path": "assets/melody.wav",
+                                "role": "audio_reference",
+                                "from_work_item": None,
+                            }
+                        ],
+                    },
+                    {"id": 2, "op": "unload"},
+                    {"id": 3, "op": "shutdown"},
+                ]
+            )
+            done = [e for e in events if e.get("event") == "done"]
+            self.assertEqual(len(done), 1)
+            out_file = root / "outputs" / "clip.mp4"
+            self.assertTrue(out_file.is_file())
+            content = out_file.read_text(encoding="utf-8")
+            self.assertIn("ligma-mock-video:vid-audio-1", content)
+            self.assertIn("ligma-mock-audio:mock", content)
+            # Temp video_only and audio_only files should be cleaned up.
+            self.assertFalse((root / "outputs" / ".clip.video_only.mp4").exists())
+            self.assertFalse((root / "outputs" / ".clip.audio_only.wav").exists())
+
+    def test_mux_command_builder_supports_replace_and_mix_modes(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import build_mux_command
+
+        cmd_replace = build_mux_command(
+            "ffmpeg", Path("v.mp4"), Path("a.wav"), Path("out.mp4"), "replace", 0.0, False
+        )
+        self.assertIn("-c:v", cmd_replace)
+        self.assertIn("copy", cmd_replace)
+        self.assertIn("1:a:0", cmd_replace)
+
+        cmd_mix = build_mux_command(
+            "ffmpeg", Path("v.mp4"), Path("a.wav"), Path("out.mp4"), "mix", -3.0, True
+        )
+        self.assertIn("-filter_complex", cmd_mix)
+        joined = " ".join(cmd_mix)
+        self.assertIn("amix=inputs=2", joined)
+        self.assertIn("volume=-3.00dB", joined)
 
 
 if __name__ == "__main__":
