@@ -946,6 +946,7 @@ impl JobCoordinator {
                                     (expanded_prompt.clone(), expanded_negative_prompt.clone()),
                                 );
                             }
+                            QueueRunEvent::ItemAudioPromptExpanded { .. } => {}
                             QueueRunEvent::ItemProgress {
                                 work_item_id,
                                 step,

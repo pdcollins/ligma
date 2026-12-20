@@ -39,6 +39,11 @@ pub enum QueueRunEvent {
         expanded_prompt: String,
         expanded_negative_prompt: Option<String>,
     },
+    ItemAudioPromptExpanded {
+        work_item_id: String,
+        expanded_prompt: String,
+        expanded_negative_prompt: Option<String>,
+    },
     ItemProgress {
         work_item_id: String,
         step: u32,
@@ -379,6 +384,14 @@ pub fn run_queue_blocking<F>(
                 work_item_id,
                 result,
             } => on_event(QueueRunEvent::ItemPromptExpanded {
+                work_item_id,
+                expanded_prompt: result.prompt,
+                expanded_negative_prompt: result.negative_prompt,
+            }),
+            ExpansionEvent::AudioExpanded {
+                work_item_id,
+                result,
+            } => on_event(QueueRunEvent::ItemAudioPromptExpanded {
                 work_item_id,
                 expanded_prompt: result.prompt,
                 expanded_negative_prompt: result.negative_prompt,

@@ -20,6 +20,7 @@ pub const GUIDE_GENERAL: &str = include_str!("../docs/context/prompt-engineering
 pub const GUIDE_IDEOGRAM_JSON: &str = include_str!("../docs/context/ideogram-4.6-json.md");
 pub const GUIDE_WAN22: &str = include_str!("../docs/context/wan22-prompting.md");
 pub const GUIDE_VIDEO_MULTI: &str = include_str!("../docs/context/video-prompting.md");
+pub const GUIDE_AUDIO: &str = include_str!("../docs/context/audio-prompting.md");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpandedPromptResult {
@@ -464,6 +465,181 @@ pub fn extract_first_json_object(text: &str) -> Option<&str> {
         i += 1;
     }
     None
+}
+
+/// Builds the `(system_prompt, user_message)` pair for expanding a video work item's embedded
+/// Audio prompt, injecting the packaged audio prompting guide and parent video visual context.
+pub fn build_audio_expansion_messages(item: &WorkItem) -> (String, String) {
+    let audio = &item.audio;
+    let adapter = audio.effective_adapter();
+    let supports_neg = adapter.capabilities(&audio.model_id).uses_negative_prompt;
+    let expand_neg = supports_neg && audio.expand_negative_prompt;
+
+    let audio_refs_desc = if audio.inputs.is_empty() {
+        "None".to_owned()
+    } else {
+        audio
+            .inputs
+            .iter()
+            .map(|inp| match inp {
+                crate::project::WorkInput::AssetFile { path, role } => {
+                    format!("asset `{path}` ({})", role.label())
+                }
+                crate::project::WorkInput::WorkItemOutput { work_item_id, role } => {
+                    format!("upstream `{work_item_id}` ({})", role.label())
+                }
+                crate::project::WorkInput::OutputRef { output_id, role } => {
+                    format!("prior output `{output_id}` ({})", role.label())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let output_contract = match adapter {
+        ModelAdapter::MmAudio | ModelAdapter::HunyuanFoley => {
+            if expand_neg {
+                "Target model: Video-to-Audio Foley (MMAudio / HunyuanVideo-Foley).\n\
+                 Craft a crisp acoustic description of the on-screen physical actions, surface contacts, \
+                 and ambient room tone matching the video (zero visual camera jargon), plus a focused audio negative prompt.\n\
+                 Output ONLY a valid JSON object with exactly two string fields: \
+                 {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary)."
+            } else {
+                "Target model: Video-to-Audio Foley (MMAudio / HunyuanVideo-Foley).\n\
+                 Craft a crisp acoustic description of the on-screen physical actions, surface contacts, \
+                 and ambient room tone matching the video (zero visual camera jargon).\n\
+                 Output ONLY the final expanded audio prompt text, with no markdown fences or preamble."
+            }
+        }
+        ModelAdapter::StableAudio => {
+            if expand_neg {
+                "Target model: Stability AI Stable Audio Open (44.1 kHz stereo SFX, ambience, or music).\n\
+                 Describe foreground sound sources, acoustic space/stereo width, texture, and tempo/BPM/instruments \
+                 if musical (zero visual jargon), plus a focused audio negative prompt.\n\
+                 Output ONLY a valid JSON object with exactly two string fields: \
+                 {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary)."
+            } else {
+                "Target model: Stability AI Stable Audio Open (44.1 kHz stereo SFX, ambience, or music).\n\
+                 Describe foreground sound sources, acoustic space/stereo width, texture, and tempo/BPM/instruments if musical.\n\
+                 Output ONLY the final expanded audio prompt text, with no markdown fences or preamble."
+            }
+        }
+        ModelAdapter::AudioLdm2 => {
+            if expand_neg {
+                "Target model: AudioLDM 2 / MusicLDM (holistic SFX, ambience, or music).\n\
+                 Write 1–2 concrete sentences describing the exact sound events and acoustic environment \
+                 (no visual camera words), plus a concise audio negative prompt.\n\
+                 Output ONLY a valid JSON object with exactly two string fields: \
+                 {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary)."
+            } else {
+                "Target model: AudioLDM 2 / MusicLDM.\n\
+                 Write 1–2 concrete sentences describing the exact sound events and acoustic environment.\n\
+                 Output ONLY the final expanded audio prompt text, with no markdown fences or preamble."
+            }
+        }
+        ModelAdapter::MusicGen => {
+            "Target model: Meta MusicGen (instrumental soundtrack & music composition).\n\
+             Specify genre, lead & supporting instruments, tempo/BPM, harmonic mood, and production texture \
+             tailored to the scene (no visual camera terms or negative prompts).\n\
+             Output ONLY the final expanded music prompt text, with no markdown fences or preamble."
+        }
+        ModelAdapter::TangoFlux => {
+            "Target model: TangoFlux (fast 44.1 kHz stereo rectified-flow SFX & ambience).\n\
+             Write a direct, event-driven English description of foreground sounds and ambient bed matching the scene.\n\
+             Output ONLY the final expanded audio prompt text, with no markdown fences or preamble."
+        }
+        ModelAdapter::Bark => {
+            "Target model: Suno Bark (expressive speech, narration & vocal cues).\n\
+             Output ONLY the exact speakable dialogue/narration text (optionally with inline Bark cues like \
+             [sighs], [laughs], ... or ♪ when appropriate). Never include stage metadata or formatting commentary."
+        }
+        _ => {
+            "Refine and clarify the audio prompt for the target scene while stripping visual-only jargon.\n\
+             Output ONLY the expanded audio prompt text with no markdown fences or commentary."
+        }
+    };
+
+    let system = format!(
+        "You are an expert audio & Foley prompt engineer inside the `ligma` desktop media app.\n\
+Your job is to refine and expand the user's audio prompt for the specific audio model below while \
+strictly preserving all user intent and aligning naturally with the parent video's visual scene.\n\n\
+=== PACKAGED AUDIO PROMPTING GUIDE ===\n\
+{GUIDE_AUDIO}\n\
+=== END GUIDE ===\n\n\
+=== TASK CONTRACT ===\n\
+{output_contract}"
+    );
+
+    let video_ctx = item
+        .expanded_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| item.composite_prompt());
+    let base_audio_prompt = audio.composite_prompt();
+
+    let mut user = format!(
+        "Work Item: {}\nAudio Model ID: {}\nAudio Adapter: {}\nAudio References: {}\n\nParent Video Visual Context:\n{}\n\nUser Audio Prompt:\n{}",
+        item.name,
+        audio.model_id,
+        adapter.label(),
+        audio_refs_desc,
+        if video_ctx.is_empty() {
+            "(none)"
+        } else {
+            &video_ctx
+        },
+        if base_audio_prompt.is_empty() {
+            "(Generate natural, scene-matched ambient/Foley audio for the parent video above.)"
+        } else {
+            &base_audio_prompt
+        },
+    );
+    if supports_neg && !audio.negative_prompt.trim().is_empty() {
+        user.push_str(&format!(
+            "\n\nExisting User Audio Negative Prompt:\n{}",
+            audio.negative_prompt.trim()
+        ));
+    }
+
+    (system, user)
+}
+
+/// Parses and validates the cleaned LLM response for an audio prompt expansion.
+pub fn parse_audio_expansion_response(
+    item: &WorkItem,
+    raw_content: &str,
+) -> Result<ExpandedPromptResult, String> {
+    let cleaned = clean_llm_output(raw_content);
+    if cleaned.is_empty() {
+        return Err("local LLM returned an empty audio prompt expansion".to_owned());
+    }
+    let audio = &item.audio;
+    let adapter = audio.effective_adapter();
+    if audio.expand_negative_prompt && adapter.capabilities(&audio.model_id).uses_negative_prompt {
+        let json_candidate = extract_first_json_object(&cleaned).unwrap_or(&cleaned);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate)
+            && let Some(obj) = val.as_object()
+            && let Some(p) = obj.get("prompt").and_then(|v| v.as_str())
+            && !p.trim().is_empty()
+        {
+            let neg = obj
+                .get("negative_prompt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return Ok(ExpandedPromptResult {
+                prompt: p.trim().to_owned(),
+                negative_prompt: neg,
+            });
+        }
+    }
+    Ok(ExpandedPromptResult {
+        prompt: cleaned,
+        negative_prompt: None,
+    })
 }
 
 /// Parses and validates the cleaned LLM response for a work item.
@@ -913,6 +1089,102 @@ fn request_chat_expansion(
     })
 }
 
+fn parse_audio_chat_completion_body(
+    item: &WorkItem,
+    resp_text: &str,
+) -> Result<ExpandedPromptResult, String> {
+    let parsed: ChatResponse = serde_json::from_str(resp_text)
+        .map_err(|e| format!("Invalid llama-server JSON response: {e}"))?;
+    let choice = parsed
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| "llama-server returned no completion choices".to_owned())?;
+    let finish_reason = choice.finish_reason.as_deref().unwrap_or("");
+    let content = choice.message.content.unwrap_or_default();
+    let reasoning = choice.message.reasoning_content.unwrap_or_default();
+
+    if !clean_llm_output(&content).is_empty() {
+        return parse_audio_expansion_response(item, &content);
+    }
+    if !reasoning.trim().is_empty() {
+        if let Some(json_obj) = extract_first_json_object(&reasoning)
+            && let Ok(res) = parse_audio_expansion_response(item, json_obj)
+        {
+            return Ok(res);
+        }
+        if finish_reason == "length" {
+            return Err(
+                "local LLM exhausted max_tokens during reasoning before producing a final audio prompt."
+                    .to_owned(),
+            );
+        }
+        if let Ok(res) = parse_audio_expansion_response(item, &reasoning) {
+            return Ok(res);
+        }
+    }
+    Err("local LLM returned an empty audio prompt expansion".to_owned())
+}
+
+fn request_audio_chat_expansion(
+    port: u16,
+    cfg: &LocalLlmConfig,
+    item: &WorkItem,
+    server: &ManagedServer,
+) -> Result<ExpandedPromptResult, ExpansionFailure> {
+    let (system_prompt, user_prompt) = build_audio_expansion_messages(item);
+    let req_body = ChatRequest {
+        model: "local".to_owned(),
+        temperature: cfg.temperature,
+        max_tokens: cfg.max_tokens.max(64),
+        messages: vec![
+            ChatMessage {
+                role: "system",
+                content: system_prompt,
+            },
+            ChatMessage {
+                role: "user",
+                content: user_prompt,
+            },
+        ],
+    };
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(cfg.request_timeout_secs.max(15))))
+        .build()
+        .new_agent();
+    let req_json = serde_json::to_string(&req_body).map_err(|e| ExpansionFailure {
+        summary: format!("Failed serializing llama-server audio chat request: {e}"),
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let mut resp = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(req_json)
+        .map_err(|e| ExpansionFailure {
+            summary: format!("llama-server audio completion request failed: {e}"),
+            details: server.stderr_tail(),
+            exit_code: None,
+        })?;
+    let resp_text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| ExpansionFailure {
+            summary: format!("Failed reading llama-server audio response body: {e}"),
+            details: server.stderr_tail(),
+            exit_code: None,
+        })?;
+    parse_audio_chat_completion_body(item, &resp_text).map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: format!(
+            "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+            server.stderr_tail()
+        ),
+        exit_code: None,
+    })
+}
+
 /// Callback events produced during the Phase 1 local LLM prompt expansion pass.
 pub enum ExpansionEvent {
     Status {
@@ -923,17 +1195,22 @@ pub enum ExpansionEvent {
         work_item_id: String,
         result: ExpandedPromptResult,
     },
+    AudioExpanded {
+        work_item_id: String,
+        result: ExpandedPromptResult,
+    },
     Failed {
         work_item_id: String,
         failure: ExpansionFailure,
     },
 }
 
-/// Runs Phase 1 prompt expansion for all steps in `steps` where `item.expand_prompt` is true:
+/// Runs Phase 1 prompt expansion for all steps in `steps` where `item.expand_prompt` or
+/// `item.audio.expand_prompt` (for video items with audio enabled) is true:
 /// 1. Starts `llama-server` once on loopback.
-/// 2. Expands each opted-in work item using the packaged model-specific prompt guide.
+/// 2. Expands each opted-in work item (and its enabled audio prompt) using packaged model guides.
 /// 3. Immediately shuts down `llama-server` (via RAII Drop) so 100% of GPU VRAM is freed
-///    before Phase 2 (image/video generation) starts.
+///    before Phase 2 (image/video/audio generation) starts.
 ///
 /// Returns the IDs of any items whose expansion failed so Phase 2 can skip them (and their
 /// dependents) while still executing all other independent items.
@@ -948,7 +1225,7 @@ pub fn expand_batch_prompts<F>(
 where
     F: FnMut(ExpansionEvent),
 {
-    let target_indices: Vec<usize> = steps
+    let primary_indices: Vec<usize> = steps
         .iter()
         .enumerate()
         .filter(|(_, s)| {
@@ -960,8 +1237,31 @@ where
         .map(|(i, _)| i)
         .collect();
 
-    if target_indices.is_empty() {
+    let audio_indices: Vec<usize> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.skip_unchanged_output.is_none()
+                && s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                && s.item.audio.enabled
+                && s.item
+                    .audio
+                    .needs_prompt_expansion(&s.item.composite_prompt(), &cfg.model_id)
+                && (!s.item.audio.composite_prompt().is_empty()
+                    || !s.item.composite_prompt().is_empty())
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    if primary_indices.is_empty() && audio_indices.is_empty() {
         return Vec::new();
+    }
+
+    let mut all_target_indices: Vec<usize> = primary_indices.clone();
+    for &idx in &audio_indices {
+        if !all_target_indices.contains(&idx) {
+            all_target_indices.push(idx);
+        }
     }
 
     let mut failed_ids = Vec::new();
@@ -972,7 +1272,7 @@ where
             details: "Open System Config -> Local LLM, toggle Local LLM on, select an installed GGUF model, and re-run the queue (or disable Expand Prompt on this work item).".to_owned(),
             exit_code: None,
         };
-        for idx in target_indices {
+        for idx in all_target_indices {
             let id = steps[idx].item.id.clone();
             failed_ids.push(id.clone());
             on_event(ExpansionEvent::Failed {
@@ -991,7 +1291,7 @@ where
                 details: String::new(),
                 exit_code: None,
             };
-            for idx in target_indices {
+            for idx in all_target_indices {
                 let id = steps[idx].item.id.clone();
                 failed_ids.push(id.clone());
                 on_event(ExpansionEvent::Failed {
@@ -1003,7 +1303,7 @@ where
         }
     };
 
-    for &idx in &target_indices {
+    for &idx in &all_target_indices {
         on_event(ExpansionEvent::Status {
             work_item_id: steps[idx].item.id.clone(),
             message: format!("Starting llama-server ({})...", cfg.model_id),
@@ -1013,7 +1313,7 @@ where
     let mut server = match spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None) {
         Ok(s) => s,
         Err(failure) => {
-            for idx in target_indices {
+            for idx in all_target_indices {
                 let id = steps[idx].item.id.clone();
                 failed_ids.push(id.clone());
                 on_event(ExpansionEvent::Failed {
@@ -1026,7 +1326,7 @@ where
     };
 
     if let Err(failure) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
-        for idx in target_indices {
+        for idx in all_target_indices {
             let id = steps[idx].item.id.clone();
             failed_ids.push(id.clone());
             on_event(ExpansionEvent::Failed {
@@ -1034,11 +1334,10 @@ where
                 failure: failure.clone(),
             });
         }
-        // `server` drops here and terminates llama-server.
         return failed_ids;
     }
 
-    for idx in target_indices {
+    for idx in primary_indices {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -1071,10 +1370,99 @@ where
         }
     }
 
+    for idx in audio_indices {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let item_id = steps[idx].item.id.clone();
+        if failed_ids.contains(&item_id) {
+            continue;
+        }
+        on_event(ExpansionEvent::Status {
+            work_item_id: item_id.clone(),
+            message: "Expanding audio prompt with local LLM...".to_owned(),
+        });
+
+        match request_audio_chat_expansion(port, cfg, &steps[idx].item, &server) {
+            Ok(result) => {
+                steps[idx].item.audio.expanded_prompt = Some(result.prompt.clone());
+                if let Some(neg) = &result.negative_prompt {
+                    steps[idx].item.audio.expanded_negative_prompt = Some(neg.clone());
+                }
+                let video_ctx = steps[idx].item.composite_prompt();
+                steps[idx].item.audio.expanded_source_hash = Some(
+                    steps[idx]
+                        .item
+                        .audio
+                        .expansion_fingerprint(&video_ctx, &cfg.model_id),
+                );
+                on_event(ExpansionEvent::AudioExpanded {
+                    work_item_id: item_id,
+                    result,
+                });
+            }
+            Err(failure) => {
+                failed_ids.push(item_id.clone());
+                on_event(ExpansionEvent::Failed {
+                    work_item_id: item_id,
+                    failure,
+                });
+            }
+        }
+    }
+
     // Explicitly shut down llama-server before returning so 100% of VRAM is released
     // prior to starting the diffusion worker.
     server.shutdown();
     failed_ids
+}
+
+/// Runs Local LLM prompt expansion on a single video work item's Audio prompt on-demand.
+/// Always run off the UI thread.
+pub fn expand_single_audio_prompt(
+    cfg: &LocalLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    item: &WorkItem,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ExpandedPromptResult, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Local LLM is not enabled or no GGUF model is selected".to_owned(),
+            details:
+                "Open System Config -> Local LLM, enable it, and select an installed GGUF model."
+                    .to_owned(),
+            exit_code: None,
+        });
+    }
+    if item.audio.composite_prompt().trim().is_empty() && item.composite_prompt().trim().is_empty()
+    {
+        return Err(ExpansionFailure {
+            summary: "Audio and video prompts are both empty".to_owned(),
+            details:
+                "Enter an audio prompt (or a parent video prompt for context) before expanding."
+                    .to_owned(),
+            exit_code: None,
+        });
+    }
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None)?;
+    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        server.shutdown();
+        return Err(ExpansionFailure {
+            summary: "Audio prompt expansion cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let res = request_audio_chat_expansion(port, cfg, item, &server);
+    server.shutdown();
+    res
 }
 
 /// Runs Local LLM prompt expansion on a single work item on-demand (outside of a queue run)
@@ -1854,5 +2242,41 @@ mod tests {
         assert!(vis_ltx.contains("LTX-2"));
         let (vis_sdxl, _) = build_vision_describe_messages(ModelAdapter::Sdxl, 0, "Reference");
         assert!(vis_sdxl.contains("Stable Diffusion"));
+    }
+
+    #[test]
+    fn audio_prompt_expansion_injects_video_context_and_parses_negative_json() {
+        let mut vid = WorkItem::new_video("vid-fire", "Fireplace Cat");
+        vid.prompt = "Orange tabby cat sleeping beside a crackling stone fireplace.".to_owned();
+        vid.audio.enabled = true;
+        vid.audio
+            .select_model("stabilityai/stable-audio-open-1.0".to_owned());
+        vid.audio.prompt = "cozy fire sounds".to_owned();
+        vid.audio.expand_prompt = true;
+        vid.audio.expand_negative_prompt = true;
+
+        let (sys, usr) = build_audio_expansion_messages(&vid);
+        assert!(sys.contains("Stable Audio Open"));
+        assert!(sys.contains("PACKAGED AUDIO PROMPTING GUIDE"));
+        assert!(usr.contains("crackling stone fireplace"));
+        assert!(usr.contains("cozy fire sounds"));
+
+        let parsed = parse_audio_expansion_response(
+            &vid,
+            r#"{"prompt": "Close-miked crackling hearth fire with soft popping embers and quiet warm room tone", "negative_prompt": "music, speech, distortion, clipping"}"#,
+        )
+        .unwrap();
+        assert!(parsed.prompt.contains("hearth fire"));
+        assert_eq!(
+            parsed.negative_prompt.as_deref(),
+            Some("music, speech, distortion, clipping")
+        );
+
+        // MusicGen does not use negative prompts.
+        vid.audio
+            .select_model("facebook/musicgen-stereo-medium".to_owned());
+        let (sys_mg, _) = build_audio_expansion_messages(&vid);
+        assert!(sys_mg.contains("MusicGen"));
+        assert!(!sys_mg.contains("negative_prompt"));
     }
 }

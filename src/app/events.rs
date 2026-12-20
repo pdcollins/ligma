@@ -424,6 +424,10 @@ impl State {
                             job.active_item_name = lookup_name(work_item_id);
                             job.active_message = "Expanded prompt".to_owned();
                         }
+                        QueueRunEvent::ItemAudioPromptExpanded { work_item_id, .. } => {
+                            job.active_item_name = lookup_name(work_item_id);
+                            job.active_message = "Expanded audio prompt".to_owned();
+                        }
                         QueueRunEvent::ItemProgress {
                             work_item_id,
                             step,
@@ -566,6 +570,45 @@ impl State {
                             }
                         }
                         self.status_text = format!("Expanded prompt saved for {work_item_id}");
+                        true
+                    }
+                    QueueRunEvent::ItemAudioPromptExpanded {
+                        work_item_id,
+                        expanded_prompt,
+                        expanded_negative_prompt,
+                    } => {
+                        if let Some(handle) = self.active_project.as_mut() {
+                            let llm_model = handle.project.system.local_llm.model_id.clone();
+                            if let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                            {
+                                let video_ctx = item.composite_prompt();
+                                item.audio.expanded_prompt = Some(expanded_prompt);
+                                if let Some(neg) = expanded_negative_prompt {
+                                    item.audio.expanded_negative_prompt = Some(neg);
+                                }
+                                item.audio.expanded_source_hash =
+                                    Some(item.audio.expansion_fingerprint(&video_ctx, &llm_model));
+                                if self.tree_selection
+                                    == TreeSelection::WorkItemAudioExpandedPrompt(
+                                        work_item_id.clone(),
+                                    )
+                                    || self.tree_selection
+                                        == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                            work_item_id.clone(),
+                                        )
+                                {
+                                    self.sync_json_editor_from_selection();
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
+                            }
+                        }
+                        self.status_text =
+                            format!("Expanded audio prompt saved for {work_item_id}");
                         true
                     }
                     QueueRunEvent::ItemProgress {
