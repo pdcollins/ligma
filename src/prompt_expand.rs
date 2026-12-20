@@ -850,7 +850,7 @@ fn spawn_llama_server(
         cfg.ctx_size.max(512).to_string(),
         "-ngl".to_owned(),
         if cfg.gpu_layers.trim().is_empty() {
-            "all".to_owned()
+            "auto".to_owned()
         } else {
             cfg.gpu_layers.trim().to_owned()
         },

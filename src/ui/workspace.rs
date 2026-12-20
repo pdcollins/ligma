@@ -2983,8 +2983,8 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
 
         let mut ngl_pills = row().items_center().gap(4.0);
         for (val, label) in [
-            ("all", "All GPU"),
             ("auto", "Auto"),
+            ("all", "All GPU"),
             ("24", "24 Layers"),
             ("0", "CPU Only"),
         ] {
@@ -3290,8 +3290,8 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
         let v_ngl = sys.vision_llm.gpu_layers.trim().to_ascii_lowercase();
         let mut v_ngl_pills = row().gap(4.0).flex_wrap();
         for (val, label) in [
-            ("all", "All GPU"),
             ("auto", "Auto"),
+            ("all", "All GPU"),
             ("24", "24 Layers"),
             ("0", "CPU Only"),
         ] {
