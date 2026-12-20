@@ -37,7 +37,9 @@ pub enum WorkItemRunState {
     },
     Completed,
     Skipped,
-    Failed(String),
+    Failed {
+        message: String,
+    },
 }
 
 impl WorkItemRunState {
@@ -51,7 +53,7 @@ impl WorkItemRunState {
             WorkItemRunState::Running { .. } => "running".to_owned(),
             WorkItemRunState::Completed => "done".to_owned(),
             WorkItemRunState::Skipped => "skipped".to_owned(),
-            WorkItemRunState::Failed(_) => "failed".to_owned(),
+            WorkItemRunState::Failed { .. } => "failed".to_owned(),
         }
     }
 }
@@ -473,5 +475,29 @@ mod tests {
         assert_eq!(steps3[1].skip_unchanged_output, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_item_run_state_serializes_all_variants_including_failed() {
+        let variants = [
+            WorkItemRunState::Idle,
+            WorkItemRunState::Queued,
+            WorkItemRunState::Running {
+                step: 3,
+                total: 20,
+                message: "Denoising".to_owned(),
+            },
+            WorkItemRunState::Completed,
+            WorkItemRunState::Skipped,
+            WorkItemRunState::Failed {
+                message: "CUDA out of memory".to_owned(),
+            },
+        ];
+        for v in variants {
+            let json = serde_json::to_string(&v).expect("WorkItemRunState must serialize to JSON");
+            let back: WorkItemRunState =
+                serde_json::from_str(&json).expect("WorkItemRunState must deserialize from JSON");
+            assert_eq!(back, v);
+        }
     }
 }

@@ -545,7 +545,9 @@ impl State {
                 } => {
                     self.work_item_states.insert(
                         work_item_id.clone(),
-                        WorkItemRunState::Failed(message.clone()),
+                        WorkItemRunState::Failed {
+                            message: message.clone(),
+                        },
                     );
                     self.work_item_reports
                         .insert(work_item_id.clone(), report.clone());

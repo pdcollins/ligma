@@ -1063,7 +1063,9 @@ impl JobCoordinator {
                             } => {
                                 rec.item_states.insert(
                                     work_item_id.clone(),
-                                    WorkItemRunState::Failed(message.clone()),
+                                    WorkItemRunState::Failed {
+                                        message: message.clone(),
+                                    },
                                 );
                                 rec.reports.insert(work_item_id.clone(), report.clone());
                                 rec.summary.failed_items += 1;
@@ -1453,6 +1455,10 @@ fn write_json_response<T: Serialize>(stream: &mut TcpStream, status: &str, value
             let _ = write_http_response(stream, status, "application/json", &bytes);
         }
         Err(e) => {
+            net_log(
+                "SERVER",
+                &format!("write_json_response serialization error: {e}"),
+            );
             let _ = write_http_response(
                 stream,
                 "500 Internal Server Error",

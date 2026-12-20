@@ -337,7 +337,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 };
         s.work_item_states.insert(
             "vid-001".to_owned(),
-            WorkItemRunState::Failed(rep.summary.clone()),
+            WorkItemRunState::Failed {
+                message: rep.summary.clone(),
+            },
         );
         s.work_item_reports
             .insert("vid-001".to_owned(), rep.clone());

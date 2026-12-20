@@ -307,7 +307,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     .unwrap_or_default();
                 let status_color = match run_state {
                     Some(WorkItemRunState::Completed) => ok_color,
-                    Some(WorkItemRunState::Failed(_)) => danger,
+                    Some(WorkItemRunState::Failed { .. }) => danger,
                     Some(WorkItemRunState::Running { .. }) => accent,
                     _ => t.text_secondary,
                 };
