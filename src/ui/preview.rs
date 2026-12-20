@@ -1899,53 +1899,11 @@ fn media_transport_bar(
         },
     );
 
-    let mut left_controls = row().items_center().gap(6.0).child(play_btn);
-    if is_video {
-        left_controls = left_controls
-            .child(tip(
-                el().key("preview-video-step-back")
-                    .role("button")
-                    .label("Step back one frame")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(5.0)
-                    .h(22.0)
-                    .radius(4.0)
-                    .center()
-                    .fill(t.control_track)
-                    .hover_fill(t.hover)
-                    .on_press(|s: &mut State| s.step_media_frames(-1))
-                    .child(
-                        text("-1f")
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary),
-                    ),
-                tips,
-                "Step backward by one frame",
-            ))
-            .child(tip(
-                el().key("preview-video-step-fwd")
-                    .role("button")
-                    .label("Step forward one frame")
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(5.0)
-                    .h(22.0)
-                    .radius(4.0)
-                    .center()
-                    .fill(t.control_track)
-                    .hover_fill(t.hover)
-                    .on_press(|s: &mut State| s.step_media_frames(1))
-                    .child(
-                        text("+1f")
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary),
-                    ),
-                tips,
-                "Step forward by one frame",
-            ));
-    }
-    left_controls = left_controls.child(loop_btn);
+    let left_controls = row()
+        .items_center()
+        .gap(6.0)
+        .child(play_btn)
+        .child(loop_btn);
 
     let vol_pct = s.config.preview_audio_volume_pct.min(100);
     let is_muted = s.config.preview_audio_muted || vol_pct == 0;

@@ -1376,12 +1376,10 @@ fn native_video_and_audio_preview_transport_controls_work() {
     let mut rt = Runtime::new(init_state, view, (1280.0, 900.0), env);
     rt.frame(0.0);
 
-    // Video preview renders the transport bar with play, frame-step, loop, mute, and volume controls.
+    // Video preview renders the transport bar with play, loop, mute, and volume controls.
     assert!(rt.find("preview-video-controls").is_some());
     assert!(rt.find("preview-video-scrub").is_some());
     assert!(rt.find("preview-video-play-btn").is_some());
-    assert!(rt.find("preview-video-step-back").is_some());
-    assert!(rt.find("preview-video-step-fwd").is_some());
     assert!(rt.find("preview-video-loop-btn").is_some());
     assert!(rt.find("preview-video-mute-btn").is_some());
     assert!(rt.find("preview-video-volume").is_some());
@@ -1413,7 +1411,7 @@ fn native_video_and_audio_preview_transport_controls_work() {
     assert!(!rt.state.config.preview_audio_muted);
     assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
 
-    // Standalone audio preview shows the audio player card + transport controls without frame-step buttons.
+    // Standalone audio preview shows the audio player card + transport controls.
     let mut audio_state = State {
         active_project: rt.state.active_project.clone(),
         ..State::default()
@@ -1428,8 +1426,6 @@ fn native_video_and_audio_preview_transport_controls_work() {
     assert!(rt_audio.find("preview-video-play-btn").is_some());
     assert!(rt_audio.find("preview-video-loop-btn").is_some());
     assert!(rt_audio.find("preview-video-mute-btn").is_some());
-    assert!(rt_audio.find("preview-video-step-back").is_none());
-    assert!(rt_audio.find("preview-video-step-fwd").is_none());
 }
 
 #[test]

@@ -38,7 +38,7 @@ Native Rust GPU-rendered desktop application (built with [Rune](https://github.c
 ## Core Rust Modules (`src/`)
 
 - `main.rs` & `app/` — Application state, event loop, background task orchestration, and unit tests.
-- `ui/` — Rune UI views: `workspace.rs` (split tree with collapsible Video `Audio` sub-section + Simple/Advanced tuning), `preview.rs` (zoom/pan image preview, native hardware-accelerated MP4 video & audio player via `rune::Player` with scrub/frame-step/loop/mute/volume, Working Queue & live resource monitor), `settings.rs`, `hf_drawer.rs`, `projects.rs`, `modals.rs` (Welcome Tour, preflight, dialogs), `help.rs`, and `widgets.rs`.
+- `ui/` — Rune UI views: `workspace.rs` (split tree with collapsible Video `Audio` sub-section + Simple/Advanced tuning), `preview.rs` (zoom/pan image preview, native hardware-accelerated MP4 video & audio player via `rune::Player` with scrub/loop/mute/volume, Working Queue & live resource monitor), `settings.rs`, `hf_drawer.rs`, `projects.rs`, `modals.rs` (Welcome Tour, preflight, dialogs), `help.rs`, and `widgets.rs`.
 - `project.rs` — Portable `project.json` (v5) schema: `SystemConfig`, `WorkItem`, `VideoAudioConfig` (per-video audio prompts/tuning/references/mix mode), `WorkInput` chaining, content-hashed prompt/reference skip fingerprints, retained `OutputRecord` snapshots, asset import, and work item restoration.
 - `queue.rs` — Topological DAG planner with cycle detection, unchanged-output skipping, and model-locality ordering for pipeline reuse.
 - `worker.rs` — Orphan-safe subprocess manager, JSONL event streaming, crash respawn, and DAG-aware continue-on-failure.

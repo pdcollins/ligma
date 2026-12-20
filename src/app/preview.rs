@@ -304,14 +304,8 @@ impl State {
         }
     }
 
-    pub(crate) fn step_media_frames(&mut self, delta: i32) {
-        if let Some(player) = self.media_player.as_ref() {
-            player.step(delta);
-        }
-    }
-
     /// Keeps `poll` idle-quiet when paused/stopped, waking ~20 Hz only while actively playing
-    /// so the scrub bar and timestamp update smoothly.
+    /// or finishing an async seek so the scrub bar and timestamp update smoothly.
     pub(crate) fn poll_media_player(&mut self, dt: f64) -> bool {
         let Some(player) = self.media_player.as_ref() else {
             return false;
@@ -322,7 +316,7 @@ impl State {
             }
             return false;
         }
-        if !player.is_playing() {
+        if !player.is_playing() && !player.is_seeking() {
             self.media_poll_accum_s = 0.0;
             return false;
         }
