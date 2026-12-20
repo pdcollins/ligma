@@ -136,6 +136,12 @@ pub fn classify_pipeline_tag(pipeline_tag: Option<&str>, repo_id: &str) -> Model
         let lower = tag.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
+            "text-to-audio" | "audio-to-audio" | "text-to-speech" | "audio-generation"
+        ) {
+            return ModelCategory::AudioGeneration;
+        }
+        if matches!(
+            lower.as_str(),
             "text-to-video" | "image-to-video" | "video-to-video" | "video-text-to-text"
         ) {
             return ModelCategory::VideoGeneration;

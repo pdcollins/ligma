@@ -611,6 +611,15 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                 tips,
                 t,
                 accent,
+            ))
+            .child(hf_filter_pill(
+                "hf-filter-audio",
+                "Audio",
+                Some(ModelCategory::AudioGeneration),
+                s.hf_search_filter == Some(ModelCategory::AudioGeneration),
+                tips,
+                t,
+                accent,
             ));
         section = section.child(filter_bar);
     }
@@ -839,6 +848,7 @@ fn hf_category_group(
         ModelCategory::LocalInference => "hf-cat-local",
         ModelCategory::ImageGeneration => "hf-cat-image",
         ModelCategory::VideoGeneration => "hf-cat-video",
+        ModelCategory::AudioGeneration => "hf-cat-audio",
         ModelCategory::Other => "hf-cat-other",
     };
 

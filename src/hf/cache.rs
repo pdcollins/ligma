@@ -16,14 +16,16 @@ pub enum ModelCategory {
     LocalInference,
     ImageGeneration,
     VideoGeneration,
+    AudioGeneration,
     Other,
 }
 
 impl ModelCategory {
-    pub const PRIMARY: [ModelCategory; 3] = [
+    pub const PRIMARY: [ModelCategory; 4] = [
         ModelCategory::LocalInference,
         ModelCategory::ImageGeneration,
         ModelCategory::VideoGeneration,
+        ModelCategory::AudioGeneration,
     ];
 
     pub fn label(self) -> &'static str {
@@ -31,6 +33,7 @@ impl ModelCategory {
             ModelCategory::LocalInference => "Local Inference",
             ModelCategory::ImageGeneration => "Image Generation",
             ModelCategory::VideoGeneration => "Video Generation",
+            ModelCategory::AudioGeneration => "Audio Generation",
             ModelCategory::Other => "Other",
         }
     }
@@ -91,6 +94,31 @@ pub fn parse_cache_repo_id(dir_name: &str) -> Option<String> {
 /// Classifies a model repo into a primary use case using repo ID + optional snapshot filenames.
 pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory {
     let lower = repo_id.to_ascii_lowercase();
+
+    // Check audio markers before video markers so V2A Foley models like `tencent/HunyuanVideo-Foley`
+    // classify under AudioGeneration rather than VideoGeneration.
+    let audio_markers = [
+        "foley",
+        "mmaudio",
+        "stable-audio",
+        "stable_audio",
+        "audioldm",
+        "musicldm",
+        "musicgen",
+        "audiogen",
+        "tangoflux",
+        "thinksound",
+        "ace-step",
+        "ace-music",
+        "riffusion",
+        "suno/bark",
+        "/bark-",
+        "bark-small",
+        "text-to-audio",
+    ];
+    if audio_markers.iter().any(|m| lower.contains(m)) || lower.ends_with("/bark") {
+        return ModelCategory::AudioGeneration;
+    }
 
     let video_markers = [
         "wan2",
@@ -614,6 +642,34 @@ mod tests {
         assert_eq!(
             classify_model("HiDream-ai/HiDream-I1-Full", &[]),
             ModelCategory::ImageGeneration
+        );
+        assert_eq!(
+            classify_model("stabilityai/stable-audio-open-1.0", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("cvssp/audioldm2-large", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("facebook/musicgen-stereo-medium", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("hkchengrex/MMAudio", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("tencent/HunyuanVideo-Foley", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("declare-lab/TangoFlux", &[]),
+            ModelCategory::AudioGeneration
+        );
+        assert_eq!(
+            classify_model("suno/bark-small", &[]),
+            ModelCategory::AudioGeneration
         );
 
         let mut overrides = BTreeMap::new();
