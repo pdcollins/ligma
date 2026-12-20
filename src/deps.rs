@@ -119,9 +119,10 @@ fn probe_python_modules(python_bin: &str) -> serde_json::Map<String, serde_json:
     let script = r#"
 import importlib.util, json
 mods = [
-    "torch", "diffusers", "transformers", "accelerate",
+    "torch", "torchaudio", "diffusers", "transformers", "accelerate",
     "PIL", "gguf", "cv2", "imageio", "imageio_ffmpeg",
-    "huggingface_hub", "bitsandbytes", "ftfy"
+    "huggingface_hub", "bitsandbytes", "ftfy",
+    "soundfile", "scipy", "torchsde", "mmaudio"
 ]
 out = {}
 for m in mods:
@@ -198,6 +199,18 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
     let (imageio_ff_ok, imageio_ff_det) = mod_status("imageio_ffmpeg");
     let (bnb_ok, bnb_det) = mod_status("bitsandbytes");
     let (ftfy_ok, ftfy_det) = mod_status("ftfy");
+    let (sf_ok, sf_det) = mod_status("soundfile");
+    let (scipy_ok, scipy_det) = mod_status("scipy");
+    let (sde_ok, _sde_det) = mod_status("torchsde");
+    let (mmaudio_ok, mmaudio_det) = mod_status("mmaudio");
+    let audio_io_ok = sf_ok && scipy_ok;
+    let audio_io_det = if audio_io_ok && sde_ok {
+        format!("soundfile {sf_det}, scipy {scipy_det}, torchsde")
+    } else if audio_io_ok {
+        format!("soundfile {sf_det}, scipy {scipy_det} (torchsde optional)")
+    } else {
+        "missing soundfile/scipy (click Install)".to_owned()
+    };
 
     let sys_ffmpeg = command_version("ffmpeg", &["-version"])
         .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
@@ -342,7 +355,59 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
                 "Optional local GGUF LLM server used for Phase 1 prompt expansion before image/video generation.",
             ),
         },
+        DependencyItem {
+            id: Cow::Borrowed("audio_io"),
+            name: Cow::Borrowed("Audio I/O (soundfile + scipy)"),
+            required: false,
+            installed: audio_io_ok,
+            detail: audio_io_det,
+            tooltip: Cow::Borrowed(
+                "Required for audio generation adapters (Stable Audio Open, AudioLDM 2, MusicGen, Bark) and WAV/reference loading.",
+            ),
+        },
+        DependencyItem {
+            id: Cow::Borrowed("mmaudio"),
+            name: Cow::Borrowed("MMAudio (V2A Foley)"),
+            required: false,
+            installed: mmaudio_ok,
+            detail: if mmaudio_ok {
+                mmaudio_det
+            } else {
+                "optional (pip install git+https://github.com/hkchengrex/MMAudio.git)".to_owned()
+            },
+            tooltip: Cow::Borrowed(
+                "Optional Video-to-Audio Foley package for frame-synced sound generation (`hkchengrex/MMAudio`).",
+            ),
+        },
     ];
+
+    #[cfg(target_os = "linux")]
+    let mut items = items;
+    #[cfg(target_os = "linux")]
+    {
+        let gst_ver = command_version("gst-inspect-1.0", &["--version"]);
+        let gst_h264 = command_version("gst-inspect-1.0", &["avdec_h264"]).is_some()
+            || command_version("gst-inspect-1.0", &["vah264dec"]).is_some()
+            || command_version("gst-inspect-1.0", &["nvh264dec"]).is_some();
+        let gst_ok = gst_ver.is_some() && gst_h264;
+        let gst_det = match (gst_ver, gst_h264) {
+            (Some(v), true) => format!("{v} (H.264 ready)"),
+            (Some(v), false) => format!("{v} (missing gst-libav / H.264 plugin)"),
+            (None, _) => {
+                "missing (install gstreamer + gst-plugins-good/bad + gst-libav)".to_owned()
+            }
+        };
+        items.push(DependencyItem {
+            id: Cow::Borrowed("gstreamer"),
+            name: Cow::Borrowed("GStreamer 1.0 (Video Preview)"),
+            required: false,
+            installed: gst_ok,
+            detail: gst_det,
+            tooltip: Cow::Borrowed(
+                "Runtime-loaded via dlopen on Linux for hardware-accelerated native MP4 video + audio preview inside ligma.",
+            ),
+        });
+    }
 
     DependencyReport {
         checked: true,
@@ -525,7 +590,15 @@ pub fn install_dependencies_blocking<F>(
         &mut on_event,
     );
     let torch_args: Vec<&str> = match hw.backend {
-        GpuBackend::Cuda => vec!["-m", "pip", "install", "--upgrade", "torch", "torchvision"],
+        GpuBackend::Cuda => vec![
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "torch",
+            "torchvision",
+            "torchaudio",
+        ],
         GpuBackend::Rocm => vec![
             "-m",
             "pip",
@@ -533,11 +606,20 @@ pub fn install_dependencies_blocking<F>(
             "--upgrade",
             "torch",
             "torchvision",
+            "torchaudio",
             "--index-url",
             "https://download.pytorch.org/whl/rocm6.2",
         ],
         GpuBackend::Mps | GpuBackend::CpuOnly => {
-            vec!["-m", "pip", "install", "--upgrade", "torch", "torchvision"]
+            vec![
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "torch",
+                "torchvision",
+                "torchaudio",
+            ]
         }
     };
     if let Err(err) = run_streaming_step(&py, &torch_args, cancel, &mut |line| {
@@ -577,6 +659,9 @@ pub fn install_dependencies_blocking<F>(
         "protobuf",
         "peft",
         "ftfy",
+        "soundfile",
+        "scipy",
+        "torchsde",
     ];
     if hw.backend == GpuBackend::Cuda && cfg!(target_os = "linux") {
         pkg_args.push("bitsandbytes");

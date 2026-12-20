@@ -555,7 +555,9 @@ pub fn evaluate_queue_compatibility(
         !matches!(
             s.item.adapter,
             ModelAdapter::VideoConcat | ModelAdapter::Mock
-        )
+        ) || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+            && s.item.audio.enabled
+            && s.item.audio.effective_adapter() != ModelAdapter::Mock)
     });
 
     if !has_gpu_work {
@@ -1365,7 +1367,7 @@ pub fn evaluate_queue_compatibility(
         {
             warnings.push(PreflightWarning {
                 severity: WarningSeverity::Warning,
-                scope,
+                scope: scope.clone(),
                 title: format!(
                     "High resolution ({}x{}) with VAE Tiling/Slicing disabled",
                     item.tuning.width, item.tuning.height
@@ -1374,6 +1376,62 @@ pub fn evaluate_queue_compatibility(
                     "Enable VAE Tiling and VAE Slicing in System Config to avoid decode OOM spikes."
                         .to_owned(),
             });
+        }
+
+        // Evaluate embedded post-video Audio generation compatibility on VideoGenerate items.
+        if item.kind == crate::project::WorkItemKind::VideoGenerate && item.audio.enabled {
+            let audio_adapter = item.audio.effective_adapter();
+            let audio_scope = format!("{} · Audio", item.name);
+            let audio_lower = item.audio.model_id.to_ascii_lowercase();
+            match audio_adapter {
+                ModelAdapter::HunyuanFoley => {
+                    if vram_gb > 0.0 && vram_gb < 12.0 && system.offload_mode == OffloadMode::None {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: audio_scope,
+                            title: format!(
+                                "HunyuanVideo-Foley (~10–12 GB) with Offload=None on {vram_gb:.1} GB VRAM"
+                            ),
+                            suggestion: "Enable Model CPU Offload or Sequential CPU Offload in System Config.".to_owned(),
+                        });
+                    }
+                }
+                ModelAdapter::MusicGen => {
+                    let is_large = audio_lower.contains("large");
+                    if is_large && vram_gb > 0.0 && vram_gb < 8.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: audio_scope,
+                            title: format!(
+                                "MusicGen Large (~7–9 GB) may be tight on {vram_gb:.1} GB VRAM"
+                            ),
+                            suggestion: "Use `facebook/musicgen-stereo-medium` or `facebook/musicgen-small` for <8 GB GPUs.".to_owned(),
+                        });
+                    }
+                }
+                ModelAdapter::StableAudio => {
+                    if !audio_lower.contains("small")
+                        && vram_gb > 0.0
+                        && vram_gb < 6.0
+                        && system.offload_mode == OffloadMode::None
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: audio_scope,
+                            title: format!(
+                                "Stable Audio Open 1.0 (~6 GB) with Offload=None on {vram_gb:.1} GB VRAM"
+                            ),
+                            suggestion: "Enable Model CPU Offload or try `stabilityai/stable-audio-open-small`.".to_owned(),
+                        });
+                    }
+                }
+                ModelAdapter::AudioLdm2
+                | ModelAdapter::MmAudio
+                | ModelAdapter::TangoFlux
+                | ModelAdapter::Bark
+                | ModelAdapter::Mock => {}
+                _ => {}
+            }
         }
     }
 
@@ -1401,10 +1459,10 @@ pub fn auto_adjust_project_for_preflight(
     }
 
     let targets: std::collections::HashSet<&str> = target_ids.iter().map(String::as_str).collect();
-    let any_expand = project
-        .work_items
-        .iter()
-        .any(|w| (targets.is_empty() || targets.contains(w.id.as_str())) && w.expand_prompt);
+    let any_expand = project.work_items.iter().any(|w| {
+        (targets.is_empty() || targets.contains(w.id.as_str()))
+            && (w.expand_prompt || (w.audio.enabled && w.audio.expand_prompt))
+    });
     if any_expand && project.system.local_llm.enabled {
         let llm_lower = project.system.local_llm.model_id.to_ascii_lowercase();
         let is_large_llm = llm_lower.contains("35b")
@@ -1849,6 +1907,42 @@ mod tests {
                 .iter()
                 .any(|w| w.severity == WarningSeverity::Critical)
         );
+    }
+
+    #[test]
+    fn preflight_flags_large_audio_models_on_low_vram() {
+        let low_hw = HardwareProfile {
+            backend: GpuBackend::Cuda,
+            gpu_name: Some("RTX 2060".to_owned()),
+            vram_mb: 6_144,
+            system_ram_mb: 32_768,
+            compute_cap: Some((7, 5)),
+            supports_bf16: false,
+            supports_fp8: false,
+            unified_memory: false,
+            tier: HardwareTier::LowVram,
+        };
+        let mut sys = SystemConfig::default();
+        sys.dtype = DTypeMode::Float16;
+        sys.offload_mode = OffloadMode::None;
+
+        let mut vid = WorkItem::new_video("vid-a", "Clip With Audio");
+        vid.adapter = ModelAdapter::Mock;
+        vid.audio.enabled = true;
+        vid.audio
+            .select_model("facebook/musicgen-stereo-large".to_owned());
+
+        let warnings = evaluate_queue_compatibility(
+            &low_hw,
+            &sys,
+            &[PlannedStep {
+                item: vid,
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+            }],
+        );
+        assert!(warnings.iter().any(|w| w.scope.contains("Audio")));
     }
 
     #[test]

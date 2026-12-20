@@ -343,6 +343,11 @@ impl State {
                     | ModelAdapter::VideoConcat
             )
         });
+        let has_real_audio_work = steps.iter().any(|s| {
+            s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                && s.item.audio.enabled
+                && s.item.audio.effective_adapter() != ModelAdapter::Mock
+        });
 
         let targeting_remote = handle.project.system.execution_server_id.is_some();
         let remote_connected = self.connected_remote_info().is_some();
@@ -391,7 +396,10 @@ impl State {
                     },
                 });
             }
-            if eff_deps.checked && has_video_work && !eff_deps.is_installed("ffmpeg") {
+            if eff_deps.checked
+                && (has_video_work || has_real_audio_work)
+                && !eff_deps.is_installed("ffmpeg")
+            {
                 missing_deps = !targeting_remote;
                 warnings.push(PreflightWarning {
                     severity: WarningSeverity::Warning,
@@ -400,7 +408,20 @@ impl State {
                     suggestion: if targeting_remote {
                         "Install ffmpeg or imageio-ffmpeg on the remote server machine.".to_owned()
                     } else {
-                        "Video export and concatenation need ffmpeg or imageio-ffmpeg. Click 'Install Deps' to install it.".to_owned()
+                        "Video export, audio muxing, and concatenation need ffmpeg or imageio-ffmpeg. Click 'Install Deps' to install it.".to_owned()
+                    },
+                });
+            }
+            if eff_deps.checked && has_real_audio_work && !eff_deps.is_installed("audio_io") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("Audio I/O packages (soundfile/scipy) are not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install soundfile, scipy, and torchsde on the remote server machine.".to_owned()
+                    } else {
+                        "Audio generation models require soundfile & scipy (and torchsde for Stable Audio). Click 'Install Deps' to install them.".to_owned()
                     },
                 });
             }
