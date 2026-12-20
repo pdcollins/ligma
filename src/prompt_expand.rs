@@ -19,6 +19,7 @@ use crate::queue::PlannedStep;
 pub const GUIDE_GENERAL: &str = include_str!("../docs/context/prompt-engineering.md");
 pub const GUIDE_IDEOGRAM_JSON: &str = include_str!("../docs/context/ideogram-4.6-json.md");
 pub const GUIDE_WAN22: &str = include_str!("../docs/context/wan22-prompting.md");
+pub const GUIDE_VIDEO_MULTI: &str = include_str!("../docs/context/video-prompting.md");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpandedPromptResult {
@@ -56,6 +57,13 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
             .join(", ")
     };
 
+    let supports_neg = item
+        .adapter
+        .capabilities(&item.model_id)
+        .uses_negative_prompt;
+    let expand_neg = supports_neg && item.expand_negative_prompt;
+    let lower_model = item.model_id.to_ascii_lowercase();
+
     let (guide_block, output_contract) = match item.adapter {
         ModelAdapter::Flux2KleinKv => (
             GUIDE_GENERAL,
@@ -65,8 +73,34 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
              negative prompts, tag spam, or weights like (word:1.3). Preserve all user intent.\n\
              Output ONLY the final expanded prompt text, with no markdown fences, commentary, or preamble.",
         ),
+        ModelAdapter::Flux2Dev => (
+            GUIDE_GENERAL,
+            "Target model: FLUX.2-dev (32B high-fidelity rectified-flow image generation with Mistral 3 encoder).\n\
+             Write rich, literal natural prose (2–4 sentences) describing subject, composition, materials, \
+             lighting, camera optics, and any quoted literal text. No negative prompts or tag spam.\n\
+             Output ONLY the final expanded prompt text, with no markdown fences, commentary, or preamble.",
+        ),
+        ModelAdapter::Flux1 => {
+            if lower_model.contains("kontext") {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: FLUX.1-Kontext-dev (in-context surgical image editing).\n\
+                     Write a clear, explicit edit instruction specifying exactly what changes and what \
+                     must stay identical (identity, pose, camera framing, lighting, background).\n\
+                     Output ONLY the final expanded edit prompt text, with no markdown fences or preamble.",
+                )
+            } else {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: FLUX.1 (dev / schnell image generation).\n\
+                     Write vivid natural prose (1–3 sentences) covering subject, action, setting, lighting, \
+                     and camera/medium without tag soup or negative phrasing.\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or preamble.",
+                )
+            }
+        }
         ModelAdapter::QwenImageEdit => {
-            if item.expand_negative_prompt {
+            if expand_neg {
                 (
                     GUIDE_GENERAL,
                     "Target model: Qwen-Image-Edit-2511 (instruction-driven image editing).\n\
@@ -83,6 +117,115 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
                      Follow the Qwen-Image-Edit rules in the guide: state explicitly what changes and what \
                      must remain unchanged (pose, identity, background, lighting consistency).\n\
                      Output ONLY the final expanded edit prompt text, with no markdown fences or preamble.",
+                )
+            }
+        }
+        ModelAdapter::QwenImage => {
+            if expand_neg {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Qwen-Image (T2I with True CFG Scale & negative prompt).\n\
+                     Write detailed, literal natural prose covering subject, layout, lighting, textures, \
+                     and exact quoted text if typography is requested, plus a concise negative prompt.\n\
+                     Output ONLY a valid JSON object with exactly two string fields: \
+                     {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
+                )
+            } else {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Qwen-Image / Qwen-Image-2.1 (unified T2I and multi-reference editing).\n\
+                     Write clear, descriptive prose (or imperative edit + preservation if references are attached) \
+                     with concrete materials, lighting, framing, and exact quoted typography when requested.\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or preamble.",
+                )
+            }
+        }
+        ModelAdapter::ZImage => {
+            if expand_neg {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Z-Image (base 6B single-stream DiT with CFG & negative prompt).\n\
+                     Write crisp natural prose with vivid textures, lighting, camera optics, and exact quoted \
+                     typography when requested, plus a focused negative prompt.\n\
+                     Output ONLY a valid JSON object with exactly two string fields: \
+                     {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
+                )
+            } else {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Z-Image-Turbo (fast 8-step CFG-free photorealistic DiT).\n\
+                     Write concrete, vivid natural prose (1–3 sentences) covering subject, materials, \
+                     lighting, framing, and exact quoted typography when needed. No tag spam or negative phrasing.\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or preamble.",
+                )
+            }
+        }
+        ModelAdapter::Sdxl | ModelAdapter::Sd15 => {
+            let family = if item.adapter == ModelAdapter::Sdxl {
+                "Stable Diffusion XL (SDXL)"
+            } else {
+                "Stable Diffusion 1.5"
+            };
+            if expand_neg {
+                (
+                    GUIDE_GENERAL,
+                    if family.contains("XL") {
+                        "Target model: Stable Diffusion XL (SDXL).\n\
+                         Follow the CLIP token-budget rule: front-load subject, style/medium, framing, lighting, \
+                         and materials concisely (~35–65 words) without empty buzzwords, and pair with a focused negative prompt.\n\
+                         Output ONLY a valid JSON object with exactly two string fields: \
+                         {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary)."
+                    } else {
+                        "Target model: Stable Diffusion 1.5.\n\
+                         Follow the CLIP token-budget rule: front-load subject, medium/style, framing, and lighting \
+                         compactly (~25–55 words) without tag soup, and pair with a focused negative prompt.\n\
+                         Output ONLY a valid JSON object with exactly two string fields: \
+                         {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary)."
+                    },
+                )
+            } else {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Stable Diffusion (SDXL / SD 1.5).\n\
+                     Front-load subject, medium/style, lighting, and framing concisely within ~60 words without buzzword spam.\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or preamble.",
+                )
+            }
+        }
+        ModelAdapter::Sd35 => {
+            if expand_neg {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Stable Diffusion 3.5 (MMDiT-X with CLIP + T5-XXL).\n\
+                     Write detailed, concrete prose covering subject, composition, art medium/optics, lighting, \
+                     and quoted text if needed, plus a concise negative prompt.\n\
+                     Output ONLY a valid JSON object with exactly two string fields: \
+                     {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
+                )
+            } else {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: Stable Diffusion 3.5 Turbo (fast 4-step MMDiT-X).\n\
+                     Write vivid natural prose describing subject, composition, lighting, and style with no negative phrasing.\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or preamble.",
+                )
+            }
+        }
+        ModelAdapter::HiDreamI1 => {
+            if expand_neg {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: HiDream-I1-Full (17B sparse DiT with Llama-3.1 + T5 + CLIP).\n\
+                     Write rich, precise natural prose leveraging long-context prompt adherence, plus a focused negative prompt.\n\
+                     Output ONLY a valid JSON object with exactly two string fields: \
+                     {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
+                )
+            } else {
+                (
+                    GUIDE_GENERAL,
+                    "Target model: HiDream-I1 (Dev / Fast distilled 17B DiT).\n\
+                     Write rich, precise natural prose with concrete visual, material, and lighting details.\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or preamble.",
                 )
             }
         }
@@ -104,7 +247,7 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
             ),
         },
         ModelAdapter::Wan22 => {
-            if item.expand_negative_prompt {
+            if expand_neg {
                 (
                     GUIDE_WAN22,
                     "Target model: Wan 2.2 (video generation: TI2V / I2V / FLF2V).\n\
@@ -123,6 +266,77 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
                      (2) Scene + physics/environment, (3) Camera behavior + lighting, (4) Continuity.\n\
                      Respect locked-off/static camera constraints if the user mentions them.\n\
                      Output ONLY the final expanded positive prompt text, with no markdown fences or commentary.",
+                )
+            }
+        }
+        ModelAdapter::LtxVideo => {
+            let is_ltx2 = lower_model.contains("ltx-2") || lower_model.contains("ltx2");
+            if expand_neg {
+                (
+                    GUIDE_VIDEO_MULTI,
+                    if is_ltx2 {
+                        "Target model: Lightricks LTX-2 / LTX-2.3 / LTX-2.5 (synchronized video + audio).\n\
+                         Follow the LTX-2 rules: write one flowing present-tense cinematographer paragraph describing \
+                         camera framing/movement, chronological subject action, lighting/setting, and natural diegetic \
+                         audio cues, plus a focused negative prompt.\n\
+                         Output ONLY a valid JSON object with exactly two string fields: \
+                         {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary)."
+                    } else {
+                        "Target model: Lightricks LTX-Video 2B (fast local T2V / I2V).\n\
+                         Write a concise single-paragraph present-tense visual description with physically grounded \
+                         motion and clear camera behavior (no audio cues), plus a focused negative prompt.\n\
+                         Output ONLY a valid JSON object with exactly two string fields: \
+                         {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary)."
+                    },
+                )
+            } else {
+                (
+                    GUIDE_VIDEO_MULTI,
+                    "Target model: Lightricks LTX video generation.\n\
+                     Write one flowing present-tense cinematographer paragraph describing camera, action, setting, \
+                     and lighting (include realistic ambient audio cues for LTX-2.x).\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or commentary.",
+                )
+            }
+        }
+        ModelAdapter::HunyuanVideo => {
+            if expand_neg {
+                (
+                    GUIDE_VIDEO_MULTI,
+                    "Target model: Tencent HunyuanVideo-1.5 / HunyuanVideo (T2V & I2V).\n\
+                     Follow the HunyuanVideo rules: structured cinematic prose covering subject, natural physical \
+                     motion, atmospheric setting, lighting, and camera behavior, plus a focused negative prompt.\n\
+                     Output ONLY a valid JSON object with exactly two string fields: \
+                     {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
+                )
+            } else {
+                (
+                    GUIDE_VIDEO_MULTI,
+                    "Target model: Tencent HunyuanVideo-1.5 / HunyuanVideo.\n\
+                     Write structured cinematic prose covering subject, natural motion physics, environment, \
+                     lighting, and camera framing.\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or commentary.",
+                )
+            }
+        }
+        ModelAdapter::CogVideoX => {
+            if expand_neg {
+                (
+                    GUIDE_VIDEO_MULTI,
+                    "Target model: CogVideoX / CogVideoX1.5 (T2V & I2V).\n\
+                     Follow the CogVideoX rules: write a detailed single-shot narrative paragraph (40–100 words) \
+                     with clear subject, coherent motion trajectory, setting, lighting, and camera movement, plus \
+                     a focused negative prompt.\n\
+                     Output ONLY a valid JSON object with exactly two string fields: \
+                     {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary).",
+                )
+            } else {
+                (
+                    GUIDE_VIDEO_MULTI,
+                    "Target model: CogVideoX / CogVideoX1.5.\n\
+                     Write a detailed single-shot narrative paragraph (40–100 words) with clear subject, motion, \
+                     lighting, and camera behavior.\n\
+                     Output ONLY the final expanded prompt text, with no markdown fences or commentary.",
                 )
             }
         }
@@ -269,7 +483,12 @@ pub fn parse_expansion_response(
                 negative_prompt: None,
             })
         }
-        ModelAdapter::Wan22 | ModelAdapter::QwenImageEdit if item.expand_negative_prompt => {
+        _ if item.expand_negative_prompt
+            && item
+                .adapter
+                .capabilities(&item.model_id)
+                .uses_negative_prompt =>
+        {
             let json_candidate = extract_first_json_object(&cleaned).unwrap_or(&cleaned);
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate)
                 && let Some(obj) = val.as_object()
@@ -1043,16 +1262,31 @@ pub fn build_vision_describe_messages(
 ) -> (String, String) {
     let model_guidance = match adapter {
         ModelAdapter::Flux2KleinKv => {
-            "Target model: FLUX.2-klein (natural-language photographic/artistic prose). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
+            "Target model: FLUX.2-klein (natural-language photographic/artistic prose & multi-reference editing). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
+        }
+        ModelAdapter::Flux2Dev | ModelAdapter::Flux1 => {
+            "Target model: FLUX.1 / FLUX.1-Kontext / FLUX.2-dev (natural-language photographic/artistic prose & surgical editing). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
         }
         ModelAdapter::Ideogram46 => {
             "Target model: Ideogram 4.6 (high-precision layout, styling, and typography). Describe exact subject identity, color palette, surface materials, spatial framing, and transcribe any visible text or logos verbatim in quotes. Keep to 1–3 clear sentences."
         }
-        ModelAdapter::QwenImageEdit => {
-            "Target model: Qwen-Image-Edit (instruction-driven image editing). Clearly identify the primary subject(s), distinct clothing/colors/attributes, background elements, and spatial layout so downstream edit instructions can anchor to specific objects unambiguously. Keep to 1–3 concise sentences."
+        ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => {
+            "Target model: Qwen-Image / Qwen-Image-Edit (instruction-driven editing & unified synthesis). Clearly identify the primary subject(s), distinct clothing/colors/attributes, background elements, visible text, and spatial layout so downstream instructions can anchor to specific objects unambiguously. Keep to 1–3 concise sentences."
+        }
+        ModelAdapter::ZImage | ModelAdapter::Sd35 | ModelAdapter::HiDreamI1 => {
+            "Target model: modern DiT image synthesis (Z-Image / SD 3.5 / HiDream-I1). Describe the main subject, materials, color palette, lighting direction, framing, and any visible text in crisp, literal natural prose (1–3 sentences)."
+        }
+        ModelAdapter::Sdxl | ModelAdapter::Sd15 => {
+            "Target model: Stable Diffusion (SDXL / SD 1.5, CLIP token budget). Front-load the subject, medium/style, clothing/colors, lighting, and setting in 1–2 compact descriptive sentences without tag-soup buzzwords."
         }
         ModelAdapter::Wan22 => {
             "Target model: Wan 2.2 video synthesis (4-layer scene/subject/lighting/camera formula). Describe the subject, attire/appearance, environment, lighting mood, and initial camera framing/angle concisely so the video prompt can animate naturally from this frame. Keep to 1–3 focused sentences."
+        }
+        ModelAdapter::HunyuanVideo | ModelAdapter::CogVideoX => {
+            "Target model: cinematic video synthesis (HunyuanVideo / CogVideoX). Describe the subject, attire/appearance, environment, lighting mood, and initial camera framing/angle concisely so the video prompt can animate naturally from this frame. Keep to 1–3 focused sentences."
+        }
+        ModelAdapter::LtxVideo => {
+            "Target model: Lightricks LTX-2 / LTX-Video (cinematic video & synchronized audio). Describe the subject, visible materials, setting, lighting, and camera framing in present-tense visual prose so downstream motion and ambient sound cues build naturally from this starting frame. Keep to 1–3 focused sentences."
         }
         ModelAdapter::VideoConcat | ModelAdapter::Mock => {
             "Describe the main subject, appearance, colors, lighting, and setting in 1–3 clear, concrete sentences."
@@ -1570,5 +1804,38 @@ mod tests {
         assert!(wan.needs_prompt_expansion("llm-a"));
         wan.expanded_negative_prompt = Some("blurry, warp".to_owned());
         assert!(!wan.needs_prompt_expansion("llm-a"));
+    }
+
+    #[test]
+    fn new_adapters_route_prompt_expansion_negative_json_and_vision_i2t() {
+        let mut ltx = WorkItem::new_video("wi-ltx", "LTX River");
+        ltx.adapter = ModelAdapter::LtxVideo;
+        ltx.model_id = "Lightricks/LTX-2.5-Diffusers".to_owned();
+        ltx.expand_prompt = true;
+        ltx.expand_negative_prompt = true;
+        let (sys_ltx, _) = build_expansion_messages(&ltx);
+        assert!(sys_ltx.contains("LTX-2"));
+        assert!(sys_ltx.contains("audio"));
+        let parsed = parse_expansion_response(
+            &ltx,
+            r#"{"prompt": "Camera tracks a clear mountain river with rushing water audio.", "negative_prompt": "blurry, jittery"}"#,
+        )
+        .unwrap();
+        assert!(parsed.prompt.contains("mountain river"));
+        assert_eq!(parsed.negative_prompt.as_deref(), Some("blurry, jittery"));
+
+        let mut sdxl = WorkItem::new_image("wi-sdxl", "SDXL Shot");
+        sdxl.adapter = ModelAdapter::Sdxl;
+        sdxl.model_id = "stabilityai/stable-diffusion-xl-base-1.0".to_owned();
+        sdxl.expand_prompt = true;
+        sdxl.expand_negative_prompt = true;
+        let (sys_sdxl, _) = build_expansion_messages(&sdxl);
+        assert!(sys_sdxl.contains("Stable Diffusion XL"));
+        assert!(sdxl.needs_prompt_expansion("llm-a"));
+
+        let (vis_ltx, _) = build_vision_describe_messages(ModelAdapter::LtxVideo, 0, "First Frame");
+        assert!(vis_ltx.contains("LTX-2"));
+        let (vis_sdxl, _) = build_vision_describe_messages(ModelAdapter::Sdxl, 0, "Reference");
+        assert!(vis_sdxl.contains("Stable Diffusion"));
     }
 }

@@ -354,9 +354,20 @@ impl WorkItemKind {
 #[serde(rename_all = "snake_case")]
 pub enum ModelAdapter {
     Flux2KleinKv,
+    Flux2Dev,
+    Flux1,
     Ideogram46,
     QwenImageEdit,
+    QwenImage,
+    ZImage,
+    Sdxl,
+    Sd35,
+    Sd15,
+    HiDreamI1,
     Wan22,
+    LtxVideo,
+    HunyuanVideo,
+    CogVideoX,
     VideoConcat,
     Mock,
 }
@@ -374,6 +385,7 @@ pub struct ModelCapabilities {
     pub uses_true_cfg_scale: bool,
     pub uses_flow_shift: bool,
     pub uses_scheduler: bool,
+    pub uses_strength: bool,
     pub uses_video_timing: bool,
     pub uses_drop_first_frame: bool,
     pub uses_num_images: bool,
@@ -386,9 +398,20 @@ impl ModelAdapter {
     pub fn id(self) -> &'static str {
         match self {
             ModelAdapter::Flux2KleinKv => "flux2_klein_kv",
+            ModelAdapter::Flux2Dev => "flux2_dev",
+            ModelAdapter::Flux1 => "flux1",
             ModelAdapter::Ideogram46 => "ideogram46",
             ModelAdapter::QwenImageEdit => "qwen_image_edit",
+            ModelAdapter::QwenImage => "qwen_image",
+            ModelAdapter::ZImage => "z_image",
+            ModelAdapter::Sdxl => "sdxl",
+            ModelAdapter::Sd35 => "sd35",
+            ModelAdapter::Sd15 => "sd15",
+            ModelAdapter::HiDreamI1 => "hidream_i1",
             ModelAdapter::Wan22 => "wan22",
+            ModelAdapter::LtxVideo => "ltx_video",
+            ModelAdapter::HunyuanVideo => "hunyuan_video",
+            ModelAdapter::CogVideoX => "cogvideox",
             ModelAdapter::VideoConcat => "video_concat",
             ModelAdapter::Mock => "mock",
         }
@@ -397,9 +420,20 @@ impl ModelAdapter {
     pub fn label(self) -> &'static str {
         match self {
             ModelAdapter::Flux2KleinKv => "FLUX.2-klein",
+            ModelAdapter::Flux2Dev => "FLUX.2-dev",
+            ModelAdapter::Flux1 => "FLUX.1 / Kontext",
             ModelAdapter::Ideogram46 => "Ideogram 4.6",
             ModelAdapter::QwenImageEdit => "Qwen-Image-Edit",
+            ModelAdapter::QwenImage => "Qwen-Image / 2.1",
+            ModelAdapter::ZImage => "Z-Image / Turbo",
+            ModelAdapter::Sdxl => "Stable Diffusion XL",
+            ModelAdapter::Sd35 => "Stable Diffusion 3.5",
+            ModelAdapter::Sd15 => "Stable Diffusion 1.5",
+            ModelAdapter::HiDreamI1 => "HiDream-I1",
             ModelAdapter::Wan22 => "Wan 2.2 / 2.1 Video",
+            ModelAdapter::LtxVideo => "LTX-2 / LTX-Video",
+            ModelAdapter::HunyuanVideo => "HunyuanVideo",
+            ModelAdapter::CogVideoX => "CogVideoX",
             ModelAdapter::VideoConcat => "Video Concat (ffmpeg)",
             ModelAdapter::Mock => "Mock (Test)",
         }
@@ -413,6 +447,12 @@ impl ModelAdapter {
             WorkItemKind::VideoGenerate => {
                 if lower.starts_with("mock/") {
                     ModelAdapter::Mock
+                } else if lower.contains("ltx") {
+                    ModelAdapter::LtxVideo
+                } else if lower.contains("hunyuan") {
+                    ModelAdapter::HunyuanVideo
+                } else if lower.contains("cogvideo") {
+                    ModelAdapter::CogVideoX
                 } else {
                     ModelAdapter::Wan22
                 }
@@ -422,8 +462,53 @@ impl ModelAdapter {
                     ModelAdapter::Mock
                 } else if lower.contains("ideogram") {
                     ModelAdapter::Ideogram46
-                } else if lower.contains("qwen") {
+                } else if lower.contains("qwen") && lower.contains("edit") {
                     ModelAdapter::QwenImageEdit
+                } else if lower.contains("qwen") {
+                    ModelAdapter::QwenImage
+                } else if lower.contains("z-image")
+                    || lower.contains("z_image")
+                    || lower.contains("zimage")
+                {
+                    ModelAdapter::ZImage
+                } else if lower.contains("hidream") {
+                    ModelAdapter::HiDreamI1
+                } else if lower.contains("stable-diffusion-3")
+                    || lower.contains("sd3.5")
+                    || lower.contains("sd35")
+                    || lower.contains("sd3-")
+                {
+                    ModelAdapter::Sd35
+                } else if lower.contains("sdxl")
+                    || lower.contains("realvisxl")
+                    || lower.contains("juggernaut-xl")
+                    || lower.contains("juggernautxl")
+                    || lower.contains("animagine-xl")
+                    || lower.contains("pony")
+                    || lower.contains("xl-base")
+                    || lower.contains("xl-turbo")
+                    || lower.contains("xl_v")
+                {
+                    ModelAdapter::Sdxl
+                } else if lower.contains("stable-diffusion-v1")
+                    || lower.contains("sd-v1")
+                    || lower.contains("sd1.5")
+                    || lower.contains("sd15")
+                    || lower.contains("dreamshaper")
+                    || lower.contains("realistic_vision")
+                {
+                    ModelAdapter::Sd15
+                } else if lower.contains("flux.2")
+                    || lower.contains("flux2")
+                    || lower.contains("flux-2")
+                {
+                    if lower.contains("klein") {
+                        ModelAdapter::Flux2KleinKv
+                    } else {
+                        ModelAdapter::Flux2Dev
+                    }
+                } else if lower.contains("flux") {
+                    ModelAdapter::Flux1
                 } else {
                     ModelAdapter::Flux2KleinKv
                 }
@@ -435,6 +520,10 @@ impl ModelAdapter {
         let lower = model_id.to_ascii_lowercase();
         let is_gguf = lower.contains("gguf");
         let is_dual_wan = lower.contains("a14b") || lower.contains("14b");
+        let is_turbo = lower.contains("turbo") || lower.contains("schnell");
+        let is_kontext = lower.contains("kontext");
+        let is_qwen21 = lower.contains("2.1") || lower.contains("2_1");
+        let is_hidream_distilled = lower.contains("dev") || lower.contains("fast");
         match self {
             ModelAdapter::Flux2KleinKv => ModelCapabilities {
                 uses_prompt: true,
@@ -446,11 +535,48 @@ impl ModelAdapter {
                 uses_true_cfg_scale: false,
                 uses_flow_shift: false,
                 uses_scheduler: false,
+                uses_strength: false,
                 uses_video_timing: false,
                 uses_drop_first_frame: false,
                 uses_num_images: false,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: false,
+                uses_max_reference_dim: true,
+            },
+            ModelAdapter::Flux2Dev => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: false,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: true,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_strength: false,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: true,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
+                uses_max_reference_dim: false,
+            },
+            ModelAdapter::Flux1 => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: false,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: !is_turbo,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_strength: !is_kontext,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: true,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
                 uses_max_reference_dim: true,
             },
             ModelAdapter::Ideogram46 => ModelCapabilities {
@@ -463,6 +589,7 @@ impl ModelAdapter {
                 uses_true_cfg_scale: false,
                 uses_flow_shift: false,
                 uses_scheduler: false,
+                uses_strength: false,
                 uses_video_timing: false,
                 uses_drop_first_frame: false,
                 uses_num_images: true,
@@ -480,12 +607,103 @@ impl ModelAdapter {
                 uses_true_cfg_scale: true,
                 uses_flow_shift: false,
                 uses_scheduler: false,
+                uses_strength: false,
                 uses_video_timing: false,
                 uses_drop_first_frame: false,
                 uses_num_images: false,
                 uses_gguf_file: is_gguf,
-                uses_lora_weights: false,
+                uses_lora_weights: true,
                 uses_max_reference_dim: true,
+            },
+            ModelAdapter::QwenImage => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: !is_qwen21,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: is_qwen21,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: !is_qwen21,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_strength: false,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: true,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
+                uses_max_reference_dim: is_qwen21,
+            },
+            ModelAdapter::ZImage => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: !is_turbo,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: !is_turbo,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_strength: true,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: true,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
+                uses_max_reference_dim: true,
+            },
+            ModelAdapter::Sdxl | ModelAdapter::Sd15 => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: !is_turbo,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: !is_turbo,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: true,
+                uses_strength: true,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: true,
+                uses_gguf_file: false,
+                uses_lora_weights: true,
+                uses_max_reference_dim: true,
+            },
+            ModelAdapter::Sd35 => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: !is_turbo,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: !is_turbo,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: true,
+                uses_scheduler: false,
+                uses_strength: true,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: true,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
+                uses_max_reference_dim: true,
+            },
+            ModelAdapter::HiDreamI1 => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: !is_hidream_distilled,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: !is_hidream_distilled,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_strength: false,
+                uses_video_timing: false,
+                uses_drop_first_frame: false,
+                uses_num_images: true,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
+                uses_max_reference_dim: false,
             },
             ModelAdapter::Wan22 => ModelCapabilities {
                 uses_prompt: true,
@@ -497,11 +715,66 @@ impl ModelAdapter {
                 uses_true_cfg_scale: false,
                 uses_flow_shift: true,
                 uses_scheduler: true,
+                uses_strength: false,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
                 uses_num_images: false,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: false,
+                uses_max_reference_dim: false,
+            },
+            ModelAdapter::LtxVideo => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: true,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: true,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_strength: false,
+                uses_video_timing: true,
+                uses_drop_first_frame: true,
+                uses_num_images: false,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
+                uses_max_reference_dim: false,
+            },
+            ModelAdapter::HunyuanVideo => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: true,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: true,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_strength: false,
+                uses_video_timing: true,
+                uses_drop_first_frame: true,
+                uses_num_images: false,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
+                uses_max_reference_dim: false,
+            },
+            ModelAdapter::CogVideoX => ModelCapabilities {
+                uses_prompt: true,
+                uses_negative_prompt: true,
+                uses_prompt_format: false,
+                uses_seed_steps_size: true,
+                uses_guidance_scale: true,
+                uses_guidance_scale_2: false,
+                uses_true_cfg_scale: false,
+                uses_flow_shift: false,
+                uses_scheduler: false,
+                uses_strength: false,
+                uses_video_timing: true,
+                uses_drop_first_frame: true,
+                uses_num_images: false,
+                uses_gguf_file: is_gguf,
+                uses_lora_weights: true,
                 uses_max_reference_dim: false,
             },
             ModelAdapter::VideoConcat => ModelCapabilities {
@@ -514,6 +787,7 @@ impl ModelAdapter {
                 uses_true_cfg_scale: false,
                 uses_flow_shift: false,
                 uses_scheduler: false,
+                uses_strength: false,
                 uses_video_timing: false,
                 uses_drop_first_frame: false,
                 uses_num_images: false,
@@ -531,6 +805,7 @@ impl ModelAdapter {
                 uses_true_cfg_scale: false,
                 uses_flow_shift: false,
                 uses_scheduler: false,
+                uses_strength: false,
                 uses_video_timing: false,
                 uses_drop_first_frame: false,
                 uses_num_images: false,
@@ -623,6 +898,8 @@ pub struct ModelTuning {
     pub true_cfg_scale: Option<f32>,
     pub flow_shift: Option<f32>,
     pub scheduler: Option<String>,
+    #[serde(default)]
+    pub strength: Option<f32>,
     pub num_frames: Option<u32>,
     pub fps: Option<u32>,
     pub drop_first_frame: bool,
@@ -646,6 +923,7 @@ impl Default for ModelTuning {
             true_cfg_scale: None,
             flow_shift: None,
             scheduler: None,
+            strength: None,
             num_frames: None,
             fps: None,
             drop_first_frame: false,
@@ -971,10 +1249,9 @@ impl WorkItem {
             ModelAdapter::infer_for_model(self.kind, &self.model_id)
         };
         if self.expand_negative_prompt
-            && matches!(
-                effective_adapter,
-                ModelAdapter::Wan22 | ModelAdapter::QwenImageEdit
-            )
+            && effective_adapter
+                .capabilities(&self.model_id)
+                .uses_negative_prompt
             && self
                 .expanded_negative_prompt
                 .as_deref()
@@ -2290,5 +2567,79 @@ mod tests {
             wi.composite_prompt(),
             "Reference 2: stone cabin living room\n\nThe dog sits beside the cozy fireplace."
         );
+    }
+
+    #[test]
+    fn infer_for_model_routes_all_supported_families_cleanly() {
+        let image_cases = [
+            (
+                "black-forest-labs/FLUX.2-klein-9b-kv",
+                ModelAdapter::Flux2KleinKv,
+            ),
+            (
+                "black-forest-labs/FLUX.2-klein-4B",
+                ModelAdapter::Flux2KleinKv,
+            ),
+            ("black-forest-labs/FLUX.2-dev", ModelAdapter::Flux2Dev),
+            ("diffusers/FLUX.2-dev-bnb-4bit", ModelAdapter::Flux2Dev),
+            ("black-forest-labs/FLUX.1-dev", ModelAdapter::Flux1),
+            ("black-forest-labs/FLUX.1-schnell", ModelAdapter::Flux1),
+            ("black-forest-labs/FLUX.1-Kontext-dev", ModelAdapter::Flux1),
+            ("ideogram-ai/Ideogram-4.6-dev", ModelAdapter::Ideogram46),
+            ("Qwen/Qwen-Image-Edit-2511", ModelAdapter::QwenImageEdit),
+            (
+                "unsloth/Qwen-Image-Edit-2511-GGUF",
+                ModelAdapter::QwenImageEdit,
+            ),
+            ("Qwen/Qwen-Image-2.1", ModelAdapter::QwenImage),
+            ("Qwen/Qwen-Image-2512", ModelAdapter::QwenImage),
+            ("Tongyi-MAI/Z-Image-Turbo", ModelAdapter::ZImage),
+            ("Tongyi-MAI/Z-Image", ModelAdapter::ZImage),
+            (
+                "stabilityai/stable-diffusion-xl-base-1.0",
+                ModelAdapter::Sdxl,
+            ),
+            ("SG161222/RealVisXL_V5.0", ModelAdapter::Sdxl),
+            ("stabilityai/stable-diffusion-3.5-large", ModelAdapter::Sd35),
+            (
+                "stabilityai/stable-diffusion-3.5-medium",
+                ModelAdapter::Sd35,
+            ),
+            (
+                "stable-diffusion-v1-5/stable-diffusion-v1-5",
+                ModelAdapter::Sd15,
+            ),
+            ("HiDream-ai/HiDream-I1-Full", ModelAdapter::HiDreamI1),
+            ("mock/test", ModelAdapter::Mock),
+        ];
+        for (repo, expected) in image_cases {
+            assert_eq!(
+                ModelAdapter::infer_for_model(WorkItemKind::ImageGenerate, repo),
+                expected,
+                "image routing mismatch for {repo}"
+            );
+        }
+
+        let video_cases = [
+            ("Wan-AI/Wan2.2-TI2V-5B-Diffusers", ModelAdapter::Wan22),
+            ("Lightricks/LTX-2.5-Diffusers", ModelAdapter::LtxVideo),
+            ("diffusers/LTX-2.3-Diffusers", ModelAdapter::LtxVideo),
+            ("Lightricks/LTX-Video", ModelAdapter::LtxVideo),
+            (
+                "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+                ModelAdapter::HunyuanVideo,
+            ),
+            ("tencent/HunyuanVideo", ModelAdapter::HunyuanVideo),
+            ("zai-org/CogVideoX-5b", ModelAdapter::CogVideoX),
+            ("zai-org/CogVideoX1.5-5B-I2V", ModelAdapter::CogVideoX),
+            ("mock/video", ModelAdapter::Mock),
+        ];
+        for (repo, expected) in video_cases {
+            assert_eq!(
+                ModelAdapter::infer_for_model(WorkItemKind::VideoGenerate, repo),
+                expected,
+                "video routing mismatch for {repo}"
+            );
+        }
     }
 }

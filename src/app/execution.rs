@@ -336,7 +336,11 @@ impl State {
         let has_video_work = steps.iter().any(|s| {
             matches!(
                 s.item.adapter,
-                ModelAdapter::Wan22 | ModelAdapter::VideoConcat
+                ModelAdapter::Wan22
+                    | ModelAdapter::LtxVideo
+                    | ModelAdapter::HunyuanVideo
+                    | ModelAdapter::CogVideoX
+                    | ModelAdapter::VideoConcat
             )
         });
 

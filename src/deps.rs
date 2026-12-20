@@ -245,7 +245,7 @@ pub fn check_dependencies(configured_python: &str) -> DependencyReport {
             installed: diffusers_ok,
             detail: diffusers_det,
             tooltip: Cow::Borrowed(
-                "Hugging Face diffusion pipeline library (Flux2KleinKVPipeline, Ideogram46Pipeline, QwenImageEditPlusPipeline, WanImageToVideoPipeline).",
+                "Hugging Face diffusion pipeline library (FLUX.2, FLUX.1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1, Wan 2.2, LTX-2/LTX-Video, HunyuanVideo, CogVideoX).",
             ),
         },
         DependencyItem {
@@ -575,6 +575,7 @@ pub fn install_dependencies_blocking<F>(
         "safetensors",
         "sentencepiece",
         "protobuf",
+        "peft",
         "ftfy",
     ];
     if hw.backend == GpuBackend::Cuda && cfg!(target_os = "linux") {

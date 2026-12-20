@@ -212,7 +212,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         s.add_work_item(item);
                     }),
                     tips,
-                    "Add a new image generation or editing work item (FLUX.2, Ideogram 4.6, Qwen-Image-Edit)",
+                    "Add a new image generation or editing work item (FLUX.2, FLUX.1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1)",
                 ))
                 .child(tip(
                     compact_button("wi-add-video", "+ Video", t, accent, |s| {
@@ -240,7 +240,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         s.add_work_item(item);
                     }),
                     tips,
-                    "Add a new video generation work item (Wan 2.2 / Wan 2.1)",
+                    "Add a new video generation work item (Wan 2.2/2.1, LTX-2/LTX-Video, HunyuanVideo, CogVideoX)",
                 ))
                 .child(tip(
                     compact_button("wi-add-concat", "+ Concat", t, accent, |s| {
@@ -703,7 +703,7 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     },
                                 ),
                                 tips,
-                                "Negative prompt: artifacts, styles, or motion to discourage during generation (used by Qwen-Image-Edit and Wan 2.2)",
+                                "Negative prompt: artifacts, styles, or motion to discourage during generation (used by SDXL, SD 3.5, SD 1.5, Z-Image base, Qwen-Image/Edit, HiDream-I1-Full, Wan 2.2, LTX, HunyuanVideo, and CogVideoX)",
                             ));
                         }
 
@@ -2767,17 +2767,80 @@ fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
     } else {
         String::new()
     };
-    if lower.contains("flux") {
-        format!(
-            "FLUX.2-klein{size}: 4–8 step distilled image generation & multi-ref editing (no negative prompt needed). Auto-selects FLUX.2 pipeline."
-        )
-    } else if lower.contains("ideogram") {
+    if lower.contains("ideogram") {
         format!(
             "Ideogram 4.6{size}: typography, structured JSON layout prompts, and surgical multi-turn edits. Auto-selects Ideogram 4.6 pipeline."
         )
-    } else if lower.contains("qwen") && lower.contains("image") {
+    } else if lower.contains("qwen") && lower.contains("edit") {
         format!(
             "Qwen-Image-Edit{size}: instruction-driven image editing using True CFG Scale (~4.0) + Negative Prompt. Auto-selects Qwen-Image-Edit pipeline."
+        )
+    } else if lower.contains("qwen") && lower.contains("image") {
+        format!(
+            "Qwen-Image / 2.1{size}: photorealistic T2I, bilingual typography, and unified multi-reference editing (2.1). Auto-selects Qwen-Image pipeline."
+        )
+    } else if lower.contains("z-image") || lower.contains("z_image") || lower.contains("zimage") {
+        format!(
+            "Z-Image / Turbo{size}: compact 6B Apache 2.0 single-stream DiT for fast 8-step photorealism, bilingual text, and img2img. Auto-selects Z-Image pipeline."
+        )
+    } else if lower.contains("hidream") {
+        format!(
+            "HiDream-I1{size}: 17B MIT-licensed sparse DiT with Llama-3.1 + T5 + CLIP encoders (Full/Dev/Fast). Auto-selects HiDream-I1 pipeline."
+        )
+    } else if lower.contains("stable-diffusion-3")
+        || lower.contains("sd3.5")
+        || lower.contains("sd35")
+    {
+        format!(
+            "Stable Diffusion 3.5{size}: MMDiT-X image generation (Large / Large-Turbo / Medium) with negative prompts, flow shift, LoRA, and img2img. Auto-selects SD 3.5 pipeline."
+        )
+    } else if lower.contains("sdxl")
+        || lower.contains("realvisxl")
+        || lower.contains("juggernaut-xl")
+        || lower.contains("animagine-xl")
+        || lower.contains("xl-base")
+    {
+        format!(
+            "Stable Diffusion XL (SDXL){size}: fast, low-VRAM T2I/img2img with huge community checkpoint & LoRA ecosystem, negative prompts, and schedulers. Auto-selects SDXL pipeline."
+        )
+    } else if lower.contains("stable-diffusion-v1")
+        || lower.contains("sd1.5")
+        || lower.contains("sd15")
+    {
+        format!(
+            "Stable Diffusion 1.5{size}: classic ultra-lightweight T2I/img2img (4–6 GB VRAM) with negative prompts, schedulers, and LoRAs. Auto-selects SD 1.5 pipeline."
+        )
+    } else if lower.contains("flux.2") || lower.contains("flux2") {
+        if lower.contains("klein") {
+            format!(
+                "FLUX.2-klein{size}: 4–8 step distilled image generation & multi-ref editing (no negative prompt needed). Auto-selects FLUX.2-klein pipeline."
+            )
+        } else {
+            format!(
+                "FLUX.2-dev{size}: 32B flagship rectified-flow DiT + Mistral 3 text encoder (4-bit NF4 recommended on <=24 GB VRAM). Auto-selects FLUX.2-dev pipeline."
+            )
+        }
+    } else if lower.contains("flux") {
+        if lower.contains("kontext") {
+            format!(
+                "FLUX.1-Kontext{size}: 12B in-context surgical image editing preserving identity, pose, and lighting. Auto-selects FLUX.1 Kontext pipeline."
+            )
+        } else {
+            format!(
+                "FLUX.1 (dev / schnell){size}: 12B rectified-flow T2I & img2img with LoRA and 4-bit NF4 support. Auto-selects FLUX.1 pipeline."
+            )
+        }
+    } else if lower.contains("ltx") {
+        format!(
+            "Lightricks LTX-2 / LTX-Video{size}: fast T2V/I2V generation (8n+1 frames, 32 px grid); LTX-2.x also synthesizes synchronized audio. Auto-selects LTX pipeline."
+        )
+    } else if lower.contains("hunyuan") {
+        format!(
+            "Tencent HunyuanVideo{size}: high-realism T2V/I2V video generation (4n+1 frames, 480p/720p, VAE tiling). Auto-selects HunyuanVideo pipeline."
+        )
+    } else if lower.contains("cogvideo") {
+        format!(
+            "CogVideoX / 1.5{size}: prompt-faithful 2B/5B T2V & I2V video generation (4n+1 frames, consumer-GPU friendly). Auto-selects CogVideoX pipeline."
         )
     } else if lower.contains("wan") {
         format!(
@@ -2825,8 +2888,22 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                 ModelCategory::ImageGeneration => {
                     for repo in [
                         "black-forest-labs/FLUX.2-klein-9b-kv",
-                        "ideogram-ai/Ideogram-4.6-dev",
+                        "black-forest-labs/FLUX.2-klein-4B",
+                        "black-forest-labs/FLUX.1-dev",
+                        "black-forest-labs/FLUX.1-schnell",
+                        "black-forest-labs/FLUX.1-Kontext-dev",
+                        "black-forest-labs/FLUX.2-dev",
+                        "Tongyi-MAI/Z-Image-Turbo",
+                        "Tongyi-MAI/Z-Image",
+                        "Qwen/Qwen-Image-2.1",
+                        "Qwen/Qwen-Image-2512",
                         "Qwen/Qwen-Image-Edit-2511",
+                        "ideogram-ai/Ideogram-4.6-dev",
+                        "stabilityai/stable-diffusion-xl-base-1.0",
+                        "stabilityai/stable-diffusion-3.5-large",
+                        "stabilityai/stable-diffusion-3.5-medium",
+                        "stable-diffusion-v1-5/stable-diffusion-v1-5",
+                        "HiDream-ai/HiDream-I1-Full",
                     ] {
                         model_opts.push((
                             repo.to_owned(),
@@ -2839,6 +2916,13 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                     for repo in [
                         "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
                         "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+                        "Lightricks/LTX-2.5-Diffusers",
+                        "diffusers/LTX-2.3-Diffusers",
+                        "Lightricks/LTX-Video",
+                        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+                        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_i2v",
+                        "zai-org/CogVideoX-5b",
+                        "zai-org/CogVideoX-5b-I2V",
                     ] {
                         model_opts.push((
                             repo.to_owned(),
@@ -2868,7 +2952,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         .child(section_header_with_help(
             format!("MODEL & OUTPUT ({})", item.kind.badge()),
             "models",
-            "Open Knowledge Base: Supported Models Deep Dive (FLUX.2, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2)",
+            "Open Knowledge Base: Supported Models Deep Dive (FLUX, Ideogram 4.6, Qwen-Image, Z-Image, SDXL/3.5/1.5, HiDream-I1, Wan 2.2, LTX, HunyuanVideo, CogVideoX)",
             tips,
             t,
             accent,
@@ -3519,18 +3603,83 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
             }),
         ));
     }
+    if caps.uses_strength {
+        let (st_min, st_max, st_def) = workspace::strength_range();
+        let use_def = item.tuning.strength.is_none();
+        let cur_st = item.tuning.strength.unwrap_or(st_def);
+        let out_of_range = !use_def && (cur_st < st_min || cur_st > st_max);
+        let id_st_set = id_for_cb.clone();
+        let id_st_def = id_for_cb.clone();
+        form = form.child(simple_slider_row(
+            "wi-strength",
+            "Img2Img Strength",
+            "Denoising strength when a Reference image is attached (0.1 = preserve reference closely, 0.75 = balanced restyle, 1.0 = full re-imagination). Ignored for text-only T2I.",
+            cur_st,
+            st_min,
+            st_max,
+            0.05,
+            false,
+            use_def,
+            out_of_range,
+            format!("{st_def:.2}"),
+            tips,
+            t,
+            accent,
+            move |s: &mut State, v: f32| {
+                let snapped = (v * 20.0).round() / 20.0;
+                s.mutate_work_item_autosave(&id_st_set, |wi| {
+                    wi.tuning.strength = Some(snapped);
+                });
+            },
+            Some(move |s: &mut State| {
+                s.mutate_work_item_autosave(&id_st_def, |wi| {
+                    wi.tuning.strength = if wi.tuning.strength.is_some() {
+                        None
+                    } else {
+                        Some(st_def)
+                    };
+                });
+            }),
+        ));
+    }
     if caps.uses_scheduler {
         let id_sched = id_for_cb.clone();
+        let is_classic_sd = matches!(item.adapter, ModelAdapter::Sdxl | ModelAdapter::Sd15);
+        let default_sched = if is_classic_sd { "dpmpp_2m" } else { "unipc" };
         let cur_sched = item
             .tuning
             .scheduler
             .clone()
-            .unwrap_or_else(|| "unipc".to_owned());
-        form = form.child(simple_dropdown(
-            "wi-scheduler",
-            "Scheduler",
-            "Denoising sampler algorithm used by Wan 2.2 (hover options to compare)",
-            cur_sched,
+            .unwrap_or_else(|| default_sched.to_owned());
+        let sched_opts = if is_classic_sd {
+            vec![
+                (
+                    "dpmpp_2m".to_owned(),
+                    "DPM++ 2M Karras".to_owned(),
+                    "Crisp, fast-converging multistep solver widely favored for SDXL and SD 1.5 (20–35 steps).".to_owned(),
+                ),
+                (
+                    "euler_a".to_owned(),
+                    "Euler Ancestral".to_owned(),
+                    "Stochastic ancestral sampler producing softer, creative variations across steps.".to_owned(),
+                ),
+                (
+                    "unipc".to_owned(),
+                    "UniPC Multistep".to_owned(),
+                    "Fast predictor-corrector solver that converges cleanly in 15–25 steps.".to_owned(),
+                ),
+                (
+                    "euler".to_owned(),
+                    "Euler Discrete".to_owned(),
+                    "Deterministic first-order ODE sampler.".to_owned(),
+                ),
+                (
+                    String::new(),
+                    "Pipeline Default".to_owned(),
+                    "Leaves whatever scheduler is configured in the checkpoint's model_index.json untouched.".to_owned(),
+                ),
+            ]
+        } else {
             vec![
                 (
                     "unipc".to_owned(),
@@ -3547,7 +3696,14 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                     "Pipeline Default".to_owned(),
                     "Leaves whatever scheduler is configured in the checkpoint's model_index.json untouched.".to_owned(),
                 ),
-            ],
+            ]
+        };
+        form = form.child(simple_dropdown(
+            "wi-scheduler",
+            "Scheduler",
+            "Denoising sampler algorithm for this model (hover options to compare)",
+            cur_sched,
+            sched_opts,
             s.open_dropdown.as_deref() == Some("wi-scheduler"),
             tips,
             t,
@@ -3561,11 +3717,12 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     }
     if caps.uses_video_timing {
         let id_drop = id_for_cb.clone();
-        let cur_frames = item.tuning.num_frames.unwrap_or(121);
-        let cur_fps = item.tuning.fps.unwrap_or(24);
+        let timing_spec = workspace::video_timing_spec(item.adapter);
+        let cur_frames = item.tuning.num_frames.unwrap_or(timing_spec.default_frames);
+        let cur_fps = item.tuning.fps.unwrap_or(timing_spec.default_fps);
 
         let mut frame_pills = row().items_center().flex_wrap().gap(5.0);
-        for &(f, dur) in &[(49u32, "~2s"), (81, "~3.4s"), (121, "~5s"), (161, "~6.7s")] {
+        for &(f, dur) in timing_spec.frame_presets {
             let active = cur_frames == f;
             let id_f = id_for_cb.clone();
             frame_pills = frame_pills.child(
@@ -3594,7 +3751,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
         }
 
         let mut fps_pills = row().items_center().gap(5.0);
-        for &fps_v in &[16u32, 24] {
+        for &fps_v in timing_spec.fps_presets {
             let active = cur_fps == fps_v;
             let id_fps = id_for_cb.clone();
             fps_pills = fps_pills.child(
@@ -3622,6 +3779,11 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
             );
         }
 
+        let frame_tip = if item.adapter == ModelAdapter::LtxVideo {
+            "Video frame count — LTX requires 8n+1 frames (49, 81, 97, 121, 161). For custom frame counts, use Advanced JSON."
+        } else {
+            "Video frame count — requires 4n+1 frames (e.g. 49, 61, 81, 121). For custom frame counts, use Advanced JSON."
+        };
         form = form
             .child(tip(
                 row()
@@ -3631,10 +3793,10 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                     .justify_between()
                     .items_center()
                     .gap(8.0)
-                    .child(text("Frames (4n+1)").w(120.0).font(type_::LABEL).color(t.text))
+                    .child(text(timing_spec.frame_label).w(120.0).font(type_::LABEL).color(t.text))
                     .child(frame_pills),
                 tips,
-                "Video frame count — Wan 2.2 requires 4n+1 frames (49, 81, 121, 161). For custom frame counts, use Advanced JSON.",
+                frame_tip,
             ))
             .child(tip(
                 row()
@@ -3647,7 +3809,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                     .child(text("FPS").w(120.0).font(type_::LABEL).color(t.text))
                     .child(fps_pills),
                 tips,
-                "Output video frames per second (24 fps for TI2V-5B, 16 fps for I2V-A14B)",
+                "Output video frames per second (recommended default matches the selected video model)",
             ))
             .child(simple_toggle_row(
                 "wi-drop-first",

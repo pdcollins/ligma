@@ -90,8 +90,9 @@ pip install --upgrade pip
 | --- | --- | --- |
 | `torch` | Required (local gen) | Tensor & GPU backend (`mps` on macOS Apple Silicon; `cuda` or `rocm` on Linux; `cuda` on Windows) |
 | `huggingface_hub[cli]` | Required (local gen) | Model downloads (`snapshot_download`, `hf_hub_download`), `hf` CLI, user auth |
-| `diffusers` (`main` git) | Required (local gen) | `Flux2KleinKVPipeline`, `Ideogram46Pipeline`, `QwenImageEditPlusPipeline`, `WanImageToVideoPipeline` / `WanPipeline` (`pip install git+https://github.com/huggingface/diffusers.git`) |
-| `transformers` (`>=5.18.0` for Ideogram 4.6; `>=4.51.3` for Qwen-Image-Edit) | Required (local gen) | Text/VLM encoders (`Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `UMT5-XXL`) |
+| `diffusers` (`main` git) | Required (local gen) | Image & video pipelines: `Flux2KleinKVPipeline`, `Flux2Pipeline`, `FluxPipeline`, `FluxKontextPipeline`, `Ideogram46Pipeline`, `QwenImageEditPlusPipeline`, `QwenImage21Pipeline`, `QwenImagePipeline`, `ZImagePipeline`, `StableDiffusionXLPipeline`, `StableDiffusion3Pipeline`, `StableDiffusionPipeline`, `HiDreamImagePipeline`, `WanImageToVideoPipeline`, `LTX2Pipeline`, `LTXPipeline`, `HunyuanVideo15Pipeline`, `CogVideoXPipeline` (`pip install git+https://github.com/huggingface/diffusers.git`) |
+| `transformers` (`>=5.18.0` for Ideogram 4.6 / Qwen-Image-2.1; `>=4.51.3` for Qwen-Image-Edit) | Required (local gen) | Text/VLM encoders (`Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `Mistral 3`, `Llama-3.1`, `UMT5-XXL`, `T5-XXL`, `CLIP`) |
+| `peft` | Optional (LoRA) | Required by Diffusers `load_lora_weights()` for LoRA adapters |
 | `accelerate` | Required (local gen) | Device placement, `enable_model_cpu_offload()`, `enable_group_offload()`, `enable_sequential_cpu_offload()` |
 | `Pillow` | Required (local gen) | RGB image loading, resizing to 16/32 px grids, and saving PNG outputs |
 | `gguf` | Required (Qwen-Image-Edit) | Loading GGUF-quantized transformers via `GGUFQuantizationConfig` |
@@ -119,14 +120,24 @@ Keep weights outside Git (default `~/.cache/huggingface` or custom `HF_HOME`).
 
 | Model ID / Tool | Mode | Status | Notes |
 | --- | --- | --- | --- |
-| `black-forest-labs/FLUX.2-klein-4B` | Image (starter T2I) | Optional (Welcome Tour) | Lightweight open 4-step starter model recommended by the Welcome Tour. |
+| `black-forest-labs/FLUX.2-klein-4B` | Image (starter T2I) | Supported (Welcome Tour) | Lightweight open 4-step starter model recommended by the Welcome Tour. |
 | `black-forest-labs/FLUX.2-klein-9b-kv` | Image (T2I & multi-ref edit) | Supported | 4–8 step distilled KV-cache model (`Flux2KleinKVPipeline`, ~29 GB BF16 full GPU; supports CPU/group offload). |
-| `black-forest-labs/FLUX.1-schnell` | Image (T2I fallback) | Optional | Lightweight 4-step FLUX.1 fallback (`FluxPipeline`, `guidance_scale=0.0`). |
-| `ideogram-ai/Ideogram-4.6-dev` | Image (T2I, typography, surgical edit) | Supported (**Gated**) | Non-commercial license (`Ideogram46Pipeline`, ~38 GB BF16; 12 GB VRAM via leaf-level group offload or 4-bit `bitsandbytes`). Optional 4-step LoRA: `akhaliq/Ideogram-4.6-dev-TurboTime`. |
+| `black-forest-labs/FLUX.1-dev` / `FLUX.1-schnell` / `FLUX.1-Kontext-dev` | Image (T2I, Img2Img & Edit) | Supported (`dev`/`Kontext` **Gated**) | 12B rectified-flow models (`FluxPipeline`, `FluxImg2ImgPipeline`, `FluxKontextPipeline`); supports 4-bit NF4, GGUF, LoRA. |
+| `black-forest-labs/FLUX.2-dev` / `diffusers/FLUX.2-dev-bnb-4bit` | Image (32B T2I) | Supported (**Gated**) | 32B DiT + Mistral 3 encoder (`Flux2Pipeline`); 4-bit NF4 + offload recommended on ≤24 GB GPUs. |
+| `stabilityai/stable-diffusion-xl-base-1.0` (+ `RealVisXL`, `Juggernaut-XL`, `SDXL-Turbo`) | Image (T2I & Img2Img) | Supported | Fast ~3.5B open ecosystem (6–8 GB VRAM), negative prompts, schedulers, img2img `strength`, LoRA. |
+| `stabilityai/stable-diffusion-3.5-large` / `large-turbo` / `medium` | Image (T2I & Img2Img) | Supported (**Gated**) | 2.5B–8.1B MMDiT-X (`StableDiffusion3Pipeline`), negative prompts, flow shift, 4-bit NF4, LoRA. |
+| `stable-diffusion-v1-5/stable-diffusion-v1-5` (+ community fine-tunes) | Image (T2I & Img2Img) | Supported | Ultra-lightweight 512–768 px (`StableDiffusionPipeline`), 4–6 GB VRAM, schedulers, LoRA. |
+| `Tongyi-MAI/Z-Image-Turbo` / `Tongyi-MAI/Z-Image` | Image (T2I & Img2Img) | Supported | Apache 2.0 6B single-stream DiT (`ZImagePipeline`); 8-step turbo photorealism & bilingual text, base CFG + negative prompt. |
+| `Qwen/Qwen-Image-2.1` / `Qwen/Qwen-Image-2512` / `Qwen/Qwen-Image` | Image (T2I & multi-ref edit) | Supported | Apache 2.0; `2.1` (`QwenImage21Pipeline`) unifies T2I + up to 10-ref editing; `2512`/base (`QwenImagePipeline`) supports `true_cfg_scale` + GGUF. |
 | `Qwen/Qwen-Image-Edit-2511` + `unsloth/Qwen-Image-Edit-2511-GGUF` | Image (instruction edit) | Supported | Apache 2.0 (`QwenImageEditPlusPipeline`); loads K-quant transformer GGUF (`Q4_K_M` 12.8 GB floor) + base VAE/Qwen2.5-VL. |
+| `ideogram-ai/Ideogram-4.6-dev` | Image (T2I, typography, surgical edit) | Supported (**Gated**) | Non-commercial license (`Ideogram46Pipeline`, ~38 GB BF16; 12 GB VRAM via leaf-level group offload or 4-bit `bitsandbytes`). Optional 4-step LoRA: `akhaliq/Ideogram-4.6-dev-TurboTime`. |
+| `HiDream-ai/HiDream-I1-Full` / `Dev` / `Fast` | Image (17B T2I) | Supported | MIT-licensed sparse DiT (`HiDreamImagePipeline`), 4-bit NF4, LoRA. |
 | `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | Video (T2V, I2V & FLF2V) | Supported | 5B dense, 720p (`704x1280`), 121 frames / 24 fps (`WanImageToVideoPipeline` / `WanPipeline`, FP32 `AutoencoderKLWan`). |
 | `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | Video (I2V MoE) | Supported | 14B active MoE (dual `guidance_scale` / `guidance_scale_2`), 480p/720p, 81 frames / 16 fps. |
-| `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | Video (dev starter) | Optional | Lightweight 1.3B T2V checkpoint for smoke tests (`480x832`, 81 frames / 16 fps). |
+| `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | Video (dev starter) | Supported | Lightweight 1.3B T2V checkpoint for smoke tests (`480x832`, 81 frames / 16 fps). |
+| `Lightricks/LTX-2.5-Diffusers` / `diffusers/LTX-2.3-Diffusers` / `Lightricks/LTX-Video` | Video & Audio-Video (T2V, I2V) | Supported | Fast `8n+1` frames on 32 px grid (`LTX2Pipeline` synchronized video + stereo audio MP4; lightweight 2B `LTXPipeline`). |
+| `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-*` / `tencent/HunyuanVideo` | Video (T2V, I2V) | Supported | `HunyuanVideo15Pipeline` / `HunyuanVideoPipeline`, `4n+1` frames, 480p/720p, VAE tiling, 4-bit NF4. |
+| `zai-org/CogVideoX-5b` / `CogVideoX-5b-I2V` / `CogVideoX-2b` / `CogVideoX1.5-5B` | Video (T2V, I2V) | Supported | `CogVideoXPipeline` / `CogVideoXImageToVideoPipeline`, `4n+1` frames, 8/16 fps, 12–16 GB VRAM friendly. |
 | Local GGUF Prompt Expansion LLM | Prompt Expansion (Phase 1) | Optional | GGUF via `llama-server`; unloaded before diffusion loads. |
 | Local GGUF Vision I2T LLM (`*mmproj*.gguf`) | Reference Description (Phase 0) | Optional | Multimodal GGUF + projector via `llama-server --mmproj`; unloaded before Phase 1 / diffusion. |
 

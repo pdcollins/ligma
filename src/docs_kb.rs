@@ -74,38 +74,37 @@ pub const KB_ARTICLES: &[KbArticle] = &[
         id: "models",
         category: "Models",
         title: "Supported Models Deep Dive",
-        summary: "How FLUX.2-klein, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2, and Qwen4 work—and what auto-selected adapters do.",
+        summary: "How ligma's supported image and video diffusion adapters work—and what auto-selected adapters do.",
         sections: &[
             KbSection {
                 heading: "What Are Models vs. Adapters?",
-                body: "Each model family in Hugging Face `diffusers` has a completely different Python pipeline class and parameter contract (for example, Ideogram 4.6 expects nested `reference_images=[[...]]`, Qwen-Image-Edit requires `true_cfg_scale` + `negative_prompt`, and Wan 2.2 loads an FP32 VAE). In Simple mode, ligma hides this plumbing and automatically picks the matching internal adapter when you select an installed model.",
+                body: "Each model family in Hugging Face `diffusers` has its own Python pipeline class and parameter contract (for example, Ideogram 4.6 expects nested `reference_images=[[...]]`, Qwen-Image-Edit requires `true_cfg_scale` + `negative_prompt`, LTX-2 outputs synchronized video + audio on an `8n+1` frame grid, and Wan 2.2 loads an FP32 VAE). In Simple mode, ligma hides this plumbing and automatically picks the matching internal adapter when you select any installed model.",
             },
             KbSection {
-                heading: "FLUX.2-klein (9B / 9B-KV / FP8)",
-                body: "Step-distilled 9B flow-matching image model (`Flux2KleinKVPipeline`) paired with Qwen3-8B text encoder.\n\
-• Sweet spot: 4–8 steps (distilled—never needs 30+ steps or a negative prompt!).\n\
-• KV-Caching: Step 0 encodes reference images and caches K/V attention projections for ~2x faster multi-reference editing.\n\
-• Grid: Width and height must be multiples of 16 (~1 MP like 1024x1024 or 1344x768).",
+                heading: "FLUX.2-klein, FLUX.1 / Kontext & FLUX.2-dev",
+                body: "• FLUX.2-klein (4B / 9B-KV): Step-distilled 4–8 step flow-matching image & multi-ref editing (`Flux2KleinKVPipeline`, 16 px grid, no negative prompt).\n\
+• FLUX.1 (dev / schnell) & FLUX.1-Kontext-dev: 12B rectified-flow T2I/img2img (`FluxPipeline` / `FluxImg2ImgPipeline`, `schnell` 4 steps CFG 0, `dev` 28 steps CFG 3.5) and surgical single-ref editing (`FluxKontextPipeline`, CFG 2.5). Supports LoRA, GGUF, and 4-bit NF4.\n\
+• FLUX.2-dev: 32B flagship DiT + Mistral 3 encoder (`Flux2Pipeline`, 28–50 steps, CFG 4.0). Use 4-bit NF4 (`diffusers/FLUX.2-dev-bnb-4bit`) + offload on 16–24 GB GPUs.",
             },
             KbSection {
-                heading: "Ideogram 4.6-dev (T2I, Typography & Surgical Edits)",
-                body: "9.3B single-stream DiT + Qwen3-VL-8B (`Ideogram46Pipeline`, gated on HF).\n\
-• Strengths: Accurate text rendering, structured JSON layout prompts (0–1000 bbox grid), and chained surgical multi-turn edits.\n\
-• 12-step CFG-free default (or 4 steps with the TurboTime LoRA).\n\
-• VRAM: ~38 GB BF16—on 12 GB GPUs use Group Leaf Offload (requires ≥48 GB RAM) or 4-bit NF4 (`bitsandbytes`) + Model CPU Offload.",
+                heading: "Stable Diffusion XL (SDXL), SD 3.5 & SD 1.5",
+                body: "• SDXL (`stable-diffusion-xl-base-1.0` + community fine-tunes like `RealVisXL`, `Juggernaut-XL`, `SDXL-Turbo`): Fast ~3.5B T2I & img2img running smoothly on 6–8 GB VRAM with negative prompts, schedulers (DPM++ 2M Karras, Euler Ancestral, UniPC), and LoRAs.\n\
+• SD 3.5 (`Large`, `Large-Turbo`, `Medium`): 2.5B–8.1B MMDiT-X with CLIP + T5-XXL, negative prompts, flow shift, LoRA, img2img, and 4-bit NF4.\n\
+• SD 1.5 (`stable-diffusion-v1-5` + fine-tunes): Classic ultra-lightweight 512–768 px T2I/img2img running on 4–6 GB VRAM.",
             },
             KbSection {
-                heading: "Qwen-Image-Edit-2511 (Diffusers & GGUF)",
-                body: "20.4B instruction-driven editing transformer + Qwen2.5-VL-8B (`QwenImageEditPlusPipeline`, Apache 2.0).\n\
-• Crucial rule: Standard `guidance_scale` is ignored! Use `True CFG Scale` (~4.0) alongside a non-empty `Negative Prompt` (even a single space activates CFG).\n\
-• GGUF support: `.gguf` files contain only the quantized transformer (Q4_K_M ~12.8 GB floor); VAE and Qwen2.5-VL load from the base repo.",
+                heading: "Z-Image / Turbo, Qwen-Image / 2.1, Ideogram 4.6 & HiDream-I1",
+                body: "• Z-Image & Z-Image-Turbo (`Tongyi-MAI`): Compact 6B Apache 2.0 single-stream DiT (`ZImagePipeline` / `ZImageImg2ImgPipeline`). `Z-Image-Turbo` produces sharp photorealism & bilingual text in 8 steps (CFG 0.0); `Z-Image` base adds negative prompts + CFG.\n\
+• Qwen-Image / 2.1 & Qwen-Image-Edit: `Qwen-Image-2.1` (7B `QwenImage21Pipeline`) unifies T2I and up to 10-ref editing; `Qwen-Image-2512` (`QwenImagePipeline`) and `Qwen-Image-Edit-2511` (`QwenImageEditPlusPipeline`) use `True CFG Scale` (~4.0) + `Negative Prompt` and support GGUF quants.\n\
+• Ideogram 4.6-dev (Gated): Typography, structured 0–1000 bbox JSON layout prompts, multi-turn edits, 4-bit NF4 / leaf-level offload, and TurboTime LoRA.\n\
+• HiDream-I1 (`Full` / `Dev` / `Fast`): 17B MIT-licensed sparse DiT (`HiDreamImagePipeline`) with Llama-3.1 + T5 + CLIP; supports 4-bit NF4 and LoRA.",
             },
             KbSection {
-                heading: "Wan 2.2 / Wan 2.1 Video (TI2V-5B & I2V-A14B)",
-                body: "High-fidelity text-to-video, image-to-video, and first-to-last-frame video generation (`WanImageToVideoPipeline` / `WanPipeline`).\n\
-• TI2V-5B: 5B dense, 720p (704x1280, multiples of 32), 121 frames @ 24 fps.\n\
-• I2V-A14B: 27B Mixture-of-Experts (14B active high-noise + low-noise experts) supporting dual `Guidance Scale` + `Guidance Scale 2`, 81 frames @ 16 fps.\n\
-• Rules: Frame count MUST satisfy `4n + 1` (49, 81, 121). `AutoencoderKLWan` always loads in FP32 for clean color/motion.",
+                heading: "Video Models: Wan 2.2, LTX-2 / LTX-Video, HunyuanVideo & CogVideoX",
+                body: "• Wan 2.2 / 2.1 (`TI2V-5B`, `I2V-A14B`): T2V, I2V, and FLF2V with FP32 `AutoencoderKLWan`, `4n+1` frames, UniPC/FlowMatch schedulers, and dual CFG on A14B.\n\
+• Lightricks LTX-2 / 2.3 / 2.5 & LTX-Video: Fast T2V/I2V on `8n+1` frames & 32 px grid (`LTX2Pipeline` / `LTXPipeline`). LTX-2.x synthesizes synchronized video + audio directly into MP4; LTX-Video 2B runs fast on 8–12 GB GPUs.\n\
+• Tencent HunyuanVideo-1.5 & HunyuanVideo: Cinematic 480p/720p T2V & I2V (`HunyuanVideo15Pipeline`, `4n+1` frames, VAE tiling, consumer-GPU friendly 8.3B v1.5).\n\
+• CogVideoX / 1.5 (`2b`, `5b`, `5b-I2V`): Prompt-faithful 2B/5B T2V & I2V (`CogVideoXPipeline`, `4n+1` frames, 8/16 fps) running cleanly on 12–16 GB GPUs with offload + VAE tiling.",
             },
         ],
         related: &["diffusion", "local-llm", "hardware", "work-items"],

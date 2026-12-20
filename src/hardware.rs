@@ -849,6 +849,497 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
+            ModelAdapter::Flux2Dev => {
+                // 32B DiT + Mistral 3: ~62-80 GB BF16, ~24 GB in 4-bit BnB.
+                let pre_4bit = lower_model.contains("4bit") || lower_model.contains("bnb");
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None
+                        && ((!pre_4bit && !is_nf4 && vram_gb < 64.0)
+                            || ((pre_4bit || is_nf4) && vram_gb < 24.0))
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.2-dev without offload exceeds {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Enable 4-bit NF4 (or use diffusers/FLUX.2-dev-bnb-4bit) with Model CPU or Group Leaf offload.".to_owned(),
+                        });
+                    } else if system.offload_mode == OffloadMode::ModelCpu
+                        && !is_nf4
+                        && !pre_4bit
+                        && vram_gb < 40.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.2-dev BF16 + Model CPU Offload exceeds {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Enable 4-bit NF4 quantization or switch to Group Leaf / Sequential CPU offload.".to_owned(),
+                        });
+                    }
+                    if !is_nf4 && !pre_4bit && ram_gb > 0.0 && ram_gb < 56.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.2-dev BF16 needs ~60+ GB RAM when offloading (detected {:.0} GB)",
+                                ram_gb
+                            ),
+                            suggestion: "Use 4-bit NF4 quantization or `diffusers/FLUX.2-dev-bnb-4bit` to dramatically lower memory usage.".to_owned(),
+                        });
+                    }
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "FLUX.2-dev requires width and height divisible by 16 (e.g. 1024x1024, 1280x720).".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::Flux1 => {
+                // 12B DiT + T5-XXL + CLIP-L: ~32 GB BF16 full GPU; ~10-12 GB NF4 + ModelCpu.
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None && vram_gb < 32.0 && !is_nf4 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.1 without offload needs ~32 GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Set Offload Mode to Model CPU (24 GB), Sequential CPU / Group Leaf, or enable 4-bit NF4.".to_owned(),
+                        });
+                    } else if system.offload_mode == OffloadMode::ModelCpu
+                        && vram_gb < 22.0
+                        && !is_nf4
+                        && !is_gguf
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.1 BF16 + Model CPU Offload can exceed {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "On 12–16 GB GPUs, use Sequential CPU / Group Leaf offload or enable 4-bit NF4 quantization.".to_owned(),
+                        });
+                    }
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "FLUX.1 requires width and height divisible by 16.".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::QwenImage => {
+                let is_21 = lower_model.contains("2.1") || lower_model.contains("2_1");
+                if hw.backend != GpuBackend::CpuOnly {
+                    let full_need = if is_21 {
+                        24.0
+                    } else if is_gguf {
+                        30.0
+                    } else {
+                        56.0
+                    };
+                    if system.offload_mode == OffloadMode::None && vram_gb < full_need && !is_nf4 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Qwen-Image without offload needs ~{full_need:.0} GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Enable Model CPU (16–24 GB) or Sequential CPU / Group Leaf offload (12 GB) in System Config.".to_owned(),
+                        });
+                    } else if !is_21
+                        && system.offload_mode == OffloadMode::ModelCpu
+                        && vram_gb < 16.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Qwen-Image 20B + Model CPU Offload is tight on {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Use Sequential CPU / Group Leaf offload or Qwen-Image-2.1 (7B) on 12 GB GPUs.".to_owned(),
+                        });
+                    }
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "Qwen-Image requires width and height divisible by 16."
+                            .to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::ZImage => {
+                // 6B DiT + Qwen3-4B: ~18 GB full BF16; ~10-12 GB with ModelCpu.
+                if hw.backend != GpuBackend::CpuOnly
+                    && system.offload_mode == OffloadMode::None
+                    && vram_gb < 20.0
+                    && !is_nf4
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Z-Image without offload may exceed {:.0} GB VRAM (~18–20 GB BF16)",
+                            vram_gb
+                        ),
+                        suggestion: "Use Model CPU or Group Leaf offload in System Config for 12–16 GB GPUs.".to_owned(),
+                    });
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "Z-Image requires width and height divisible by 16.".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::Sdxl => {
+                // ~7-8 GB full GPU.
+                if hw.backend != GpuBackend::CpuOnly
+                    && system.offload_mode == OffloadMode::None
+                    && vram_gb < 8.0
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "SDXL without offload may exceed {:.0} GB VRAM",
+                            vram_gb
+                        ),
+                        suggestion: "Enable Model CPU Offload and VAE Tiling in System Config on <=8 GB GPUs.".to_owned(),
+                    });
+                }
+                if !item.tuning.width.is_multiple_of(8) || !item.tuning.height.is_multiple_of(8) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 8",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion:
+                            "SDXL requires width and height divisible by 8 (16 recommended)."
+                                .to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::Sd15 => {
+                if !item.tuning.width.is_multiple_of(8) || !item.tuning.height.is_multiple_of(8) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 8",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "SD 1.5 requires width and height divisible by 8 (512x512–768x768 recommended).".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::Sd35 => {
+                let is_large = lower_model.contains("large");
+                let full_need = if is_large { 26.0 } else { 15.0 };
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None && vram_gb < full_need && !is_nf4 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "SD 3.5 without offload needs ~{full_need:.0} GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Enable Model CPU, Group Leaf, Sequential CPU offload, or 4-bit NF4 in System Config.".to_owned(),
+                        });
+                    } else if is_large
+                        && system.offload_mode == OffloadMode::ModelCpu
+                        && !is_nf4
+                        && vram_gb < 18.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "SD 3.5 Large BF16 + Model CPU Offload is tight on {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Use Group Leaf / Sequential CPU offload or 4-bit NF4 on 12–16 GB GPUs.".to_owned(),
+                        });
+                    }
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "SD 3.5 requires width and height divisible by 16.".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::HiDreamI1 => {
+                // 17B DiT + Llama-3.1-8B + T5-XXL + CLIP: ~48 GB full BF16.
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None && vram_gb < 48.0 && !is_nf4 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "HiDream-I1 without offload needs ~48 GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Enable Sequential CPU / Group Leaf offload or 4-bit NF4 quantization.".to_owned(),
+                        });
+                    } else if system.offload_mode == OffloadMode::ModelCpu
+                        && !is_nf4
+                        && vram_gb < 28.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "HiDream-I1 BF16 + Model CPU Offload exceeds {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion:
+                                "Switch to Sequential CPU / Group Leaf offload or enable 4-bit NF4."
+                                    .to_owned(),
+                        });
+                    }
+                    if !is_nf4 && ram_gb > 0.0 && ram_gb < 44.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "HiDream-I1 BF16 offloading uses ~44+ GB host RAM (detected {:.0} GB)",
+                                ram_gb
+                            ),
+                            suggestion: "Enable 4-bit NF4 quantization in System Config to reduce RAM requirements.".to_owned(),
+                        });
+                    }
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "HiDream-I1 requires width and height divisible by 16."
+                            .to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::LtxVideo => {
+                let is_ltx2 = lower_model.contains("ltx-2") || lower_model.contains("ltx2");
+                let full_need = if is_ltx2 { 32.0 } else { 12.0 };
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None && vram_gb < full_need && !is_nf4 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "LTX video without offload needs ~{full_need:.0} GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Set Offload Mode to Sequential CPU, Group Leaf, or Model CPU in System Config.".to_owned(),
+                        });
+                    } else if is_ltx2
+                        && system.offload_mode == OffloadMode::ModelCpu
+                        && !is_nf4
+                        && vram_gb < 20.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "LTX-2 BF16 + Model CPU Offload can exceed {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion:
+                                "Use Sequential CPU or Group Leaf offload on 12–16 GB GPUs."
+                                    .to_owned(),
+                        });
+                    }
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && (frames < 9 || (frames - 1) % 8 != 0)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!("Frame count {frames} does not match LTX's 8n+1 rule"),
+                        suggestion: "Use an 8n+1 frame count such as 49, 81, 97, 121, or 161."
+                            .to_owned(),
+                    });
+                }
+                if !item.tuning.width.is_multiple_of(32) || !item.tuning.height.is_multiple_of(32) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Video size {}x{} is not divisible by 32",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "LTX requires width and height divisible by 32 (e.g. 768x512, 832x480, 1280x704).".to_owned(),
+                    });
+                }
+                if vram_gb <= 16.0 && (!system.vae_tiling || !system.vae_slicing) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: "VAE Tiling / Slicing disabled for LTX video on <=16 GB VRAM".to_owned(),
+                        suggestion: "Enable both VAE Tiling and VAE Slicing in System Config to prevent decode OOM.".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::HunyuanVideo => {
+                let is_v15 = lower_model.contains("1.5") || lower_model.contains("1_5");
+                let full_need = if is_v15 { 26.0 } else { 36.0 };
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None && vram_gb < full_need && !is_nf4 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "HunyuanVideo without offload needs ~{full_need:.0} GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: "Enable Sequential CPU / Group Leaf offload (12–16 GB) or Model CPU (24 GB) in System Config.".to_owned(),
+                        });
+                    } else if system.offload_mode == OffloadMode::ModelCpu
+                        && !is_nf4
+                        && vram_gb < 18.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "HunyuanVideo BF16 + Model CPU Offload can exceed {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Use Sequential CPU / Group Leaf offload or 4-bit NF4 on 12–16 GB GPUs.".to_owned(),
+                        });
+                    }
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && (frames < 5 || (frames - 1) % 4 != 0)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Frame count {frames} does not match HunyuanVideo's 4n+1 rule"
+                        ),
+                        suggestion: "Use a 4n+1 frame count such as 49, 61, 81, or 121.".to_owned(),
+                    });
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Video size {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "HunyuanVideo requires width and height divisible by 16 (e.g. 848x480, 1280x720).".to_owned(),
+                    });
+                }
+                if vram_gb <= 16.0 && (!system.vae_tiling || !system.vae_slicing) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: "VAE Tiling / Slicing disabled for HunyuanVideo on <=16 GB VRAM"
+                            .to_owned(),
+                        suggestion: "Enable both VAE Tiling and VAE Slicing in System Config."
+                            .to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::CogVideoX => {
+                let is_2b = lower_model.contains("2b");
+                let full_need = if is_2b { 12.0 } else { 22.0 };
+                if hw.backend != GpuBackend::CpuOnly
+                    && system.offload_mode == OffloadMode::None
+                    && vram_gb < full_need
+                    && !is_nf4
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope: scope.clone(),
+                        title: format!(
+                            "CogVideoX without offload needs ~{full_need:.0} GB VRAM (detected {:.0} GB)",
+                            vram_gb
+                        ),
+                        suggestion: "Enable Sequential CPU or Model CPU Offload and VAE Tiling in System Config.".to_owned(),
+                    });
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && (frames < 5 || (frames - 1) % 4 != 0)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!("Frame count {frames} does not match CogVideoX's 4n+1 rule"),
+                        suggestion: "Use a 4n+1 frame count such as 25, 49, or 81.".to_owned(),
+                    });
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Video size {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion:
+                            "CogVideoX requires width and height divisible by 16 (e.g. 720x480)."
+                                .to_owned(),
+                    });
+                }
+                if vram_gb <= 16.0 && (!system.vae_tiling || !system.vae_slicing) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: "VAE Tiling / Slicing disabled for CogVideoX on <=16 GB VRAM"
+                            .to_owned(),
+                        suggestion: "Enable both VAE Tiling and VAE Slicing in System Config."
+                            .to_owned(),
+                    });
+                }
+            }
             ModelAdapter::VideoConcat | ModelAdapter::Mock => {}
         }
 
@@ -856,7 +1347,13 @@ pub fn evaluate_queue_compatibility(
             && vram_gb <= 16.0
             && pixels > 1_600_000
             && (!system.vae_tiling || !system.vae_slicing)
-            && item.adapter != ModelAdapter::Wan22
+            && !matches!(
+                item.adapter,
+                ModelAdapter::Wan22
+                    | ModelAdapter::LtxVideo
+                    | ModelAdapter::HunyuanVideo
+                    | ModelAdapter::CogVideoX
+            )
         {
             warnings.push(PreflightWarning {
                 severity: WarningSeverity::Warning,
@@ -929,7 +1426,12 @@ pub fn auto_adjust_project_for_preflight(
             continue;
         }
         match item.adapter {
-            ModelAdapter::Flux2KleinKv | ModelAdapter::QwenImageEdit => {
+            ModelAdapter::Flux2KleinKv
+            | ModelAdapter::Flux1
+            | ModelAdapter::QwenImageEdit
+            | ModelAdapter::QwenImage
+            | ModelAdapter::ZImage
+            | ModelAdapter::Sd35 => {
                 if hw.backend != GpuBackend::CpuOnly && vram_gb < 24.0 {
                     need_offload_upgrade = true;
                 }
@@ -938,6 +1440,40 @@ pub fn auto_adjust_project_for_preflight(
                 if nw != item.tuning.width || nh != item.tuning.height {
                     changes.push(format!(
                         "{}: resolution {}x{} -> {}x{} (16px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+            }
+            ModelAdapter::Flux2Dev | ModelAdapter::HiDreamI1 => {
+                if hw.backend != GpuBackend::CpuOnly && vram_gb < 48.0 {
+                    need_offload_upgrade = true;
+                }
+                let nw = ((item.tuning.width.max(16) + 8) / 16) * 16;
+                let nh = ((item.tuning.height.max(16) + 8) / 16) * 16;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} (16px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+            }
+            ModelAdapter::Sdxl | ModelAdapter::Sd15 => {
+                if hw.backend != GpuBackend::CpuOnly
+                    && item.adapter == ModelAdapter::Sdxl
+                    && vram_gb < 8.0
+                {
+                    need_offload_upgrade = true;
+                    need_vae_opts = true;
+                }
+                let nw = ((item.tuning.width.max(16) + 4) / 8) * 8;
+                let nh = ((item.tuning.height.max(16) + 4) / 8) * 8;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} (8px grid)",
                         item.name, item.tuning.width, item.tuning.height, nw, nh
                     ));
                     item.tuning.width = nw;
@@ -957,6 +1493,60 @@ pub fn auto_adjust_project_for_preflight(
                     ));
                     item.tuning.width = nw;
                     item.tuning.height = nh;
+                }
+            }
+            ModelAdapter::LtxVideo => {
+                if hw.backend != GpuBackend::CpuOnly && vram_gb < 24.0 {
+                    need_offload_upgrade = true;
+                    need_vae_opts = true;
+                }
+                let nw = ((item.tuning.width.max(32) + 16) / 32) * 32;
+                let nh = ((item.tuning.height.max(32) + 16) / 32) * 32;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} (32px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && frames > 1
+                    && (frames - 1) % 8 != 0
+                {
+                    let snapped = (((frames - 1 + 4) / 8) * 8 + 1).max(9);
+                    changes.push(format!(
+                        "{}: frames {frames} -> {snapped} (8n+1)",
+                        item.name
+                    ));
+                    item.tuning.num_frames = Some(snapped);
+                }
+            }
+            ModelAdapter::HunyuanVideo | ModelAdapter::CogVideoX => {
+                if hw.backend != GpuBackend::CpuOnly && vram_gb < 24.0 {
+                    need_offload_upgrade = true;
+                    need_vae_opts = true;
+                }
+                let nw = ((item.tuning.width.max(16) + 8) / 16) * 16;
+                let nh = ((item.tuning.height.max(16) + 8) / 16) * 16;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} (16px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && frames > 1
+                    && (frames - 1) % 4 != 0
+                {
+                    let snapped = ((frames - 1 + 2) / 4) * 4 + 1;
+                    changes.push(format!(
+                        "{}: frames {frames} -> {snapped} (4n+1)",
+                        item.name
+                    ));
+                    item.tuning.num_frames = Some(snapped);
                 }
             }
             ModelAdapter::Wan22 => {
@@ -1241,5 +1831,45 @@ mod tests {
                 .iter()
                 .any(|w| w.severity == WarningSeverity::Critical)
         );
+    }
+
+    #[test]
+    fn preflight_and_auto_adjust_handle_ltx_8n_plus_1_and_new_models() {
+        let hw = rtx_3080_ti();
+        let mut project = crate::project::Project::new("Video Test");
+        let mut ltx = WorkItem::new_video("vid-ltx", "LTX Clip");
+        ltx.adapter = ModelAdapter::LtxVideo;
+        ltx.model_id = "Lightricks/LTX-2.5-Diffusers".to_owned();
+        ltx.tuning.width = 700;
+        ltx.tuning.height = 500;
+        ltx.tuning.num_frames = Some(100);
+        project.system.offload_mode = OffloadMode::None;
+        project.work_items.push(ltx.clone());
+
+        let warnings = evaluate_queue_compatibility(
+            &hw,
+            &project.system,
+            &[PlannedStep {
+                item: ltx,
+                resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+            }],
+        );
+        assert!(warnings.iter().any(|w| w.title.contains("8n+1")));
+        assert!(warnings.iter().any(|w| w.title.contains("divisible by 32")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.severity == WarningSeverity::Critical)
+        );
+
+        let changes = auto_adjust_project_for_preflight(&hw, &mut project, &[]);
+        assert!(!changes.is_empty());
+        let fixed = &project.work_items[0];
+        assert_eq!(fixed.tuning.width % 32, 0);
+        assert_eq!(fixed.tuning.height % 32, 0);
+        let nf = fixed.tuning.num_frames.unwrap();
+        assert_eq!((nf - 1) % 8, 0);
+        assert_eq!(project.system.offload_mode, OffloadMode::GroupLeaf);
     }
 }

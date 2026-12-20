@@ -79,11 +79,22 @@ Most local AI tools are browser-hosted wrappers that lose your prompt history, r
 | Model Family | Task | Key Features Supported |
 | --- | --- | --- |
 | **FLUX.2-klein** (`4B` starter, `9b-kv`) | Image Generation & Multi-Ref Edit | 4–8 step KV-cache pipeline, multi-reference inputs, CPU/group offload |
+| **FLUX.1 & FLUX.1-Kontext** (`dev`, `schnell`, `Kontext-dev`) | Image Generation, Img2Img & Surgical Edit | `FluxPipeline`, `FluxImg2ImgPipeline` (`strength`), `FluxKontextPipeline`, 4-bit NF4, GGUF, LoRA |
+| **FLUX.2-dev** (`FLUX.2-dev`, `FLUX.2-dev-bnb-4bit`) | Flagship 32B Image Generation | `Flux2Pipeline` + Mistral 3 text encoder, 4-bit NF4, CPU/group offload, LoRA |
+| **Stable Diffusion XL (SDXL)** (`base-1.0`, `RealVisXL`, `Juggernaut-XL`, `SDXL-Turbo`) | Fast Low-VRAM Image Gen & Img2Img | 6–8 GB VRAM friendly, negative prompts, DPM++ 2M Karras / Euler A / UniPC schedulers, img2img `strength`, LoRA |
+| **Stable Diffusion 3.5** (`Large`, `Large-Turbo`, `Medium`) | MMDiT-X Image Gen & Img2Img | Negative prompts, flow shift, 4-bit NF4, img2img `strength`, LoRA |
+| **Stable Diffusion 1.5** (`v1-5` + community fine-tunes) | Ultra-Lightweight Image Gen & Img2Img | 4–6 GB VRAM friendly, negative prompts, schedulers, img2img `strength`, LoRA |
+| **Z-Image & Z-Image-Turbo** (`Tongyi-MAI/Z-Image-Turbo`, `Z-Image`) | Fast 6B Photoreal T2I & Img2Img | Apache 2.0, 8-step turbo photorealism & bilingual typography, base CFG + negative prompts, img2img `strength`, LoRA |
+| **Qwen-Image & Qwen-Image-2.1** (`2.1`, `2512`, base) | Unified Image Gen, Typography & Multi-Ref Edit | `QwenImage21Pipeline` (7B T2I + up to 10-ref edit) & `QwenImagePipeline` (`true_cfg_scale`, negative prompts, GGUF) |
+| **Qwen-Image-Edit** (`Qwen-Image-Edit-2511-GGUF`) | Instruction Image Editing | GGUF transformer quantization (`Q4_K_M`–`Q8_0`), `true_cfg_scale`, negative prompts, LoRA |
 | **Ideogram 4.6** (`Ideogram-4.6-dev`) | Image Generation, Typography & Edit | Natural language & structured `0–1000` bbox JSON layout prompts, nested reference images, leaf-level group offload / 4-bit NF4, TurboTime LoRA |
-| **Qwen-Image-Edit** (`Qwen-Image-Edit-2511-GGUF`) | Instruction Image Editing | GGUF transformer quantization (`Q4_K_M`–`Q8_0`), `true_cfg_scale`, negative prompts |
+| **HiDream-I1** (`Full`, `Dev`, `Fast`) | 17B Sparse DiT Image Generation | MIT-licensed `HiDreamImagePipeline`, 4-bit NF4, LoRA, negative prompts (`Full`) |
 | **Wan 2.2 / 2.1** (`TI2V-5B`, `I2V-A14B`) | Text/Image/First-Last-Frame Video | `4n+1` frames, FP32 `AutoencoderKLWan`, UniPC / FlowMatch schedulers, dual CFG (`A14B`), `drop_first_frame` continuation |
+| **Lightricks LTX-2 / LTX-Video** (`LTX-2.5`, `LTX-2.3`, `LTX-Video`) | Fast T2V/I2V & Synchronized Audio-Video | `8n+1` frames, 32 px grid, native video + stereo audio MP4 export (`LTX-2.x`), lightweight 2B `LTX-Video`, LoRA |
+| **Tencent HunyuanVideo** (`HunyuanVideo-1.5` 480p/720p, `v1`) | Cinematic T2V & I2V Video | `4n+1` frames, consumer-GPU friendly 8.3B v1.5, VAE tiling, 4-bit NF4, LoRA |
+| **CogVideoX / 1.5** (`2b`, `5b`, `5b-I2V`, `1.5-5B`) | Prompt-Faithful T2V & I2V Video | `4n+1` frames, 12–16 GB VRAM friendly with offload + VAE tiling/slicing, LoRA |
 | **FFmpeg Concat** | Video Assembly | Lossless concatenation of upstream video clips (`-c copy`) |
-| **Local GGUF LLMs** (`llama-server`) | Prompt Expansion (Phase 1) | Embedded per-model guides, negative prompt expansion, `<think>` stripping, implicit skip caching, automatic teardown before diffusion |
+| **Local GGUF LLMs** (`llama-server`) | Prompt Expansion (Phase 1) | Embedded per-model guides for all image & video adapters, negative prompt expansion, `<think>` stripping, implicit skip caching, automatic teardown before diffusion |
 | **Vision I2T GGUF LLMs** (`llama-server` + `*mmproj*`) | Reference Descriptions (Phase 0) | Automatic multimodal projector discovery, target-model-aware reference descriptions, content-hashed implicit skip caching |
 
 ---

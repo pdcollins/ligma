@@ -27,17 +27,24 @@ Distilled, low-token Markdown references for local models with short context win
 | File | Load when working on | Size |
 | --- | --- | --- |
 | [flux2-klein.md](flux2-klein.md) | `FLUX.2-klein-9b-kv` (`Flux2KleinKVPipeline`), 4-step KV-cache, variants, offload | ~130 lines (~1.1k tok) |
+| [flux1-and-flux2.md](flux1-and-flux2.md) | `FLUX.1-dev` / `schnell` / `Kontext-dev` (`FluxPipeline` / `FluxKontextPipeline`) & `FLUX.2-dev` (`Flux2Pipeline`) | ~60 lines (~0.6k tok) |
 | [ideogram-4.6.md](ideogram-4.6.md) | `Ideogram-4.6-dev` (`Ideogram46Pipeline`), `reference_images=[[...]]`, leaf-level offload / 4-bit BnB, TurboTime LoRA | ~165 lines (~1.3k tok) |
 | [qwen-image-edit.md](qwen-image-edit.md) | `Qwen-Image-Edit-2511-GGUF` (`QwenImageEditPlusPipeline`), `true_cfg_scale`, GGUF loading | ~120 lines (~1.0k tok) |
+| [qwen-image.md](qwen-image.md) | `Qwen-Image-2.1` (`QwenImage21Pipeline`) & `Qwen-Image` / `2512` (`QwenImagePipeline`, GGUF, `true_cfg_scale`) | ~60 lines (~0.6k tok) |
+| [stable-diffusion.md](stable-diffusion.md) | `SDXL`, `SD 3.5` (`Large` / `Turbo` / `Medium`), and `SD 1.5` (`StableDiffusion*Pipeline`, schedulers, LoRA, I2I) | ~65 lines (~0.7k tok) |
+| [z-image-and-hidream.md](z-image-and-hidream.md) | `Z-Image` / `Z-Image-Turbo` (`ZImagePipeline`) & `HiDream-I1` (`HiDreamImagePipeline`, Full/Dev/Fast) | ~60 lines (~0.6k tok) |
 | [wan22.md](wan22.md) | `Wan 2.2` TI2V-5B / I2V-A14B (`WanImageToVideoPipeline`, FP32 `AutoencoderKLWan`, `4n+1` frames, `Wan2.1` starter) | ~75 lines (~0.7k tok) |
+| [ltx-video.md](ltx-video.md) | `LTX-2` / `2.3` / `2.5` (`LTX2Pipeline` synchronized audio-video) & `LTX-Video` (`LTXPipeline`, `8n+1` frames, 32 px grid) | ~65 lines (~0.65k tok) |
+| [hunyuan-and-cogvideo.md](hunyuan-and-cogvideo.md) | `HunyuanVideo-1.5` / `v1` (`HunyuanVideo15Pipeline`) & `CogVideoX` / `1.5` (`CogVideoXPipeline`, `4n+1` frames) | ~60 lines (~0.6k tok) |
 
 ### Prompt Engineering (Local LLM Expansion & Agents)
 
 | File | Load when working on | Size |
 | --- | --- | --- |
-| [prompt-engineering.md](prompt-engineering.md) | Cross-model image prompt routing (`FLUX.2-klein` vs `Qwen-Image-Edit` vs `Ideogram 4.6`) | ~70 lines (~1.1k tok) |
+| [prompt-engineering.md](prompt-engineering.md) | Cross-model image prompt routing (FLUX.2/1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL/3.5/1.5, HiDream-I1) | ~90 lines (~1.4k tok) |
 | [ideogram-4.6-json.md](ideogram-4.6-json.md) | Ideogram 4.6 T2I & edit JSON schemas (`bbox` 0–1000 grid), validator, NL→JSON system prompt | ~145 lines (~1.3k tok) |
 | [wan22-prompting.md](wan22-prompting.md) | Wan 2.2 TI2V/I2V 4-layer formula, negative prompts (`CFG=1` warning), multi-clip continuity | ~75 lines (~1.6k tok) |
+| [video-prompting.md](video-prompting.md) | Cross-model video prompting for LTX-2.x (with audio cues), LTX-Video, HunyuanVideo-1.5, and CogVideoX | ~55 lines (~0.65k tok) |
 
 ## Usage recipe (short context)
 

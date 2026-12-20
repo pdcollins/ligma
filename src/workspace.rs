@@ -487,8 +487,8 @@ impl SizePreset {
 }
 
 /// Returns precomputed mid-range-GPU `(width, height)` aligned to each model's required
-/// spatial grid (16 px for FLUX.2-klein / Qwen-Image-Edit / fallback; 32 px for Ideogram 4.6
-/// and Wan 2.2 TI2V-5B / I2V-A14B).
+/// spatial grid (16 px for FLUX / Qwen / Z-Image / SDXL / SD 3.5 / SD 1.5 / HiDream /
+/// HunyuanVideo / CogVideoX / fallback; 32 px for Ideogram 4.6, Wan 2.2, and LTX-2 / LTX-Video).
 pub fn dimensions_for_preset(
     adapter: ModelAdapter,
     aspect: AspectPreset,
@@ -497,7 +497,12 @@ pub fn dimensions_for_preset(
     use AspectPreset::*;
     use SizePreset::*;
     match adapter {
-        ModelAdapter::Flux2KleinKv => match (aspect, size) {
+        ModelAdapter::Flux2KleinKv
+        | ModelAdapter::Flux2Dev
+        | ModelAdapter::Flux1
+        | ModelAdapter::ZImage
+        | ModelAdapter::Sd35
+        | ModelAdapter::HiDreamI1 => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
             (Landscape16x9, Medium) => (1280, 720),
             (Landscape16x9, Large) => (1536, 864),
@@ -507,6 +512,28 @@ pub fn dimensions_for_preset(
             (Square1x1, Small) => (768, 768),
             (Square1x1, Medium) => (1024, 1024),
             (Square1x1, Large) => (1280, 1280),
+        },
+        ModelAdapter::Sdxl => match (aspect, size) {
+            (Landscape16x9, Small) => (896, 512),
+            (Landscape16x9, Medium) => (1344, 768),
+            (Landscape16x9, Large) => (1536, 864),
+            (Portrait9x16, Small) => (512, 896),
+            (Portrait9x16, Medium) => (768, 1344),
+            (Portrait9x16, Large) => (864, 1536),
+            (Square1x1, Small) => (768, 768),
+            (Square1x1, Medium) => (1024, 1024),
+            (Square1x1, Large) => (1280, 1280),
+        },
+        ModelAdapter::Sd15 => match (aspect, size) {
+            (Landscape16x9, Small) => (512, 288),
+            (Landscape16x9, Medium) => (768, 432),
+            (Landscape16x9, Large) => (896, 512),
+            (Portrait9x16, Small) => (288, 512),
+            (Portrait9x16, Medium) => (432, 768),
+            (Portrait9x16, Large) => (512, 896),
+            (Square1x1, Small) => (512, 512),
+            (Square1x1, Medium) => (640, 640),
+            (Square1x1, Large) => (768, 768),
         },
         ModelAdapter::Ideogram46 => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
@@ -519,7 +546,7 @@ pub fn dimensions_for_preset(
             (Square1x1, Medium) => (1024, 1024),
             (Square1x1, Large) => (1280, 1280),
         },
-        ModelAdapter::QwenImageEdit => match (aspect, size) {
+        ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
             (Landscape16x9, Medium) => (1280, 720),
             (Landscape16x9, Large) => (1440, 816),
@@ -530,7 +557,7 @@ pub fn dimensions_for_preset(
             (Square1x1, Medium) => (1024, 1024),
             (Square1x1, Large) => (1280, 1280),
         },
-        ModelAdapter::Wan22 => match (aspect, size) {
+        ModelAdapter::Wan22 | ModelAdapter::LtxVideo => match (aspect, size) {
             (Landscape16x9, Small) => (640, 384),
             (Landscape16x9, Medium) => (832, 480),
             (Landscape16x9, Large) => (1280, 704),
@@ -540,6 +567,28 @@ pub fn dimensions_for_preset(
             (Square1x1, Small) => (512, 512),
             (Square1x1, Medium) => (704, 704),
             (Square1x1, Large) => (960, 960),
+        },
+        ModelAdapter::HunyuanVideo => match (aspect, size) {
+            (Landscape16x9, Small) => (640, 368),
+            (Landscape16x9, Medium) => (848, 480),
+            (Landscape16x9, Large) => (1280, 720),
+            (Portrait9x16, Small) => (368, 640),
+            (Portrait9x16, Medium) => (480, 848),
+            (Portrait9x16, Large) => (720, 1280),
+            (Square1x1, Small) => (512, 512),
+            (Square1x1, Medium) => (720, 720),
+            (Square1x1, Large) => (960, 960),
+        },
+        ModelAdapter::CogVideoX => match (aspect, size) {
+            (Landscape16x9, Small) => (576, 320),
+            (Landscape16x9, Medium) => (720, 480),
+            (Landscape16x9, Large) => (1280, 720),
+            (Portrait9x16, Small) => (320, 576),
+            (Portrait9x16, Medium) => (480, 720),
+            (Portrait9x16, Large) => (720, 1280),
+            (Square1x1, Small) => (480, 480),
+            (Square1x1, Medium) => (640, 640),
+            (Square1x1, Large) => (768, 768),
         },
         ModelAdapter::VideoConcat | ModelAdapter::Mock => match (aspect, size) {
             (Landscape16x9, Small) => (768, 432),
@@ -576,9 +625,19 @@ pub fn detect_dimension_preset(
 pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
     match adapter {
         ModelAdapter::Flux2KleinKv => (0.0, 7.0, 1.0),
+        ModelAdapter::Flux2Dev => (1.0, 10.0, 4.0),
+        ModelAdapter::Flux1 => (0.0, 10.0, 3.5),
         ModelAdapter::Ideogram46 => (1.0, 10.0, 4.5),
-        ModelAdapter::QwenImageEdit => (0.5, 8.0, 1.0),
+        ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => (0.5, 8.0, 1.0),
+        ModelAdapter::ZImage => (0.0, 10.0, 4.5),
+        ModelAdapter::Sdxl => (1.0, 15.0, 7.0),
+        ModelAdapter::Sd15 => (1.0, 15.0, 7.5),
+        ModelAdapter::Sd35 => (0.0, 12.0, 4.5),
+        ModelAdapter::HiDreamI1 => (0.0, 10.0, 5.0),
         ModelAdapter::Wan22 => (1.0, 10.0, 3.5),
+        ModelAdapter::LtxVideo => (1.0, 10.0, 3.0),
+        ModelAdapter::HunyuanVideo => (1.0, 10.0, 6.0),
+        ModelAdapter::CogVideoX => (1.0, 12.0, 6.0),
         ModelAdapter::VideoConcat | ModelAdapter::Mock => (0.0, 10.0, 3.5),
     }
 }
@@ -587,9 +646,19 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
 pub fn steps_range(adapter: ModelAdapter) -> (u32, u32, u32) {
     match adapter {
         ModelAdapter::Flux2KleinKv => (1, 16, 4),
+        ModelAdapter::Flux2Dev => (10, 60, 28),
+        ModelAdapter::Flux1 => (1, 50, 28),
         ModelAdapter::Ideogram46 => (4, 50, 28),
         ModelAdapter::QwenImageEdit => (4, 50, 20),
+        ModelAdapter::QwenImage => (8, 60, 40),
+        ModelAdapter::ZImage => (4, 50, 8),
+        ModelAdapter::Sdxl | ModelAdapter::Sd15 => (1, 60, 30),
+        ModelAdapter::Sd35 => (4, 60, 28),
+        ModelAdapter::HiDreamI1 => (8, 60, 28),
         ModelAdapter::Wan22 => (10, 60, 30),
+        ModelAdapter::LtxVideo => (8, 60, 30),
+        ModelAdapter::HunyuanVideo => (10, 60, 30),
+        ModelAdapter::CogVideoX => (10, 60, 50),
         ModelAdapter::VideoConcat | ModelAdapter::Mock => (1, 50, 8),
     }
 }
@@ -598,20 +667,83 @@ pub fn steps_range(adapter: ModelAdapter) -> (u32, u32, u32) {
 pub fn flow_shift_range(adapter: ModelAdapter) -> (f32, f32, f32) {
     match adapter {
         ModelAdapter::Wan22 => (1.0, 12.0, 3.5),
+        ModelAdapter::Sd35 => (1.0, 8.0, 3.0),
         _ => (1.0, 10.0, 3.0),
     }
 }
 
-/// Simple Mode `(min, max, default)` True CFG Scale range for Qwen-Image-Edit.
+/// Simple Mode `(min, max, default)` True CFG Scale range for Qwen-Image / Qwen-Image-Edit.
 pub fn true_cfg_range() -> (f32, f32, f32) {
     (1.0, 10.0, 4.0)
+}
+
+/// Simple Mode `(min, max, default)` img2img denoise strength range (snaps to 0.05).
+pub fn strength_range() -> (f32, f32, f32) {
+    (0.05, 1.0, 0.75)
+}
+
+/// Video frame-count and FPS presets for a specific video model adapter.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoTimingSpec {
+    pub frame_label: &'static str,
+    pub frame_presets: &'static [(u32, &'static str)],
+    pub fps_presets: &'static [u32],
+    pub default_frames: u32,
+    pub default_fps: u32,
+}
+
+/// Returns video frame/FPS preset metadata for video adapters.
+pub fn video_timing_spec(adapter: ModelAdapter) -> VideoTimingSpec {
+    match adapter {
+        ModelAdapter::LtxVideo => VideoTimingSpec {
+            frame_label: "Frames (8n+1)",
+            frame_presets: &[
+                (49, "~2s"),
+                (81, "~3.4s"),
+                (97, "~4s"),
+                (121, "~5s"),
+                (161, "~6.7s"),
+            ],
+            fps_presets: &[24, 25],
+            default_frames: 121,
+            default_fps: 24,
+        },
+        ModelAdapter::HunyuanVideo => VideoTimingSpec {
+            frame_label: "Frames (4n+1)",
+            frame_presets: &[(49, "~2s"), (61, "~2.5s"), (81, "~3.4s"), (121, "~5s")],
+            fps_presets: &[15, 24],
+            default_frames: 61,
+            default_fps: 24,
+        },
+        ModelAdapter::CogVideoX => VideoTimingSpec {
+            frame_label: "Frames (4n+1)",
+            frame_presets: &[(25, "~3s"), (49, "~6s"), (81, "~5s")],
+            fps_presets: &[8, 16],
+            default_frames: 49,
+            default_fps: 8,
+        },
+        _ => VideoTimingSpec {
+            frame_label: "Frames (4n+1)",
+            frame_presets: &[(49, "~2s"), (81, "~3.4s"), (121, "~5s"), (161, "~6.7s")],
+            fps_presets: &[16, 24],
+            default_frames: 121,
+            default_fps: 24,
+        },
+    }
 }
 
 /// Returns `(small, medium, large)` presets and the model default for `max_reference_dim`.
 pub fn max_ref_dim_spec(adapter: ModelAdapter) -> ([u32; 3], u32) {
     match adapter {
         ModelAdapter::Flux2KleinKv => ([512, 768, 1024], 768),
-        ModelAdapter::Ideogram46 | ModelAdapter::QwenImageEdit => ([512, 768, 1024], 1024),
+        ModelAdapter::Sd15 => ([512, 640, 768], 512),
+        ModelAdapter::Ideogram46
+        | ModelAdapter::QwenImageEdit
+        | ModelAdapter::QwenImage
+        | ModelAdapter::Flux1
+        | ModelAdapter::ZImage
+        | ModelAdapter::Sdxl
+        | ModelAdapter::Sd35 => ([512, 768, 1024], 1024),
         _ => ([512, 768, 1024], 768),
     }
 }
@@ -679,9 +811,20 @@ mod tests {
     fn all_model_aspect_size_presets_are_valid_aligned_and_roundtrip() {
         let adapters = [
             (ModelAdapter::Flux2KleinKv, 16u32),
+            (ModelAdapter::Flux2Dev, 16u32),
+            (ModelAdapter::Flux1, 16u32),
             (ModelAdapter::Ideogram46, 32u32),
             (ModelAdapter::QwenImageEdit, 16u32),
+            (ModelAdapter::QwenImage, 16u32),
+            (ModelAdapter::ZImage, 16u32),
+            (ModelAdapter::Sdxl, 16u32),
+            (ModelAdapter::Sd35, 16u32),
+            (ModelAdapter::Sd15, 16u32),
+            (ModelAdapter::HiDreamI1, 16u32),
             (ModelAdapter::Wan22, 32u32),
+            (ModelAdapter::LtxVideo, 32u32),
+            (ModelAdapter::HunyuanVideo, 16u32),
+            (ModelAdapter::CogVideoX, 16u32),
             (ModelAdapter::Mock, 16u32),
         ];
         for (adapter, grid) in adapters {

@@ -103,6 +103,7 @@ pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory
         "ltx",
         "cogvideo",
         "hunyuanvideo",
+        "hunyuan-video",
         "mochi",
     ];
     if video_markers.iter().any(|m| lower.contains(m)) {
@@ -111,15 +112,27 @@ pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory
 
     let image_markers = [
         "flux",
+        "kontext",
         "ideogram",
         "qwen-image",
+        "qwen_image",
         "sdxl",
+        "realvisxl",
+        "juggernaut-xl",
+        "juggernautxl",
+        "animagine-xl",
         "stable-diffusion",
+        "sd3.5",
+        "sd35",
+        "sd-v1",
+        "dreamshaper",
+        "realistic_vision",
         "imagen",
         "kolors",
         "auraflow",
         "hidream",
         "z-image",
+        "z_image",
     ];
     if image_markers.iter().any(|m| lower.contains(m)) {
         return ModelCategory::ImageGeneration;
@@ -569,6 +582,38 @@ mod tests {
         assert_eq!(
             by_id["Qwen/Qwen3-8B-GGUF"],
             (ModelCategory::LocalInference, 1024)
+        );
+
+        assert_eq!(
+            classify_model("Lightricks/LTX-2.5-Diffusers", &[]),
+            ModelCategory::VideoGeneration
+        );
+        assert_eq!(
+            classify_model(
+                "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+                &[]
+            ),
+            ModelCategory::VideoGeneration
+        );
+        assert_eq!(
+            classify_model("zai-org/CogVideoX-5b", &[]),
+            ModelCategory::VideoGeneration
+        );
+        assert_eq!(
+            classify_model("Tongyi-MAI/Z-Image-Turbo", &[]),
+            ModelCategory::ImageGeneration
+        );
+        assert_eq!(
+            classify_model("SG161222/RealVisXL_V5.0", &[]),
+            ModelCategory::ImageGeneration
+        );
+        assert_eq!(
+            classify_model("Qwen/Qwen-Image-2.1", &[]),
+            ModelCategory::ImageGeneration
+        );
+        assert_eq!(
+            classify_model("HiDream-ai/HiDream-I1-Full", &[]),
+            ModelCategory::ImageGeneration
         );
 
         let mut overrides = BTreeMap::new();

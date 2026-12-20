@@ -2,15 +2,44 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
 
-from . import flux2_klein, ideogram46, mock, qwen_image_edit, video_concat, wan22
+from . import (
+    cogvideox,
+    flux1,
+    flux2_dev,
+    flux2_klein,
+    hidream_i1,
+    hunyuan_video,
+    ideogram46,
+    ltx_video,
+    mock,
+    qwen_image,
+    qwen_image_edit,
+    sd15,
+    sd35,
+    sdxl,
+    video_concat,
+    wan22,
+    z_image,
+)
 
 ADAPTERS: dict[str, Any] = {
     "flux2_klein_kv": flux2_klein,
+    "flux2_dev": flux2_dev,
+    "flux1": flux1,
     "ideogram46": ideogram46,
     "qwen_image_edit": qwen_image_edit,
+    "qwen_image": qwen_image,
+    "z_image": z_image,
+    "sdxl": sdxl,
+    "sd35": sd35,
+    "sd15": sd15,
+    "hidream_i1": hidream_i1,
     "wan22": wan22,
+    "ltx_video": ltx_video,
+    "hunyuan_video": hunyuan_video,
+    "cogvideox": cogvideox,
     "video_concat": video_concat,
     "mock": mock,
 }

@@ -167,3 +167,46 @@ def inputs_by_role(project_root: Path, resolved_inputs: list[dict[str, Any]], ro
         if entry.get("role") == role:
             paths.append(project_root / str(entry["path"]))
     return paths
+
+
+def maybe_resize_output(img: Any, tuning: dict[str, Any]) -> Any:
+    from PIL import Image
+
+    resize_out = tuning.get("resize_output")
+    if isinstance(resize_out, list) and len(resize_out) == 2:
+        rw, rh = int(resize_out[0]), int(resize_out[1])
+        if img.size != (rw, rh):
+            return img.resize((rw, rh), Image.Resampling.LANCZOS)
+    return img
+
+
+def maybe_load_lora(pipe: Any, tuning: dict[str, Any]) -> None:
+    lora_weights = tuning.get("lora_weights")
+    if lora_weights:
+        pipe.load_lora_weights(str(lora_weights))
+
+
+def apply_classic_scheduler(pipe: Any, scheduler_name: str | None) -> None:
+    if not scheduler_name:
+        return
+    name = scheduler_name.strip().lower()
+    if name in ("", "default"):
+        return
+    if name == "euler_a":
+        from diffusers import EulerAncestralDiscreteScheduler
+
+        pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config)
+    elif name == "dpmpp_2m":
+        from diffusers import DPMSolverMultistepScheduler
+
+        pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+            pipe.scheduler.config, use_karras_sigmas=True
+        )
+    elif name == "unipc":
+        from diffusers import UniPCMultistepScheduler
+
+        pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config)
+    elif name == "euler":
+        from diffusers import EulerDiscreteScheduler
+
+        pipe.scheduler = EulerDiscreteScheduler.from_config(pipe.scheduler.config)

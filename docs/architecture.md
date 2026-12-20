@@ -8,9 +8,9 @@ Native Rust GPU-rendered desktop application (built with [Rune](https://github.c
 +----------------------------------+     JSONL / stdio      +-----------------------------------+
 |  ligma (Rust + Rune GPU UI)      | <--------------------> |  Python Worker (worker/main.py)   |
 |  - Workspace Tree + Simple/JSON  |   commands: run_item   |  - PyTorch + diffusers + GGUF     |
-|  - DAG Queue & Working Queue     |   events: status,      |  - FLUX.2, Ideogram 4.6, Qwen,    |
-|  - Hardware & Preflight Checks   |     progress, done,    |    Wan 2.2, ffmpeg concat, mock   |
-|  - Output History & Previews     |     error (traceback)  |  - Orphan-safe parent watchdog    |
+|  - DAG Queue & Working Queue     |   events: status,      |  - FLUX.2/1, SDXL/3.5/1.5, Z-Image|
+|  - Hardware & Preflight Checks   |     progress, done,    |    Qwen, Ideogram, HiDream, Wan,  |
+|  - Output History & Previews     |     error (traceback)  |    LTX, HunyuanVideo, CogVideoX   |
 |  - Live GPU/VRAM/RAM/CPU Monitor |                        +-----------------------------------+
 |  - Welcome Tour & Knowledge Base |
 +-----------------+----------------+

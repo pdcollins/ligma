@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Expanded Hugging Face Image & Video Model Support (11 New Adapters):** Added full end-to-end support (Python `diffusers` adapters, Rust `ModelAdapter` auto-inference, model-aware resolution/step/guidance/frame presets, img2img `strength` slider, VRAM preflight & auto-adjust rules, HF cache categorization, Phase 0 Vision I2T & Phase 1 Local LLM prompt-expansion guides, and Knowledge Base docs) for:
+  - **Image:** `FLUX.1` (`dev` / `schnell` / `Kontext-dev`), `FLUX.2-dev` (`4-bit NF4`), `Stable Diffusion XL` (`SDXL` + community fine-tunes), `Stable Diffusion 3.5` (`Large` / `Large-Turbo` / `Medium`), `Stable Diffusion 1.5`, `Z-Image` / `Z-Image-Turbo`, `Qwen-Image` / `Qwen-Image-2.1`, and `HiDream-I1` (`Full` / `Dev` / `Fast`).
+  - **Video:** `Lightricks LTX-2 / 2.3 / 2.5` (including native synchronized video + stereo audio MP4 export and `8n+1` frame alignment) & `LTX-Video`, `Tencent HunyuanVideo-1.5` & `HunyuanVideo`, and `CogVideoX` / `CogVideoX1.5`.
 - **Native Rust GPU Studio (`rune`)** with `#![forbid(unsafe_code)]`, dark/light themes, resizable panes, interactive preview zoom/pan (`100%`–`600%`), and in-pane video playback/scrubbing.
 - **Composable Work Item DAGs & Portable Projects (`project.json` v3)** supporting `FLUX.2-klein`, `Ideogram 4.6` (natural language + structured `0–1000` bbox JSON), `Qwen-Image-Edit` (GGUF), `Wan 2.2` / `Wan 2.1` video (`TI2V-5B`, `I2V-A14B`, FLF2V), and lossless FFmpeg clip concatenation.
 - **3-Phase Local LLM Pipeline** (`Phase 0 Vision I2T` with automatic `*mmproj*.gguf` detection → `Phase 1 Prompt & Negative Prompt Expansion` with embedded model guides → `Phase 2 Diffusion`), strict single-task GPU mutual exclusion, on-demand Generate/Expand actions, and content-hashed implicit skip caching.

@@ -125,6 +125,36 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("missing", errors[0]["message"])
 
+    def test_all_registered_adapters_expose_load_and_run_callables(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.adapters import ADAPTERS, get_adapter
+
+        expected = {
+            "flux2_klein_kv",
+            "flux2_dev",
+            "flux1",
+            "ideogram46",
+            "qwen_image_edit",
+            "qwen_image",
+            "z_image",
+            "sdxl",
+            "sd35",
+            "sd15",
+            "hidream_i1",
+            "wan22",
+            "ltx_video",
+            "hunyuan_video",
+            "cogvideox",
+            "video_concat",
+            "mock",
+        }
+        self.assertEqual(set(ADAPTERS.keys()), expected)
+        for name in expected:
+            mod = get_adapter(name)
+            self.assertTrue(callable(getattr(mod, "load_pipeline", None)), name)
+            self.assertTrue(callable(getattr(mod, "run_item", None)), name)
+
 
 if __name__ == "__main__":
     unittest.main()
