@@ -392,7 +392,7 @@ pub fn prompt_and_negative_response_format() -> Value {
             "schema": {
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string" },
+                    "prompt": { "type": "string", "minLength": 1 },
                     "negative_prompt": { "type": "string" }
                 },
                 "required": ["prompt", "negative_prompt"],

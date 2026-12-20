@@ -278,6 +278,54 @@ mod tests {
     }
 
     #[test]
+    fn recovers_malformed_llm_prompt_and_negative_json_glitches() {
+        use crate::prompt_expand::guides::parse_audio_expansion_response;
+
+        let mut vid = WorkItem::new_video("vid-foley", "Foley");
+        vid.audio.enabled = true;
+        vid.audio
+            .select_model("tencent/HunyuanVideo-Foley".to_owned());
+
+        // 1. Raw unescaped newline + trailing comma inside JSON.
+        let with_nl_and_comma = "{\n\"prompt\": \"Crisp footsteps on gravel.\nGentle wind through pine trees.\",\n\"negative_prompt\": \"music, speech, distortion\",\n}";
+        let r1 = parse_audio_expansion_response(&vid, with_nl_and_comma).unwrap();
+        assert!(r1.prompt.contains("Crisp footsteps on gravel."));
+        assert!(r1.prompt.contains("Gentle wind through pine trees."));
+        assert_eq!(
+            r1.negative_prompt.as_deref(),
+            Some("music, speech, distortion")
+        );
+
+        // 2. `negative_prompt` emitted as a JSON array of strings.
+        let array_neg =
+            r#"{"prompt": "Soft crackling hearth fire", "negative_prompt": ["music", "applause"]}"#;
+        let r2 = parse_audio_expansion_response(&vid, array_neg).unwrap();
+        assert_eq!(r2.prompt, "Soft crackling hearth fire");
+        assert_eq!(r2.negative_prompt.as_deref(), Some("music, applause"));
+
+        // 3. Unescaped inner double quotes inside prompt string.
+        let inner_quotes = r#"{"prompt": "Sharp "click" of a wooden latch followed by soft rain", "negative_prompt": "music, hiss"}"#;
+        let r3 = parse_audio_expansion_response(&vid, inner_quotes).unwrap();
+        assert_eq!(
+            r3.prompt,
+            r#"Sharp "click" of a wooden latch followed by soft rain"#
+        );
+        assert_eq!(r3.negative_prompt.as_deref(), Some("music, hiss"));
+
+        // 4. Truncated closing brace/quote.
+        let truncated = r#"{"prompt": "Footsteps echoing in stone hall", "negative_prompt": "music, distortion"#;
+        let r4 = parse_audio_expansion_response(&vid, truncated).unwrap();
+        assert_eq!(r4.prompt, "Footsteps echoing in stone hall");
+        assert_eq!(r4.negative_prompt.as_deref(), Some("music, distortion"));
+
+        // 5. Empty prompt field returns a clean single-line diagnostic (no trailing colon/newline).
+        let empty_prompt = r#"{"prompt": "", "negative_prompt": "music"}"#;
+        let err = parse_audio_expansion_response(&vid, empty_prompt).unwrap_err();
+        assert!(!err.contains('\n'));
+        assert!(err.contains("empty or missing `prompt`"));
+    }
+
+    #[test]
     fn reference_tags_audio_fallbacks_and_bark_duration_work() {
         let mut qwen_edit = WorkItem::new_image("wi-qe", "Edit");
         qwen_edit.adapter = ModelAdapter::QwenImageEdit;

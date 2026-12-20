@@ -394,15 +394,44 @@ fn request_chat_expansion(
     let (system_prompt, user_prompt) =
         build_expansion_messages_with_context(item, None, upstream_prompt);
     let rf = expansion_response_format(item);
-    let resp_text = post_chat_completion(port, cfg, system_prompt, user_prompt, rf, server)?;
-    parse_chat_completion_body(item, &resp_text).map_err(|msg| ExpansionFailure {
-        summary: msg,
-        details: format!(
-            "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
-            server.stderr_tail()
-        ),
-        exit_code: None,
-    })
+    let has_rf = rf.is_some();
+    let resp_text = post_chat_completion(
+        port,
+        cfg,
+        system_prompt.clone(),
+        user_prompt.clone(),
+        rf,
+        server,
+    )?;
+    match parse_chat_completion_body(item, &resp_text) {
+        Ok(res) => Ok(res),
+        Err(first_err) if has_rf => {
+            // Some GGUF chat templates clash with `llama-server`'s GBNF `json_schema` grammar
+            // (emitting empty or malformed JSON); retry once unconstrained before failing.
+            if let Ok(retry_text) =
+                post_chat_completion(port, cfg, system_prompt, user_prompt, None, server)
+                && let Ok(res) = parse_chat_completion_body(item, &retry_text)
+            {
+                return Ok(res);
+            }
+            Err(ExpansionFailure {
+                summary: first_err,
+                details: format!(
+                    "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+                    server.stderr_tail()
+                ),
+                exit_code: None,
+            })
+        }
+        Err(msg) => Err(ExpansionFailure {
+            summary: msg,
+            details: format!(
+                "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+                server.stderr_tail()
+            ),
+            exit_code: None,
+        }),
+    }
 }
 
 fn request_audio_chat_expansion(
@@ -413,15 +442,43 @@ fn request_audio_chat_expansion(
 ) -> Result<ExpandedPromptResult, ExpansionFailure> {
     let (system_prompt, user_prompt) = build_audio_expansion_messages(item);
     let rf = audio_expansion_response_format(item);
-    let resp_text = post_chat_completion(port, cfg, system_prompt, user_prompt, rf, server)?;
-    parse_audio_chat_completion_body(item, &resp_text).map_err(|msg| ExpansionFailure {
-        summary: msg,
-        details: format!(
-            "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
-            server.stderr_tail()
-        ),
-        exit_code: None,
-    })
+    let has_rf = rf.is_some();
+    let resp_text = post_chat_completion(
+        port,
+        cfg,
+        system_prompt.clone(),
+        user_prompt.clone(),
+        rf,
+        server,
+    )?;
+    match parse_audio_chat_completion_body(item, &resp_text) {
+        Ok(res) => Ok(res),
+        Err(first_err) if has_rf => {
+            // Retry once without `response_format` in case the GGUF template clashed with GBNF.
+            if let Ok(retry_text) =
+                post_chat_completion(port, cfg, system_prompt, user_prompt, None, server)
+                && let Ok(res) = parse_audio_chat_completion_body(item, &retry_text)
+            {
+                return Ok(res);
+            }
+            Err(ExpansionFailure {
+                summary: first_err,
+                details: format!(
+                    "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+                    server.stderr_tail()
+                ),
+                exit_code: None,
+            })
+        }
+        Err(msg) => Err(ExpansionFailure {
+            summary: msg,
+            details: format!(
+                "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+                server.stderr_tail()
+            ),
+            exit_code: None,
+        }),
+    }
 }
 
 /// Runs Phase 1 prompt expansion for all steps in `steps` where `item.expand_prompt` or

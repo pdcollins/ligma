@@ -968,29 +968,261 @@ pub fn extract_first_json_object(text: &str) -> Option<&str> {
     None
 }
 
+/// Repairs common local-LLM JSON formatting glitches: raw unescaped control chars (`\n`, `\r`,
+/// `\t`) inside quoted string literals and trailing commas before `}` or `]`.
+fn sanitize_llm_json(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 16);
+    let mut in_string = false;
+    let mut after_backslash = false;
+
+    for ch in raw.chars() {
+        if in_string {
+            if after_backslash {
+                after_backslash = false;
+                escaped.push(ch);
+            } else if ch == '\\' {
+                after_backslash = true;
+                escaped.push(ch);
+            } else if ch == '"' {
+                in_string = false;
+                escaped.push(ch);
+            } else if ch == '\n' {
+                escaped.push_str("\\n");
+            } else if ch == '\r' {
+                escaped.push_str("\\r");
+            } else if ch == '\t' {
+                escaped.push_str("\\t");
+            } else if (ch as u32) < 0x20 {
+                escaped.push(' ');
+            } else {
+                escaped.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            escaped.push(ch);
+        }
+    }
+
+    // Strip trailing commas immediately before `}` or `]` outside string literals.
+    let chars: Vec<char> = escaped.chars().collect();
+    let mut out = String::with_capacity(escaped.len());
+    in_string = false;
+    after_backslash = false;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if in_string {
+            if after_backslash {
+                after_backslash = false;
+            } else if ch == '\\' {
+                after_backslash = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            out.push(ch);
+        } else {
+            if ch == '"' {
+                in_string = true;
+                out.push(ch);
+                continue;
+            }
+            if ch == ',' {
+                let mut look = idx + 1;
+                while look < chars.len() && chars[look].is_whitespace() {
+                    look += 1;
+                }
+                if look < chars.len() && matches!(chars[look], '}' | ']') {
+                    continue;
+                }
+            }
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+fn value_as_prompt_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Array(arr) => {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(|el| el.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(", "))
+        }
+        _ => None,
+    }
+}
+
+fn extract_prompt_result_from_json_value(val: &serde_json::Value) -> Option<ExpandedPromptResult> {
+    let obj = val.as_object()?;
+    let prompt = obj
+        .get("prompt")
+        .or_else(|| obj.get("positive_prompt"))
+        .or_else(|| obj.get("audio_prompt"))
+        .or_else(|| obj.get("expanded_prompt"))
+        .and_then(value_as_prompt_string)?;
+    let negative_prompt = obj
+        .get("negative_prompt")
+        .or_else(|| obj.get("negative"))
+        .and_then(value_as_prompt_string);
+    Some(ExpandedPromptResult {
+        prompt,
+        negative_prompt,
+    })
+}
+
+fn unescape_loose_json_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Recovers `prompt` and optional `negative_prompt` from slightly malformed `{ ... }` JSON
+/// (e.g., unescaped inner double quotes or truncated closing brace/quote) by locating key
+/// boundaries directly.
+fn extract_prompt_and_negative_fields_loosely(text: &str) -> Option<ExpandedPromptResult> {
+    fn find_key_value_start(haystack: &str, keys: &[&str]) -> Option<(usize, usize)> {
+        for key in keys {
+            let needle = format!("\"{key}\"");
+            if let Some(pos) = haystack.find(&needle) {
+                let mut rest_idx = pos + needle.len();
+                let bytes = haystack.as_bytes();
+                while rest_idx < bytes.len() && bytes[rest_idx].is_ascii_whitespace() {
+                    rest_idx += 1;
+                }
+                if rest_idx < bytes.len() && bytes[rest_idx] == b':' {
+                    rest_idx += 1;
+                    while rest_idx < bytes.len() && bytes[rest_idx].is_ascii_whitespace() {
+                        rest_idx += 1;
+                    }
+                    if rest_idx < bytes.len() && bytes[rest_idx] == b'"' {
+                        return Some((pos, rest_idx + 1));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn trim_field_slice(mut slice: &str) -> String {
+        slice = slice.trim();
+        slice = slice.trim_end_matches('}').trim();
+        slice = slice.trim_end_matches(',').trim();
+        if let Some(stripped) = slice.strip_suffix('"') {
+            slice = stripped;
+        }
+        unescape_loose_json_string(slice)
+    }
+
+    let (p_key_pos, p_val_start) = find_key_value_start(
+        text,
+        &[
+            "prompt",
+            "positive_prompt",
+            "audio_prompt",
+            "expanded_prompt",
+        ],
+    )?;
+    let neg_match = find_key_value_start(text, &["negative_prompt", "negative"]);
+
+    let (prompt_raw, neg_raw) = match neg_match {
+        Some((n_key_pos, n_val_start)) if p_key_pos < n_key_pos => {
+            (&text[p_val_start..n_key_pos], Some(&text[n_val_start..]))
+        }
+        Some((_, n_val_start)) => (&text[p_val_start..], Some(&text[n_val_start..p_key_pos])),
+        None => (&text[p_val_start..], None),
+    };
+
+    let prompt = trim_field_slice(prompt_raw);
+    if prompt.is_empty() {
+        return None;
+    }
+    let negative_prompt = neg_raw.map(trim_field_slice).filter(|s| !s.is_empty());
+    Some(ExpandedPromptResult {
+        prompt,
+        negative_prompt,
+    })
+}
+
+fn compact_snippet(s: &str, max_chars: usize) -> String {
+    let single_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = single_line.chars().take(max_chars).collect();
+    if single_line.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 fn parse_prompt_and_negative_json_or_prose(cleaned: &str) -> Result<ExpandedPromptResult, String> {
     let json_candidate = extract_first_json_object(cleaned).unwrap_or(cleaned);
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate)
-        && let Some(obj) = val.as_object()
-        && let Some(p) = obj.get("prompt").and_then(|v| v.as_str())
-        && !p.trim().is_empty()
-    {
-        let neg = obj
-            .get("negative_prompt")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        return Ok(ExpandedPromptResult {
-            prompt: p.trim().to_owned(),
-            negative_prompt: neg,
-        });
+
+    // 1. Strict JSON parse.
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate) {
+        if let Some(res) = extract_prompt_result_from_json_value(&val) {
+            return Ok(res);
+        }
+        if val.is_object() {
+            let preview = compact_snippet(json_candidate, 140);
+            return Err(format!(
+                "local LLM returned JSON with an empty or missing `prompt` field ({preview})"
+            ));
+        }
     }
-    // Reject malformed JSON containing `"negative_prompt"` instead of silently feeding raw broken
-    // JSON (including negative terms!) as the positive diffusion prompt.
-    if cleaned.starts_with('{') && cleaned.contains("\"negative_prompt\"") {
+
+    // 2. Sanitized JSON parse (fixes unescaped newlines/tabs in strings & trailing commas).
+    let sanitized = sanitize_llm_json(json_candidate);
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&sanitized) {
+        if let Some(res) = extract_prompt_result_from_json_value(&val) {
+            return Ok(res);
+        }
+        if val.is_object() {
+            let preview = compact_snippet(&sanitized, 140);
+            return Err(format!(
+                "local LLM returned JSON with an empty or missing `prompt` field ({preview})"
+            ));
+        }
+    }
+
+    // 3. Key-boundary recovery (fixes unescaped inner quotes or truncated closing `}`).
+    if (cleaned.starts_with('{') || cleaned.contains("\"prompt\""))
+        && let Some(res) = extract_prompt_and_negative_fields_loosely(cleaned)
+    {
+        return Ok(res);
+    }
+
+    // Reject unrecoverable JSON objects instead of silently feeding raw broken JSON
+    // (including negative terms!) as the positive diffusion prompt.
+    if cleaned.starts_with('{')
+        && (cleaned.contains("\"negative_prompt\"") || cleaned.contains("\"prompt\""))
+    {
+        let preview = compact_snippet(cleaned, 140);
         return Err(format!(
-            "local LLM returned malformed JSON for prompt + negative_prompt:\n{cleaned}"
+            "local LLM returned malformed JSON for prompt + negative_prompt ({preview})"
         ));
     }
     Ok(ExpandedPromptResult {
