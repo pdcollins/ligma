@@ -229,11 +229,11 @@ def run_audio(
         )
 
     audio_tuning = dict(audio_cfg.get("tuning") or {})
-    prompt = resolve_audio_prompt_text(project_root, audio_cfg) or resolve_prompt_text(project_root, item)
+    prompt = resolve_audio_prompt_text(item, audio_cfg) or resolve_prompt_text(project_root, item)
     neg = resolve_audio_negative_prompt(audio_cfg) or "distortion, noise, harsh, low quality"
 
     fps = 24
-    duration_s = target_audio_duration(video_meta, max_seconds=12.0)
+    duration_s = min(12.0, target_audio_duration(audio_cfg, video_meta))
     raw_frames = max(25, int(round(duration_s * fps)))
     num_frames = ((raw_frames - 1 + 4) // 8) * 8 + 1
     width, height = 512, 320

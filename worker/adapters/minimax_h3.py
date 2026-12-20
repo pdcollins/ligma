@@ -296,11 +296,11 @@ def run_audio(
         raise CancelledError("cancelled before MiniMax-H3 audio generation")
 
     audio_tuning = dict(audio_cfg.get("tuning") or {})
-    prompt = resolve_audio_prompt_text(project_root, audio_cfg)
+    prompt = resolve_audio_prompt_text(item, audio_cfg)
     if not prompt:
         prompt = resolve_prompt_text(project_root, item)
 
-    duration_s = target_audio_duration(video_meta, max_seconds=15.0)
+    duration_s = min(15.0, target_audio_duration(audio_cfg, video_meta))
     num_frames = snap_minimax_frames(int(round(duration_s * MINIMAX_H3_FPS)))
     steps = int(audio_tuning.get("steps") or 50)
     seed = int(audio_tuning.get("seed") or 42)

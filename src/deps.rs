@@ -152,7 +152,13 @@ for m in mods:
     try:
         mod = __import__(m)
         ver = getattr(mod, "__version__", "installed")
-        if m == "torch":
+        if m == "mmaudio":
+            __import__("mmaudio.eval_utils")
+            __import__("mmaudio.model.flow_matching")
+            __import__("mmaudio.model.networks")
+            __import__("mmaudio.model.utils.features_utils")
+            out[m] = str(ver)
+        elif m == "torch":
             cuda = getattr(mod.cuda, "is_available", lambda: False)()
             mps = hasattr(mod.backends, "mps") and mod.backends.mps.is_available()
             tag = "cuda" if cuda else ("mps" if mps else "cpu")
@@ -923,6 +929,8 @@ pub fn install_dependencies_blocking<F>(
         "pip",
         "install",
         "--upgrade",
+        "colorlog",
+        "omegaconf",
         "einops",
         "open-clip-torch",
         "timm",

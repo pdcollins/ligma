@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -38,9 +40,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         from mmaudio.model.networks import get_my_mmaudio
         from mmaudio.model.utils.features_utils import FeaturesUtils
     except ImportError as exc:
+        if exc.name == "mmaudio":
+            raise RuntimeError(
+                "MMAudio requires the `mmaudio` Python package. Open Settings -> Runtime Dependencies "
+                "and click Install / Update Dependencies."
+            ) from exc
         raise RuntimeError(
-            "MMAudio requires the `mmaudio` Python package. Install it in .venv via: "
-            "`.venv/bin/pip install git+https://github.com/hkchengrex/MMAudio.git`"
+            f"MMAudio is missing a runtime dependency ({exc}). Open Settings -> Runtime Dependencies "
+            "and click Install / Update Dependencies to install it."
         ) from exc
 
     device = pick_device(torch, system)
@@ -48,7 +55,49 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     configure_torch_runtime(torch, system, device)
 
     variant = _variant_from_model_id(model_id)
-    model_cfg = all_model_cfg[variant]
+    base_cfg = all_model_cfg[variant]
+
+    # Store MMAudio weights inside HF cache rather than relative `./weights` in the app CWD,
+    # and reuse any weights already cached under `hkchengrex/MMAudio` if available.
+    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    cache_root = hf_home / "mmaudio"
+    weights_dir = cache_root / "weights"
+    ext_dir = cache_root / "ext_weights"
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    ext_dir.mkdir(parents=True, exist_ok=True)
+
+    def _resolve_weight(orig: Path | None, target_dir: Path, hf_subpath: str | None = None) -> Path | None:
+        if orig is None:
+            return None
+        dest = target_dir / orig.name
+        if dest.is_file():
+            return dest
+        if hf_subpath:
+            try:
+                from huggingface_hub import hf_hub_download
+
+                cached = hf_hub_download(repo_id=model_id, filename=hf_subpath, local_files_only=True)
+                if Path(cached).is_file():
+                    return Path(cached)
+            except Exception:
+                pass
+        return dest
+
+    model_cfg = dataclasses.replace(
+        base_cfg,
+        model_path=_resolve_weight(base_cfg.model_path, weights_dir, f"weights/{base_cfg.model_path.name}"),
+        vae_path=_resolve_weight(base_cfg.vae_path, ext_dir, f"ext_weights/{base_cfg.vae_path.name}"),
+        bigvgan_16k_path=_resolve_weight(
+            base_cfg.bigvgan_16k_path,
+            ext_dir,
+            f"ext_weights/{base_cfg.bigvgan_16k_path.name}" if base_cfg.bigvgan_16k_path else None,
+        ),
+        synchformer_ckpt=_resolve_weight(
+            base_cfg.synchformer_ckpt,
+            ext_dir,
+            f"ext_weights/{base_cfg.synchformer_ckpt.name}",
+        ),
+    )
     model_cfg.download_if_needed()
 
     net = get_my_mmaudio(model_cfg.model_name).to(device, dtype).eval()
@@ -110,7 +159,7 @@ def run_audio(
     sync_frames = None
     if video_path is not None and video_path.is_file():
         on_progress(1, 3, "Audio (MMAudio) extracting video frames & sync features...")
-        video_info = load_video(video_path, duration_s)
+        video_info = load_video(video_path, duration_s, load_all_frames=False)
         clip_frames = video_info.clip_frames.unsqueeze(0)
         sync_frames = video_info.sync_frames.unsqueeze(0)
         duration_s = float(video_info.duration_sec)
