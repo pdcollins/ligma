@@ -1160,3 +1160,89 @@ fn client_remote_queue_card_and_fixed_width_resource_meters_work() {
     assert!(cancel_flag.load(Ordering::Relaxed));
     assert_eq!(rt.state.remote_queue[0].phase, JobPhase::Cancelled);
 }
+
+#[test]
+fn hf_suggested_models_defaults_to_none_and_expands_for_hardware_tier() {
+    use crate::hardware::{GpuBackend, HardwareProfile, HardwareTier};
+    use crate::hf::suggested::SuggestedTierFilter;
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    let init_state = State {
+        active_menu: Some(MenuTab::HuggingFace),
+        hardware: Some(HardwareProfile {
+            backend: GpuBackend::Cuda,
+            gpu_name: Some("NVIDIA GeForce RTX 3080 Ti".to_owned()),
+            vram_mb: 12_288,
+            system_ram_mb: 65_536,
+            compute_cap: Some((8, 6)),
+            supports_bf16: true,
+            supports_fp8: false,
+            unified_memory: false,
+            tier: HardwareTier::MidVram,
+        }),
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+    rt.frame(0.0);
+
+    // Suggested section sits between Search & Download and Downloaded Models.
+    let search_y = rt.find("hf-search-section").expect("hf-search-section").1;
+    let suggested_y = rt
+        .find("hf-suggested-section")
+        .expect("hf-suggested-section")
+        .1;
+    let cache_y = rt.find("hf-cache-section").expect("hf-cache-section").1;
+    assert!(search_y < suggested_y && suggested_y < cache_y);
+
+    // Default filter is None, so no suggested model cards are shown.
+    assert_eq!(rt.state.hf_suggested_filter, SuggestedTierFilter::None);
+    assert!(rt.find("hf-suggested-list").is_none());
+
+    // Clicking Auto expands open-weight image + text models for the detected MidVram tier.
+    let (ax, ay) = rt.find("hf-suggested-auto").expect("hf-suggested-auto");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(0.016);
+
+    assert_eq!(rt.state.hf_suggested_filter, SuggestedTierFilter::Auto);
+    assert!(rt.find("hf-suggested-list").is_some());
+    assert!(rt.find("hf-suggested-item-0").is_some());
+    assert!(rt.find("hf-suggested-item-1").is_some());
+    assert!(rt.find("hf-suggested-download-0").is_some());
+
+    // Clicking None collapses the list again.
+    let (nx, ny) = rt.find("hf-suggested-none").expect("hf-suggested-none");
+    rt.pointer_down(nx, ny);
+    rt.pointer_up(nx, ny);
+    rt.frame(0.032);
+
+    assert_eq!(rt.state.hf_suggested_filter, SuggestedTierFilter::None);
+    assert!(rt.find("hf-suggested-list").is_none());
+}
+
+#[test]
+fn help_drawer_renders_markdown_without_raw_delimiters() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    let init_state = State {
+        active_menu: Some(MenuTab::Help),
+        kb_article_id: "local-llm".to_owned(),
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+    rt.frame(0.0);
+
+    let a11y = rt.accessibility_json().to_string();
+    assert!(a11y.contains("Expand Now"));
+    assert!(!a11y.contains("**Expand Now**"));
+    assert!(!a11y.contains("`llama-server`"));
+}

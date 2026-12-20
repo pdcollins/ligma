@@ -12,6 +12,7 @@ use crate::hardware::{HardwareProfile, PreflightWarning, SystemUsageSnapshot};
 use crate::hf::auth::HfAuthState;
 use crate::hf::cache::{CachedModel, ModelCategory};
 use crate::hf::hub::{DownloadEvent, DownloadState, HubModelResult};
+use crate::hf::suggested::SuggestedTierFilter;
 use crate::icons::{ICON_FOLDER, ICON_HELP, ICON_SETTINGS};
 use crate::network::{
     DiscoveredServer, JobCoordinator, LanServerHandle, LanSetupReport, LocalNodeSnapshot,
@@ -497,6 +498,7 @@ pub(crate) struct State {
     pub(crate) hf_search_results: Vec<HubModelResult>,
     pub(crate) hf_search_error: Option<String>,
     pub(crate) hf_search_latest: Option<Latest<SearchReply>>,
+    pub(crate) hf_suggested_filter: SuggestedTierFilter,
     pub(crate) hf_download: DownloadState,
     pub(crate) tour_open: bool,
     pub(crate) tour_step: usize,
@@ -634,6 +636,7 @@ impl Default for State {
             hf_search_results: Vec::new(),
             hf_search_error: None,
             hf_search_latest: None,
+            hf_suggested_filter: SuggestedTierFilter::None,
             hf_download: DownloadState::Idle,
             tour_open: false,
             tour_step: 0,

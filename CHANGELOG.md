@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **New-User Experience Improvements:**
+  - **Hardware-Aware Suggested Models (Hugging Face Drawer):** Added a compact `Suggested Models` section between `Search & Download` and `Downloaded Models` (`None` by default, with `Auto` hardware detection and manual VRAM tier pills) recommending curated open-weight, ungated image and text GGUF models that require no Hugging Face login.
+  - **Markdown Rendering in Built-in Knowledge Base:** Replaced raw plain-text rendering in the in-app Knowledge Base with styled Markdown (`**bold**`, `*italic*`, inline monospace `` `code` `` pills, hanging-indent bullet/nested/numbered lists, headings, and fenced code blocks).
 - **Expanded Hugging Face Image & Video Model Support (11 New Adapters):** Added full end-to-end support (Python `diffusers` adapters, Rust `ModelAdapter` auto-inference, model-aware resolution/step/guidance/frame presets, img2img `strength` slider, VRAM preflight & auto-adjust rules, HF cache categorization, Phase 0 Vision I2T & Phase 1 Local LLM prompt-expansion guides, and Knowledge Base docs) for:
   - **Image:** `FLUX.1` (`dev` / `schnell` / `Kontext-dev`), `FLUX.2-dev` (`4-bit NF4`), `Stable Diffusion XL` (`SDXL` + community fine-tunes), `Stable Diffusion 3.5` (`Large` / `Large-Turbo` / `Medium`), `Stable Diffusion 1.5`, `Z-Image` / `Z-Image-Turbo`, `Qwen-Image` / `Qwen-Image-2.1`, and `HiDream-I1` (`Full` / `Dev` / `Fast`).
   - **Video:** `Lightricks LTX-2 / 2.3 / 2.5` (including native synchronized video + stereo audio MP4 export and `8n+1` frame alignment) & `LTX-Video`, `Tencent HunyuanVideo-1.5` & `HunyuanVideo`, and `CogVideoX` / `CogVideoX1.5`.

@@ -13,6 +13,7 @@ use crate::hardware::{
 use crate::hf::auth::{HfAuthState, TokenSource};
 use crate::hf::cache::{CachedModel, ModelCategory};
 use crate::hf::hub::{DownloadState, HubModelResult};
+use crate::hf::suggested::SuggestedTierFilter;
 use crate::network::{self, JobPhase, LanSetupReport, QueuedJobSummary, ServerInfo};
 use crate::project::{InputRole, OffloadMode, Project, ProjectHandle, WorkInput, WorkItem};
 use crate::queue::WorkItemRunState;
@@ -218,7 +219,26 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gated: false,
             },
         ];
+        s.hardware =
+            crate::hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536);
         s.status_text = "HF cache: 3 models found".to_owned();
+    }),
+    ("hf-suggested", |s| {
+        let proj = demo_orange_cat_project();
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("img-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(14.0, 14_336, 65_536, Some((12.0, 2_048, 12_288)));
+        s.active_menu = Some(MenuTab::HuggingFace);
+        s.drawer_width = 360.0;
+        s.hardware =
+            crate::hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536);
+        s.hf_suggested_filter = SuggestedTierFilter::Auto;
+        s.status_text = "Suggested open-weight models for Mid VRAM (10–16 GB)".to_owned();
     }),
     ("hf-scanning", |s| {
         s.active_menu = Some(MenuTab::HuggingFace);

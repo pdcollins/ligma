@@ -1,11 +1,252 @@
-//! In-app searchable Knowledge Base wiki drawer.
+//! In-app searchable Knowledge Base wiki drawer with Markdown rendering.
 
 use rune::tok::{Theme, radius, type_};
-use rune::{Color, Cursor, El, col, el, hairline, row, text};
+use rune::{Color, Cursor, El, Span, col, el, hairline, rich, row, text};
 
 use crate::State;
 use crate::docs_kb;
 use crate::ui::widgets::{field_input, tip};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MdBlock {
+    Heading { level: u8, text: String },
+    Paragraph(String),
+    Bullet { indent: usize, text: String },
+    Ordered { marker: String, text: String },
+    CodeBlock(String),
+}
+
+fn parse_ordered_prefix(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
+        Some((&s[..=i], &s[i + 2..]))
+    } else {
+        None
+    }
+}
+
+fn parse_bullet_prefix(line: &str) -> Option<(usize, &str)> {
+    let leading_spaces = line.len() - line.trim_start_matches(' ').len();
+    let trimmed = &line[leading_spaces..];
+    let rest = trimmed
+        .strip_prefix("• ")
+        .or_else(|| trimmed.strip_prefix("- "))
+        .or_else(|| trimmed.strip_prefix("* "))?;
+    Some((leading_spaces / 2, rest))
+}
+
+fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
+    let mut blocks = Vec::new();
+    let mut in_code = false;
+    let mut code_lines: Vec<&str> = Vec::new();
+    let mut para_lines: Vec<&str> = Vec::new();
+
+    let flush_para = |para_lines: &mut Vec<&str>, blocks: &mut Vec<MdBlock>| {
+        if !para_lines.is_empty() {
+            blocks.push(MdBlock::Paragraph(para_lines.join(" ")));
+            para_lines.clear();
+        }
+    };
+
+    for raw_line in input.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            flush_para(&mut para_lines, &mut blocks);
+            if in_code {
+                blocks.push(MdBlock::CodeBlock(code_lines.join("\n")));
+                code_lines.clear();
+                in_code = false;
+            } else {
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_lines.push(raw_line);
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_para(&mut para_lines, &mut blocks);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            flush_para(&mut para_lines, &mut blocks);
+            blocks.push(MdBlock::Heading {
+                level: 3,
+                text: rest.to_owned(),
+            });
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            flush_para(&mut para_lines, &mut blocks);
+            blocks.push(MdBlock::Heading {
+                level: 2,
+                text: rest.to_owned(),
+            });
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            flush_para(&mut para_lines, &mut blocks);
+            blocks.push(MdBlock::Heading {
+                level: 1,
+                text: rest.to_owned(),
+            });
+            continue;
+        }
+        if let Some((indent, rest)) = parse_bullet_prefix(raw_line) {
+            flush_para(&mut para_lines, &mut blocks);
+            blocks.push(MdBlock::Bullet {
+                indent,
+                text: rest.to_owned(),
+            });
+            continue;
+        }
+        if let Some((marker, rest)) = parse_ordered_prefix(trimmed) {
+            flush_para(&mut para_lines, &mut blocks);
+            blocks.push(MdBlock::Ordered {
+                marker: marker.to_owned(),
+                text: rest.to_owned(),
+            });
+            continue;
+        }
+        para_lines.push(trimmed);
+    }
+
+    if in_code && !code_lines.is_empty() {
+        blocks.push(MdBlock::CodeBlock(code_lines.join("\n")));
+    }
+    flush_para(&mut para_lines, &mut blocks);
+    blocks
+}
+
+/// Parses inline Markdown (`code`, **bold**, *italic*) into plain text and Rune [`Span`]s.
+fn parse_inline_markdown(input: &str, t: Theme) -> (String, Vec<Span>) {
+    let mut out = String::with_capacity(input.len());
+    let mut spans = Vec::new();
+    let mut i = 0;
+
+    while i < input.len() {
+        let rest = &input[i..];
+
+        // Inline code: `...`
+        if let Some(after_tick) = rest.strip_prefix('`')
+            && let Some(end_rel) = after_tick.find('`')
+            && end_rel > 0
+        {
+            let code = &after_tick[..end_rel];
+            let start = out.len();
+            out.push_str(code);
+            let end = out.len();
+            spans.push(
+                Span::new(start, end)
+                    .mono()
+                    .size(12.0)
+                    .color(t.text)
+                    .bg(t.control_track, 2.0),
+            );
+            i += 1 + end_rel + 1;
+            continue;
+        }
+
+        // Bold: **...**
+        if let Some(after_stars) = rest.strip_prefix("**")
+            && let Some(end_rel) = after_stars.find("**")
+            && end_rel > 0
+        {
+            let inner = &after_stars[..end_rel];
+            let start = out.len();
+            out.push_str(inner);
+            let end = out.len();
+            spans.push(Span::new(start, end).bold().color(t.text));
+            i += 2 + end_rel + 2;
+            continue;
+        }
+
+        // Italic: *...* (must not start with space or '*')
+        if let Some(after_star) = rest.strip_prefix('*')
+            && !after_star.starts_with('*')
+            && !after_star.starts_with(' ')
+            && let Some(end_rel) = after_star.find('*')
+            && end_rel > 0
+            && !after_star[..end_rel].ends_with(' ')
+        {
+            let inner = &after_star[..end_rel];
+            let start = out.len();
+            out.push_str(inner);
+            let end = out.len();
+            spans.push(Span::new(start, end).italic());
+            i += 1 + end_rel + 1;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, spans)
+}
+
+fn render_inline_md(input: &str, t: Theme) -> El {
+    let (plain, spans) = parse_inline_markdown(input, t);
+    rich(plain, spans)
+        .font(type_::BODY)
+        .color(t.text_secondary)
+        .selectable(true)
+}
+
+fn render_markdown_body(body: &str, t: Theme, accent: Color) -> El {
+    let mut container = col().w_full().gap(6.0);
+    for block in parse_markdown_blocks(body) {
+        let node = match block {
+            MdBlock::Heading { level, text: h } => {
+                let style = if level <= 1 {
+                    type_::TITLE
+                } else {
+                    type_::LABEL
+                };
+                text(h).font(style).color(t.text).wrap()
+            }
+            MdBlock::Paragraph(p) => render_inline_md(&p, t).w_full(),
+            MdBlock::Bullet { indent, text: item } => {
+                let is_nested = indent > 0;
+                let glyph = if is_nested { "◦" } else { "•" };
+                let glyph_color = if is_nested { t.text_secondary } else { accent };
+                row()
+                    .w_full()
+                    .pl(if is_nested { 14.0 } else { 2.0 })
+                    .gap(6.0)
+                    .child(text(glyph).font(type_::BODY).color(glyph_color))
+                    .child(render_inline_md(&item, t).grow(1.0).min_w(0.0))
+            }
+            MdBlock::Ordered { marker, text: item } => row()
+                .w_full()
+                .pl(2.0)
+                .gap(6.0)
+                .child(text(marker).font(type_::MONO_CAPTION).color(accent))
+                .child(render_inline_md(&item, t).grow(1.0).min_w(0.0)),
+            MdBlock::CodeBlock(code) => el()
+                .w_full()
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    text(code)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text)
+                        .wrap()
+                        .selectable(true),
+                ),
+        };
+        container = container.child(node);
+    }
+    container
+}
 
 pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
@@ -107,7 +348,7 @@ pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         .key(format!("kb-article-{}", active_article.id))
         .w_full()
         .padding(12.0)
-        .gap(10.0)
+        .gap(12.0)
         .radius(radius::MD)
         .fill(t.bg)
         .border(1.0, t.card_border)
@@ -123,26 +364,16 @@ pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                 .color(t.text)
                 .wrap(),
         )
-        .child(
-            text(active_article.summary)
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .wrap(),
-        )
+        .child(render_inline_md(active_article.summary, t).w_full())
         .child(hairline(t.separator));
 
     for sec in active_article.sections {
         page = page.child(
             col()
                 .w_full()
-                .gap(4.0)
+                .gap(6.0)
                 .child(text(sec.heading).font(type_::LABEL).color(t.text).wrap())
-                .child(
-                    text(sec.body)
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
-                ),
+                .child(render_markdown_body(sec.body, t, accent)),
         );
     }
 
@@ -191,4 +422,82 @@ pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         .child(search_box)
         .child(toc)
         .child(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::tok;
+
+    #[test]
+    fn parses_inline_code_bold_and_italic_without_raw_delimiters() {
+        let t = tok::theme(true);
+        let (plain, spans) = parse_inline_markdown(
+            "Use `diffusers` with **Expand Now** and *italic* (`*mmproj*.gguf`).",
+            t,
+        );
+        assert_eq!(
+            plain,
+            "Use diffusers with Expand Now and italic (*mmproj*.gguf)."
+        );
+        assert_eq!(spans.len(), 4);
+        assert!(spans[0].mono);
+        assert_eq!(
+            &plain[spans[0].start as usize..spans[0].end as usize],
+            "diffusers"
+        );
+        assert_eq!(spans[1].weight, Some(600.0));
+        assert_eq!(
+            &plain[spans[1].start as usize..spans[1].end as usize],
+            "Expand Now"
+        );
+        assert!(spans[2].italic);
+        assert_eq!(
+            &plain[spans[2].start as usize..spans[2].end as usize],
+            "italic"
+        );
+        assert!(spans[3].mono);
+        assert_eq!(
+            &plain[spans[3].start as usize..spans[3].end as usize],
+            "*mmproj*.gguf"
+        );
+    }
+
+    #[test]
+    fn parses_paragraphs_bullets_nested_bullets_ordered_and_code_blocks() {
+        let sample = concat!(
+            "Intro line.\n",
+            "• Top bullet\n",
+            "  - Nested item\n",
+            "1. First step\n",
+            "2. Second step\n",
+            "```\n",
+            "cargo test\n",
+            "```",
+        );
+        let blocks = parse_markdown_blocks(sample);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Paragraph("Intro line.".to_owned()),
+                MdBlock::Bullet {
+                    indent: 0,
+                    text: "Top bullet".to_owned(),
+                },
+                MdBlock::Bullet {
+                    indent: 1,
+                    text: "Nested item".to_owned(),
+                },
+                MdBlock::Ordered {
+                    marker: "1.".to_owned(),
+                    text: "First step".to_owned(),
+                },
+                MdBlock::Ordered {
+                    marker: "2.".to_owned(),
+                    text: "Second step".to_owned(),
+                },
+                MdBlock::CodeBlock("cargo test".to_owned()),
+            ]
+        );
+    }
 }

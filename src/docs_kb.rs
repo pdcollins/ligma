@@ -173,11 +173,13 @@ pub const KB_ARTICLES: &[KbArticle] = &[
         sections: &[
             KbSection {
                 heading: "Device & Precision (dtype)",
-                body: "• Device (`Auto`, `CUDA`, `MPS`, `CPU`): Auto picks CUDA on Linux NVIDIA or MPS on Apple Silicon.\n\
-• Precision (`bfloat16`, `float16`, `float32`):\n\
-  - `bfloat16` (Recommended on RTX 30xx/40xx/50xx & M2+): Same wide dynamic range as FP32 (prevents NaN black frames) at half the memory.\n\
-  - `float16`: Best for older GPUs without native BF16 (RTX 20xx Turing, Apple M1).\n\
-  - `float32`: Double the VRAM, much slower—rarely needed except internally for Wan's VAE (handled automatically).",
+                body: concat!(
+                    "• Device (`Auto`, `CUDA`, `MPS`, `CPU`): Auto picks CUDA on Linux NVIDIA or MPS on Apple Silicon.\n",
+                    "• Precision (`bfloat16`, `float16`, `float32`):\n",
+                    "  - `bfloat16` (Recommended on RTX 30xx/40xx/50xx & M2+): Same wide dynamic range as FP32 (prevents NaN black frames) at half the memory.\n",
+                    "  - `float16`: Best for older GPUs without native BF16 (RTX 20xx Turing, Apple M1).\n",
+                    "  - `float32`: Double the VRAM, much slower—rarely needed except internally for Wan's VAE (handled automatically).",
+                ),
             },
             KbSection {
                 heading: "VRAM Offload & Quantization",
@@ -224,7 +226,7 @@ When you run the queue, ligma automatically sorts dependencies in topological or
                 body: "• Preview Zoom & Pan: Scroll the mouse wheel or use the `-` / slider / `+` / `Reset` controls on the Preview bar (`100%`–`600%`). When zoomed in, left-click drag pans around the image or video; at `100%` fit view, dragging links the preview into work items.\n\
 • Video Previews: Generated `.mp4` / `.webm` clips decode off the UI thread with inline Play/Pause, timeline scrubbing, and zoom/pan support.\n\
 • Working Queue & Live Resource Monitor: The bottom-right Working Queue hosts Run Queue, live progress, failed Error Reports (selectable/exportable), and a live GPU / VRAM / RAM / CPU utilization bar anchored to the bottom.\n\
-• Welcome Tour & Hugging Face Sign-In: First-time users are guided through dependencies, browser-assisted Hugging Face Sign In / Account Creation, downloading a lightweight starter model (`FLUX.2-klein-4B`), and scaffolding an \"Orange Cat by the Fireplace\" test project. Relaunch the tour anytime from Settings → Welcome Tour.",
+• Welcome Tour, Suggested Models & Hugging Face Sign-In: First-time users are guided through dependencies, browser-assisted Hugging Face Sign In / Account Creation, downloading a lightweight starter model (`FLUX.2-klein-4B`), and scaffolding an \"Orange Cat by the Fireplace\" test project. In the Hugging Face drawer, **Suggested Models** (`None` by default; switch to `Auto` or any VRAM tier) lists curated open-weight image and text models that fit your hardware without requiring a Hugging Face login. Relaunch the tour anytime from Settings → Welcome Tour.",
             },
         ],
         related: &["models", "diffusion", "system-config"],

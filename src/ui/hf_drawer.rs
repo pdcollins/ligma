@@ -6,9 +6,11 @@ use rune::{
     text,
 };
 
+use crate::hardware::HardwareTier;
 use crate::hf::auth::HfAuthState;
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::{self, DownloadState};
+use crate::hf::suggested::{self, SuggestedTierFilter};
 use crate::ui::widgets::{field_input, primary_button, secondary_button, tip};
 use crate::{
     ContextMenuState, ContextMenuTarget, DELETE_COL_W, MAX_SIZE_COL_W, MIN_SIZE_COL_W, State,
@@ -228,6 +230,7 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
     }
 
     let search_section = hf_search_section(s, t, accent);
+    let suggested_section = hf_suggested_section(s, t, accent);
 
     col()
         .key("hf-drawer")
@@ -240,7 +243,281 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         )
         .child(auth_card)
         .child(search_section)
+        .child(suggested_section)
         .child(cache_section)
+}
+
+fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let detected_hw = s.effective_hardware();
+    let detected_tier = detected_hw.map(|hw| hw.tier);
+    let auto_tip = match detected_hw {
+        Some(hw) => format!(
+            "Show open-weight models matching your hardware: {}",
+            hw.tier.label()
+        ),
+        None => "Match your detected hardware tier automatically (no HF login required)".to_owned(),
+    };
+
+    let tier_bar = row()
+        .key("hf-suggested-tiers")
+        .w_full()
+        .flex_wrap()
+        .gap(4.0)
+        .child(hf_suggested_pill(
+            "hf-suggested-none",
+            "None",
+            SuggestedTierFilter::None,
+            s.hf_suggested_filter == SuggestedTierFilter::None,
+            tips,
+            "Hide suggested models",
+            t,
+            accent,
+        ))
+        .child(hf_suggested_pill(
+            "hf-suggested-auto",
+            "Auto",
+            SuggestedTierFilter::Auto,
+            s.hf_suggested_filter == SuggestedTierFilter::Auto,
+            tips,
+            auto_tip,
+            t,
+            accent,
+        ))
+        .child(hf_suggested_pill(
+            "hf-suggested-cpu",
+            "CPU",
+            SuggestedTierFilter::Tier(HardwareTier::Unsupported),
+            s.hf_suggested_filter == SuggestedTierFilter::Tier(HardwareTier::Unsupported),
+            tips,
+            "Starter open-weight models for CPU-only systems",
+            t,
+            accent,
+        ))
+        .child(hf_suggested_pill(
+            "hf-suggested-low",
+            "<10G",
+            SuggestedTierFilter::Tier(HardwareTier::LowVram),
+            s.hf_suggested_filter == SuggestedTierFilter::Tier(HardwareTier::LowVram),
+            tips,
+            "Starter open-weight models for Low VRAM (<10 GB) GPUs",
+            t,
+            accent,
+        ))
+        .child(hf_suggested_pill(
+            "hf-suggested-mid",
+            "10–16G",
+            SuggestedTierFilter::Tier(HardwareTier::MidVram),
+            s.hf_suggested_filter == SuggestedTierFilter::Tier(HardwareTier::MidVram),
+            tips,
+            "Starter open-weight models for Mid VRAM (10–16 GB) GPUs",
+            t,
+            accent,
+        ))
+        .child(hf_suggested_pill(
+            "hf-suggested-high",
+            "20–24G",
+            SuggestedTierFilter::Tier(HardwareTier::HighVram),
+            s.hf_suggested_filter == SuggestedTierFilter::Tier(HardwareTier::HighVram),
+            tips,
+            "Starter open-weight models for High VRAM (20–24 GB) GPUs",
+            t,
+            accent,
+        ))
+        .child(hf_suggested_pill(
+            "hf-suggested-workstation",
+            "32G+",
+            SuggestedTierFilter::Tier(HardwareTier::Workstation),
+            s.hf_suggested_filter == SuggestedTierFilter::Tier(HardwareTier::Workstation),
+            tips,
+            "Starter open-weight models for Workstation (32+ GB) GPUs",
+            t,
+            accent,
+        ));
+
+    let mut section = col()
+        .key("hf-suggested-section")
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("SUGGESTED MODELS")
+                        .shrink()
+                        .font(type_::SECTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(
+                    text("No login needed")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(tier_bar);
+
+    let Some(active_tier) = suggested::resolve_suggested_tier(s.hf_suggested_filter, detected_tier)
+    else {
+        return section;
+    };
+
+    let tier_caption = match (s.hf_suggested_filter, detected_hw) {
+        (SuggestedTierFilter::Auto, Some(hw)) => {
+            format!("Detected: {} · {}", hw.tier.label(), hw.summary())
+        }
+        (SuggestedTierFilter::Auto, None) => {
+            "Hardware not detected yet — showing CPU-only picks".to_owned()
+        }
+        _ => format!("Hardware tier: {}", active_tier.label()),
+    };
+
+    section = section.child(
+        text(tier_caption)
+            .key("hf-suggested-caption")
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary)
+            .wrap(),
+    );
+
+    let models = suggested::suggested_models_for_tier(active_tier);
+    let mut list = col().key("hf-suggested-list").w_full().gap(6.0);
+
+    for (idx, item) in models.iter().enumerate() {
+        let cached = s.is_model_cached(item.repo_id);
+        let downloading_this = s.hf_download.active_repo() == Some(item.repo_id);
+        let repo_for_dl = item.repo_id.to_owned();
+        let repo_for_ctx = item.repo_id.to_owned();
+
+        let right_control = if cached {
+            text("Cached")
+                .font(type_::MONO_CAPTION)
+                .color(tok::accent(4, s.config.dark_mode))
+        } else if downloading_this {
+            text("Active").font(type_::MONO_CAPTION).color(accent)
+        } else {
+            el().key(format!("hf-suggested-download-{idx}"))
+                .role("button")
+                .label(format!("Download {}", item.repo_id))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(10.0)
+                .py(4.0)
+                .radius(radius::SM)
+                .center()
+                .fill(accent)
+                .hover_fill(accent.mix(Color::WHITE, 0.14))
+                .press_fill(accent.mix(Color::BLACK, 0.14))
+                .motion(motion::SNAPPY)
+                .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
+                .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
+        };
+
+        let meta_text = format!(
+            "{} · {} · {}",
+            item.category_badge(),
+            item.summary,
+            item.size_hint
+        );
+
+        list = list.child(tip(
+            row()
+                .key(format!("hf-suggested-item-{idx}"))
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                    s.open_dropdown = None;
+                    s.context_menu = Some(ContextMenuState {
+                        target: ContextMenuTarget::HfModel {
+                            repo_id: repo_for_ctx.clone(),
+                            cached_model: None,
+                        },
+                        x: pos.x,
+                        y: pos.y,
+                    });
+                })
+                .child(
+                    col()
+                        .shrink()
+                        .gap(2.0)
+                        .child(
+                            text(item.repo_id)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(meta_text)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary)
+                                .wrap(),
+                        ),
+                )
+                .child(right_control),
+            tips,
+            format!(
+                "Open-weight model (no HF login required). Right-click `{}` to view on Hugging Face.",
+                item.repo_id
+            ),
+        ));
+    }
+
+    section.child(list)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hf_suggested_pill(
+    key: &'static str,
+    label: &'static str,
+    filter: SuggestedTierFilter,
+    selected: bool,
+    tips: bool,
+    tooltip: impl Into<String>,
+    t: Theme,
+    accent: Color,
+) -> El {
+    tip(
+        el().key(key)
+            .role("tab")
+            .label(label)
+            .a11y_selected(selected)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(8.0)
+            .py(4.0)
+            .radius(radius::SM)
+            .fill(if selected { accent } else { t.bg })
+            .hover_fill(if selected {
+                accent.mix(Color::WHITE, 0.14)
+            } else {
+                t.hover
+            })
+            .press_fill(if selected {
+                accent.mix(Color::BLACK, 0.14)
+            } else {
+                t.press
+            })
+            .border(1.0, if selected { accent } else { t.card_border })
+            .hover_border(accent.alpha(0.65))
+            .motion(motion::SNAPPY)
+            .on_press(move |s: &mut State| s.hf_suggested_filter = filter)
+            .child(text(label).font(type_::MONO_CAPTION).color(if selected {
+                t.knob
+            } else {
+                t.text_secondary
+            })),
+        tips,
+        tooltip,
+    )
 }
 
 fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
