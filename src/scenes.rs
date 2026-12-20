@@ -534,6 +534,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 installed: false,
                 detail: "not installed".to_owned(),
                 tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+                update_available: None,
             }],
         };
         s.preflight_modal = Some(PreflightPromptState {
@@ -577,6 +578,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                     installed: false,
                     detail: "missing .venv/".to_owned(),
                     tooltip: std::borrow::Cow::Borrowed("Python venv"),
+                    update_available: None,
                 },
                 deps::DependencyItem {
                     id: std::borrow::Cow::Borrowed("torch"),
@@ -585,6 +587,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                     installed: false,
                     detail: "not installed".to_owned(),
                     tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+                    update_available: None,
                 },
                 deps::DependencyItem {
                     id: std::borrow::Cow::Borrowed("ffmpeg"),
@@ -593,6 +596,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                     installed: true,
                     detail: "ffmpeg version 7.1".to_owned(),
                     tooltip: std::borrow::Cow::Borrowed("FFmpeg"),
+                    update_available: None,
                 },
             ],
         };

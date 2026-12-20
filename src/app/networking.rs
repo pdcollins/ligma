@@ -87,9 +87,22 @@ impl State {
     }
 
     pub(crate) fn spawn_check_dependencies(&mut self) {
+        self.spawn_check_dependencies_with_updates(false);
+    }
+
+    pub(crate) fn spawn_check_dependencies_with_updates(&mut self, check_updates: bool) {
+        if self.dep_checking {
+            return;
+        }
         let Some(waker) = self.waker.clone() else {
             return;
         };
+        if check_updates {
+            self.dep_checking = true;
+            self.dep_install_status =
+                "Checking installed dependencies & available updates...".to_owned();
+            self.status_text = self.dep_install_status.clone();
+        }
         let configured_py = self
             .active_project
             .as_ref()
@@ -97,7 +110,7 @@ impl State {
             .unwrap_or_else(|| ".venv/bin/python".to_owned());
         let tx = self.event_tx.clone();
         let _ = rune::task::spawn("deps-check", move || {
-            let rep = deps::check_dependencies(&configured_py);
+            let rep = deps::check_dependencies_with_updates(&configured_py, check_updates);
             let _ = tx.send(AppEvent::DepsChecked(rep));
             waker();
         });

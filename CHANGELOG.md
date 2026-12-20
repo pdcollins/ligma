@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Runtime Dependency Updater, Outdated Detection & Optional MMAudio Installer:**
+  - Clicking **Check** in Settings → Runtime Dependencies now scans both PyPI (`pip list --outdated`) and git-installed packages (`diffusers`, `mmaudio` via `direct_url.json` + `git ls-remote`), flagging outdated packages with an **UPDATE** badge (`current -> latest`) and switching the action button to **Update Dependencies (N)**.
+  - Running **Install / Update Dependencies** now upgrades all existing packages (including force-pulling newer `diffusers` git commits) and installs/updates optional **MMAudio (V2A Foley)** cleanly via `--no-deps` alongside its compatible runtime dependencies (`einops`, `open-clip-torch`, `timm`, `torchdiffeq`, `tensordict`, `librosa`) without downgrading NumPy or PyTorch.
 - **MiniMax-H3 (`MiniMaxAI/MiniMax-H3`) & Multi-Capability Model Support:**
   - Added full end-to-end support for `MiniMaxAI/MiniMax-H3` via Diffusers `ModularPipeline` (`t2va`, `fl2va`, and `ref2va` omni-reference workflows with `ComponentsManager` CPU offload, `17n+5` frames @ 24 fps, 32 px grid, 32 kHz stereo audio, VRAM & frame preflight/auto-adjust, and local LLM prompt expansion).
   - Multi-function models (such as `MiniMaxAI/MiniMax-H3` and `LTX-2.x`) now declare `supported_categories` (`[VideoGeneration, AudioGeneration]`), inspect `modular_model_index.json` in the local cache, display `Vid+Aud` badges in the HF drawer, and appear in **all** applicable work item dropdowns—so you can select `MiniMax-H3` or `LTX-2.x` as the Video generator OR as the post-video Audio extractor on another video model (such as `Wan 2.2`).

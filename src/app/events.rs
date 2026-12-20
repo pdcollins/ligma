@@ -64,7 +64,28 @@ impl State {
                 true
             }
             AppEvent::DepsChecked(report) => {
-                if let Some((short, _)) = report.title_bar_warning()
+                let was_checking_updates = self.dep_checking;
+                self.dep_checking = false;
+                let outdated = report.outdated_count();
+                if was_checking_updates {
+                    let msg = if report.has_missing_required() {
+                        format!(
+                            "Check complete: {} required dependency(ies) missing",
+                            report.missing_required().len()
+                        )
+                    } else if outdated > 0 {
+                        format!(
+                            "Check complete: {outdated} package update(s) available — click Update Dependencies"
+                        )
+                    } else if report.has_missing_optional_python() {
+                        "Check complete: required deps up to date (optional Python deps available)"
+                            .to_owned()
+                    } else {
+                        "Check complete: all installed dependencies are up to date".to_owned()
+                    };
+                    self.dep_install_status = msg.clone();
+                    self.status_text = msg;
+                } else if let Some((short, _)) = report.title_bar_warning()
                     && self.status_text == "Ready"
                     && self.connected_remote_info().is_none()
                 {

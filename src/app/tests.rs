@@ -660,6 +660,7 @@ fn title_warnings_preflight_modal_adapter_hidden_and_knowledge_base_work() {
             installed: false,
             detail: "not installed".to_owned(),
             tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+            update_available: None,
         }],
     }));
     init_state.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
@@ -844,6 +845,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             installed: false,
             detail: "not installed".to_owned(),
             tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+            update_available: None,
         }],
     }));
 
@@ -869,6 +871,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
                     installed: true,
                     detail: "2.6.0 (cuda)".to_owned(),
                     tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+                    update_available: None,
                 },
                 deps::DependencyItem {
                     id: std::borrow::Cow::Borrowed("diffusers"),
@@ -877,6 +880,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
                     installed: true,
                     detail: "0.33.0".to_owned(),
                     tooltip: std::borrow::Cow::Borrowed("Diffusers"),
+                    update_available: None,
                 },
             ],
         },
@@ -1540,4 +1544,53 @@ fn multi_capability_minimax_h3_is_selectable_in_both_video_and_audio_dropdowns()
     assert_eq!(wi2.model_id, "MiniMaxAI/MiniMax-H3");
     assert_eq!(wi2.adapter, crate::project::ModelAdapter::MiniMaxH3);
     assert!(wi2.has_builtin_video_audio());
+}
+
+#[test]
+fn settings_deps_flags_outdated_packages_and_updates_install_button() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let init_state = State {
+        active_menu: Some(MenuTab::Settings),
+        deps: DependencyReport {
+            checked: true,
+            venv_exists: true,
+            python_bin_used: ".venv/bin/python".to_owned(),
+            items: vec![
+                deps::DependencyItem {
+                    id: std::borrow::Cow::Borrowed("transformers"),
+                    name: std::borrow::Cow::Borrowed("Transformers"),
+                    required: true,
+                    installed: true,
+                    detail: "5.27.1".to_owned(),
+                    tooltip: std::borrow::Cow::Borrowed("Transformers"),
+                    update_available: Some("5.28.0".to_owned()),
+                },
+                deps::DependencyItem {
+                    id: std::borrow::Cow::Borrowed("mmaudio"),
+                    name: std::borrow::Cow::Borrowed("MMAudio (V2A Foley)"),
+                    required: false,
+                    installed: true,
+                    detail: "0.1.0".to_owned(),
+                    tooltip: std::borrow::Cow::Borrowed("MMAudio"),
+                    update_available: Some("git a1b2c3d".to_owned()),
+                },
+            ],
+        },
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1400.0), env);
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.deps.outdated_count(), 2);
+    assert!(rt.find("deps-install-btn").is_some());
+    assert!(rt.find("deps-recheck-btn").is_some());
+    assert!(rt.find("dep-badge-transformers").is_some());
+    assert!(rt.find("dep-badge-mmaudio").is_some());
+    let a11y = rt.accessibility_json().to_string();
+    assert!(a11y.contains("Update Dependencies (2)"));
+    assert!(a11y.contains("UPDATE"));
 }
