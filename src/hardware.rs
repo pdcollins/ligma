@@ -1340,7 +1340,15 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
-            ModelAdapter::VideoConcat | ModelAdapter::Mock => {}
+            ModelAdapter::VideoConcat
+            | ModelAdapter::Mock
+            | ModelAdapter::StableAudio
+            | ModelAdapter::AudioLdm2
+            | ModelAdapter::MusicGen
+            | ModelAdapter::MmAudio
+            | ModelAdapter::HunyuanFoley
+            | ModelAdapter::TangoFlux
+            | ModelAdapter::Bark => {}
         }
 
         if vram_gb > 0.0
@@ -1581,7 +1589,15 @@ pub fn auto_adjust_project_for_preflight(
                     item.tuning.num_frames = Some(snapped);
                 }
             }
-            ModelAdapter::VideoConcat | ModelAdapter::Mock => {}
+            ModelAdapter::VideoConcat
+            | ModelAdapter::Mock
+            | ModelAdapter::StableAudio
+            | ModelAdapter::AudioLdm2
+            | ModelAdapter::MusicGen
+            | ModelAdapter::MmAudio
+            | ModelAdapter::HunyuanFoley
+            | ModelAdapter::TangoFlux
+            | ModelAdapter::Bark => {}
         }
     }
 
@@ -1807,6 +1823,7 @@ mod tests {
         let step_ok = PlannedStep {
             item: WorkItem::new_image("img-1", "Shot 1"),
             resolved_inputs: Vec::new(),
+            audio_resolved_inputs: Vec::new(),
             skip_unchanged_output: None,
         };
         assert!(evaluate_queue_compatibility(&hw, &sys, &[step_ok]).is_empty());
@@ -1823,6 +1840,7 @@ mod tests {
             &[PlannedStep {
                 item: ideo,
                 resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
                 skip_unchanged_output: None,
             }],
         );
@@ -1852,6 +1870,7 @@ mod tests {
             &[PlannedStep {
                 item: ltx,
                 resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
                 skip_unchanged_output: None,
             }],
         );

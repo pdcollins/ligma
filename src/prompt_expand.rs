@@ -340,7 +340,15 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
                 )
             }
         }
-        ModelAdapter::VideoConcat | ModelAdapter::Mock => (
+        ModelAdapter::VideoConcat
+        | ModelAdapter::Mock
+        | ModelAdapter::StableAudio
+        | ModelAdapter::AudioLdm2
+        | ModelAdapter::MusicGen
+        | ModelAdapter::MmAudio
+        | ModelAdapter::HunyuanFoley
+        | ModelAdapter::TangoFlux
+        | ModelAdapter::Bark => (
             GUIDE_GENERAL,
             "Refine and clarify the user's prompt concisely while preserving all original intent.\n\
              Output ONLY the expanded prompt text with no markdown fences or commentary.",
@@ -1287,6 +1295,15 @@ pub fn build_vision_describe_messages(
         }
         ModelAdapter::LtxVideo => {
             "Target model: Lightricks LTX-2 / LTX-Video (cinematic video & synchronized audio). Describe the subject, visible materials, setting, lighting, and camera framing in present-tense visual prose so downstream motion and ambient sound cues build naturally from this starting frame. Keep to 1–3 focused sentences."
+        }
+        ModelAdapter::StableAudio
+        | ModelAdapter::AudioLdm2
+        | ModelAdapter::MusicGen
+        | ModelAdapter::MmAudio
+        | ModelAdapter::HunyuanFoley
+        | ModelAdapter::TangoFlux
+        | ModelAdapter::Bark => {
+            "Target model: video-aligned audio generation. Describe the visual scene's implied acoustic environment, materials, surfaces, weather, and visible sound-producing actions in 1–2 concise sentences so downstream audio synthesis matches the scene."
         }
         ModelAdapter::VideoConcat | ModelAdapter::Mock => {
             "Describe the main subject, appearance, colors, lighting, and setting in 1–3 clear, concrete sentences."
