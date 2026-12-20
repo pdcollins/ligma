@@ -109,6 +109,7 @@ impl State {
         self.status_text = format!("{action} project: {name}");
         self.spawn_scan_project_files();
         self.spawn_save_config();
+        self.maybe_reattach_pending_remote_job();
     }
 
     pub(crate) fn spawn_scan_project_files(&mut self) {

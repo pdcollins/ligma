@@ -553,6 +553,7 @@ impl State {
             let _ = rune::task::spawn("remote-queue-runner", move || {
                 network::run_remote_queue_blocking(
                     &network::RemoteQueueRequest {
+                        server_id: &srv.id,
                         host: &srv.host,
                         port: srv.port,
                         server_display_name: &srv_name,
@@ -596,6 +597,58 @@ impl State {
         self.queue_cancel = Some(cancel);
         self.active_local_job_id = Some(job_id);
         self.coordinator_queue = self.job_coordinator.snapshot_queue();
+    }
+
+    pub(crate) fn maybe_reattach_pending_remote_job(&mut self) {
+        if rune::is_headless() || self.queue_running {
+            return;
+        }
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let Some(mut pending) = network::load_pending_remote_job(&handle.root) else {
+            return;
+        };
+        if !pending.server_id.is_empty()
+            && let Some(srv) = self
+                .config
+                .remembered_servers
+                .iter()
+                .find(|s| s.id == pending.server_id)
+        {
+            pending.host = srv.host.clone();
+            pending.port = srv.port;
+            pending.server_name = srv.display_name();
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        for step in &pending.steps {
+            let already_done = pending
+                .downloaded_keys
+                .iter()
+                .any(|k| k.starts_with(&format!("{}::", step.item.id)));
+            if !already_done {
+                self.work_item_states
+                    .insert(step.item.id.clone(), WorkItemRunState::Queued);
+                self.work_item_reports.remove(&step.item.id);
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.queue_running = true;
+        self.queue_cancel = Some(cancel.clone());
+        self.active_local_job_id = None;
+        self.status_text = format!(
+            "Re-attaching to remote job {} on {}...",
+            pending.job_id, pending.server_name
+        );
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("remote-queue-reattach", move || {
+            network::attach_remote_job_blocking(pending, &handle.root, &cancel, |ev| {
+                let _ = tx.send(AppEvent::QueueEvent(ev));
+                waker();
+            });
+        });
     }
 
     pub(crate) fn reset_active_work_item_states(&mut self) {
