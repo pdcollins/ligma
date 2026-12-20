@@ -24,7 +24,7 @@ pub const HF_OAUTH_META_ACCOUNT: &str = "oauth_meta";
 /// Register once at <https://huggingface.co/settings/applications> as a **Public** OAuth app
 /// with Redirect URI `http://127.0.0.1/callback` and scopes `openid`, `profile`, `read-repos`,
 /// `gated-repos`. Can also be overridden at runtime with `LIGMA_HF_OAUTH_CLIENT_ID`.
-pub const HF_OAUTH_CLIENT_ID: &str = "";
+pub const HF_OAUTH_CLIENT_ID: &str = "f6835f1b-a3f6-4fb5-9d36-a0bfb216eced";
 pub const HF_OAUTH_AUTHORIZE_URL: &str = "https://huggingface.co/oauth/authorize";
 pub const HF_OAUTH_TOKEN_URL: &str = "https://huggingface.co/oauth/token";
 pub const HF_OAUTH_SCOPES: &str = "openid profile read-repos gated-repos";
