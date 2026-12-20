@@ -316,6 +316,10 @@ pub enum PreviewContent {
         rel_path: String,
         bytes_len: u64,
     },
+    Audio {
+        rel_path: String,
+        bytes_len: u64,
+    },
     Report(ExecutionReport),
 }
 

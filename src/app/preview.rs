@@ -1,13 +1,32 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
-use rune::Image;
+use rune::{Image, Player, PlayerState};
 
-use crate::worker;
 use crate::workspace::PreviewContent;
-use crate::{AppEvent, PREVIEW_LRU_CAP, PreviewCacheEntry, State};
+use crate::{AppEvent, PREVIEW_LRU_CAP, PreviewCacheEntry, PreviewMediaKind, State};
+
+fn classify_preview_media(rel_path: &str) -> PreviewMediaKind {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+    {
+        PreviewMediaKind::Image
+    } else if lower.ends_with(".wav")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".flac")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".aiff")
+        || lower.ends_with(".aac")
+    {
+        PreviewMediaKind::Audio
+    } else {
+        PreviewMediaKind::Video
+    }
+}
 
 impl State {
     pub(crate) fn spawn_load_prompt_file(&mut self, rel_path: String) {
@@ -65,7 +84,7 @@ impl State {
             return;
         };
         let full = handle.root.join(&rel_path);
-        // Instant hot-cache display if this path was already decoded in our bounded LRU.
+        // Instant hot-cache display if this path was already decoded in our bounded image LRU.
         if let Some(pos) = self
             .preview_image_lru
             .iter()
@@ -75,6 +94,7 @@ impl State {
             let img = entry.image.clone();
             let bytes_len = entry.bytes_len;
             self.preview_image_lru.push_back(entry);
+            self.clear_media_preview();
             self.preview = PreviewContent::Image {
                 rel_path: rel_path.clone(),
                 image: img,
@@ -98,11 +118,7 @@ impl State {
                     return;
                 }
             };
-            let lower = rel_path.to_ascii_lowercase();
-            let is_image = lower.ends_with(".png")
-                || lower.ends_with(".jpg")
-                || lower.ends_with(".jpeg")
-                || lower.ends_with(".webp");
+            let kind = classify_preview_media(&rel_path);
             let bytes_len = meta.len();
             let mtime_nanos = meta
                 .modified()
@@ -113,7 +129,7 @@ impl State {
             let _ = tx.send(AppEvent::PreviewLoaded {
                 rel_path,
                 abs_path: full,
-                result: Ok(Some((bytes_len, mtime_nanos, is_image))),
+                result: Ok(Some((bytes_len, mtime_nanos, kind))),
             });
             waker();
         });
@@ -153,265 +169,224 @@ impl State {
         self.preview_pan_start = (0.0, 0.0);
     }
 
-    pub(crate) fn stop_video_playback_timer(&mut self) {
-        if let Some(flag) = self.video_playback_cancel.take() {
-            flag.store(true, Ordering::Relaxed);
+    pub(crate) fn clear_media_preview(&mut self) {
+        if let Some(p) = self.media_player.take() {
+            p.pause();
         }
+        self.media_player_path = None;
+        self.media_player_last_mtime = 0;
+        self.media_scrubbing_frac = None;
+        self.media_poll_accum_s = 0.0;
     }
 
-    pub(crate) fn start_video_playback_timer(&mut self) {
-        self.stop_video_playback_timer();
-        if rune::is_headless()
-            || !self.config.preview_enabled
-            || !self.video_preview_playing
-            || self.video_preview_frames.len() <= 1
+    pub(crate) fn open_native_media_preview(
+        &mut self,
+        rel_path: String,
+        abs_path: PathBuf,
+        mtime_nanos: u128,
+        is_audio_only: bool,
+    ) {
+        if self.media_player_path.as_deref() == Some(rel_path.as_str())
+            && self.media_player_last_mtime == mtime_nanos
+            && self.media_player.is_some()
         {
             return;
         }
-        let Some(rel_path) = self.video_preview_path.clone() else {
-            return;
-        };
-        let Some(waker) = self.waker.clone() else {
-            return;
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.video_playback_cancel = Some(cancel.clone());
-        let tx = self.event_tx.clone();
-        let interval_ms = (1000.0 / self.video_preview_fps.clamp(1.0, 30.0)).round() as u64;
-        let _ = rune::task::spawn("video-preview-ticker", move || {
-            let sleep_dur = std::time::Duration::from_millis(interval_ms.max(33));
-            while !cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(sleep_dur);
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                if tx
-                    .send(AppEvent::VideoPlaybackTick {
-                        rel_path: rel_path.clone(),
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                waker();
-            }
-        });
-    }
+        self.clear_media_preview();
 
-    pub(crate) fn toggle_video_playback(&mut self) {
-        if self.video_preview_frames.len() <= 1 {
-            return;
-        }
-        self.video_preview_playing = !self.video_preview_playing;
-        if self.video_preview_playing {
-            self.start_video_playback_timer();
+        let player = if is_audio_only {
+            Player::audio(abs_path)
         } else {
-            self.stop_video_playback_timer();
+            Player::file(abs_path)
+        };
+        let vol_pct = self.config.preview_audio_volume_pct.min(100);
+        if vol_pct > 0 {
+            self.media_last_non_zero_vol_pct = vol_pct;
         }
+        let eff_muted = self.config.preview_audio_muted || vol_pct == 0;
+        player.set_looping(self.config.preview_video_loop);
+        player.set_volume(f32::from(vol_pct) / 100.0);
+        player.set_muted(eff_muted);
+        if let Some(waker) = self.waker.clone() {
+            player.set_waker(waker);
+        }
+        if !rune::is_headless() && self.config.preview_enabled && !is_audio_only {
+            player.play();
+        }
+
+        self.media_player_path = Some(rel_path);
+        self.media_player_last_mtime = mtime_nanos;
+        self.media_player = Some(player);
     }
 
-    pub(crate) fn seek_video_frame(&mut self, idx: usize) {
-        if self.video_preview_frames.is_empty() {
+    pub(crate) fn toggle_media_playback(&mut self) {
+        let Some(player) = self.media_player.as_ref() else {
             return;
-        }
-        let next = idx.min(self.video_preview_frames.len() - 1);
-        self.video_preview_frame_idx = next;
-        let (w, h) = self.video_preview_dims;
-        if w > 0 && h > 0 {
-            self.video_preview_surface.set_shared(
-                w,
-                h,
-                Arc::clone(&self.video_preview_frames[next]),
-            );
+        };
+        if player.is_playing() {
+            player.pause();
+        } else {
+            if player.state() == PlayerState::Ended {
+                player.seek(0.0);
+            }
+            player.play();
         }
     }
 
-    pub(crate) fn clear_video_preview(&mut self) {
-        self.stop_video_playback_timer();
-        self.video_preview_path = None;
-        self.video_preview_frames.clear();
-        self.video_preview_dims = (0, 0);
-        self.video_preview_frame_idx = 0;
-        self.video_preview_playing = false;
-        self.video_preview_loading = false;
-        self.video_preview_error = None;
+    pub(crate) fn toggle_media_loop(&mut self) {
+        let next = !self.config.preview_video_loop;
+        self.config.preview_video_loop = next;
+        if let Some(player) = self.media_player.as_ref() {
+            player.set_looping(next);
+        }
+        self.spawn_save_config();
     }
 
-    pub(crate) fn spawn_decode_video_preview(&mut self, rel_path: String, abs_path: PathBuf) {
-        if self.video_preview_path.as_deref() == Some(rel_path.as_str())
-            && (!self.video_preview_frames.is_empty() || self.video_preview_loading)
+    pub(crate) fn toggle_media_mute(&mut self) {
+        let currently_muted =
+            self.config.preview_audio_muted || self.config.preview_audio_volume_pct == 0;
+        if currently_muted {
+            self.config.preview_audio_muted = false;
+            if self.config.preview_audio_volume_pct == 0 {
+                self.config.preview_audio_volume_pct =
+                    self.media_last_non_zero_vol_pct.clamp(10, 100);
+            }
+        } else {
+            if self.config.preview_audio_volume_pct > 0 {
+                self.media_last_non_zero_vol_pct = self.config.preview_audio_volume_pct;
+            }
+            self.config.preview_audio_muted = true;
+        }
+        self.apply_audio_settings_to_player();
+        self.spawn_save_config();
+    }
+
+    pub(crate) fn set_media_volume_pct(&mut self, pct: u8) {
+        let clamped = pct.min(100);
+        self.config.preview_audio_volume_pct = clamped;
+        if clamped > 0 {
+            self.media_last_non_zero_vol_pct = clamped;
+            self.config.preview_audio_muted = false;
+        } else {
+            self.config.preview_audio_muted = true;
+        }
+        self.apply_audio_settings_to_player();
+    }
+
+    pub(crate) fn apply_audio_settings_to_player(&self) {
+        if let Some(player) = self.media_player.as_ref() {
+            let vol = f32::from(self.config.preview_audio_volume_pct.min(100)) / 100.0;
+            let muted =
+                self.config.preview_audio_muted || self.config.preview_audio_volume_pct == 0;
+            player.set_volume(vol);
+            player.set_muted(muted);
+        }
+    }
+
+    pub(crate) fn seek_media_fraction(&mut self, frac: f32, exact: bool) {
+        let clamped = frac.clamp(0.0, 1.0);
+        if exact {
+            self.media_scrubbing_frac = None;
+        } else {
+            self.media_scrubbing_frac = Some(clamped);
+        }
+        if let Some(player) = self.media_player.as_ref()
+            && let Some(dur) = player.duration()
+            && dur.is_finite()
+            && dur > 0.0
         {
-            return;
-        }
-        self.clear_video_preview();
-        self.video_preview_path = Some(rel_path.clone());
-        self.video_preview_loading = true;
-        self.video_preview_fps = 10.0;
-
-        let Some(waker) = self.waker.clone() else {
-            self.video_preview_loading = false;
-            return;
-        };
-        let tx = self.event_tx.clone();
-        let python_bin = PathBuf::from(if !self.deps.python_bin_used.is_empty() {
-            self.deps.python_bin_used.clone()
-        } else {
-            worker::resolve_python_bin("")
-        });
-        let _ = rune::task::spawn("video-preview-decode", move || {
-            let mut decoded_w = 0u32;
-            let mut decoded_h = 0u32;
-            let mut frames: Vec<Arc<[u8]>> = Vec::new();
-
-            // Primary path: ffprobe dimensions + ffmpeg raw RGBA stream directly into RAM
-            // (zero disk temp files, zero async decode stutter/black frames).
-            let probed_dims = std::process::Command::new("ffprobe")
-                .args([
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "stream=width,height",
-                    "-of",
-                    "csv=p=0:s=x",
-                ])
-                .arg(&abs_path)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    let (ws, hs) = s.trim().split_once('x')?;
-                    let w: u32 = ws.trim().parse().ok()?;
-                    let h: u32 = hs.trim().parse().ok()?;
-                    if w > 0 && h > 0 { Some((w, h)) } else { None }
-                });
-
-            if let Some((orig_w, orig_h)) = probed_dims {
-                let out_w = (orig_w.min(640) & !1).max(2);
-                let out_h = (((orig_h as u64 * out_w as u64) / orig_w as u64) as u32 & !1).max(2);
-                let vf = format!("fps=10,scale={out_w}:{out_h}");
-                if let Ok(out) = std::process::Command::new("ffmpeg")
-                    .args(["-v", "error", "-i"])
-                    .arg(&abs_path)
-                    .args([
-                        "-vf",
-                        &vf,
-                        "-frames:v",
-                        "100",
-                        "-f",
-                        "rawvideo",
-                        "-pix_fmt",
-                        "rgba",
-                        "pipe:1",
-                    ])
-                    .output()
-                    && out.status.success()
-                {
-                    let frame_bytes = (out_w as usize) * (out_h as usize) * 4;
-                    if frame_bytes > 0 && out.stdout.len() >= frame_bytes {
-                        let count = (out.stdout.len() / frame_bytes).min(100);
-                        frames.reserve(count);
-                        for i in 0..count {
-                            let start = i * frame_bytes;
-                            let end = start + frame_bytes;
-                            frames.push(Arc::<[u8]>::from(&out.stdout[start..end]));
-                        }
-                        decoded_w = out_w;
-                        decoded_h = out_h;
-                    }
-                }
-            }
-
-            if frames.is_empty() {
-                // Fallback: extract raw RGBA frames via Python (imageio/PIL) if ffmpeg isn't on PATH.
-                let py_exe = if python_bin.exists() {
-                    python_bin
-                } else {
-                    PathBuf::from("python3")
-                };
-                let script = r#"
-import struct, sys
-src = sys.argv[1]
-try:
-    import imageio.v3 as iio
-    from PIL import Image
-    meta = iio.immeta(src)
-    fps = float(meta.get("fps", 16.0) or 16.0)
-    step = max(1, int(round(fps / 10.0)))
-    out_w, out_h = 0, 0
-    bufs = []
-    for idx, frame in enumerate(iio.imiter(src)):
-        if idx % step != 0:
-            continue
-        im = Image.fromarray(frame).convert("RGBA")
-        if out_w == 0:
-            im.thumbnail((640, 640))
-            out_w, out_h = im.size
-        elif im.size != (out_w, out_h):
-            im = im.resize((out_w, out_h))
-        bufs.append(im.tobytes())
-        if len(bufs) >= 100:
-            break
-    if bufs and out_w > 0 and out_h > 0:
-        sys.stdout.buffer.write(struct.pack("<II", out_w, out_h))
-        for b in bufs:
-            sys.stdout.buffer.write(b)
-        sys.stdout.buffer.flush()
-        sys.exit(0)
-except Exception:
-    pass
-sys.exit(1)
-"#;
-                if let Ok(out) = std::process::Command::new(py_exe)
-                    .args(["-c", script])
-                    .arg(&abs_path)
-                    .output()
-                    && out.status.success()
-                    && out.stdout.len() > 8
-                {
-                    let w = u32::from_le_bytes(out.stdout[0..4].try_into().unwrap_or([0; 4]));
-                    let h = u32::from_le_bytes(out.stdout[4..8].try_into().unwrap_or([0; 4]));
-                    let frame_bytes = (w as usize) * (h as usize) * 4;
-                    let payload = &out.stdout[8..];
-                    if w > 0 && h > 0 && frame_bytes > 0 && payload.len() >= frame_bytes {
-                        let count = (payload.len() / frame_bytes).min(100);
-                        frames.reserve(count);
-                        for i in 0..count {
-                            let start = i * frame_bytes;
-                            let end = start + frame_bytes;
-                            frames.push(Arc::<[u8]>::from(&payload[start..end]));
-                        }
-                        decoded_w = w;
-                        decoded_h = h;
-                    }
-                }
-            }
-
-            if frames.is_empty() {
-                let _ = tx.send(AppEvent::VideoFramesLoaded {
-                    rel_path,
-                    width: 0,
-                    height: 0,
-                    fps: 10.0,
-                    frames: Vec::new(),
-                    error: Some(
-                        "Unable to decode video preview (install ffmpeg or imageio in the Python venv)."
-                            .to_owned(),
-                    ),
-                });
+            let target = f64::from(clamped) * dur;
+            if exact {
+                player.seek(target);
             } else {
-                let _ = tx.send(AppEvent::VideoFramesLoaded {
-                    rel_path,
-                    width: decoded_w,
-                    height: decoded_h,
-                    fps: 10.0,
-                    frames,
-                    error: None,
-                });
+                player.seek_fast(target);
             }
+        }
+    }
+
+    pub(crate) fn step_media_frames(&mut self, delta: i32) {
+        if let Some(player) = self.media_player.as_ref() {
+            player.step(delta);
+        }
+    }
+
+    /// Keeps `poll` idle-quiet when paused/stopped, waking ~20 Hz only while actively playing
+    /// so the scrub bar and timestamp update smoothly.
+    pub(crate) fn poll_media_player(&mut self, dt: f64) -> bool {
+        let Some(player) = self.media_player.as_ref() else {
+            return false;
+        };
+        if !self.config.preview_enabled {
+            if player.is_playing() {
+                player.pause();
+            }
+            return false;
+        }
+        if !player.is_playing() {
+            self.media_poll_accum_s = 0.0;
+            return false;
+        }
+        self.media_poll_accum_s += dt.max(0.0);
+        if self.media_poll_accum_s >= 0.05 {
+            self.media_poll_accum_s = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn open_current_preview_in_system_player(&mut self) {
+        let rel = match &self.preview {
+            PreviewContent::Video { rel_path, .. }
+            | PreviewContent::Audio { rel_path, .. }
+            | PreviewContent::Image { rel_path, .. } => Some(rel_path.clone()),
+            _ => None,
+        };
+        if let Some(rel_path) = rel {
+            self.open_media_in_system_player(rel_path);
+        }
+    }
+
+    pub(crate) fn open_media_in_system_player(&mut self, rel_path: String) {
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let abs = handle.root.join(&rel_path);
+        if !abs.is_file() {
+            self.status_text = format!("File not found on disk: {rel_path}");
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("open-system-player", move || {
+            let res = open_path_with_os_default(&abs);
+            let _ = tx.send(AppEvent::FileRevealed(res));
             waker();
         });
+    }
+}
+
+fn open_path_with_os_default(abs: &Path) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(abs).status();
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open").arg(abs).status();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(abs)
+        .status();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let status: std::io::Result<std::process::ExitStatus> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported OS",
+    ));
+
+    match status {
+        Ok(s) if s.success() => Ok(format!("Opened {} in system player", abs.display())),
+        Ok(s) => Err(format!("system player launcher exited with {s}")),
+        Err(e) => Err(format!("failed opening system player: {e}")),
     }
 }

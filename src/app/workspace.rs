@@ -905,9 +905,11 @@ impl State {
         match &self.preview {
             PreviewContent::Image { rel_path: p, .. }
             | PreviewContent::Video { rel_path: p, .. }
+            | PreviewContent::Audio { rel_path: p, .. }
             | PreviewContent::Missing(p)
                 if *p == rel_path =>
             {
+                self.clear_media_preview();
                 self.preview = PreviewContent::Empty;
             }
             _ => {}
@@ -1075,10 +1077,14 @@ impl State {
                 match &mut self.preview {
                     PreviewContent::Image { rel_path, .. }
                     | PreviewContent::Video { rel_path, .. }
+                    | PreviewContent::Audio { rel_path, .. }
                     | PreviewContent::Missing(rel_path)
                         if *rel_path == old_path =>
                     {
                         *rel_path = new_path.clone();
+                        if self.media_player_path.as_deref() == Some(old_path.as_str()) {
+                            self.media_player_path = Some(new_path.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -1244,12 +1250,11 @@ impl State {
         self.config.preview_enabled = !self.config.preview_enabled;
         if self.config.preview_enabled {
             self.status_text = "Previews enabled".to_owned();
-            if self.video_preview_playing && self.video_preview_frames.len() > 1 {
-                self.start_video_playback_timer();
-            }
         } else {
             self.status_text = "Previews disabled".to_owned();
-            self.stop_video_playback_timer();
+            if let Some(player) = self.media_player.as_ref() {
+                player.pause();
+            }
         }
         self.spawn_save_config();
     }

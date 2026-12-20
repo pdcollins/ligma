@@ -382,6 +382,11 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=477074258972d2fed0321a2c11b7a625d91f47d7#477074258972d2fed0321a2c11b7a625d91f47d7"
 
 [[package]]
+name = "rune-audio"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=477074258972d2fed0321a2c11b7a625d91f47d7#477074258972d2fed0321a2c11b7a625d91f47d7"
+
+[[package]]
 name = "rune-brotli"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=477074258972d2fed0321a2c11b7a625d91f47d7#477074258972d2fed0321a2c11b7a625d91f47d7"
@@ -619,6 +624,7 @@ dependencies = [
  "bytemuck",
  "js-sys",
  "libc",
+ "rune-audio",
  "rune-core",
  "rune-gpu",
  "rune-image",

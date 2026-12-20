@@ -135,6 +135,36 @@ pub const ICON_PAUSE: Icon = Icon {
     body: r#"<rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/>"#,
 };
 
+pub const ICON_LOOP: Icon = Icon {
+    name: "loop",
+    view: 24.0,
+    body: r#"<polyline fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="17 2 21 6 17 10"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="7 22 3 18 7 14"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M21 13v2a4 4 0 0 1-4 4H3"/>"#,
+};
+
+pub const ICON_VOLUME: Icon = Icon {
+    name: "volume",
+    view: 24.0,
+    body: r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15.5 8.5a5 5 0 0 1 0 7"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M18.8 5.8a9 9 0 0 1 0 12.4"/>"#,
+};
+
+pub const ICON_VOLUME_LOW: Icon = Icon {
+    name: "volume-low",
+    view: 24.0,
+    body: r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M15.5 8.5a5 5 0 0 1 0 7"/>"#,
+};
+
+pub const ICON_VOLUME_MUTE: Icon = Icon {
+    name: "volume-mute",
+    view: 24.0,
+    body: r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><line x1="22" y1="9" x2="16" y2="15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="16" y1="9" x2="22" y2="15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+};
+
+pub const ICON_MUSIC: Icon = Icon {
+    name: "music",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
+};
+
 /// Rasterizes [`APP_ICON_SVG`] to a 256×256 PNG and registers it as the OS window/app icon.
 pub fn install_app_icon() {
     if let Ok((w, h, rgba)) =

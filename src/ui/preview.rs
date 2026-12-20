@@ -6,13 +6,14 @@ use std::path::Path;
 
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
-    Color, Cursor, Drag, El, Phase, PointerPress, ScrollSpec, SurfaceFit, Tx, WheelEvent, col, el,
-    hairline, icon, row, text, text_input,
+    Color, Cursor, Drag, El, Phase, Player, PlayerState, PointerPress, ScrollSpec, SurfaceFit, Tx,
+    WheelEvent, col, el, hairline, icon, row, text, text_input,
 };
 
 use crate::hf::cache;
 use crate::icons::{
-    ICON_EYE, ICON_EYE_OFF, ICON_PAUSE, ICON_PLAY, ICON_REFRESH, ICON_ZOOM_IN, ICON_ZOOM_OUT,
+    ICON_EYE, ICON_EYE_OFF, ICON_LOOP, ICON_MUSIC, ICON_PAUSE, ICON_PLAY, ICON_REFRESH,
+    ICON_VOLUME, ICON_VOLUME_LOW, ICON_VOLUME_MUTE, ICON_ZOOM_IN, ICON_ZOOM_OUT,
 };
 use crate::network::JobPhase;
 use crate::ui::widgets::{secondary_button, tip};
@@ -79,6 +80,10 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 ..
             } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
             PreviewContent::Video {
+                rel_path,
+                bytes_len,
+            } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
+            PreviewContent::Audio {
                 rel_path,
                 bytes_len,
             } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
@@ -362,19 +367,13 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         rel_path: rel_path.clone(),
                     }
                 };
-                let is_this_video = s.video_preview_path.as_deref() == Some(rel_path.as_str());
-                let active_frame = if is_this_video
-                    && !s.video_preview_frames.is_empty()
-                    && s.video_preview_dims.0 > 0
-                    && s.video_preview_dims.1 > 0
-                {
-                    let idx = s
-                        .video_preview_frame_idx
-                        .min(s.video_preview_frames.len() - 1);
-                    Some((idx, s.video_preview_frames.len()))
+                let is_this_video = s.media_player_path.as_deref() == Some(rel_path.as_str());
+                let player_opt = if is_this_video {
+                    s.media_player.as_ref()
                 } else {
                     None
                 };
+                let player_state = player_opt.map(Player::state);
 
                 let mut body_col = col()
                     .key("preview-video-body")
@@ -396,7 +395,14 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         });
                     });
 
-                if let Some((frame_idx, total_frames)) = active_frame {
+                let failed_msg = match player_state.as_ref() {
+                    Some(PlayerState::Failed(msg)) => Some(msg.clone()),
+                    _ => None,
+                };
+
+                if let Some(player) = player_opt
+                    && failed_msg.is_none()
+                {
                     let zoom = s.preview_zoom;
                     let (pan_x, pan_y) = s.preview_pan;
                     let zoomed_in = zoom > 1.01;
@@ -404,7 +410,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         .key("preview-video-surface")
                         .w_full()
                         .h_full()
-                        .pixels_fit(&s.video_preview_surface, SurfaceFit::Fit);
+                        .video(player, SurfaceFit::Fit);
                     if zoomed_in {
                         vid_surface = vid_surface
                             .transform_matrix([zoom, 0.0, 0.0, zoom, pan_x, pan_y]);
@@ -467,106 +473,9 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                             .drag_preview_label(format!("Video: {fname}"));
                     }
 
-                    let playing = s.video_preview_playing;
-                    let fps = s.video_preview_fps.max(1.0);
-                    let cur_sec = frame_idx as f32 / fps;
-                    let total_sec = (total_frames.saturating_sub(1)) as f32 / fps;
-                    let denom = (total_frames.saturating_sub(1)).max(1) as f32;
-                    let frac = (frame_idx as f32 / denom).clamp(0.0, 1.0);
-                    let scrub_w = 180.0_f32;
-
-                    let scrub_track = el()
-                        .key("preview-video-scrub")
-                        .w(scrub_w)
-                        .h(18.0)
-                        .cursor(Cursor::Pointer)
-                        .on_drag(move |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase
-                        {
-                            Phase::Down => drag.data = frac,
-                            Phase::Move | Phase::Up => {
-                                let next_frac = (drag.data + drag.dx / scrub_w).clamp(0.0, 1.0);
-                                let next_idx = (next_frac * denom).round() as usize;
-                                s.seek_video_frame(next_idx);
-                            }
-                        })
-                        .child(
-                            el().w(scrub_w)
-                                .h(4.0)
-                                .absolute(0.0, 7.0)
-                                .radius(2.0)
-                                .fill(t.control_track)
-                                .child(
-                                    el().w((scrub_w * frac).max(0.0))
-                                        .h(4.0)
-                                        .radius(2.0)
-                                        .fill(accent),
-                                ),
-                        )
-                        .child(
-                            el().size(12.0, 12.0)
-                                .radius(6.0)
-                                .fill(t.knob)
-                                .border(1.5, accent)
-                                .absolute(
-                                    (frac * (scrub_w - 12.0)).clamp(0.0, scrub_w - 12.0),
-                                    3.0,
-                                ),
-                        );
-
-                    let playback_bar = row()
-                        .key("preview-video-controls")
-                        .w_full()
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(radius::SM)
-                        .fill(t.card)
-                        .border(1.0, t.card_border)
-                        .items_center()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .child(tip(
-                                    el().key("preview-video-play-btn")
-                                        .role("button")
-                                        .label(if playing {
-                                            "Pause video preview"
-                                        } else {
-                                            "Play video preview"
-                                        })
-                                        .focusable(true)
-                                        .cursor(Cursor::Pointer)
-                                        .size(24.0, 24.0)
-                                        .radius(4.0)
-                                        .center()
-                                        .fill(accent.alpha(0.18))
-                                        .hover_fill(accent.alpha(0.28))
-                                        .on_press(|s: &mut State| s.toggle_video_playback())
-                                        .child(
-                                            icon(
-                                                if playing { &ICON_PAUSE } else { &ICON_PLAY },
-                                                13.0,
-                                            )
-                                            .color(accent),
-                                        ),
-                                    tips,
-                                    "Play or pause the video preview loop",
-                                ))
-                                .child(scrub_track),
-                        )
-                        .child(
-                            text(format!(
-                                "{cur_sec:.1}s / {total_sec:.1}s · F{}/{}",
-                                frame_idx + 1,
-                                total_frames
-                            ))
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary),
-                        );
-
-                    body_col = body_col.child(frame_el).child(playback_bar);
+                    body_col = body_col
+                        .child(frame_el)
+                        .child(media_transport_bar(s, Some(player), true, t, accent));
                     tip(
                         body_col,
                         tips,
@@ -577,17 +486,30 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         },
                     )
                 } else {
-                    let status_msg = if is_this_video && s.video_preview_loading {
-                        "Decoding video preview frames...".to_owned()
-                    } else if is_this_video {
-                        s.video_preview_error.clone().unwrap_or_else(|| {
-                            "Drag onto a Concat/Video work item · Right-click to export or show in file browser".to_owned()
-                        })
+                    let title = if failed_msg.is_some() {
+                        "Native Video Playback Unavailable"
                     } else {
-                        "Preparing video preview...".to_owned()
+                        "Video Output Ready"
                     };
-                    tip(
-                        body_col.center().child(
+                    let status_msg = if let Some(err) = failed_msg {
+                        if cfg!(target_os = "linux") {
+                            format!(
+                                "Could not decode this MP4 natively ({err}). Ensure GStreamer runtime plugins (gstreamer, gst-plugins-base, gst-plugins-good, gst-plugins-bad, gst-libav) are installed, or open in your system player."
+                            )
+                        } else {
+                            format!(
+                                "Could not decode this video in the built-in player ({err}). Open it in your system player or verify the MP4 codec (H.264/AAC)."
+                            )
+                        }
+                    } else {
+                        "Drag onto a Concat/Video work item · Right-click to export or show in file browser".to_owned()
+                    };
+                    let card = col()
+                        .grow(1.0)
+                        .w_full()
+                        .min_h(0.0)
+                        .center()
+                        .child(
                             col()
                                 .padding(16.0)
                                 .gap(6.0)
@@ -597,11 +519,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                 .cursor(Cursor::Grab)
                                 .drag_payload(drag_payload)
                                 .drag_preview_label(format!("Video: {fname}"))
-                                .child(
-                                    text("Video Output Ready")
-                                        .font(type_::LABEL)
-                                        .color(t.text),
-                                )
+                                .child(text(title).font(type_::LABEL).color(t.text))
                                 .child(
                                     text(rel_path.clone())
                                         .font(type_::MONO_CAPTION)
@@ -617,12 +535,139 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                         .font(type_::MONO_CAPTION)
                                         .color(t.text_secondary)
                                         .wrap(),
+                                )
+                                .child(
+                                    row().pt(4.0).child(secondary_button(
+                                        "preview-open-system-player-btn",
+                                        "Open in System Player",
+                                        t,
+                                        accent,
+                                        |s| s.open_current_preview_in_system_player(),
+                                    )),
                                 ),
-                        ),
+                        );
+                    body_col = body_col
+                        .child(card)
+                        .child(media_transport_bar(s, None, true, t, accent));
+                    tip(
+                        body_col,
                         tips,
                         "Drag video onto a work item to chain as clip · Right-click to show in file browser, export, or restore",
                     )
                 }
+            }
+            PreviewContent::Audio {
+                rel_path,
+                bytes_len,
+            } => {
+                let rel_ctx = rel_path.clone();
+                let rec_ctx = s
+                    .active_project
+                    .as_ref()
+                    .and_then(|h| h.project.output_record_by_path(rel_path))
+                    .map(|r| r.id.clone());
+                let fname = Path::new(rel_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(rel_path)
+                    .to_owned();
+                let drag_payload = if rec_ctx.is_some() || rel_path.starts_with("outputs/") {
+                    LigmaDragItem::Output {
+                        output_id: rec_ctx.clone(),
+                        rel_path: rel_path.clone(),
+                    }
+                } else {
+                    LigmaDragItem::Asset {
+                        rel_path: rel_path.clone(),
+                    }
+                };
+                let is_this_audio = s.media_player_path.as_deref() == Some(rel_path.as_str());
+                let player_opt = if is_this_audio {
+                    s.media_player.as_ref()
+                } else {
+                    None
+                };
+                let audio_failed_msg = match player_opt.map(Player::state) {
+                    Some(PlayerState::Failed(msg)) => Some(msg),
+                    _ => None,
+                };
+
+                let card = col()
+                    .grow(1.0)
+                    .w_full()
+                    .min_h(0.0)
+                    .center()
+                    .child(
+                        col()
+                            .padding(18.0)
+                            .gap(8.0)
+                            .radius(radius::MD)
+                            .fill(t.card)
+                            .border(1.0, accent.alpha(0.45))
+                            .cursor(Cursor::Grab)
+                            .drag_payload(drag_payload)
+                            .drag_preview_label(format!("Audio: {fname}"))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(8.0)
+                                    .child(icon(&ICON_MUSIC, 20.0).color(accent))
+                                    .child(text(fname).font(type_::LABEL).color(t.text)),
+                            )
+                            .child(
+                                text(format!(
+                                    "{rel_path} · {}",
+                                    cache::format_bytes(*bytes_len)
+                                ))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                            )
+                            .child(
+                                text(if let Some(err) = audio_failed_msg {
+                                    format!("Could not decode this audio format natively ({err}). Open it in your system player.")
+                                } else {
+                                    "Drag onto a video work item's Audio References · Use controls below to listen".to_owned()
+                                })
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary)
+                                .wrap(),
+                            )
+                            .child(
+                                row().pt(2.0).child(secondary_button(
+                                    "preview-open-system-player-btn",
+                                    "Open in System Player",
+                                    t,
+                                    accent,
+                                    |s| s.open_current_preview_in_system_player(),
+                                )),
+                            ),
+                    );
+
+                tip(
+                    col()
+                        .key("preview-audio-body")
+                        .grow(1.0)
+                        .w_full()
+                        .min_h(0.0)
+                        .padding(14.0)
+                        .gap(8.0)
+                        .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                            s.open_dropdown = None;
+                            s.context_menu = Some(ContextMenuState {
+                                target: ContextMenuTarget::Output {
+                                    rel_path: rel_ctx.clone(),
+                                    output_record_id: rec_ctx.clone(),
+                                    from_preview: true,
+                                },
+                                x: pos.x,
+                                y: pos.y,
+                            });
+                        })
+                        .child(card)
+                        .child(media_transport_bar(s, player_opt, false, t, accent)),
+                    tips,
+                    "Drag audio onto a video work item's Audio References · Right-click for file actions",
+                )
             }
             PreviewContent::PendingUpstream {
                 upstream_name,
@@ -1684,4 +1729,366 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
     }
 
     bar
+}
+
+fn format_media_time(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "--:--".to_owned();
+    }
+    let total = seconds.round() as u64;
+    let mins = total / 60;
+    let secs = total % 60;
+    format!("{mins}:{secs:02}")
+}
+
+fn media_transport_bar(
+    s: &State,
+    player_opt: Option<&Player>,
+    is_video: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let tips = s.config.enable_tooltips;
+    let playing = player_opt.is_some_and(Player::is_playing);
+    let dur_opt = player_opt
+        .and_then(Player::duration)
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let cur_sec = player_opt
+        .map(Player::time)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let raw_frac = match (s.media_scrubbing_frac, dur_opt) {
+        (Some(f), _) => f.clamp(0.0, 1.0),
+        (None, Some(d)) => (cur_sec / d) as f32,
+        (None, None) => 0.0,
+    }
+    .clamp(0.0, 1.0);
+    let display_cur = match (s.media_scrubbing_frac, dur_opt) {
+        (Some(f), Some(d)) => f64::from(f) * d,
+        _ => cur_sec,
+    };
+    let time_label = match dur_opt {
+        Some(d) => format!(
+            "{} / {}",
+            format_media_time(display_cur),
+            format_media_time(d)
+        ),
+        None => format!("{} / --:--", format_media_time(display_cur)),
+    };
+
+    let track_w = s.media_scrub_w.max(80.0);
+    let has_media = player_opt.is_some();
+    let mut scrub_track = el()
+        .key("preview-video-scrub")
+        .role("slider")
+        .label("Seek playback position")
+        .grow(1.0)
+        .min_w(80.0)
+        .h(16.0)
+        .cursor(if has_media {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+            tx.live_only();
+            if rect[2] > 20.0 {
+                s.media_scrub_w = rect[2];
+            }
+        })
+        .child(
+            el().w_full()
+                .h(4.0)
+                .absolute(0.0, 6.0)
+                .radius(2.0)
+                .fill(t.control_track)
+                .child(
+                    el().w((track_w * raw_frac).clamp(0.0, track_w))
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(accent),
+                ),
+        )
+        .child(
+            el().size(12.0, 12.0)
+                .radius(6.0)
+                .fill(t.knob)
+                .border(1.5, accent)
+                .absolute(
+                    (raw_frac * (track_w - 12.0)).clamp(0.0, (track_w - 12.0).max(0.0)),
+                    2.0,
+                ),
+        );
+    if has_media {
+        scrub_track = scrub_track.on_drag(|s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+            let frac = (drag.x / drag.w.max(1.0)).clamp(0.0, 1.0);
+            match drag.phase {
+                Phase::Down | Phase::Move => s.seek_media_fraction(frac, false),
+                Phase::Up => s.seek_media_fraction(frac, true),
+            }
+        });
+    }
+
+    let play_btn = tip(
+        el().key("preview-video-play-btn")
+            .role("button")
+            .label(if playing {
+                "Pause preview"
+            } else {
+                "Play preview"
+            })
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(24.0, 24.0)
+            .radius(4.0)
+            .center()
+            .fill(accent.alpha(0.18))
+            .hover_fill(accent.alpha(0.28))
+            .on_press(|s: &mut State| s.toggle_media_playback())
+            .child(icon(if playing { &ICON_PAUSE } else { &ICON_PLAY }, 13.0).color(accent)),
+        tips,
+        "Play or pause playback",
+    );
+
+    let looping = s.config.preview_video_loop;
+    let loop_btn = tip(
+        el().key("preview-video-loop-btn")
+            .role("button")
+            .label(if looping {
+                "Disable playback loop"
+            } else {
+                "Enable playback loop"
+            })
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(6.0)
+            .h(24.0)
+            .radius(4.0)
+            .fill(if looping {
+                accent.alpha(0.2)
+            } else {
+                t.control_track
+            })
+            .hover_fill(if looping { accent.alpha(0.3) } else { t.hover })
+            .border(
+                1.0,
+                if looping {
+                    accent.alpha(0.55)
+                } else {
+                    t.card_border
+                },
+            )
+            .on_press(|s: &mut State| s.toggle_media_loop())
+            .child(
+                row()
+                    .items_center()
+                    .gap(4.0)
+                    .child(icon(&ICON_LOOP, 12.0).color(if looping {
+                        accent
+                    } else {
+                        t.text_secondary
+                    }))
+                    .child(
+                        text(if looping { "Loop" } else { "Once" })
+                            .font(type_::MONO_CAPTION)
+                            .color(if looping { accent } else { t.text_secondary }),
+                    ),
+            ),
+        tips,
+        if looping {
+            "Looping ON — click to play once and stop at the end"
+        } else {
+            "Looping OFF — click to loop playback continuously"
+        },
+    );
+
+    let mut left_controls = row().items_center().gap(6.0).child(play_btn);
+    if is_video {
+        left_controls = left_controls
+            .child(tip(
+                el().key("preview-video-step-back")
+                    .role("button")
+                    .label("Step back one frame")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(5.0)
+                    .h(22.0)
+                    .radius(4.0)
+                    .center()
+                    .fill(t.control_track)
+                    .hover_fill(t.hover)
+                    .on_press(|s: &mut State| s.step_media_frames(-1))
+                    .child(
+                        text("-1f")
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    ),
+                tips,
+                "Step backward by one frame",
+            ))
+            .child(tip(
+                el().key("preview-video-step-fwd")
+                    .role("button")
+                    .label("Step forward one frame")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(5.0)
+                    .h(22.0)
+                    .radius(4.0)
+                    .center()
+                    .fill(t.control_track)
+                    .hover_fill(t.hover)
+                    .on_press(|s: &mut State| s.step_media_frames(1))
+                    .child(
+                        text("+1f")
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    ),
+                tips,
+                "Step forward by one frame",
+            ));
+    }
+    left_controls = left_controls.child(loop_btn);
+
+    let vol_pct = s.config.preview_audio_volume_pct.min(100);
+    let is_muted = s.config.preview_audio_muted || vol_pct == 0;
+    let eff_vol_frac = if is_muted {
+        0.0
+    } else {
+        f32::from(vol_pct) / 100.0
+    };
+    let vol_icon = if is_muted {
+        &ICON_VOLUME_MUTE
+    } else if vol_pct <= 50 {
+        &ICON_VOLUME_LOW
+    } else {
+        &ICON_VOLUME
+    };
+    let no_sound_track = is_video && player_opt.and_then(Player::has_sound) == Some(false);
+    let vol_track_w = 68.0_f32;
+
+    let vol_slider = el()
+        .key("preview-video-volume")
+        .role("slider")
+        .label("Audio volume")
+        .w(vol_track_w)
+        .h(16.0)
+        .cursor(Cursor::Pointer)
+        .on_drag(|s: &mut State, drag: &mut Drag, _tx: &mut Tx| {
+            let frac = (drag.x / drag.w.max(1.0)).clamp(0.0, 1.0);
+            s.set_media_volume_pct((frac * 100.0).round() as u8);
+            if matches!(drag.phase, Phase::Up) {
+                s.spawn_save_config();
+            }
+        })
+        .child(
+            el().w(vol_track_w)
+                .h(4.0)
+                .absolute(0.0, 6.0)
+                .radius(2.0)
+                .fill(t.control_track)
+                .child(
+                    el().w((vol_track_w * eff_vol_frac).max(0.0))
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(if is_muted { t.text_secondary } else { accent }),
+                ),
+        )
+        .child(
+            el().size(11.0, 11.0)
+                .radius(5.5)
+                .fill(t.knob)
+                .border(1.5, if is_muted { t.text_secondary } else { accent })
+                .absolute(
+                    (eff_vol_frac * (vol_track_w - 11.0)).clamp(0.0, vol_track_w - 11.0),
+                    2.5,
+                ),
+        );
+
+    let mute_btn = tip(
+        el().key("preview-video-mute-btn")
+            .role("button")
+            .label(if is_muted {
+                "Unmute preview audio"
+            } else {
+                "Mute preview audio"
+            })
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .size(22.0, 22.0)
+            .radius(4.0)
+            .center()
+            .hover_fill(t.hover)
+            .on_press(|s: &mut State| s.toggle_media_mute())
+            .child(icon(vol_icon, 13.0).color(if is_muted { t.text_secondary } else { t.text })),
+        tips,
+        if is_muted {
+            "Unmute preview audio"
+        } else {
+            "Mute preview audio"
+        },
+    );
+
+    let mut right_audio =
+        row()
+            .items_center()
+            .gap(5.0)
+            .opacity(if no_sound_track { 0.45 } else { 1.0 });
+    if no_sound_track {
+        right_audio = right_audio.child(
+            text("Silent")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    }
+    right_audio = right_audio
+        .child(mute_btn)
+        .child(tip(
+            vol_slider,
+            tips,
+            "Drag to adjust preview playback volume (0% to 100%)",
+        ))
+        .child(
+            text(if is_muted {
+                "0%".to_owned()
+            } else {
+                format!("{vol_pct}%")
+            })
+            .key("preview-video-volume-label")
+            .w(32.0)
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary),
+        );
+
+    col()
+        .key("preview-video-controls")
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(5.0)
+        .radius(radius::SM)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(scrub_track)
+                .child(
+                    text(time_label)
+                        .key("preview-video-time")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(left_controls)
+                .child(right_audio),
+        )
 }

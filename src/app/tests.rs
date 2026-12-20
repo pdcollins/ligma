@@ -1325,3 +1325,83 @@ fn video_audio_section_is_collapsible_ordered_and_hides_video_inferred_controls(
     assert!(rt.state.editor_text.text.contains("\"enabled\": true"));
     assert!(rt.state.editor_text.text.contains("\"mix_mode\""));
 }
+
+#[test]
+fn native_video_and_audio_preview_transport_controls_work() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Media Preview Test");
+    proj.work_items
+        .push(WorkItem::new_video("vid-1", "Hearth Clip"));
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/media-preview"),
+            project: proj,
+        }),
+        ..State::default()
+    };
+    init_state.preview = crate::workspace::PreviewContent::Video {
+        rel_path: "outputs/hearth_clip.mp4".to_owned(),
+        bytes_len: 3_400_000,
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 900.0), env);
+    rt.frame(0.0);
+
+    // Video preview renders the transport bar with play, frame-step, loop, mute, and volume controls.
+    assert!(rt.find("preview-video-controls").is_some());
+    assert!(rt.find("preview-video-scrub").is_some());
+    assert!(rt.find("preview-video-play-btn").is_some());
+    assert!(rt.find("preview-video-step-back").is_some());
+    assert!(rt.find("preview-video-step-fwd").is_some());
+    assert!(rt.find("preview-video-loop-btn").is_some());
+    assert!(rt.find("preview-video-mute-btn").is_some());
+    assert!(rt.find("preview-video-volume").is_some());
+
+    // Loop defaults to true and toggles cleanly via the Loop button.
+    assert!(rt.state.config.preview_video_loop);
+    rt.click("preview-video-loop-btn");
+    assert!(!rt.state.config.preview_video_loop);
+    rt.click("preview-video-loop-btn");
+    assert!(rt.state.config.preview_video_loop);
+
+    // Mute toggles and remembers previous non-zero volume; setting volume unmutes automatically.
+    assert!(!rt.state.config.preview_audio_muted);
+    assert_eq!(rt.state.config.preview_audio_volume_pct, 100);
+    rt.state.set_media_volume_pct(42);
+    rt.frame(0.016);
+    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
+    assert!(!rt.state.config.preview_audio_muted);
+
+    rt.click("preview-video-mute-btn");
+    assert!(rt.state.config.preview_audio_muted);
+    rt.click("preview-video-mute-btn");
+    assert!(!rt.state.config.preview_audio_muted);
+    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
+
+    rt.state.set_media_volume_pct(0);
+    assert!(rt.state.config.preview_audio_muted);
+    rt.click("preview-video-mute-btn");
+    assert!(!rt.state.config.preview_audio_muted);
+    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
+
+    // Standalone audio preview shows the audio player card + transport controls without frame-step buttons.
+    let mut audio_state = State {
+        active_project: rt.state.active_project.clone(),
+        ..State::default()
+    };
+    audio_state.preview = crate::workspace::PreviewContent::Audio {
+        rel_path: "assets/campfire_bed.wav".to_owned(),
+        bytes_len: 1_250_000,
+    };
+    let mut rt_audio = Runtime::new(audio_state, view, (1280.0, 900.0), env);
+    rt_audio.frame(0.0);
+    assert!(rt_audio.find("preview-audio-body").is_some());
+    assert!(rt_audio.find("preview-video-play-btn").is_some());
+    assert!(rt_audio.find("preview-video-loop-btn").is_some());
+    assert!(rt_audio.find("preview-video-mute-btn").is_some());
+    assert!(rt_audio.find("preview-video-step-back").is_none());
+    assert!(rt_audio.find("preview-video-step-fwd").is_none());
+}

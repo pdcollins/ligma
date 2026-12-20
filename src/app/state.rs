@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 
-use rune::{Icon, Image, ImageCache, Latest, Pixels, SecretInput, TextEdit, Waker};
+use rune::{Icon, Image, ImageCache, Latest, Player, SecretInput, TextEdit, Waker};
 
 use crate::config::{self, AppConfig};
 use crate::deps::{DepInstallEvent, DependencyReport};
@@ -67,6 +67,13 @@ impl MenuTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewMediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
 pub(crate) enum AppEvent {
     ConfigLoaded(Result<AppConfig, String>),
     ConfigSaved(Result<(), String>),
@@ -98,18 +105,7 @@ pub(crate) enum AppEvent {
     PreviewLoaded {
         rel_path: String,
         abs_path: PathBuf,
-        result: Result<Option<(u64, u128, bool)>, String>,
-    },
-    VideoFramesLoaded {
-        rel_path: String,
-        width: u32,
-        height: u32,
-        fps: f32,
-        frames: Vec<Arc<[u8]>>,
-        error: Option<String>,
-    },
-    VideoPlaybackTick {
-        rel_path: String,
+        result: Result<Option<(u64, u128, PreviewMediaKind)>, String>,
     },
     QueueEvent(QueueRunEvent),
     OnDemandReferenceDescribed {
@@ -514,16 +510,13 @@ pub(crate) struct State {
     pub(crate) preview_pan: (f32, f32),
     pub(crate) preview_pan_start: (f32, f32),
     pub(crate) preview_viewport_size: (f32, f32),
-    pub(crate) video_preview_path: Option<String>,
-    pub(crate) video_preview_surface: Pixels,
-    pub(crate) video_preview_frames: Vec<Arc<[u8]>>,
-    pub(crate) video_preview_dims: (u32, u32),
-    pub(crate) video_preview_fps: f32,
-    pub(crate) video_preview_frame_idx: usize,
-    pub(crate) video_preview_playing: bool,
-    pub(crate) video_preview_loading: bool,
-    pub(crate) video_preview_error: Option<String>,
-    pub(crate) video_playback_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) media_player_path: Option<String>,
+    pub(crate) media_player: Option<Player>,
+    pub(crate) media_player_last_mtime: u128,
+    pub(crate) media_last_non_zero_vol_pct: u8,
+    pub(crate) media_scrubbing_frac: Option<f32>,
+    pub(crate) media_scrub_w: f32,
+    pub(crate) media_poll_accum_s: f64,
     pub(crate) hf_auth: HfAuthState,
     pub(crate) hf_token_input: SecretInput,
     pub(crate) hf_cached_models: Vec<CachedModel>,
@@ -654,16 +647,13 @@ impl Default for State {
             preview_pan: (0.0, 0.0),
             preview_pan_start: (0.0, 0.0),
             preview_viewport_size: (480.0, 360.0),
-            video_preview_path: None,
-            video_preview_surface: Pixels::new(),
-            video_preview_frames: Vec::new(),
-            video_preview_dims: (0, 0),
-            video_preview_fps: 10.0,
-            video_preview_frame_idx: 0,
-            video_preview_playing: false,
-            video_preview_loading: false,
-            video_preview_error: None,
-            video_playback_cancel: None,
+            media_player_path: None,
+            media_player: None,
+            media_player_last_mtime: 0,
+            media_last_non_zero_vol_pct: 100,
+            media_scrubbing_frac: None,
+            media_scrub_w: 180.0,
+            media_poll_accum_s: 0.0,
             hf_auth: HfAuthState::SignedOut,
             hf_token_input: SecretInput::empty().single_line(),
             hf_cached_models: Vec::new(),

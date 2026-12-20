@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use rune::TextEdit;
 
 use crate::config::RememberedServer;
@@ -10,7 +8,7 @@ use crate::project::WorkInput;
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
 use crate::workspace::{self, PreviewContent, TreeSelection};
-use crate::{AppEvent, RemoteServerState, State};
+use crate::{AppEvent, PreviewMediaKind, RemoteServerState, State};
 
 impl State {
     pub(crate) fn apply_event(&mut self, event: AppEvent) -> bool {
@@ -274,8 +272,10 @@ impl State {
                     self.preview,
                     PreviewContent::Image { .. }
                         | PreviewContent::Video { .. }
+                        | PreviewContent::Audio { .. }
                         | PreviewContent::Missing(_)
                 ) {
+                    self.clear_media_preview();
                     self.preview = PreviewContent::Empty;
                 }
                 if matches!(self.tree_selection, TreeSelection::OutputFile(_)) {
@@ -306,7 +306,8 @@ impl State {
             } => {
                 let prev_rel = match &self.preview {
                     PreviewContent::Image { rel_path, .. }
-                    | PreviewContent::Video { rel_path, .. } => Some(rel_path.clone()),
+                    | PreviewContent::Video { rel_path, .. }
+                    | PreviewContent::Audio { rel_path, .. } => Some(rel_path.clone()),
                     _ => None,
                 };
                 if prev_rel.as_deref() != Some(rel_path.as_str()) {
@@ -314,11 +315,11 @@ impl State {
                 }
                 match result {
                     Ok(None) => {
-                        self.clear_video_preview();
+                        self.clear_media_preview();
                         self.preview = PreviewContent::Missing(rel_path);
                     }
-                    Ok(Some((bytes_len, mtime_nanos, true))) => {
-                        self.clear_video_preview();
+                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Image))) => {
+                        self.clear_media_preview();
                         if let Some(img) =
                             self.lookup_or_load_preview_image(&abs_path, bytes_len, mtime_nanos)
                         {
@@ -331,78 +332,27 @@ impl State {
                             self.preview = PreviewContent::Missing(rel_path);
                         }
                     }
-                    Ok(Some((bytes_len, _, false))) => {
+                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Video))) => {
                         self.preview = PreviewContent::Video {
                             rel_path: rel_path.clone(),
                             bytes_len,
                         };
-                        self.spawn_decode_video_preview(rel_path, abs_path);
+                        self.open_native_media_preview(rel_path, abs_path, mtime_nanos, false);
+                    }
+                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Audio))) => {
+                        self.preview = PreviewContent::Audio {
+                            rel_path: rel_path.clone(),
+                            bytes_len,
+                        };
+                        self.open_native_media_preview(rel_path, abs_path, mtime_nanos, true);
                     }
                     Err(err) => {
-                        self.clear_video_preview();
+                        self.clear_media_preview();
                         self.status_text = format!("Preview load failed: {err}");
                         self.preview = PreviewContent::Missing(rel_path);
                     }
                 }
                 true
-            }
-            AppEvent::VideoFramesLoaded {
-                rel_path,
-                width,
-                height,
-                fps,
-                frames,
-                error,
-            } => {
-                if self.video_preview_path.as_deref() != Some(rel_path.as_str()) {
-                    return false;
-                }
-                self.video_preview_loading = false;
-                self.video_preview_fps = fps;
-                self.video_preview_error = error;
-                self.video_preview_dims = (width, height);
-                self.video_preview_frames = frames;
-                self.video_preview_frame_idx = 0;
-                if let Some(first) = self.video_preview_frames.first()
-                    && width > 0
-                    && height > 0
-                {
-                    self.video_preview_surface
-                        .set_shared(width, height, Arc::clone(first));
-                }
-                if self.video_preview_frames.len() > 1 {
-                    self.video_preview_playing = true;
-                    self.start_video_playback_timer();
-                } else {
-                    self.video_preview_playing = false;
-                }
-                true
-            }
-            AppEvent::VideoPlaybackTick { rel_path } => {
-                let still_viewing = self.config.preview_enabled
-                    && self.video_preview_playing
-                    && self.video_preview_path.as_deref() == Some(rel_path.as_str())
-                    && self.video_preview_frames.len() > 1
-                    && matches!(
-                        &self.preview,
-                        PreviewContent::Video { rel_path: cur, .. } if cur == &rel_path
-                    );
-                if still_viewing {
-                    let next = (self.video_preview_frame_idx + 1) % self.video_preview_frames.len();
-                    self.video_preview_frame_idx = next;
-                    let (w, h) = self.video_preview_dims;
-                    if w > 0 && h > 0 {
-                        self.video_preview_surface.set_shared(
-                            w,
-                            h,
-                            Arc::clone(&self.video_preview_frames[next]),
-                        );
-                    }
-                    true
-                } else {
-                    self.stop_video_playback_timer();
-                    false
-                }
             }
             AppEvent::QueueEvent(ev) => {
                 // Mirror live progress/status into the client-side remote queue entry when
