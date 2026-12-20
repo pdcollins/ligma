@@ -364,17 +364,24 @@ pub enum ModelAdapter {
     Sdxl,
     Sd35,
     Sd15,
+    #[serde(rename = "hidream_i1", alias = "hi_dream_i1")]
     HiDreamI1,
     Wan22,
+    #[serde(rename = "minimax_h3", alias = "mini_max_h3")]
     MiniMaxH3,
     LtxVideo,
     HunyuanVideo,
+    #[serde(rename = "cogvideox", alias = "cog_video_x")]
     CogVideoX,
     StableAudio,
+    #[serde(rename = "audioldm2", alias = "audio_ldm2")]
     AudioLdm2,
+    #[serde(rename = "musicgen", alias = "music_gen")]
     MusicGen,
+    #[serde(rename = "mmaudio", alias = "mm_audio")]
     MmAudio,
     HunyuanFoley,
+    #[serde(rename = "tangoflux", alias = "tango_flux")]
     TangoFlux,
     Bark,
     VideoConcat,
@@ -3104,5 +3111,57 @@ mod tests {
                 crate::hf::cache::ModelCategory::AudioGeneration,
             ]
         );
+
+        // Every single ModelAdapter variant MUST serialize to its exact Python worker `id()`.
+        let all_adapters = [
+            ModelAdapter::Flux2KleinKv,
+            ModelAdapter::Flux2Dev,
+            ModelAdapter::Flux1,
+            ModelAdapter::Ideogram46,
+            ModelAdapter::QwenImageEdit,
+            ModelAdapter::QwenImage,
+            ModelAdapter::ZImage,
+            ModelAdapter::Sdxl,
+            ModelAdapter::Sd35,
+            ModelAdapter::Sd15,
+            ModelAdapter::HiDreamI1,
+            ModelAdapter::Wan22,
+            ModelAdapter::MiniMaxH3,
+            ModelAdapter::LtxVideo,
+            ModelAdapter::HunyuanVideo,
+            ModelAdapter::CogVideoX,
+            ModelAdapter::StableAudio,
+            ModelAdapter::AudioLdm2,
+            ModelAdapter::MusicGen,
+            ModelAdapter::MmAudio,
+            ModelAdapter::HunyuanFoley,
+            ModelAdapter::TangoFlux,
+            ModelAdapter::Bark,
+            ModelAdapter::VideoConcat,
+            ModelAdapter::Mock,
+        ];
+        for adapter in all_adapters {
+            let serialized = serde_json::to_string(&adapter).unwrap();
+            assert_eq!(
+                serialized,
+                format!("\"{}\"", adapter.id()),
+                "serde wire ID mismatch for {adapter:?}"
+            );
+            let roundtrip: ModelAdapter = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(roundtrip, adapter);
+        }
+        // Legacy camel-split aliases remain deserializable for existing saved projects.
+        for (legacy, expected) in [
+            ("\"mm_audio\"", ModelAdapter::MmAudio),
+            ("\"audio_ldm2\"", ModelAdapter::AudioLdm2),
+            ("\"music_gen\"", ModelAdapter::MusicGen),
+            ("\"tango_flux\"", ModelAdapter::TangoFlux),
+            ("\"cog_video_x\"", ModelAdapter::CogVideoX),
+            ("\"hi_dream_i1\"", ModelAdapter::HiDreamI1),
+            ("\"mini_max_h3\"", ModelAdapter::MiniMaxH3),
+        ] {
+            let parsed: ModelAdapter = serde_json::from_str(legacy).unwrap();
+            assert_eq!(parsed, expected);
+        }
     }
 }

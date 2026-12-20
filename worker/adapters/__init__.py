@@ -61,7 +61,19 @@ ADAPTERS: dict[str, Any] = {
 }
 
 
+_ADAPTER_ALIASES: dict[str, str] = {
+    "hi_dream_i1": "hidream_i1",
+    "mini_max_h3": "minimax_h3",
+    "cog_video_x": "cogvideox",
+    "audio_ldm2": "audioldm2",
+    "music_gen": "musicgen",
+    "mm_audio": "mmaudio",
+    "tango_flux": "tangoflux",
+}
+
+
 def get_adapter(name: str) -> Any:
-    if name not in ADAPTERS:
+    canonical = _ADAPTER_ALIASES.get(name, name)
+    if canonical not in ADAPTERS:
         raise ValueError(f"unknown model adapter `{name}` (available: {', '.join(sorted(ADAPTERS))})")
-    return ADAPTERS[name]
+    return ADAPTERS[canonical]
