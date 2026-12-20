@@ -7,6 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Work Item & Audio Model Selection Flow + Reset Confirmation:**
+  - Moved **Model** selection to the very first field inside every Image/Video/Audio work item and Video `Audio` sub-item, listing only available cached models for that category; **Tuning** stays disabled until a model is selected, and the Tuning / Audio Tuning forms are now locked to the chosen model (removing the duplicate Model dropdown from Tuning).
+  - Switching models now fully resets all tuning parameters to the new model's defaults, preceded by a **Change Model & Reset Tuning?** warning modal with a **"Don't warn again on model change"** checkbox and matching **Settings → Confirm Model Change** toggle (`AppConfig::confirm_model_change_reset`).
+- **Collapsible Prompt Expansion Fields:**
+  - Simplified the work-item and Audio sub-item toggle label to **Prompt Expansion** (omitting the redundant model name), collapsed **Expanded Prompt** and **Expanded Negative Prompt** cleanly underneath the toggle row, and disabled/greyed out all Prompt Expansion controls whenever a Local LLM is not configured and enabled.
 - **Standalone Audio Work Items (`+ Audio`, `WorkItemKind::AudioGenerate`):**
   - Added an independent **Audio (`AUD`)** work item type alongside `+ Image`, `+ Video`, and `+ Concat`, supporting all 7 audio adapters (`AudioLDM 2` / `MusicLDM`, `Stable Audio Open 1.0 / Small`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, and `Suno Bark`).
   - Simple Tuning exposes standalone audio controls (Seed, model-clamped **Duration (s)** slider, Steps, Guidance Scale, Temperature, Top-K, Ref Strength, Voice Preset, and optional Audio Reference / Video Clip inputs) while omitting video-only controls, outputs `.wav` audio files, and previews them in-app via Rune's native audio player **paused by default** (no autoplay; click Play to start).
@@ -14,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Replaced manual token paste as the primary sign-in path with a 1-click **Sign in with Hugging Face** desktop OAuth 2.0 Authorization Code + PKCE (`S256`) loopback flow (`http://127.0.0.1:<port>/callback`, scopes `openid profile read-repos gated-repos`), automatic refresh-token rotation stored securely in the OS keychain (`rune::credentials`), and a compact collapsible **Or paste token ▸** fallback for headless/CI or custom tokens (configurable via `HF_OAUTH_CLIENT_ID` or `LIGMA_HF_OAUTH_CLIENT_ID`).
 
 ### Fixed
+- **Full Python Adapter Dependency Audit & Installer Coverage:**
+  - Audited all 23 image, video, and audio adapters and updated the one-click `.venv` installer (`src/deps.rs`), status probes, git update checks, and Queue Preflight checks to cover every required and optional Python dependency: moved `librosa`, `einops`, `pyyaml`, and `tiktoken` into core installs, enabled `bitsandbytes` on Windows CUDA alongside Linux CUDA, and added isolated `--no-deps` installation + compatible runtime deps for **HunyuanVideo-Foley** (`hunyuanvideo_foley` + `descriptinc/audiotools`) and **TangoFlux** (`tangoflux` + `datasets`) alongside **MMAudio**.
+  - Fixed `worker/adapters/hunyuan_foley.py` to resolve `hunyuanvideo-foley-xxl.yaml` (with an embedded fallback cached under `HF_HOME`), pass `torch.device` + `enable_offload` to `load_model`, and route `neg_prompt` to `feature_process` instead of `denoise_process`.
 - **AudioLDM 2 (`transformers` 5.x) Generation Compatibility & Live Progress:**
   - Patched `AudioLDM2Pipeline.language_model` (`GPT2Model`) with `_update_model_kwargs_for_generation` compatibility for `transformers` 5.x (where `PreTrainedModel` no longer inherits `GenerationMixin` and returns `cache`), and switched `AudioLDM2`/`AudioLDM`/`MusicLDM` to their native `callback` + `callback_steps=1` hook for live step progress and cancellation.
 - **Work Item Progress Text Consistency:**

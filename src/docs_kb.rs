@@ -208,7 +208,7 @@ Because duration, FPS, and resolution are inferred automatically from the video,
             KbSection {
                 heading: "Encoder-Aligned Prompt Expansion, Vision I2T & GPU Mutual Exclusion",
                 body: "ligma uses distilled, model-specific prompting contracts (and `response_format` JSON Schema grammar for Ideogram 4.6 T2I/Edit JSON and `{prompt, negative_prompt}` outputs) across two Local LLM scopes in System Config:\n\
-• **Prompt Expansion LLM**: Enable per-work-item `Prompt Expansion` beneath `Prompt` / `Negative Prompt`, or click **Expand Now** in the editor to review the result before queuing. Short stubs (<15 words) expand richly, detailed prompts (>=40 words) are refined conservatively while preserving double-quoted signage verbatim, and unchanged prompts skip re-expansion via content hashing.\n\
+• **Prompt Expansion LLM**: Toggle per-work-item (or Audio sub-item) `Prompt Expansion` beneath `Prompt` / `Negative Prompt` — `Expanded Prompt` and `Expanded Negative Prompt` collapse neatly underneath the toggle and stay disabled whenever Local LLM is not configured — or click **Expand Now** in the editor to review the result before queuing. Short stubs (<15 words) expand richly, detailed prompts (>=40 words) are refined conservatively while preserving double-quoted signage verbatim, and unchanged prompts skip re-expansion via content hashing.\n\
 • **Vision LLM (Image-to-Text References)**: Configure a Vision-Language GGUF repo such as `Qwen/Qwen2.5-VL-7B-Instruct-GGUF` (companion `*mmproj*.gguf` is auto-detected recursively in your HF cache) to click **Generate** in any Reference Description editor — or enable `Auto-Generate on Queue` to caption references automatically in Phase 0.\n\
 • **Strict GPU Mutual Exclusion**: Only one GPU-intensive task (Queue Run, Vision I2T Generate, or Expand Now) runs at a time, and `llama-server` shuts down cleanly between phases so 100% of VRAM is freed for diffusion.",
             },
@@ -268,7 +268,7 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
                 heading: "Editing, Batch Outputs, Renaming & Restore",
                 body: "• All prompt, reference description, Audio prompt, Simple Tuning, and Simple System Config edits autosave automatically; press `Ctrl+S` / `Cmd+S` anytime to save immediately.\n\
 • Setting `Num Images > 1` on supported image models saves every generated variation (`<stem>.png`, `<stem>_b2.png`, ...) and records all of them in `Outputs` history.\n\
-• Switching models in Simple Tuning automatically resets steps, snaps spatial/temporal grids (`16`/`32` px, `4n+1`/`8n+1`/`17n+5` frames), clears incompatible overrides, and invalidates stale expanded prompts.\n\
+• Choose a cached checkpoint from the **Model** dropdown at the top of each work item (and Video `Audio` sub-item) first — **Tuning** unlocks once a model is selected and stays locked to that model. Switching models resets all tuning parameters to the new model's defaults (with a confirmation warning that can be toggled in **Settings → Confirm Model Change**) and invalidates stale expanded prompts.\n\
 • Click any Output row's inline **Restore** button (or right-click) to choose **Restore Entire Chain** vs **Restore Single Work Item** (configurable default in Settings).",
             },
             KbSection {
