@@ -27,6 +27,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/stable-diffusion.md`](docs/context/stable-diffusion.md) — `SDXL`, `SD 3.5` (`Large` / `Turbo` / `Medium`), and `SD 1.5` (`StableDiffusion*Pipeline`).
 - [`docs/context/z-image-and-hidream.md`](docs/context/z-image-and-hidream.md) — `Z-Image` / `Z-Image-Turbo` (`ZImagePipeline`) & `HiDream-I1` (`HiDreamImagePipeline`).
 - [`docs/context/wan22.md`](docs/context/wan22.md) — `Wan 2.2` TI2V-5B / I2V-A14B (`WanImageToVideoPipeline`, FP32 `AutoencoderKLWan`, `4n+1` frames).
+- [`docs/context/minimax-h3.md`](docs/context/minimax-h3.md) — `MiniMaxAI/MiniMax-H3` (`ModularPipeline`, `t2va`/`fl2va`/`ref2va`, `17n+5` frames @ 24 fps, 32 kHz stereo audio).
 - [`docs/context/ltx-video.md`](docs/context/ltx-video.md) — `LTX-2` / `2.3` / `2.5` (`LTX2Pipeline` audio-video) & `LTX-Video` (`LTXPipeline`, `8n+1` frames).
 - [`docs/context/hunyuan-and-cogvideo.md`](docs/context/hunyuan-and-cogvideo.md) — `HunyuanVideo-1.5` / `v1` (`HunyuanVideo15Pipeline`) & `CogVideoX` / `1.5` (`CogVideoXPipeline`).
 - [`docs/context/audio-models.md`](docs/context/audio-models.md) — Audio models (`StableAudio`, `AudioLDM2`/`MusicLDM`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, `Bark`) & FFmpeg video+audio muxing.

@@ -240,6 +240,7 @@ fn hf_menu_toggles_and_clears_token_on_submit() {
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: Vec::new(),
                 incomplete: false,
             }])))
     );
@@ -282,6 +283,7 @@ fn hf_search_filters_and_download_lifecycle_work() {
             likes: 900,
             gated: true,
             supported: true,
+            supported_categories: vec![ModelCategory::ImageGeneration],
         },
         HubModelResult {
             repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
@@ -291,6 +293,7 @@ fn hf_search_filters_and_download_lifecycle_work() {
             likes: 500,
             gated: false,
             supported: true,
+            supported_categories: vec![ModelCategory::VideoGeneration],
         },
         HubModelResult {
             repo_id: "openai/whisper-large-v3".to_owned(),
@@ -300,6 +303,7 @@ fn hf_search_filters_and_download_lifecycle_work() {
             likes: 3000,
             gated: false,
             supported: false,
+            supported_categories: vec![ModelCategory::Other],
         },
     ];
 
@@ -885,6 +889,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             gguf_files: Vec::new(),
             supported: true,
             detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+            supported_categories: Vec::new(),
             incomplete: false,
         }],
         queue: Vec::new(),
@@ -1440,6 +1445,7 @@ fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
             likes: 3_500,
             gated: false,
             supported: false,
+            supported_categories: vec![ModelCategory::Other],
         }],
         hf_cached_models: vec![CachedModel {
             repo_id: "fal/AuraFlow-v0.3".to_owned(),
@@ -1450,6 +1456,7 @@ fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
             gguf_files: Vec::new(),
             supported: false,
             detected_adapter: None,
+            supported_categories: Vec::new(),
             incomplete: false,
         }],
         ..State::default()
@@ -1473,4 +1480,64 @@ fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
     assert!(!rt.state.hf_search_supported_only);
     assert!(rt.find("hf-result-0").is_some());
     assert!(rt.find("hf-search-hidden-note").is_none());
+}
+
+#[test]
+fn multi_capability_minimax_h3_is_selectable_in_both_video_and_audio_dropdowns() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Omni Model Test");
+    let mut vid = WorkItem::new_video("vid-1", "Wan Clip");
+    vid.audio.enabled = true;
+    proj.work_items.push(vid);
+
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/omni-test"),
+            project: proj,
+        }),
+        hf_cached_models: vec![CachedModel {
+            repo_id: "MiniMaxAI/MiniMax-H3".to_owned(),
+            category: ModelCategory::VideoGeneration,
+            size_bytes: 65_000_000_000,
+            snapshot_count: 1,
+            path: PathBuf::from("/tmp/minimax-h3"),
+            gguf_files: Vec::new(),
+            supported: true,
+            detected_adapter: Some(crate::project::ModelAdapter::MiniMaxH3),
+            supported_categories: vec![
+                ModelCategory::VideoGeneration,
+                ModelCategory::AudioGeneration,
+            ],
+            incomplete: false,
+        }],
+        ..State::default()
+    };
+    init_state.expanded_items.insert("vid-1".to_owned());
+    init_state
+        .expanded_audio_sections
+        .insert("vid-1".to_owned());
+    init_state.select_tree_node(TreeSelection::WorkItemAudioConfig("vid-1".to_owned()));
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    rt.frame(0.0);
+
+    // On a Wan 2.2 Video work item, MiniMax-H3 appears first (cached) in the Audio Model dropdown!
+    rt.click("dd-wi-audio-model");
+    rt.click("dd-opt-wi-audio-model-0");
+    let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(wi.adapter, crate::project::ModelAdapter::Wan22);
+    assert_eq!(wi.audio.model_id, "MiniMaxAI/MiniMax-H3");
+    assert_eq!(wi.audio.adapter, crate::project::ModelAdapter::MiniMaxH3);
+
+    // And MiniMax-H3 ALSO appears first (cached) in the Video Model dropdown!
+    rt.click("tree-wi-0-config");
+    rt.click("dd-wi-model");
+    rt.click("dd-opt-wi-model-0");
+    let wi2 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(wi2.model_id, "MiniMaxAI/MiniMax-H3");
+    assert_eq!(wi2.adapter, crate::project::ModelAdapter::MiniMaxH3);
+    assert!(wi2.has_builtin_video_audio());
 }

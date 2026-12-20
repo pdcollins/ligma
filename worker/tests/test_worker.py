@@ -143,6 +143,7 @@ class WorkerProtocolTests(unittest.TestCase):
             "sd15",
             "hidream_i1",
             "wan22",
+            "minimax_h3",
             "ltx_video",
             "hunyuan_video",
             "cogvideox",
@@ -161,6 +162,16 @@ class WorkerProtocolTests(unittest.TestCase):
             mod = get_adapter(name)
             self.assertTrue(callable(getattr(mod, "load_pipeline", None)), name)
             self.assertTrue(callable(getattr(mod, "run_item", None)), name)
+        for multi_audio in ("minimax_h3", "ltx_video"):
+            mod = get_adapter(multi_audio)
+            self.assertTrue(callable(getattr(mod, "run_audio", None)), multi_audio)
+
+        from worker.adapters.minimax_h3 import snap_minimax_frames
+
+        self.assertEqual(snap_minimax_frames(80), 124)
+        self.assertEqual(snap_minimax_frames(124), 124)
+        self.assertEqual(snap_minimax_frames(175), 175)
+        self.assertEqual(snap_minimax_frames(500), 362)
 
     def test_video_item_with_mock_audio_runs_post_video_and_cleans_temps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

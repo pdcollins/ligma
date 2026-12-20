@@ -6,6 +6,8 @@ Compact prompting reference for local LLMs ([local-llm.md](local-llm.md)) expand
 
 | Adapter | Best For | Prompt Style | Negative Prompt | Key Rule |
 | --- | --- | --- | --- | --- |
+| **MiniMax-H3 (`ref2va` Audio)** | 32 kHz stereo video-synced Foley, ambience, music & multilingual dialogue | Concise audiovisual soundscape prompt matching the video reference's motion + optional quoted speech | Not used (guidance-distilled) | Describe synchronized foreground Foley, background ambience, and any spoken lines matching the video clip |
+| **LTX-2.x (Audio Track)** | 24 kHz stereo ambience, Foley & brief dialogue | Single-sentence scene + acoustic description | Supported (`distortion, noise, harsh`) | Focus on realistic diegetic sound sources matching the scene |
 | **MMAudio / HunyuanVideo-Foley** | Frame-synced Video-to-Audio Foley | Concise acoustic description of on-screen physical actions + room tone | Supported (`speech, music, distortion, muffled, noise`) | Describe audible physical sources & surfaces matching the video motion; avoid visual-only adjectives |
 | **Stable Audio Open (`1.0` / `small`)** | 44.1 kHz stereo SFX, ambience, loops & instrumentals | Rich acoustic/musical tags + prose: source, texture, acoustic space, tempo/BPM/key if music | Supported (`low quality, distortion, clipping, muffled, vocals`) | Be explicit about acoustic environment (*"close-mic wooden floor"*, *"wide stereo hall"*) and stereo space |
 | **AudioLDM 2 / AudioLDM / MusicLDM** | General SFX, ambience, music | Clear 1–2 sentence literal description of sound events & acoustic setting | Supported (`low quality, average quality, noise, static, speech`) | Name concrete sound emitters + environment; avoid abstract emotions or camera terms |

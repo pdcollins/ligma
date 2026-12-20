@@ -122,7 +122,7 @@ mods = [
     "torch", "torchaudio", "diffusers", "transformers", "accelerate",
     "PIL", "gguf", "cv2", "imageio", "imageio_ffmpeg",
     "huggingface_hub", "bitsandbytes", "ftfy",
-    "soundfile", "scipy", "torchsde", "mmaudio"
+    "soundfile", "scipy", "torchsde", "mmaudio", "av"
 ]
 out = {}
 for m in mods:
@@ -662,6 +662,7 @@ pub fn install_dependencies_blocking<F>(
         "soundfile",
         "scipy",
         "torchsde",
+        "av",
     ];
     if hw.backend == GpuBackend::Cuda && cfg!(target_os = "linux") {
         pkg_args.push("bitsandbytes");

@@ -25,6 +25,17 @@ pub struct HubModelResult {
     pub gated: bool,
     /// True when ligma recognizes a compatible diffusion/audio adapter or GGUF LLM support.
     pub supported: bool,
+    /// All categories this model can serve (e.g. `[VideoGeneration, AudioGeneration]` for MiniMax-H3 & LTX-2).
+    pub supported_categories: Vec<ModelCategory>,
+}
+
+impl HubModelResult {
+    pub fn supports_category(&self, cat: ModelCategory) -> bool {
+        if !self.supported_categories.is_empty() {
+            return self.supported_categories.contains(&cat);
+        }
+        self.category == cat
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -170,13 +181,14 @@ pub fn build_search_url(query: &str, limit: usize) -> String {
 }
 
 /// Evaluates whether a Hugging Face Hub search result is compatible with ligma's supported
-/// diffusion/audio adapters or `llama-server` GGUF inference, returning `(category, supported)`.
+/// diffusion/audio adapters or `llama-server` GGUF inference, returning
+/// `(primary_category, supported, supported_categories)`.
 pub fn classify_hub_model(
     repo_id: &str,
     pipeline_tag: Option<&str>,
     library_name: Option<&str>,
     tags: &[String],
-) -> (ModelCategory, bool) {
+) -> (ModelCategory, bool, Vec<ModelCategory>) {
     let base_cat = classify_pipeline_tag(pipeline_tag, repo_id);
 
     // 1. Authoritative Diffusers pipeline tag (`diffusers:StableDiffusionXLPipeline`, etc.).
@@ -185,20 +197,20 @@ pub fn classify_hub_model(
         let lower_tag = tag.to_ascii_lowercase();
         if let Some(cls) = lower_tag.strip_prefix("diffusers:") {
             saw_diffusers_pipeline_tag = true;
-            if let Some((cat, _)) = cache::adapter_from_pipeline_class(cls) {
-                return (cat, true);
+            if let Some((cat, adapter)) = cache::adapter_from_pipeline_class(cls) {
+                return (cat, true, adapter.supported_categories(repo_id));
             }
         }
     }
     if saw_diffusers_pipeline_tag {
         // Explicit Diffusers pipeline class tag that doesn't match any supported adapter.
-        return (base_cat, false);
+        return (base_cat, false, vec![base_cat]);
     }
 
     // 2. Known supported image / video / audio model family by repo ID (covers GGUF diffusion,
-    //    V2A Foley repos, Transformers audio like MusicGen/Bark, and repos without `diffusers:` tags).
-    if let Some((cat, _)) = cache::detect_supported_repo_id(repo_id) {
-        return (cat, true);
+    //    V2A Foley repos, ModularPipeline repos like MiniMax-H3, Transformers audio like MusicGen/Bark).
+    if let Some((cat, adapter)) = cache::detect_supported_repo_id(repo_id) {
+        return (cat, true, adapter.supported_categories(repo_id));
     }
 
     // 3. Local GGUF LLMs / Vision LLMs runnable via `llama-server`.
@@ -222,11 +234,15 @@ pub fn classify_hub_model(
                 ModelCategory::LocalInference | ModelCategory::Other
             )
         {
-            return (ModelCategory::LocalInference, true);
+            return (
+                ModelCategory::LocalInference,
+                true,
+                vec![ModelCategory::LocalInference],
+            );
         }
     }
 
-    (base_cat, false)
+    (base_cat, false, vec![base_cat])
 }
 
 /// Pure JSON parser for `GET /api/models` search results.
@@ -267,7 +283,7 @@ pub fn parse_search_results(body: &str) -> Result<Vec<HubModelResult>, HubError>
             Some(serde_json::Value::String(s)) => !s.is_empty() && s != "false",
             _ => false,
         };
-        let (category, supported) =
+        let (category, supported, supported_categories) =
             classify_hub_model(repo_id, pipeline_tag.as_deref(), library_name, &tags);
 
         out.push(HubModelResult {
@@ -278,6 +294,7 @@ pub fn parse_search_results(body: &str) -> Result<Vec<HubModelResult>, HubError>
             likes,
             gated,
             supported,
+            supported_categories,
         });
     }
     Ok(out)
@@ -291,7 +308,7 @@ pub fn filter_search_results(
     results
         .iter()
         .filter(|r| !supported_only || r.supported)
-        .filter(|r| filter.is_none_or(|cat| r.category == cat))
+        .filter(|r| filter.is_none_or(|cat| r.supports_category(cat)))
         .cloned()
         .collect()
 }
@@ -387,12 +404,18 @@ where
         return Err(HubError::Cancelled);
     }
 
-    if let Some(hf_bin) = find_hf_cli() {
+    let res = if let Some(hf_bin) = find_hf_cli() {
         on_progress(format!("Downloading {repo_id} via hf CLI..."), Some(0.0));
-        return download_via_hf_cli(&hf_bin, repo_id, &hf_home, token, cancel, on_progress);
+        download_via_hf_cli(&hf_bin, repo_id, &hf_home, token, cancel, on_progress)
+    } else {
+        download_via_http(repo_id, &hf_home, token, cancel, on_progress)
+    };
+    if res.is_ok() {
+        let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
+        let blobs_dir = hf_home.join("hub").join(cache_dir_name).join("blobs");
+        cache::prune_superseded_incomplete_blobs(&blobs_dir);
     }
-
-    download_via_http(repo_id, &hf_home, token, cancel, on_progress)
+    res
 }
 
 fn find_hf_cli() -> Option<PathBuf> {
@@ -678,10 +701,11 @@ mod tests {
             {"id":"unsloth/Qwen-Image-Edit-2511-GGUF","pipeline_tag":null,"downloads":12000,"likes":400,"gated":false},
             {"id":"studio/CustomAnimeV5","pipeline_tag":"text-to-image","tags":["diffusers:StableDiffusionXLPipeline"],"downloads":15000,"likes":300,"gated":false},
             {"id":"fal/AuraFlow-v0.3","pipeline_tag":"text-to-image","tags":["diffusers:AuraFlowPipeline"],"downloads":20000,"likes":500,"gated":false},
-            {"id":"openai/whisper-large-v3","pipeline_tag":"automatic-speech-recognition","downloads":100000,"likes":3000,"gated":false}
+            {"id":"openai/whisper-large-v3","pipeline_tag":"automatic-speech-recognition","downloads":100000,"likes":3000,"gated":false},
+            {"id":"MiniMaxAI/MiniMax-H3","pipeline_tag":"text-to-video","downloads":80000,"likes":2200,"gated":false}
         ]"#;
         let parsed = parse_search_results(payload).unwrap();
-        assert_eq!(parsed.len(), 7);
+        assert_eq!(parsed.len(), 8);
         assert_eq!(parsed[0].category, ModelCategory::ImageGeneration);
         assert!(parsed[0].gated);
         assert!(parsed[0].supported);
@@ -698,16 +722,23 @@ mod tests {
         // AuraFlow & Whisper are marked unsupported.
         assert!(!parsed[5].supported);
         assert!(!parsed[6].supported);
+        // MiniMax-H3 is supported for BOTH VideoGeneration and AudioGeneration!
+        assert!(parsed[7].supported);
+        assert!(parsed[7].supports_category(ModelCategory::VideoGeneration));
+        assert!(parsed[7].supports_category(ModelCategory::AudioGeneration));
 
         let supported_only = filter_search_results(&parsed, None, true);
-        assert_eq!(supported_only.len(), 5);
+        assert_eq!(supported_only.len(), 6);
         let all_results = filter_search_results(&parsed, None, false);
-        assert_eq!(all_results.len(), 7);
+        assert_eq!(all_results.len(), 8);
         let image_supported =
             filter_search_results(&parsed, Some(ModelCategory::ImageGeneration), true);
         assert_eq!(image_supported.len(), 3);
         let video_only = filter_results_by_category(&parsed, Some(ModelCategory::VideoGeneration));
-        assert_eq!(video_only.len(), 1);
+        assert_eq!(video_only.len(), 2);
+        let audio_only = filter_search_results(&parsed, Some(ModelCategory::AudioGeneration), true);
+        assert_eq!(audio_only.len(), 1);
+        assert_eq!(audio_only[0].repo_id, "MiniMaxAI/MiniMax-H3");
     }
 
     #[test]

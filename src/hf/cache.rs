@@ -57,12 +57,46 @@ pub struct CachedModel {
     /// Whether ligma has a compatible pipeline adapter or `llama-server` GGUF support for this model.
     #[serde(default = "default_supported")]
     pub supported: bool,
-    /// Exact diffusion/audio adapter detected from `model_index.json` / `config.json` or repo ID.
+    /// Exact diffusion/audio adapter detected from `model_index.json` / `modular_model_index.json` / `config.json` or repo ID.
     #[serde(default)]
     pub detected_adapter: Option<ModelAdapter>,
-    /// True when `.incomplete` blobs or missing sharded weights were detected in this cache entry.
+    /// All categories this model can serve (e.g., `[VideoGeneration, AudioGeneration]` for `MiniMax-H3` & `LTX-2.x`).
+    /// When empty (legacy/synthetic), falls back to `detected_adapter.supported_categories()` or `[category]`.
+    #[serde(default)]
+    pub supported_categories: Vec<ModelCategory>,
+    /// True when unresolved `.incomplete` blobs or missing sharded weights were detected in this cache entry.
     #[serde(default)]
     pub incomplete: bool,
+}
+
+impl CachedModel {
+    /// Returns all media categories this cached model can serve.
+    pub fn effective_categories(&self) -> Vec<ModelCategory> {
+        if !self.supported_categories.is_empty() {
+            return self.supported_categories.clone();
+        }
+        if let Some(adapter) = self.detected_adapter {
+            let mut cats = adapter.supported_categories(&self.repo_id);
+            if !cats.contains(&self.category) {
+                cats.insert(0, self.category);
+            }
+            return cats;
+        }
+        vec![self.category]
+    }
+
+    /// Returns true if this model can be used for `cat` (supports multi-function models like Video+Audio).
+    pub fn supports_category(&self, cat: ModelCategory) -> bool {
+        if !self.supported_categories.is_empty() {
+            return self.supported_categories.contains(&cat);
+        }
+        if let Some(adapter) = self.detected_adapter
+            && adapter.supported_categories(&self.repo_id).contains(&cat)
+        {
+            return true;
+        }
+        self.category == cat
+    }
 }
 
 #[derive(Debug)]
@@ -146,6 +180,9 @@ pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory
         "cogvideo",
         "hunyuanvideo",
         "hunyuan-video",
+        "minimax-h3",
+        "minimax_h3",
+        "minimaxh3",
         "mochi",
     ];
     if video_markers.iter().any(|m| lower.contains(m)) {
@@ -266,6 +303,9 @@ pub fn adapter_from_pipeline_class(class_name: &str) -> Option<(ModelCategory, M
         "wanimagetovideopipeline" | "wanpipeline" | "wanvacepipeline" => {
             Some((ModelCategory::VideoGeneration, ModelAdapter::Wan22))
         }
+        "minimaxh3modularpipeline" | "minimaxh3blocks" => {
+            Some((ModelCategory::VideoGeneration, ModelAdapter::MiniMaxH3))
+        }
         "ltx2pipeline"
         | "ltx2imagetovideopipeline"
         | "ltxpipeline"
@@ -323,6 +363,13 @@ pub fn detect_supported_repo_id(repo_id: &str) -> Option<(ModelCategory, ModelAd
     }
 
     // Video
+    if lower.contains("minimax-h3")
+        || lower.contains("minimax_h3")
+        || lower.contains("minimaxh3")
+        || (lower.contains("minimax") && lower.contains("h3"))
+    {
+        return Some((ModelCategory::VideoGeneration, ModelAdapter::MiniMaxH3));
+    }
     if lower.contains("wan2") || lower.contains("wan-ai/wan") {
         return Some((ModelCategory::VideoGeneration, ModelAdapter::Wan22));
     }
@@ -495,6 +542,16 @@ pub fn scan_hf_cache(
             &meta,
             overrides.get(&repo_id).copied(),
         );
+        let supported_categories = match detected_adapter {
+            Some(adapter) => {
+                let mut cats = adapter.supported_categories(&repo_id);
+                if !cats.contains(&category) {
+                    cats.insert(0, category);
+                }
+                cats
+            }
+            None => vec![category],
+        };
 
         models.push(CachedModel {
             repo_id,
@@ -505,6 +562,7 @@ pub fn scan_hf_cache(
             gguf_files,
             supported,
             detected_adapter,
+            supported_categories,
             incomplete,
         });
     }
@@ -554,16 +612,62 @@ pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), Cach
     Ok(())
 }
 
+/// Returns `true` only when `blobs_dir` contains a `.incomplete` blob whose finished `<etag>`
+/// file does NOT exist yet. Interrupted `huggingface_hub` attempts leave behind stale
+/// `<etag>.<rand>.incomplete` files even after a subsequent run completes `<etag>` — those
+/// superseded temp files must NOT falsely mark a working model as incomplete.
 fn has_incomplete_blob_files(blobs_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(blobs_dir) else {
         return false;
     };
-    entries.flatten().any(|entry| {
-        entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.ends_with(".incomplete"))
-    })
+    let mut completed = HashSet::<String>::new();
+    let mut incomplete_etags = Vec::<String>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(prefix) = s.strip_suffix(".incomplete") {
+            let etag = prefix.split('.').next().unwrap_or(prefix);
+            if !etag.is_empty() {
+                incomplete_etags.push(etag.to_owned());
+            }
+        } else if !s.ends_with(".lock") {
+            completed.insert(s.to_owned());
+        }
+    }
+    incomplete_etags
+        .into_iter()
+        .any(|etag| !completed.contains(&etag))
+}
+
+/// Removes stale `<etag>.*.incomplete` files inside `blobs_dir` whose completed `<etag>` blob
+/// already exists (reclaiming gigabytes of orphaned partial downloads after a resume succeeds).
+pub fn prune_superseded_incomplete_blobs(blobs_dir: &Path) {
+    let Ok(entries) = fs::read_dir(blobs_dir) else {
+        return;
+    };
+    let mut completed = HashSet::<String>::new();
+    let mut candidates = Vec::<(String, PathBuf)>::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(prefix) = s.strip_suffix(".incomplete") {
+            let etag = prefix.split('.').next().unwrap_or(prefix);
+            if !etag.is_empty() {
+                candidates.push((etag.to_owned(), entry.path()));
+            }
+        } else if !s.ends_with(".lock") {
+            completed.insert(s.to_owned());
+        }
+    }
+    for (etag, path) in candidates {
+        if completed.contains(&etag) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn snapshot_has_missing_weights(snap_root: &Path) -> bool {
@@ -655,7 +759,11 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
             }
             if meta.pipeline_class.is_none()
                 && let Some(val) = read_json_small(&snap_root.join("model_index.json"))
-                && let Some(cls) = val.get("_class_name").and_then(|v| v.as_str())
+                    .or_else(|| read_json_small(&snap_root.join("modular_model_index.json")))
+                && let Some(cls) = val
+                    .get("_class_name")
+                    .or_else(|| val.get("_blocks_name"))
+                    .and_then(|v| v.as_str())
             {
                 meta.pipeline_class = Some(cls.to_owned());
             }
@@ -1270,6 +1378,48 @@ mod tests {
             .unwrap();
         assert!(klein.supported);
         assert!(klein.incomplete);
+
+        // Once the finished blob & weight file arrive, stale `.incomplete` siblings must NOT
+        // keep flagging the model as incomplete!
+        fs::write(partial_blobs.join("abc123"), b"complete-weight").unwrap();
+        fs::write(
+            partial_snap.join("transformer/diffusion_pytorch_model.safetensors"),
+            b"complete-weight",
+        )
+        .unwrap();
+        let models3 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        let klein_done = models3
+            .iter()
+            .find(|m| m.repo_id == "black-forest-labs/FLUX.2-klein-4B")
+            .unwrap();
+        assert!(klein_done.supported);
+        assert!(!klein_done.incomplete);
+
+        prune_superseded_incomplete_blobs(&partial_blobs);
+        assert!(!partial_blobs.join("abc123.incomplete").exists());
+        assert!(partial_blobs.join("abc123").exists());
+
+        // 7. ModularPipeline (`modular_model_index.json`) multi-capability Video+Audio detection!
+        let h3_snap = hub
+            .join("models--MiniMaxAI--MiniMax-H3")
+            .join("snapshots")
+            .join("rev1");
+        fs::create_dir_all(&h3_snap).unwrap();
+        fs::write(
+            h3_snap.join("modular_model_index.json"),
+            r#"{"_class_name": "MiniMaxH3ModularPipeline", "_blocks_name": "MiniMaxH3Blocks"}"#,
+        )
+        .unwrap();
+        let models4 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        let h3 = models4
+            .iter()
+            .find(|m| m.repo_id == "MiniMaxAI/MiniMax-H3")
+            .unwrap();
+        assert!(h3.supported);
+        assert_eq!(h3.detected_adapter, Some(ModelAdapter::MiniMaxH3));
+        assert!(h3.supports_category(ModelCategory::VideoGeneration));
+        assert!(h3.supports_category(ModelCategory::AudioGeneration));
+        assert!(!h3.supports_category(ModelCategory::ImageGeneration));
 
         let _ = fs::remove_dir_all(&hub);
     }

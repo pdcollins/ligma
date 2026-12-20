@@ -270,6 +270,14 @@ pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
                 )
             }
         }
+        ModelAdapter::MiniMaxH3 => (
+            GUIDE_VIDEO_MULTI,
+            "Target model: MiniMaxAI/MiniMax-H3 (omni-modal synchronized video + 32 kHz stereo audio; guidance-distilled, no negative prompt).\n\
+             Write one vivid, cohesive present-tense paragraph covering camera framing/movement, continuous physical \
+             action across 5–15 seconds, lighting/setting, and natural stereo audio cues (Foley, ambience, music, or \
+             quoted spoken dialogue). Preserve any `<Picture i>` / `<Video k>` / `<Audio j>` reference tags.\n\
+             Output ONLY the final expanded prompt text, with no markdown fences or commentary.",
+        ),
         ModelAdapter::LtxVideo => {
             let is_ltx2 = lower_model.contains("ltx-2") || lower_model.contains("ltx2");
             if expand_neg {
@@ -497,6 +505,25 @@ pub fn build_audio_expansion_messages(item: &WorkItem) -> (String, String) {
     };
 
     let output_contract = match adapter {
+        ModelAdapter::MiniMaxH3 => {
+            "Target model: MiniMaxAI/MiniMax-H3 (`ref2va` video-conditioned 32 kHz stereo audio extraction; guidance-distilled).\n\
+             Write a concise, vivid audiovisual soundscape description synchronized to the video's motion: foreground \
+             Foley, environmental ambience, acoustic space, and any requested music or quoted multilingual dialogue.\n\
+             Output ONLY the final expanded audio prompt text, with no markdown fences or preamble."
+        }
+        ModelAdapter::LtxVideo => {
+            if expand_neg {
+                "Target model: Lightricks LTX-2.x (24 kHz stereo audio track extraction).\n\
+                 Write a concise scene + diegetic sound description (Foley, ambience, optional brief dialogue) matching \
+                 the video, plus a focused audio negative prompt.\n\
+                 Output ONLY a valid JSON object with exactly two string fields: \
+                 {\"prompt\": \"...\", \"negative_prompt\": \"...\"} (no markdown fences or commentary)."
+            } else {
+                "Target model: Lightricks LTX-2.x (24 kHz stereo audio track extraction).\n\
+                 Write a concise scene + diegetic sound description (Foley, ambience, optional brief dialogue) matching the video.\n\
+                 Output ONLY the final expanded audio prompt text, with no markdown fences or preamble."
+            }
+        }
         ModelAdapter::MmAudio | ModelAdapter::HunyuanFoley => {
             if expand_neg {
                 "Target model: Video-to-Audio Foley (MMAudio / HunyuanVideo-Foley).\n\
@@ -1680,6 +1707,9 @@ pub fn build_vision_describe_messages(
         }
         ModelAdapter::HunyuanVideo | ModelAdapter::CogVideoX => {
             "Target model: cinematic video synthesis (HunyuanVideo / CogVideoX). Describe the subject, attire/appearance, environment, lighting mood, and initial camera framing/angle concisely so the video prompt can animate naturally from this frame. Keep to 1–3 focused sentences."
+        }
+        ModelAdapter::MiniMaxH3 => {
+            "Target model: MiniMaxAI/MiniMax-H3 (omni-modal video + 32 kHz stereo audio). Describe the subject identity, clothing/materials, setting, lighting, and implied acoustic cues in concrete present-tense prose so downstream `fl2va` / `ref2va` generation maintains strict visual & sonic continuity. Keep to 1–3 concise sentences."
         }
         ModelAdapter::LtxVideo => {
             "Target model: Lightricks LTX-2 / LTX-Video (cinematic video & synchronized audio). Describe the subject, visible materials, setting, lighting, and camera framing in present-tense visual prose so downstream motion and ambient sound cues build naturally from this starting frame. Keep to 1–3 focused sentences."

@@ -767,6 +767,17 @@ pub fn dimensions_for_preset(
             (Square1x1, Medium) => (704, 704),
             (Square1x1, Large) => (960, 960),
         },
+        ModelAdapter::MiniMaxH3 => match (aspect, size) {
+            (Landscape16x9, Small) => (768, 448),
+            (Landscape16x9, Medium) => (1024, 576),
+            (Landscape16x9, Large) => (1280, 768),
+            (Portrait9x16, Small) => (448, 768),
+            (Portrait9x16, Medium) => (576, 1024),
+            (Portrait9x16, Large) => (768, 1280),
+            (Square1x1, Small) => (640, 640),
+            (Square1x1, Medium) => (768, 768),
+            (Square1x1, Large) => (1024, 1024),
+        },
         ModelAdapter::HunyuanVideo => match (aspect, size) {
             (Landscape16x9, Small) => (640, 368),
             (Landscape16x9, Medium) => (848, 480),
@@ -842,6 +853,7 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
         ModelAdapter::Sd35 => (0.0, 12.0, 4.5),
         ModelAdapter::HiDreamI1 => (0.0, 10.0, 5.0),
         ModelAdapter::Wan22 => (1.0, 10.0, 3.5),
+        ModelAdapter::MiniMaxH3 => (0.0, 10.0, 1.0),
         ModelAdapter::LtxVideo => (1.0, 10.0, 3.0),
         ModelAdapter::HunyuanVideo => (1.0, 10.0, 6.0),
         ModelAdapter::CogVideoX => (1.0, 12.0, 6.0),
@@ -869,6 +881,7 @@ pub fn steps_range(adapter: ModelAdapter) -> (u32, u32, u32) {
         ModelAdapter::Sd35 => (4, 60, 28),
         ModelAdapter::HiDreamI1 => (8, 60, 28),
         ModelAdapter::Wan22 => (10, 60, 30),
+        ModelAdapter::MiniMaxH3 => (10, 60, 50),
         ModelAdapter::LtxVideo => (8, 60, 30),
         ModelAdapter::HunyuanVideo => (10, 60, 30),
         ModelAdapter::CogVideoX => (10, 60, 50),
@@ -983,6 +996,18 @@ pub struct VideoTimingSpec {
 /// Returns video frame/FPS preset metadata for video adapters.
 pub fn video_timing_spec(adapter: ModelAdapter) -> VideoTimingSpec {
     match adapter {
+        ModelAdapter::MiniMaxH3 => VideoTimingSpec {
+            frame_label: "Frames (17n+5)",
+            frame_presets: &[
+                (124, "~5.2s"),
+                (175, "~7.3s"),
+                (243, "~10.1s"),
+                (362, "~15.1s"),
+            ],
+            fps_presets: &[24],
+            default_frames: 124,
+            default_fps: 24,
+        },
         ModelAdapter::LtxVideo => VideoTimingSpec {
             frame_label: "Frames (8n+1)",
             frame_presets: &[
@@ -1123,6 +1148,7 @@ mod tests {
             (ModelAdapter::Sd15, 16u32),
             (ModelAdapter::HiDreamI1, 16u32),
             (ModelAdapter::Wan22, 32u32),
+            (ModelAdapter::MiniMaxH3, 32u32),
             (ModelAdapter::LtxVideo, 32u32),
             (ModelAdapter::HunyuanVideo, 16u32),
             (ModelAdapter::CogVideoX, 16u32),

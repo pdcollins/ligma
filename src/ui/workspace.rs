@@ -1159,7 +1159,11 @@ fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         let audio_meta_text = if audio_on {
                             format!("on · {}", audio_eff_adapter.label())
                         } else if item.has_builtin_video_audio() {
-                            "built-in (LTX-2)".to_owned()
+                            if item.adapter == ModelAdapter::MiniMaxH3 {
+                                "built-in (MiniMax-H3)".to_owned()
+                            } else {
+                                "built-in (LTX-2)".to_owned()
+                            }
                         } else {
                             "off".to_owned()
                         };
@@ -2572,7 +2576,7 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
     let eff_models = s.effective_cached_models();
     let mut llm_model_opts: Vec<(String, String, String)> = eff_models
         .iter()
-        .filter(|m| m.category == ModelCategory::LocalInference && m.supported)
+        .filter(|m| m.supports_category(ModelCategory::LocalInference) && m.supported)
         .map(|m| {
             let size_str = cache::format_bytes(m.size_bytes);
             (
@@ -3087,7 +3091,7 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
     let mut vision_model_opts: Vec<(String, String, String)> = s
         .effective_cached_models()
         .iter()
-        .filter(|m| m.category == ModelCategory::LocalInference && m.supported)
+        .filter(|m| m.supports_category(ModelCategory::LocalInference) && m.supported)
         .map(|m| {
             let sz = cache::format_bytes(m.size_bytes);
             (
@@ -3398,6 +3402,15 @@ fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
     } else {
         String::new()
     };
+    if lower.contains("minimax-h3")
+        || lower.contains("minimax_h3")
+        || lower.contains("minimaxh3")
+        || (lower.contains("minimax") && lower.contains("h3"))
+    {
+        return format!(
+            "MiniMax-H3{size} — Omni-modal Video + 32 kHz stereo Audio (t2va / fl2va / ref2va, 17n+5 frames @ 24 fps, guidance-distilled). Usable for both Video generation and post-video Audio extraction."
+        );
+    }
     if lower.contains("ideogram") {
         format!(
             "Ideogram 4.6{size}: typography, structured JSON layout prompts, and surgical multi-turn edits. Auto-selects Ideogram 4.6 pipeline."
@@ -3535,7 +3548,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     if let Some(cat) = target_cat {
         for m in eff_models
             .iter()
-            .filter(|m| m.category == cat && m.supported)
+            .filter(|m| m.supports_category(cat) && m.supported)
         {
             model_opts.push((
                 m.repo_id.clone(),
@@ -3576,6 +3589,7 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
                     for repo in [
                         "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
                         "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+                        "MiniMaxAI/MiniMax-H3",
                         "Lightricks/LTX-2.5-Diffusers",
                         "diffusers/LTX-2.3-Diffusers",
                         "Lightricks/LTX-Video",
@@ -4856,7 +4870,7 @@ fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -
     let mut model_opts: Vec<(String, String, String)> = Vec::new();
     for m in eff_models
         .iter()
-        .filter(|m| m.category == ModelCategory::AudioGeneration && m.supported)
+        .filter(|m| m.supports_category(ModelCategory::AudioGeneration) && m.supported)
     {
         model_opts.push((
             m.repo_id.clone(),
@@ -4880,6 +4894,9 @@ fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -
         "declare-lab/TangoFlux",
         "suno/bark-small",
         "suno/bark",
+        "MiniMaxAI/MiniMax-H3",
+        "Lightricks/LTX-2.5-Diffusers",
+        "diffusers/LTX-2.3-Diffusers",
     ];
     for repo in curated_audio {
         if !model_opts.iter().any(|(id, _, _)| id == repo) {

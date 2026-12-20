@@ -366,6 +366,7 @@ pub enum ModelAdapter {
     Sd15,
     HiDreamI1,
     Wan22,
+    MiniMaxH3,
     LtxVideo,
     HunyuanVideo,
     CogVideoX,
@@ -454,6 +455,7 @@ impl ModelAdapter {
             ModelAdapter::Sd15 => "sd15",
             ModelAdapter::HiDreamI1 => "hidream_i1",
             ModelAdapter::Wan22 => "wan22",
+            ModelAdapter::MiniMaxH3 => "minimax_h3",
             ModelAdapter::LtxVideo => "ltx_video",
             ModelAdapter::HunyuanVideo => "hunyuan_video",
             ModelAdapter::CogVideoX => "cogvideox",
@@ -483,6 +485,7 @@ impl ModelAdapter {
             ModelAdapter::Sd15 => "Stable Diffusion 1.5",
             ModelAdapter::HiDreamI1 => "HiDream-I1",
             ModelAdapter::Wan22 => "Wan 2.2 / 2.1 Video",
+            ModelAdapter::MiniMaxH3 => "MiniMax-H3 (Video + Audio)",
             ModelAdapter::LtxVideo => "LTX-2 / LTX-Video",
             ModelAdapter::HunyuanVideo => "HunyuanVideo",
             ModelAdapter::CogVideoX => "CogVideoX",
@@ -498,11 +501,70 @@ impl ModelAdapter {
         }
     }
 
-    /// Infers the best audio adapter for a Hugging Face audio repo ID.
+    /// All media categories this adapter can serve (multi-function models like `MiniMax-H3`
+    /// and `LTX-2.x` return both `VideoGeneration` and `AudioGeneration` so they appear in
+    /// every applicable work item dropdown).
+    pub fn supported_categories(self, model_id: &str) -> Vec<crate::hf::cache::ModelCategory> {
+        use crate::hf::cache::ModelCategory;
+        let lower = model_id.to_ascii_lowercase();
+        match self {
+            ModelAdapter::Flux2KleinKv
+            | ModelAdapter::Flux2Dev
+            | ModelAdapter::Flux1
+            | ModelAdapter::Ideogram46
+            | ModelAdapter::QwenImageEdit
+            | ModelAdapter::QwenImage
+            | ModelAdapter::ZImage
+            | ModelAdapter::Sdxl
+            | ModelAdapter::Sd35
+            | ModelAdapter::Sd15
+            | ModelAdapter::HiDreamI1 => vec![ModelCategory::ImageGeneration],
+            ModelAdapter::MiniMaxH3 => vec![
+                ModelCategory::VideoGeneration,
+                ModelCategory::AudioGeneration,
+            ],
+            ModelAdapter::LtxVideo => {
+                if lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2") {
+                    vec![
+                        ModelCategory::VideoGeneration,
+                        ModelCategory::AudioGeneration,
+                    ]
+                } else {
+                    vec![ModelCategory::VideoGeneration]
+                }
+            }
+            ModelAdapter::Wan22
+            | ModelAdapter::HunyuanVideo
+            | ModelAdapter::CogVideoX
+            | ModelAdapter::VideoConcat => vec![ModelCategory::VideoGeneration],
+            ModelAdapter::StableAudio
+            | ModelAdapter::AudioLdm2
+            | ModelAdapter::MusicGen
+            | ModelAdapter::MmAudio
+            | ModelAdapter::HunyuanFoley
+            | ModelAdapter::TangoFlux
+            | ModelAdapter::Bark => vec![ModelCategory::AudioGeneration],
+            ModelAdapter::Mock => vec![
+                ModelCategory::ImageGeneration,
+                ModelCategory::VideoGeneration,
+                ModelCategory::AudioGeneration,
+            ],
+        }
+    }
+
+    /// Infers the best audio adapter for a Hugging Face audio (or multi-modal audio-video) repo ID.
     pub fn infer_for_audio_model(model_id: &str) -> ModelAdapter {
         let lower = model_id.to_ascii_lowercase();
         if lower.starts_with("mock/") {
             ModelAdapter::Mock
+        } else if lower.contains("minimax-h3")
+            || lower.contains("minimax_h3")
+            || lower.contains("minimaxh3")
+            || (lower.contains("minimax") && lower.contains("h3"))
+        {
+            ModelAdapter::MiniMaxH3
+        } else if lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2") {
+            ModelAdapter::LtxVideo
         } else if lower.contains("mmaudio") {
             ModelAdapter::MmAudio
         } else if lower.contains("foley") {
@@ -528,6 +590,12 @@ impl ModelAdapter {
             WorkItemKind::VideoGenerate => {
                 if lower.starts_with("mock/") {
                     ModelAdapter::Mock
+                } else if lower.contains("minimax-h3")
+                    || lower.contains("minimax_h3")
+                    || lower.contains("minimaxh3")
+                    || (lower.contains("minimax") && lower.contains("h3"))
+                {
+                    ModelAdapter::MiniMaxH3
                 } else if lower.contains("ltx") {
                     ModelAdapter::LtxVideo
                 } else if lower.contains("hunyuan") {
@@ -739,18 +807,35 @@ impl ModelAdapter {
                 uses_gguf_file: is_gguf,
                 ..ModelCapabilities::base()
             },
-            ModelAdapter::LtxVideo => ModelCapabilities {
+            ModelAdapter::MiniMaxH3 => ModelCapabilities {
                 uses_prompt: true,
-                uses_negative_prompt: true,
                 uses_seed_steps_size: true,
                 uses_steps: true,
-                uses_guidance_scale: true,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
-                uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
+                is_audio_model: true,
+                is_video_conditioned_audio: true,
                 ..ModelCapabilities::base()
             },
+            ModelAdapter::LtxVideo => {
+                let is_ltx2 =
+                    lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2");
+                ModelCapabilities {
+                    uses_prompt: true,
+                    uses_negative_prompt: true,
+                    uses_seed_steps_size: true,
+                    uses_steps: true,
+                    uses_guidance_scale: true,
+                    uses_video_timing: true,
+                    uses_drop_first_frame: true,
+                    uses_gguf_file: is_gguf,
+                    uses_lora_weights: true,
+                    is_audio_model: is_ltx2,
+                    is_video_conditioned_audio: is_ltx2,
+                    ..ModelCapabilities::base()
+                }
+            }
             ModelAdapter::HunyuanVideo => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: true,
@@ -1151,6 +1236,14 @@ impl VideoAudioConfig {
                 ModelAdapter::HunyuanFoley => {
                     self.tuning.steps = 30;
                     self.tuning.guidance_scale = Some(4.5);
+                }
+                ModelAdapter::MiniMaxH3 => {
+                    self.tuning.steps = 50;
+                    self.tuning.guidance_scale = None;
+                }
+                ModelAdapter::LtxVideo => {
+                    self.tuning.steps = 30;
+                    self.tuning.guidance_scale = Some(3.0);
                 }
                 ModelAdapter::Bark => {
                     self.tuning.temperature = Some(0.7);
@@ -1638,8 +1731,9 @@ impl WorkItem {
             return false;
         }
         let lower = self.model_id.to_ascii_lowercase();
-        self.adapter == ModelAdapter::LtxVideo
-            && (lower.contains("ltx-2") || lower.contains("ltx2"))
+        self.adapter == ModelAdapter::MiniMaxH3
+            || (self.adapter == ModelAdapter::LtxVideo
+                && (lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2")))
     }
 }
 
@@ -2973,6 +3067,7 @@ mod tests {
 
         let video_cases = [
             ("Wan-AI/Wan2.2-TI2V-5B-Diffusers", ModelAdapter::Wan22),
+            ("MiniMaxAI/MiniMax-H3", ModelAdapter::MiniMaxH3),
             ("Lightricks/LTX-2.5-Diffusers", ModelAdapter::LtxVideo),
             ("diffusers/LTX-2.3-Diffusers", ModelAdapter::LtxVideo),
             ("Lightricks/LTX-Video", ModelAdapter::LtxVideo),
@@ -2992,5 +3087,22 @@ mod tests {
                 "video routing mismatch for {repo}"
             );
         }
+
+        // Multi-function models route cleanly in audio mode too.
+        assert_eq!(
+            ModelAdapter::infer_for_audio_model("MiniMaxAI/MiniMax-H3"),
+            ModelAdapter::MiniMaxH3
+        );
+        assert_eq!(
+            ModelAdapter::infer_for_audio_model("Lightricks/LTX-2.5-Diffusers"),
+            ModelAdapter::LtxVideo
+        );
+        assert_eq!(
+            ModelAdapter::MiniMaxH3.supported_categories("MiniMaxAI/MiniMax-H3"),
+            vec![
+                crate::hf::cache::ModelCategory::VideoGeneration,
+                crate::hf::cache::ModelCategory::AudioGeneration,
+            ]
+        );
     }
 }

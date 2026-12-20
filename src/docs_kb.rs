@@ -100,9 +100,10 @@ pub const KB_ARTICLES: &[KbArticle] = &[
 • HiDream-I1 (`Full` / `Dev` / `Fast`): 17B MIT-licensed sparse DiT (`HiDreamImagePipeline`) with Llama-3.1 + T5 + CLIP; supports 4-bit NF4 and LoRA.",
             },
             KbSection {
-                heading: "Video Models: Wan 2.2, LTX-2 / LTX-Video, HunyuanVideo & CogVideoX",
+                heading: "Video Models: Wan 2.2, MiniMax-H3, LTX-2 / LTX-Video, HunyuanVideo & CogVideoX",
                 body: "• Wan 2.2 / 2.1 (`TI2V-5B`, `I2V-A14B`): T2V, I2V, and FLF2V with FP32 `AutoencoderKLWan`, `4n+1` frames, UniPC/FlowMatch schedulers, and dual CFG on A14B.\n\
-• Lightricks LTX-2 / 2.3 / 2.5 & LTX-Video: Fast T2V/I2V on `8n+1` frames & 32 px grid (`LTX2Pipeline` / `LTXPipeline`). LTX-2.x synthesizes synchronized video + audio directly into MP4; LTX-Video 2B runs fast on 8–12 GB GPUs.\n\
+• MiniMax-H3 (`MiniMaxAI/MiniMax-H3`): Omni-modal `ModularPipeline` (`t2va`, `fl2va`, `ref2va` with image/video/audio references) generating 24 fps video (`17n+5` frames, 5–15s, 32 px grid, guidance-distilled) + synchronized 32 kHz stereo audio. Uses `ComponentsManager` CPU offload for its partitioned 61.7 GB transformers and can be selected in both Video and Audio dropdowns.\n\
+• Lightricks LTX-2 / 2.3 / 2.5 & LTX-Video: Fast T2V/I2V on `8n+1` frames & 32 px grid (`LTX2Pipeline` / `LTXPipeline`). LTX-2.x synthesizes synchronized video + audio directly into MP4 and is selectable in both Video and Audio dropdowns; LTX-Video 2B runs fast on 8–12 GB GPUs.\n\
 • Tencent HunyuanVideo-1.5 & HunyuanVideo: Cinematic 480p/720p T2V & I2V (`HunyuanVideo15Pipeline`, `4n+1` frames, VAE tiling, consumer-GPU friendly 8.3B v1.5).\n\
 • CogVideoX / 1.5 (`2b`, `5b`, `5b-I2V`): Prompt-faithful 2B/5B T2V & I2V (`CogVideoXPipeline`, `4n+1` frames, 8/16 fps) running cleanly on 12–16 GB GPUs with offload + VAE tiling.",
             },
@@ -132,8 +133,8 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
 Because duration, FPS, and resolution are inferred automatically from the video, Simple Audio Tuning hides those redundant fields and shows a read-only summary instead.",
             },
             KbSection {
-                heading: "Built-In Video Audio vs. Replace / Mix Merging",
-                body: "• `LTX-2` / `2.3` / `2.5` synthesize joint video + audio natively even when the `Audio` section is OFF (indicated by a `built-in (LTX-2)` badge).\n\
+                heading: "Built-In Video Audio, Multi-Function Models & Replace / Mix Merging",
+                body: "• Multi-function models like `MiniMaxAI/MiniMax-H3` and `LTX-2 / 2.3 / 2.5` synthesize joint video + audio natively when `Audio` is OFF (`built-in (MiniMax-H3)` / `built-in (LTX-2)` badge), AND also appear in the **Audio** dropdown on *any* Video work item (for example, using `MiniMax-H3` `ref2va` to extract a 32 kHz stereo soundtrack conditioned on a rendered `Wan 2.2` clip).\n\
 • When `Audio` is ON, ligma merges the synthesized WAV into the final MP4 via FFmpeg:\n\
   - **Replace Audio**: replaces any existing audio stream with the generated track.\n\
   - **Mix with Video Audio**: blends the generated track with the video's original soundtrack (`amix`), honoring your **Audio Gain (dB)** offset (`-24 dB` to `+12 dB`).",

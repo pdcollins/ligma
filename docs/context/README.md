@@ -34,6 +34,7 @@ Distilled, low-token Markdown references for local models with short context win
 | [stable-diffusion.md](stable-diffusion.md) | `SDXL`, `SD 3.5` (`Large` / `Turbo` / `Medium`), and `SD 1.5` (`StableDiffusion*Pipeline`, schedulers, LoRA, I2I) | ~65 lines (~0.7k tok) |
 | [z-image-and-hidream.md](z-image-and-hidream.md) | `Z-Image` / `Z-Image-Turbo` (`ZImagePipeline`) & `HiDream-I1` (`HiDreamImagePipeline`, Full/Dev/Fast) | ~60 lines (~0.6k tok) |
 | [wan22.md](wan22.md) | `Wan 2.2` TI2V-5B / I2V-A14B (`WanImageToVideoPipeline`, FP32 `AutoencoderKLWan`, `4n+1` frames, `Wan2.1` starter) | ~75 lines (~0.7k tok) |
+| [minimax-h3.md](minimax-h3.md) | `MiniMaxAI/MiniMax-H3` (`ModularPipeline`, `t2va`/`fl2va`/`ref2va`, `17n+5` frames @ 24 fps, 32 kHz stereo audio, `ComponentsManager` offload) | ~75 lines (~0.75k tok) |
 | [ltx-video.md](ltx-video.md) | `LTX-2` / `2.3` / `2.5` (`LTX2Pipeline` synchronized audio-video) & `LTX-Video` (`LTXPipeline`, `8n+1` frames, 32 px grid) | ~65 lines (~0.65k tok) |
 | [hunyuan-and-cogvideo.md](hunyuan-and-cogvideo.md) | `HunyuanVideo-1.5` / `v1` (`HunyuanVideo15Pipeline`) & `CogVideoX` / `1.5` (`CogVideoXPipeline`, `4n+1` frames) | ~60 lines (~0.6k tok) |
 | [audio-models.md](audio-models.md) | Audio generation adapters (`StableAudio`, `AudioLDM2`/`MusicLDM`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, `Bark`) & FFmpeg video+audio muxing | ~60 lines (~0.7k tok) |

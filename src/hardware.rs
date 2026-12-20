@@ -1164,6 +1164,79 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
+            ModelAdapter::MiniMaxH3 => {
+                // Partitioned 61.7 GB BF16 transformer + Qwen3-VL + Video/Audio VAEs.
+                if hw.backend != GpuBackend::CpuOnly {
+                    if system.offload_mode == OffloadMode::None && vram_gb < 80.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "MiniMax-H3 (~62 GB transformer partition) without offload exceeds {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "Enable Model CPU / Sequential CPU / Group Leaf offload so MiniMax-H3 uses ComponentsManager auto CPU offload.".to_owned(),
+                        });
+                    } else if vram_gb < 24.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "MiniMax-H3 is very VRAM-intensive on {:.0} GB GPUs (24 GB+ VRAM & 64 GB+ RAM recommended)",
+                                vram_gb
+                            ),
+                            suggestion: "Keep CPU offload enabled and start with Small/Medium 32 px resolution and 124 frames (~5s).".to_owned(),
+                        });
+                    }
+                    if ram_gb > 0.0 && ram_gb < 64.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "MiniMax-H3 offloading needs ~64+ GB host RAM (detected {:.0} GB)",
+                                ram_gb
+                            ),
+                            suggestion: "Close memory-heavy apps or expect heavy swap when offloading the 61.7 GB partition.".to_owned(),
+                        });
+                    }
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && (!(124..=362).contains(&frames) || (frames - 5) % 17 != 0)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Frame count {frames} does not match MiniMax-H3's 17n+5 rule (124–362 frames)"
+                        ),
+                        suggestion: "Use 124 (~5s), 175 (~7.3s), 243 (~10s), or 362 (~15s) frames at 24 fps.".to_owned(),
+                    });
+                }
+                if let Some(fps) = item.tuning.fps
+                    && fps != 24
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "MiniMax-H3 uses a fixed 24 fps framerate (configured {fps} fps)"
+                        ),
+                        suggestion: "Set FPS to 24 for accurate MiniMax-H3 timing and audio sync."
+                            .to_owned(),
+                    });
+                }
+                if !item.tuning.width.is_multiple_of(32) || !item.tuning.height.is_multiple_of(32) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Video size {}x{} is not divisible by 32",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "MiniMax-H3 requires width and height divisible by 32 (e.g. 1280x768, 1024x576, 768x768).".to_owned(),
+                    });
+                }
+            }
             ModelAdapter::LtxVideo => {
                 let is_ltx2 = lower_model.contains("ltx-2") || lower_model.contains("ltx2");
                 let full_need = if is_ltx2 { 32.0 } else { 12.0 };
@@ -1360,6 +1433,7 @@ pub fn evaluate_queue_compatibility(
             && !matches!(
                 item.adapter,
                 ModelAdapter::Wan22
+                    | ModelAdapter::MiniMaxH3
                     | ModelAdapter::LtxVideo
                     | ModelAdapter::HunyuanVideo
                     | ModelAdapter::CogVideoX
@@ -1384,6 +1458,44 @@ pub fn evaluate_queue_compatibility(
             let audio_scope = format!("{} · Audio", item.name);
             let audio_lower = item.audio.model_id.to_ascii_lowercase();
             match audio_adapter {
+                ModelAdapter::MiniMaxH3 => {
+                    if hw.backend != GpuBackend::CpuOnly {
+                        if system.offload_mode == OffloadMode::None && vram_gb < 80.0 {
+                            warnings.push(PreflightWarning {
+                                severity: WarningSeverity::Critical,
+                                scope: audio_scope.clone(),
+                                title: format!(
+                                    "MiniMax-H3 audio extraction (ref2va, ~62 GB) without offload exceeds {vram_gb:.0} GB VRAM"
+                                ),
+                                suggestion: "Enable CPU offload in System Config or pick a lighter dedicated audio model (AudioLDM 2, Stable Audio, MMAudio).".to_owned(),
+                            });
+                        } else if vram_gb < 24.0 {
+                            warnings.push(PreflightWarning {
+                                severity: WarningSeverity::Warning,
+                                scope: audio_scope,
+                                title: format!(
+                                    "MiniMax-H3 audio mode runs the full 61.7 GB ref2va joint pass on {vram_gb:.0} GB VRAM"
+                                ),
+                                suggestion: "Keep CPU offload enabled, or use MMAudio / Stable Audio / AudioLDM 2 for much faster low-VRAM audio generation.".to_owned(),
+                            });
+                        }
+                    }
+                }
+                ModelAdapter::LtxVideo => {
+                    if hw.backend != GpuBackend::CpuOnly
+                        && system.offload_mode == OffloadMode::None
+                        && vram_gb < 32.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: audio_scope,
+                            title: format!(
+                                "LTX-2 audio extraction without offload may exceed {vram_gb:.0} GB VRAM"
+                            ),
+                            suggestion: "Enable CPU offload in System Config or use a dedicated audio model.".to_owned(),
+                        });
+                    }
+                }
                 ModelAdapter::HunyuanFoley => {
                     if vram_gb > 0.0 && vram_gb < 12.0 && system.offload_mode == OffloadMode::None {
                         warnings.push(PreflightWarning {
@@ -1559,6 +1671,39 @@ pub fn auto_adjust_project_for_preflight(
                     ));
                     item.tuning.width = nw;
                     item.tuning.height = nh;
+                }
+            }
+            ModelAdapter::MiniMaxH3 => {
+                if hw.backend != GpuBackend::CpuOnly && vram_gb < 80.0 {
+                    need_offload_upgrade = true;
+                }
+                let nw = ((item.tuning.width.max(32) + 16) / 32) * 32;
+                let nh = ((item.tuning.height.max(32) + 16) / 32) * 32;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} (32px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+                if let Some(frames) = item.tuning.num_frames
+                    && (!(124..=362).contains(&frames) || (frames - 5) % 17 != 0)
+                {
+                    let clamped = frames.clamp(124, 362);
+                    let n = (clamped - 5 + 8) / 17;
+                    let snapped = (n * 17 + 5).clamp(124, 362);
+                    changes.push(format!(
+                        "{}: frames {frames} -> {snapped} (17n+5)",
+                        item.name
+                    ));
+                    item.tuning.num_frames = Some(snapped);
+                }
+                if let Some(fps) = item.tuning.fps
+                    && fps != 24
+                {
+                    changes.push(format!("{}: fps {fps} -> 24 (MiniMax-H3 fixed)", item.name));
+                    item.tuning.fps = Some(24);
                 }
             }
             ModelAdapter::LtxVideo => {

@@ -184,6 +184,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 ],
                 supported: true,
                 detected_adapter: None,
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
             CachedModel {
@@ -195,6 +196,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
             CachedModel {
@@ -206,6 +208,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
             CachedModel {
@@ -217,6 +220,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
         ];
@@ -230,6 +234,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 likes: 950,
                 gated: true,
                 supported: true,
+                supported_categories: vec![ModelCategory::ImageGeneration],
             },
             HubModelResult {
                 repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
@@ -239,6 +244,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 likes: 1400,
                 gated: false,
                 supported: true,
+                supported_categories: vec![ModelCategory::ImageGeneration],
             },
         ];
         s.hardware =
@@ -275,6 +281,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             gguf_files: Vec::new(),
             supported: true,
             detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+            supported_categories: Vec::new(),
             incomplete: false,
         }];
         s.hf_download = DownloadState::Downloading {
@@ -315,6 +322,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 ],
                 supported: true,
                 detected_adapter: None,
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
             CachedModel {
@@ -326,6 +334,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
             CachedModel {
@@ -337,6 +346,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
             CachedModel {
@@ -348,6 +358,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
         ];
@@ -388,6 +399,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
             CachedModel {
@@ -399,6 +411,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
             CachedModel {
@@ -410,6 +423,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::MusicGen),
+                supported_categories: Vec::new(),
                 incomplete: false,
             },
         ];
@@ -444,6 +458,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             gguf_files: vec!["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned()],
             supported: true,
             detected_adapter: None,
+            supported_categories: Vec::new(),
             incomplete: false,
         }];
         s.active_project = Some(ProjectHandle {

@@ -780,7 +780,21 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
             let downloading_this = s.hf_download.active_repo() == Some(item.repo_id.as_str());
             let repo_for_dl = item.repo_id.clone();
 
-            let mut meta_text = item.category.label().to_owned();
+            let mut meta_text = if item.supported_categories.len() > 1 {
+                item.supported_categories
+                    .iter()
+                    .map(|c| match c {
+                        ModelCategory::VideoGeneration => "Video",
+                        ModelCategory::AudioGeneration => "Audio",
+                        ModelCategory::ImageGeneration => "Image",
+                        ModelCategory::LocalInference => "Local",
+                        ModelCategory::Other => "Other",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            } else {
+                item.category.label().to_owned()
+            };
             if item.gated {
                 meta_text.push_str(" · gated");
             }
@@ -1092,6 +1106,24 @@ fn hf_category_group(
                         })
                         .truncate(),
                 );
+            let eff_cats = model.effective_categories();
+            let multi_cat_badge = if eff_cats.len() > 1 && !incomplete && !unsupported {
+                Some(
+                    eff_cats
+                        .iter()
+                        .map(|c| match c {
+                            ModelCategory::VideoGeneration => "Vid",
+                            ModelCategory::AudioGeneration => "Aud",
+                            ModelCategory::ImageGeneration => "Img",
+                            ModelCategory::LocalInference => "LLM",
+                            ModelCategory::Other => "Other",
+                        })
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                )
+            } else {
+                None
+            };
             if incomplete {
                 name_row = name_row.child(
                     el().key(format!("hf-incomplete-{group_key}-{idx}"))
@@ -1125,6 +1157,15 @@ fn hf_category_group(
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text_secondary),
                         ),
+                );
+            } else if let Some(badge) = multi_cat_badge {
+                name_row = name_row.child(
+                    el().key(format!("hf-multicat-{group_key}-{idx}"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(accent.alpha(0.16))
+                        .child(text(badge).font(type_::MONO_CAPTION).color(accent)),
                 );
             }
             table = table.child(
