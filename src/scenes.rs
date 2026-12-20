@@ -199,6 +199,14 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 path: PathBuf::from("/cache/wan22"),
                 gguf_files: Vec::new(),
             },
+            CachedModel {
+                repo_id: "cvssp/audioldm2-large".to_owned(),
+                category: ModelCategory::AudioGeneration,
+                size_bytes: 2_950_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/audioldm2"),
+                gguf_files: Vec::new(),
+            },
         ];
         s.hf_search_input.text = "flux".to_owned();
         s.hf_search_results = vec![
@@ -221,7 +229,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         ];
         s.hardware =
             crate::hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536);
-        s.status_text = "HF cache: 3 models found".to_owned();
+        s.status_text = "HF cache: 4 models found".to_owned();
     }),
     ("hf-suggested", |s| {
         let proj = demo_orange_cat_project();
@@ -305,6 +313,14 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 path: PathBuf::from("/cache/wan22"),
                 gguf_files: Vec::new(),
             },
+            CachedModel {
+                repo_id: "cvssp/audioldm2-large".to_owned(),
+                category: ModelCategory::AudioGeneration,
+                size_bytes: 2_950_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/audioldm2"),
+                gguf_files: Vec::new(),
+            },
         ];
         s.active_project = Some(ProjectHandle {
             root: PathBuf::from("/projects/orange-cat-fireplace"),
@@ -318,6 +334,64 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         demo_cat_preview(s, "outputs/orange-cat.png");
         s.system_usage = demo_usage(24.0, 18_432, 65_536, Some((42.0, 9_216, 12_288)));
         s.status_text = "Editing Tuning (Simple mode)".to_owned();
+    }),
+    ("audio-tuning", |s| {
+        let mut proj = demo_orange_cat_project();
+        if let Some(vid) = proj.work_items.get_mut(1) {
+            vid.audio.enabled = true;
+            vid.audio.model_id = "cvssp/audioldm2-large".to_owned();
+            vid.audio.adapter = crate::project::ModelAdapter::AudioLdm2;
+            vid.audio.prompt =
+                "Warm crackling wood fireplace logs popping softly, quiet rhythmic cat purring in the foreground, cozy stone living room ambience".to_owned();
+            vid.audio.negative_prompt =
+                "harsh distortion, metallic buzz, speech, loud music".to_owned();
+            vid.audio.expand_prompt = true;
+            vid.audio.tuning.steps = 100;
+            vid.audio.tuning.guidance_scale = Some(3.5);
+        }
+        s.hf_cached_models = vec![
+            CachedModel {
+                repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+                category: ModelCategory::VideoGeneration,
+                size_bytes: 34_200_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/wan22"),
+                gguf_files: Vec::new(),
+            },
+            CachedModel {
+                repo_id: "cvssp/audioldm2-large".to_owned(),
+                category: ModelCategory::AudioGeneration,
+                size_bytes: 2_950_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/audioldm2"),
+                gguf_files: Vec::new(),
+            },
+            CachedModel {
+                repo_id: "facebook/musicgen-medium".to_owned(),
+                category: ModelCategory::AudioGeneration,
+                size_bytes: 6_200_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/musicgen"),
+                gguf_files: Vec::new(),
+            },
+        ];
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.work_item_states
+            .insert("img-001".to_owned(), WorkItemRunState::Completed);
+        s.work_item_states
+            .insert("vid-001".to_owned(), WorkItemRunState::Completed);
+        s.expanded_items.insert("vid-001".to_owned());
+        s.expanded_audio_sections.insert("vid-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemAudioConfig("vid-001".to_owned()));
+        s.preview = PreviewContent::Video {
+            rel_path: "outputs/warm-firelight-clip.mp4".to_owned(),
+            bytes_len: 12_800_000,
+        };
+        s.system_usage = demo_usage(18.0, 16_384, 65_536, Some((24.0, 5_120, 12_288)));
+        s.status_text = "Editing Audio Tuning (Simple mode)".to_owned();
     }),
     ("system-config", |s| {
         let mut proj = Project::new("Editorial Studio");

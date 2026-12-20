@@ -31,7 +31,15 @@ Verified against `anomalyco/rune` @ `477074258972d2fed0321a2c11b7a625d91f47d7`.
 - `.font(TextStyle)` / `.color(Color)` / `.wrap()` / `.truncate()`
 - `.align(Align)` / `.align_y(Align)` (text nodes only)
 - `.backdrop_blur(impl Into<BackdropBlur>)` / `.clip_soft(f32)` / `.clip_rounded(f32)`
+- `.pixels_fit(&Pixels, SurfaceFit)` / `.video(&Player, SurfaceFit)` — raster & native media surfaces (`SurfaceFit::Fit` / `Cover` / `Fill`)
 - `.motion(Spring)` / `.frame_motion(Anim)` / `.press_motion(down, up)` / `.transition(Transition)`
+
+## Native Media Playback (`rune::Player`, `rune::PlayerState`)
+
+- `Player::file(impl Into<PathBuf>) -> Player` — hardware-accelerated MP4/MOV video+audio (`AVFoundation` on macOS, `Media Foundation` on Windows, runtime-`dlopen`'d GStreamer 1.0 on Linux); starts **muted** by default.
+- `Player::audio(impl Into<PathBuf>) -> Player` — standalone audio playback (`.wav`/`.mp3`/`.flac`/`.ogg` with `ogg-audio` feature); starts **unmuted**.
+- Controls: `.play()`, `.pause()`, `.seek(f64)`, `.seek_fast(f64)`, `.step(i32)`, `.set_looping(bool)`, `.set_muted(bool)`, `.set_volume(f32)` (`0.0..=1.0`), `.set_waker(Waker)`.
+- Queries: `.state() -> PlayerState` (`Loading`, `Ready`, `Playing`, `Paused`, `Ended`, `Failed(String)`), `.is_playing() -> bool`, `.time() -> f64`, `.duration() -> Option<f64>`, `.has_sound() -> Option<bool>`, `.natural_size() -> Option<(u32, u32)>`.
 
 ## `El` identity, input & accessibility
 

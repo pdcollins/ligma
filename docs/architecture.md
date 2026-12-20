@@ -1,6 +1,6 @@
 # ligma Architecture
 
-Native Rust GPU-rendered desktop application (built with [Rune](https://github.com/anomalyco/rune)) orchestrating local PyTorch/`diffusers` image & video generation, optional local Vision I2T and prompt-expansion LLMs (`llama-server`), portable `.ligma-bundle` archives, and LAN client/server offloading.
+Native Rust GPU-rendered desktop application (built with [Rune](https://github.com/anomalyco/rune)) orchestrating local PyTorch/`diffusers` image, video & audio generation, native hardware-accelerated MP4/audio preview playback, optional local Vision I2T and prompt-expansion LLMs (`llama-server`), portable `.ligma-bundle` archives, and LAN client/server offloading.
 
 ## System Overview
 
@@ -11,9 +11,10 @@ Native Rust GPU-rendered desktop application (built with [Rune](https://github.c
 |  - DAG Queue & Working Queue     |   events: status,      |  - FLUX.2/1, SDXL/3.5/1.5, Z-Image|
 |  - Hardware & Preflight Checks   |     progress, done,    |    Qwen, Ideogram, HiDream, Wan,  |
 |  - Output History & Previews     |     error (traceback)  |    LTX, HunyuanVideo, CogVideoX   |
-|  - Live GPU/VRAM/RAM/CPU Monitor |                        +-----------------------------------+
-|  - Welcome Tour & Knowledge Base |
-+-----------------+----------------+
+|  - Native MP4 & Audio Player     |                        |  - Audio: Stable Audio, AudioLDM2,|
+|  - Live GPU/VRAM/RAM/CPU Monitor |                        |    MusicGen, MMAudio, Foley, Bark |
+|  - Welcome Tour & Knowledge Base |                        |  - FFmpeg Video+Audio Muxing      |
++-----------------+----------------+                        +-----------------------------------+
                   |  Phase 0 & Phase 1 (optional, sequential GPU mutual exclusion)
                   +-------------------------> +-----------------------------------+
                   |  HTTP /v1/chat/completions|  llama-server (local GGUF LLM)    |
@@ -37,8 +38,8 @@ Native Rust GPU-rendered desktop application (built with [Rune](https://github.c
 ## Core Rust Modules (`src/`)
 
 - `main.rs` & `app/` — Application state, event loop, background task orchestration, and unit tests.
-- `ui/` — Rune UI views: `workspace.rs` (split tree + Simple/Advanced tuning), `preview.rs` (zoom/pan image & video player + Working Queue + live resource monitor), `settings.rs`, `hf_drawer.rs`, `projects.rs`, `modals.rs` (Welcome Tour, preflight, dialogs), `help.rs`, and `widgets.rs`.
-- `project.rs` — Portable `project.json` (v3) schema: `SystemConfig`, `WorkItem`, `WorkInput` chaining, content-hashed prompt/reference skip fingerprints, retained `OutputRecord` snapshots, asset import, and work item restoration.
+- `ui/` — Rune UI views: `workspace.rs` (split tree with collapsible Video `Audio` sub-section + Simple/Advanced tuning), `preview.rs` (zoom/pan image preview, native hardware-accelerated MP4 video & audio player via `rune::Player` with scrub/frame-step/loop/mute/volume, Working Queue & live resource monitor), `settings.rs`, `hf_drawer.rs`, `projects.rs`, `modals.rs` (Welcome Tour, preflight, dialogs), `help.rs`, and `widgets.rs`.
+- `project.rs` — Portable `project.json` (v5) schema: `SystemConfig`, `WorkItem`, `VideoAudioConfig` (per-video audio prompts/tuning/references/mix mode), `WorkInput` chaining, content-hashed prompt/reference skip fingerprints, retained `OutputRecord` snapshots, asset import, and work item restoration.
 - `queue.rs` — Topological DAG planner with cycle detection, unchanged-output skipping, and model-locality ordering for pipeline reuse.
 - `worker.rs` — Orphan-safe subprocess manager, JSONL event streaming, crash respawn, and DAG-aware continue-on-failure.
 - `prompt_expand.rs` — Phase 0 (Vision I2T) and Phase 1 (Prompt Expansion) `llama-server` lifecycle with binary-embedded model prompting guides (`include_str!`), `<think>` stripping, Ideogram JSON validation, and implicit skip caching.

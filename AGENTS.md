@@ -55,7 +55,7 @@ python3 -m compileall -q worker                       # Python worker syntax che
 python3 -m unittest discover -s worker/tests -v       # Python worker unit tests
 ```
 
-Linux runtime packages for windowed runs (loaded via `dlopen`): Arch `sudo pacman -S libxkbcommon wayland`; Ubuntu/Debian `sudo apt install libxkbcommon0 libwayland-client0`. Headless `--snap` and `--tree` require no display server.
+Linux runtime packages for windowed runs (loaded via `dlopen`): Arch `sudo pacman -S libxkbcommon wayland` (plus optional `gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav` for native MP4 video preview); Ubuntu/Debian `sudo apt install libxkbcommon0 libwayland-client0` (plus optional `gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav`). Headless `--snap` and `--tree` require no display server.
 
 ## Rules
 

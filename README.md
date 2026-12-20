@@ -4,7 +4,7 @@
 
 **Local Image Generation and Media Application**
 
-*A fast, native GPU-rendered Rust studio for local image generation, image editing, video synthesis, prompt expansion, and LAN GPU offloading.*
+*A fast, native GPU-rendered Rust studio for local image generation, image editing, video & audio synthesis, prompt expansion, and LAN GPU offloading.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-orange.svg?logo=rust)](Cargo.toml)
@@ -27,8 +27,8 @@
 
 Most local AI tools are browser-hosted wrappers that lose your prompt history, require manual Python environment wrangling, and tie your workflow to a single machine. **ligma** is a native 60 FPS desktop studio built in Rust with [Rune](https://github.com/anomalyco/rune) that orchestrates PyTorch & Hugging Face `diffusers` behind an isolated, orphan-safe Python worker:
 
-- **Composable Work Item DAGs & Bounded Workspace** — Chain image generation, image editing, Wan 2.2 video generation, and lossless FFmpeg clip concatenation inside portable, self-contained projects (`project.json` + `assets/` + `prompts/` + `outputs/`). Collapsible, visually bounded sections (`System Config`, `Work Items`, `Assets`, `Outputs`) support drag-and-drop preview/output/asset linking, per-reference text descriptions composited into prompts, inline removal & delete confirmation, consistent UUID output filenames, `Enter`-to-rename with naming-conflict protection, and `Ctrl+S` / `Cmd+S` instant save.
-- **Interactive Preview Zoom/Pan & Video Playback** — Scroll the mouse wheel or use the Preview bar's `−` / slider / `+` / `Reset` controls (`100%`–`600%`), left-click drag to pan when zoomed in (or drag-and-drop into work items at `100%` fit), toggle previews On/Off persistently, and play/scrub generated video clips directly inside the Preview pane.
+- **Composable Work Item DAGs, Video Soundtracks & Bounded Workspace** — Chain image generation, image editing, video generation (with collapsible per-video **Audio** soundtracks, V2A Foley, music, or speech merged automatically via FFmpeg), and lossless clip concatenation inside portable, self-contained projects (`project.json` + `assets/` + `prompts/` + `outputs/`). Collapsible, visually bounded sections (`System Config`, `Work Items`, `Assets`, `Outputs`) support drag-and-drop preview/output/asset linking, per-reference text descriptions composited into prompts, inline removal & delete confirmation, consistent UUID output filenames, `Enter`-to-rename with naming-conflict protection, and `Ctrl+S` / `Cmd+S` instant save.
+- **Native MP4 Video & Audio Player + Interactive Zoom/Pan** — Play generated MP4 videos natively inside the Preview pane via Rune's hardware-accelerated media player (`AVFoundation` / `Media Foundation` / `GStreamer`) with Play/Pause, click-and-drag timeline scrubbing, `-1f`/`+1f` frame stepping, persistent **Loop On/Off**, **Mute**, and **0%–100% Volume** controls, plus direct playback of standalone `.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a` assets and interactive `100%`–`600%` zoom & pan.
 - **Guided Simple & Advanced Editing Everywhere** — Model-aware Simple Tuning and Simple System Config autosave immediately on edit with iconized Aspect Ratio (`16:9`, `9:16`, `1:1`) & Size (`Small`/`Medium`/`Large`) presets for every supported model, Seed randomizer, snapped Steps/Guidance/Flow-Shift/True-CFG sliders with `Use Default` and Advanced-override detection, per-work-item `Max Ref Dim`, and hover tooltips throughout; flip to Advanced JSON at any time.
 - **Retained Output History, Live Resource Monitor & Flexible Restore** — Re-running a modified work item never overwrites prior outputs. Every output stores an immutable UUID provenance bundle so you can choose **Restore Entire Chain** or **Restore Single Work Item**, while the bottom-right **Working Queue** anchors a live **GPU / VRAM / RAM / CPU utilization monitor** and selectable, exportable Error Reports.
 - **LAN Client / Server Offloading** — Turn a GPU desktop into a local network execution server and work seamlessly from a laptop (even one with no GPU). Projects stream checksummed `.ligma-bundle` job payloads over LAN with reconnect resilience for long video renders, sync remote-generated prompts and reference descriptions back into your client project, reflect the **server's** hardware/dependencies/models in the client UI, and display a shared `[LOCAL]` + `[REMOTE]` Visual Working Queue.
@@ -52,8 +52,8 @@ Most local AI tools are browser-hosted wrappers that lose your prompt history, r
   </tr>
   <tr>
     <td width="50%">
-      <strong>Retained Output History, References &amp; Disk Sizes</strong><br />
-      <a href="docs/media/outputs-history.png"><img src="docs/media/outputs-history.png" alt="Retained Output History and References" /></a>
+      <strong>Video Audio Soundtracks &amp; Native MP4 Preview</strong><br />
+      <a href="docs/media/audio-tuning.png"><img src="docs/media/audio-tuning.png" alt="Video Audio Soundtracks and Native MP4 Preview" /></a>
     </td>
     <td width="50%">
       <strong>Hugging Face Auth, Search, Cache &amp; Downloads</strong><br />
@@ -63,12 +63,12 @@ Most local AI tools are browser-hosted wrappers that lose your prompt history, r
 </table>
 
 <details>
-<summary><strong>More Screenshots</strong> (Knowledge Base Wiki, Hardware Preflight Warnings, Light Theme)</summary>
+<summary><strong>More Screenshots</strong> (Retained Output History, Knowledge Base Wiki, Hardware Preflight Warnings, Light Theme)</summary>
 <br />
 
-| In-App Knowledge Base Wiki | Queue Preflight Warnings | Light Theme |
-| :---: | :---: | :---: |
-| <img src="docs/media/knowledge-base.png" alt="Knowledge Base Wiki" /> | <img src="docs/media/preflight-warnings.png" alt="Queue Preflight Warnings" /> | <img src="docs/media/light-theme.png" alt="Light Theme" /> |
+| Retained Output History &amp; References | In-App Knowledge Base Wiki | Queue Preflight Warnings | Light Theme |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/media/outputs-history.png" alt="Retained Output History and References" /> | <img src="docs/media/knowledge-base.png" alt="Knowledge Base Wiki" /> | <img src="docs/media/preflight-warnings.png" alt="Queue Preflight Warnings" /> | <img src="docs/media/light-theme.png" alt="Light Theme" /> |
 
 </details>
 
@@ -93,8 +93,13 @@ Most local AI tools are browser-hosted wrappers that lose your prompt history, r
 | **Lightricks LTX-2 / LTX-Video** (`LTX-2.5`, `LTX-2.3`, `LTX-Video`) | Fast T2V/I2V & Synchronized Audio-Video | `8n+1` frames, 32 px grid, native video + stereo audio MP4 export (`LTX-2.x`), lightweight 2B `LTX-Video`, LoRA |
 | **Tencent HunyuanVideo** (`HunyuanVideo-1.5` 480p/720p, `v1`) | Cinematic T2V & I2V Video | `4n+1` frames, consumer-GPU friendly 8.3B v1.5, VAE tiling, 4-bit NF4, LoRA |
 | **CogVideoX / 1.5** (`2b`, `5b`, `5b-I2V`, `1.5-5B`) | Prompt-Faithful T2V & I2V Video | `4n+1` frames, 12–16 GB VRAM friendly with offload + VAE tiling/slicing, LoRA |
-| **FFmpeg Concat** | Video Assembly | Lossless concatenation of upstream video clips (`-c copy`) |
-| **Local GGUF LLMs** (`llama-server`) | Prompt Expansion (Phase 1) | Embedded per-model guides for all image & video adapters, negative prompt expansion, `<think>` stripping, implicit skip caching, automatic teardown before diffusion |
+| **MMAudio & HunyuanVideo-Foley** (`hkchengrex/MMAudio`, `tencent/HunyuanVideo-Foley`) | Video-to-Audio (V2A) Foley | Analyzes rendered video frames post-render to synthesize frame-locked 44.1/48 kHz Foley & ambience, auto-muxed into final MP4 |
+| **Stable Audio Open & TangoFlux** (`stable-audio-open-1.0`/`small`, `TangoFlux`) | Text-to-Audio SFX, Ambience & Music | High-fidelity 44.1 kHz stereo SFX/music with automatic duration inferred from rendered video, negative prompts (`Stable Audio`) |
+| **AudioLDM 2 & MusicLDM** (`audioldm2-large`, `audioldm2-music`, `musicldm`) | Low-VRAM Ungated Audio & Music | 4–8 GB VRAM friendly `diffusers` pipelines, negative prompts, video-inferred duration |
+| **MusicGen** (`small`/`medium`/`large`, `stereo-*`, `melody`) | Music & Melody-Conditioned Scoring | 32 kHz music generation via `transformers`, optional Audio Reference melody conditioning (`musicgen-melody`) |
+| **Bark** (`suno/bark-small`, `suno/bark`) | Expressive Speech & Vocals | 24 kHz voice synthesis with speaker presets (`v2/en_speaker_*`) and non-verbal cues (`[laughter]`, `[sighs]`) |
+| **FFmpeg Concat & Audio Mux** | Video Assembly & Soundtrack Merge | Lossless clip concatenation (`-c copy`) plus `Replace` / `Mix` video+audio MP4 muxing with gain control |
+| **Local GGUF LLMs** (`llama-server`) | Prompt Expansion (Phase 1) | Embedded per-model guides for all image, video & audio adapters (injecting video context for audio), negative prompt expansion, `<think>` stripping, implicit skip caching |
 | **Vision I2T GGUF LLMs** (`llama-server` + `*mmproj*`) | Reference Descriptions (Phase 0) | Automatic multimodal projector discovery, target-model-aware reference descriptions, content-hashed implicit skip caching |
 
 ---
@@ -112,8 +117,8 @@ Download the latest archive for your platform from the [GitHub Releases](https:/
 | Platform | Required Packages |
 | --- | --- |
 | **macOS** (Apple Silicon) | Xcode Command Line Tools (`xcode-select --install`), Rust toolchain |
-| **Arch Linux** | `sudo pacman -S base-devel git libxkbcommon wayland`, Rust toolchain |
-| **Ubuntu / Debian** | `sudo apt install build-essential git libxkbcommon0 libwayland-client0`, Rust toolchain |
+| **Arch Linux** | `sudo pacman -S base-devel git libxkbcommon wayland` (+ optional `gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav` for native MP4 preview), Rust toolchain |
+| **Ubuntu / Debian** | `sudo apt install build-essential git libxkbcommon0 libwayland-client0` (+ optional `gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav`), Rust toolchain |
 | **Fedora** | `sudo dnf install gcc git libxkbcommon wayland-devel`, Rust toolchain |
 | **Windows** (x86_64) | Visual Studio Build Tools (MSVC), Git for Windows, Rust toolchain |
 
