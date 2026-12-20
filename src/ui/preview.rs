@@ -1625,12 +1625,9 @@ fn resource_meter_pill(
                 ),
             )
             .child(
-                el().w(value_w).justify_end().child(
-                    text(value_text)
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text)
-                        .truncate(),
-                ),
+                el().w(value_w)
+                    .justify_end()
+                    .child(text(value_text).font(type_::MONO_CAPTION).color(t.text)),
             ),
         tips,
         tooltip,
@@ -1678,9 +1675,9 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
         .child(resource_meter_pill(
             "res-cpu",
             "CPU",
-            24.0,
+            26.0,
             cpu_str,
-            30.0,
+            40.0,
             cpu_frac,
             format!("Host CPU utilization: {:.1}%", u.cpu_pct),
             tips,
@@ -1689,16 +1686,16 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
             accent,
         ))
         .child(resource_meter_pill(
-            "res-ram", "RAM", 24.0, ram_str, 64.0, ram_frac, ram_tip, tips, dark, t, accent,
+            "res-ram", "RAM", 26.0, ram_str, 76.0, ram_frac, ram_tip, tips, dark, t, accent,
         ));
 
     if let Some(gpu_pct) = u.gpu_util_pct {
         bar = bar.child(resource_meter_pill(
             "res-gpu",
             "GPU",
-            24.0,
+            26.0,
             format!("{gpu_pct:.0}%"),
-            30.0,
+            40.0,
             gpu_pct / 100.0,
             format!("GPU compute utilization: {gpu_pct:.0}%"),
             tips,
@@ -1716,9 +1713,9 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
         bar = bar.child(resource_meter_pill(
             "res-vram",
             "VRAM",
-            32.0,
+            34.0,
             format!("{used_gb:.1}/{total_gb:.0}G"),
-            64.0,
+            76.0,
             (v_used as f32 / v_total as f32).clamp(0.0, 1.0),
             format!("GPU VRAM: {used_gb:.1} GB used of {total_gb:.1} GB total"),
             tips,
