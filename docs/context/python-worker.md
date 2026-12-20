@@ -6,7 +6,7 @@ Shipped architecture for `ligma`'s isolated PyTorch / `diffusers` / `transformer
 
 - **Repo checkout (`./worker/main.py` exists):** `.venv/bin/python` (macOS/Linux) or `.venv\Scripts\python.exe` (Windows).
 - **Packaged builds:** falls back automatically to OS app-data `.venv` (`~/Library/Application Support/ligma/.venv`, `$XDG_DATA_HOME/ligma/.venv`, `%LOCALAPPDATA%\ligma\.venv`).
-- **One-click installer (`src/deps.rs`):** Detects CUDA (Linux & Windows `cu126`), ROCm (Linux), or MPS (Apple Silicon) and installs/updates `torch`, `torchaudio`, `diffusers` (git `main`), `transformers`, `accelerate`, `peft`, `pillow`, `gguf`, `opencv-python`, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `bitsandbytes`, `soundfile`, `scipy`, `torchsde`, and optional `--no-deps` `mmaudio`.
+- **One-click installer (`src/deps.rs`):** Detects CUDA (Linux & Windows `cu126`), ROCm (Linux), or MPS (Apple Silicon) and installs/updates `torch`, `torchaudio`, `diffusers` (git `main`), `transformers`, `accelerate`, `peft`, `pillow`, `gguf`, `opencv-python`, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `bitsandbytes` (Linux & Windows CUDA), `soundfile`, `scipy`, `torchsde`, `librosa`, `einops`, `pyyaml`, `tiktoken`, and optional `--no-deps` `mmaudio`, `hunyuanvideo_foley` (+ `audiotools`), and `tangoflux` (+ `datasets`).
 
 ## Stdout Isolation & Orphan Protection
 

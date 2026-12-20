@@ -494,6 +494,23 @@ impl State {
                     && s.item.audio.enabled
                     && s.item.audio.effective_adapter() == ModelAdapter::MmAudio)
         });
+        let needs_hunyuan_foley = steps.iter().any(|s| {
+            (s.item.kind == crate::project::WorkItemKind::AudioGenerate
+                && s.item.adapter == ModelAdapter::HunyuanFoley)
+                || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                    && s.item.audio.enabled
+                    && s.item.audio.effective_adapter() == ModelAdapter::HunyuanFoley)
+        });
+        let needs_tangoflux = steps.iter().any(|s| {
+            (s.item.kind == crate::project::WorkItemKind::AudioGenerate
+                && s.item.adapter == ModelAdapter::TangoFlux)
+                || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                    && s.item.audio.enabled
+                    && s.item.audio.effective_adapter() == ModelAdapter::TangoFlux)
+        });
+        let needs_opencv = steps
+            .iter()
+            .any(|s| s.item.adapter == ModelAdapter::Ideogram46);
         let needs_wan_ftfy = steps.iter().any(|s| s.item.adapter == ModelAdapter::Wan22);
         let needs_bnb = has_real_gpu_work
             && handle.project.system.quantization == crate::project::QuantizationMode::BnbNf4;
@@ -608,6 +625,41 @@ impl State {
                     } else {
                         "Click 'Install Missing Deps' below (or Settings -> Runtime Dependencies) to install `mmaudio`.".to_owned()
                     },
+                });
+            }
+            if eff_deps.checked && needs_hunyuan_foley && !eff_deps.is_installed("hunyuan_foley") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("HunyuanVideo-Foley package is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install HunyuanVideo-Foley on the remote server (Settings -> Runtime Dependencies).".to_owned()
+                    } else {
+                        "Click 'Install Missing Deps' below (or Settings -> Runtime Dependencies) to install `hunyuanvideo_foley`.".to_owned()
+                    },
+                });
+            }
+            if eff_deps.checked && needs_tangoflux && !eff_deps.is_installed("tangoflux") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("TangoFlux package is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install TangoFlux on the remote server (Settings -> Runtime Dependencies).".to_owned()
+                    } else {
+                        "Click 'Install Missing Deps' below (or Settings -> Runtime Dependencies) to install `tangoflux`.".to_owned()
+                    },
+                });
+            }
+            if eff_deps.checked && needs_opencv && !eff_deps.is_installed("opencv") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("OpenCV (`opencv-python`, required by Ideogram 4.6) is not installed on {target_noun}"),
+                    suggestion: "Install `opencv-python` via Settings -> Runtime Dependencies before running Ideogram 4.6.".to_owned(),
                 });
             }
             if eff_deps.checked && needs_bnb && !eff_deps.is_installed("bitsandbytes") {

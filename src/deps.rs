@@ -62,7 +62,10 @@ impl DependencyReport {
             && self.items.iter().any(|d| {
                 !d.required
                     && !d.installed
-                    && matches!(d.id.as_ref(), "gguf" | "opencv" | "audio_io" | "mmaudio")
+                    && matches!(
+                        d.id.as_ref(),
+                        "gguf" | "opencv" | "audio_io" | "mmaudio" | "hunyuan_foley" | "tangoflux"
+                    )
             })
     }
 
@@ -198,7 +201,8 @@ mods = [
     "torch", "torchaudio", "diffusers", "transformers", "accelerate",
     "PIL", "gguf", "cv2", "imageio", "imageio_ffmpeg",
     "huggingface_hub", "bitsandbytes", "ftfy",
-    "soundfile", "scipy", "torchsde", "mmaudio", "av"
+    "soundfile", "scipy", "torchsde", "librosa", "av",
+    "mmaudio", "hunyuanvideo_foley", "tangoflux"
 ]
 out = {}
 for m in mods:
@@ -215,6 +219,14 @@ for m in mods:
             __import__("mmaudio.model.networks")
             __import__("mmaudio.model.utils.features_utils")
             out[m] = str(ver)
+        elif m == "hunyuanvideo_foley":
+            __import__("hunyuanvideo_foley.utils.model_utils")
+            __import__("hunyuanvideo_foley.utils.feature_utils")
+            out[m] = str(ver)
+        elif m == "tangoflux":
+            if not hasattr(mod, "TangoFluxInference"):
+                raise ImportError("tangoflux.TangoFluxInference unavailable")
+            out[m] = str(ver)
         elif m == "torch":
             cuda = getattr(mod.cuda, "is_available", lambda: False)()
             mps = hasattr(mod.backends, "mps") and mod.backends.mps.is_available()
@@ -225,7 +237,7 @@ for m in mods:
     except Exception as exc:
         out[m] = f"error: {exc}"
 git_pkgs = {}
-for dist_name in ("diffusers", "mmaudio"):
+for dist_name in ("diffusers", "mmaudio", "hunyuanvideo-foley", "tangoflux"):
     try:
         dist = importlib.metadata.distribution(dist_name)
         raw = dist.read_text("direct_url.json")
@@ -374,20 +386,38 @@ pub fn check_dependencies_with_updates(
     let (sf_ok, sf_det) = mod_status("soundfile");
     let (scipy_ok, scipy_det) = mod_status("scipy");
     let (sde_ok, _sde_det) = mod_status("torchsde");
+    let (librosa_ok, _librosa_det) = mod_status("librosa");
     let (av_ok, av_det) = mod_status("av");
     let (mmaudio_ok, mmaudio_det) = mod_status("mmaudio");
-    let audio_io_ok = sf_ok && scipy_ok;
+    let (hvf_ok, hvf_det) = mod_status("hunyuanvideo_foley");
+    let (tangoflux_ok, tangoflux_det) = mod_status("tangoflux");
+    let audio_io_ok = sf_ok && scipy_ok && sde_ok && librosa_ok;
     let audio_io_det = if audio_io_ok {
-        let mut parts = vec![format!("soundfile {sf_det}"), format!("scipy {scipy_det}")];
-        if sde_ok {
-            parts.push("torchsde".to_owned());
-        }
+        let mut parts = vec![
+            format!("soundfile {sf_det}"),
+            format!("scipy {scipy_det}"),
+            "torchsde".to_owned(),
+            "librosa".to_owned(),
+        ];
         if av_ok {
             parts.push(format!("av {av_det}"));
         }
         parts.join(", ")
     } else {
-        "missing soundfile/scipy (click Install)".to_owned()
+        let mut missing = Vec::new();
+        if !sf_ok {
+            missing.push("soundfile");
+        }
+        if !scipy_ok {
+            missing.push("scipy");
+        }
+        if !sde_ok {
+            missing.push("torchsde");
+        }
+        if !librosa_ok {
+            missing.push("librosa");
+        }
+        format!("missing {} (click Install)", missing.join("/"))
     };
 
     let outdated_pypi = if check_updates && py_ver.is_some() {
@@ -410,6 +440,17 @@ pub fn check_dependencies_with_updates(
     };
     let mmaudio_update = if check_updates && mmaudio_ok {
         check_git_package_update(&mods, "mmaudio").or_else(|| find_pypi_update(&["mmaudio"]))
+    } else {
+        None
+    };
+    let hvf_update = if check_updates && hvf_ok {
+        check_git_package_update(&mods, "hunyuanvideo-foley")
+            .or_else(|| find_pypi_update(&["hunyuanvideo-foley"]))
+    } else {
+        None
+    };
+    let tangoflux_update = if check_updates && tangoflux_ok {
+        check_git_package_update(&mods, "tangoflux").or_else(|| find_pypi_update(&["tangoflux"]))
     } else {
         None
     };
@@ -607,15 +648,15 @@ pub fn check_dependencies_with_updates(
         },
         DependencyItem {
             id: Cow::Borrowed("audio_io"),
-            name: Cow::Borrowed("Audio I/O (soundfile + scipy)"),
+            name: Cow::Borrowed("Audio I/O (soundfile + scipy + librosa)"),
             required: false,
             installed: audio_io_ok,
             detail: audio_io_det,
             tooltip: Cow::Borrowed(
-                "Required for audio generation adapters (Stable Audio Open, AudioLDM 2, MusicGen, Bark), PyAV MiniMax-H3 refs, and WAV loading.",
+                "Required for audio generation adapters (Stable Audio Open, AudioLDM 2/MusicLDM, MusicGen, Bark), PyAV MiniMax-H3 refs, and WAV loading.",
             ),
             update_available: if audio_io_ok {
-                find_pypi_update(&["soundfile", "scipy", "torchsde", "av"])
+                find_pypi_update(&["soundfile", "scipy", "torchsde", "librosa", "av"])
             } else {
                 None
             },
@@ -634,6 +675,36 @@ pub fn check_dependencies_with_updates(
                 "Optional Video-to-Audio Foley package for frame-synced sound generation (`hkchengrex/MMAudio`). Installed cleanly with `--no-deps` so NumPy/PyTorch versions stay intact.",
             ),
             update_available: mmaudio_update,
+        },
+        DependencyItem {
+            id: Cow::Borrowed("hunyuan_foley"),
+            name: Cow::Borrowed("HunyuanVideo-Foley (V2A)"),
+            required: false,
+            installed: hvf_ok,
+            detail: if hvf_ok {
+                hvf_det
+            } else {
+                "optional (installed via Install/Update button)".to_owned()
+            },
+            tooltip: Cow::Borrowed(
+                "Optional 48 kHz Video-to-Audio Foley package (`Tencent-Hunyuan/HunyuanVideo-Foley` + `descriptinc/audiotools`). Installed with `--no-deps` so modern Transformers/NumPy stay intact.",
+            ),
+            update_available: hvf_update,
+        },
+        DependencyItem {
+            id: Cow::Borrowed("tangoflux"),
+            name: Cow::Borrowed("TangoFlux (Flow Audio)"),
+            required: false,
+            installed: tangoflux_ok,
+            detail: if tangoflux_ok {
+                tangoflux_det
+            } else {
+                "optional (installed via Install/Update button)".to_owned()
+            },
+            tooltip: Cow::Borrowed(
+                "Optional 44.1 kHz rectified-flow text-to-audio package (`declare-lab/TangoFlux` + `datasets`). Installed with `--no-deps` so PyTorch/Diffusers versions stay intact.",
+            ),
+            update_available: tangoflux_update,
         },
     ];
 
@@ -797,7 +868,7 @@ pub fn install_dependencies_blocking<F>(
 ) where
     F: FnMut(DepInstallEvent),
 {
-    let total_steps = 6usize;
+    let total_steps = 8usize;
     let emit_progress = |step: usize, msg: &str, cb: &mut F| {
         cb(DepInstallEvent::Progress {
             step,
@@ -970,9 +1041,14 @@ pub fn install_dependencies_blocking<F>(
         "soundfile",
         "scipy",
         "torchsde",
+        "librosa",
         "av",
+        "einops",
+        "pyyaml",
+        "tiktoken",
     ];
-    if hw.backend == GpuBackend::Cuda && cfg!(target_os = "linux") {
+    if hw.backend == GpuBackend::Cuda && (cfg!(target_os = "linux") || cfg!(target_os = "windows"))
+    {
         pkg_args.push("bitsandbytes");
     }
     if let Err(err) = run_streaming_step(&py, &pkg_args, cancel, &mut |line| {
@@ -1032,7 +1108,7 @@ pub fn install_dependencies_blocking<F>(
         "Installing/updating optional MMAudio (V2A Foley)...",
         &mut on_event,
     );
-    let mut optional_note: Option<String> = None;
+    let mut optional_warnings: Vec<&'static str> = Vec::new();
     let mmaudio_runtime_deps = [
         "-m",
         "pip",
@@ -1040,14 +1116,12 @@ pub fn install_dependencies_blocking<F>(
         "--upgrade",
         "colorlog",
         "omegaconf",
-        "einops",
         "open-clip-torch",
         "timm",
         "torchdiffeq",
         "tensordict",
         "python-dotenv",
         "gitpython",
-        "librosa",
     ];
     if let Err(err) = run_streaming_step(&py, &mmaudio_runtime_deps, cancel, &mut |line| {
         on_event(DepInstallEvent::LogLine(line))
@@ -1055,7 +1129,7 @@ pub fn install_dependencies_blocking<F>(
         on_event(DepInstallEvent::LogLine(format!(
             "Warning: optional MMAudio runtime deps failed ({err}); continuing..."
         )));
-        optional_note = Some("optional MMAudio deps failed (see log)".to_owned());
+        optional_warnings.push("MMAudio");
     } else if let Err(err) = run_streaming_step(
         &py,
         &[
@@ -1073,11 +1147,110 @@ pub fn install_dependencies_blocking<F>(
         on_event(DepInstallEvent::LogLine(format!(
             "Warning: optional MMAudio git install failed ({err}); continuing..."
         )));
-        optional_note = Some("optional MMAudio install failed (see log)".to_owned());
+        optional_warnings.push("MMAudio");
     }
 
-    // Step 6: Optional macOS Homebrew install for system ffmpeg if missing + final verification.
-    emit_progress(6, "Verifying installed dependencies...", &mut on_event);
+    // Step 6: Install / upgrade optional HunyuanVideo-Foley (`hunyuanvideo_foley` + `audiotools`)
+    // cleanly using `--no-deps` alongside its safe runtime deps so its legacy `numpy==1.26.4`,
+    // `transformers@v4.49.0-SigLIP-2`, `gradio==3.50.2`, and `protobuf<5` pins cannot downgrade
+    // modern Transformers/NumPy/Protobuf.
+    emit_progress(
+        6,
+        "Installing/updating optional HunyuanVideo-Foley (V2A)...",
+        &mut on_event,
+    );
+    let hvf_runtime_deps = [
+        "-m",
+        "pip",
+        "install",
+        "--upgrade",
+        "loguru",
+        "easydict",
+        "omegaconf",
+        "timm",
+        "pandas",
+        "pyarrow",
+        "argbind",
+        "pyloudnorm",
+        "importlib-resources",
+        "julius",
+        "ffmpy",
+        "ipython",
+        "matplotlib",
+        "pystoi",
+        "torch-stoi",
+        "flatten-dict",
+        "markdown2",
+        "randomname",
+    ];
+    if let Err(err) = run_streaming_step(&py, &hvf_runtime_deps, cancel, &mut |line| {
+        on_event(DepInstallEvent::LogLine(line))
+    }) {
+        on_event(DepInstallEvent::LogLine(format!(
+            "Warning: optional HunyuanVideo-Foley runtime deps failed ({err}); continuing..."
+        )));
+        optional_warnings.push("HunyuanVideo-Foley");
+    } else if let Err(err) = run_streaming_step(
+        &py,
+        &[
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--force-reinstall",
+            "--no-deps",
+            "git+https://github.com/descriptinc/audiotools.git",
+            "git+https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley.git",
+        ],
+        cancel,
+        &mut |line| on_event(DepInstallEvent::LogLine(line)),
+    ) {
+        on_event(DepInstallEvent::LogLine(format!(
+            "Warning: optional HunyuanVideo-Foley git install failed ({err}); continuing..."
+        )));
+        optional_warnings.push("HunyuanVideo-Foley");
+    }
+
+    // Step 7: Install / upgrade optional TangoFlux (`declare-lab/TangoFlux`) cleanly with
+    // `--no-deps` + `datasets` so its pinned `torch==2.4.0` / `diffusers==0.30.0` /
+    // `transformers==4.44.0` cannot downgrade the environment.
+    emit_progress(
+        7,
+        "Installing/updating optional TangoFlux (Flow Audio)...",
+        &mut on_event,
+    );
+    if let Err(err) = run_streaming_step(
+        &py,
+        &["-m", "pip", "install", "--upgrade", "datasets"],
+        cancel,
+        &mut |line| on_event(DepInstallEvent::LogLine(line)),
+    ) {
+        on_event(DepInstallEvent::LogLine(format!(
+            "Warning: optional TangoFlux runtime dep (`datasets`) failed ({err}); continuing..."
+        )));
+        optional_warnings.push("TangoFlux");
+    } else if let Err(err) = run_streaming_step(
+        &py,
+        &[
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--force-reinstall",
+            "--no-deps",
+            "git+https://github.com/declare-lab/TangoFlux.git",
+        ],
+        cancel,
+        &mut |line| on_event(DepInstallEvent::LogLine(line)),
+    ) {
+        on_event(DepInstallEvent::LogLine(format!(
+            "Warning: optional TangoFlux git install failed ({err}); continuing..."
+        )));
+        optional_warnings.push("TangoFlux");
+    }
+
+    // Step 8: Optional macOS Homebrew install for system ffmpeg if missing + final verification.
+    emit_progress(8, "Verifying installed dependencies...", &mut on_event);
     #[cfg(target_os = "macos")]
     {
         if command_version("ffmpeg", &["-version"]).is_none()
@@ -1092,16 +1265,20 @@ pub fn install_dependencies_blocking<F>(
     let report = check_dependencies(&py);
     let missing_count = report.missing_required().len();
     let (ok, summary) = if missing_count == 0 {
-        match optional_note {
-            Some(note) => (
+        if optional_warnings.is_empty() {
+            (
                 true,
-                format!("Required dependencies installed/updated ({note})."),
-            ),
-            None => (
-                true,
-                "All Python, PyTorch, Diffusers, Audio/MMAudio, and FFmpeg dependencies are installed & up to date!"
+                "All Python, PyTorch, Diffusers, Audio/Foley (MMAudio, HunyuanVideo-Foley, TangoFlux), and FFmpeg dependencies are installed & up to date!"
                     .to_owned(),
-            ),
+            )
+        } else {
+            (
+                true,
+                format!(
+                    "Required dependencies installed/updated (optional warning for {}; see log).",
+                    optional_warnings.join(", ")
+                ),
+            )
         }
     } else {
         (
@@ -1199,5 +1376,26 @@ mod tests {
         };
         assert_eq!(report.outdated_count(), 1);
         assert!(report.has_missing_optional_python());
+
+        for opt_id in ["hunyuan_foley", "tangoflux"] {
+            let opt_report = DependencyReport {
+                checked: true,
+                venv_exists: true,
+                python_bin_used: ".venv/bin/python".to_owned(),
+                items: vec![DependencyItem {
+                    id: Cow::Borrowed(opt_id),
+                    name: Cow::Borrowed(opt_id),
+                    required: false,
+                    installed: false,
+                    detail: "optional".to_owned(),
+                    tooltip: Cow::Borrowed(""),
+                    update_available: None,
+                }],
+            };
+            assert!(
+                opt_report.has_missing_optional_python(),
+                "missing optional `{opt_id}` should trigger install prompt"
+            );
+        }
     }
 }

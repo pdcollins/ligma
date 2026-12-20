@@ -39,7 +39,7 @@ Concise reference for `ligma`'s Hugging Face audio model adapters (`worker/adapt
 
 ## 4. VRAM, Dtype & Dependency Notes
 
-- **Native Python deps** (installed by `ligma`'s one-click `.venv` installer): `soundfile`, `scipy`, `torchsde` (needed by `StableAudioPipeline`).
-- **Optional V2A / Flow packages:** `mmaudio` (`pip install git+https://github.com/hkchengrex/MMAudio.git`), `tangoflux` (`pip install tangoflux`), `hunyuanvideo_foley`. Missing packages emit a clear install error without breaking native adapters.
+- **Native Python deps** (installed by `ligma`'s one-click `.venv` installer): `soundfile`, `scipy`, `torchsde` (needed by `StableAudioPipeline`), `librosa` (needed by `AudioLDM2Pipeline` / `MusicLDMPipeline`), `av`, `einops`, `pyyaml`.
+- **Optional V2A / Flow packages** (also installed automatically by the one-click `.venv` installer with `--no-deps` + safe runtime deps so modern PyTorch/Transformers/NumPy/Protobuf stay intact): `mmaudio` (`hkchengrex/MMAudio`), `hunyuanvideo_foley` (`Tencent-Hunyuan/HunyuanVideo-Foley` + `descriptinc/audiotools`), and `tangoflux` (`declare-lab/TangoFlux` + `datasets`). Missing packages are caught in Preflight and emit a clear install error without breaking native adapters.
 - **Dtype quirks:** `StableAudioPipeline` prefers `float16` or `bfloat16` on CUDA (float32 on CPU); `AudioLDM2Pipeline` works reliably in `float16` on CUDA/MPS and `float32` on CPU; `MusicGen` and `Bark` work cleanly in `float16`/`bfloat16` on GPU and `float32` on CPU.
 - **VRAM tiers:** `musicgen-small` / `bark-small` / `audioldm2` run comfortably on 4–8 GB VRAM (or CPU); `stable-audio-open-1.0`, `audioldm2-large`, `musicgen-large`, `mmaudio`, and `tangoflux` fit in 8–12 GB; `HunyuanVideo-Foley` fits in 12–16 GB (or lower with CPU offload).

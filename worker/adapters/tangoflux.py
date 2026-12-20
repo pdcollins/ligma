@@ -22,9 +22,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     try:
         from tangoflux import TangoFluxInference
     except ImportError as exc:
+        if exc.name == "tangoflux":
+            raise RuntimeError(
+                "TangoFlux requires the `tangoflux` Python package. "
+                "Open Settings -> Runtime Dependencies and click Install / Update Dependencies."
+            ) from exc
         raise RuntimeError(
-            "TangoFlux requires the `tangoflux` Python package. Install it in .venv via: "
-            "`.venv/bin/pip install tangoflux`"
+            f"TangoFlux is missing a runtime dependency ({exc}). "
+            "Open Settings -> Runtime Dependencies and click Install / Update Dependencies to install it."
         ) from exc
 
     device = pick_device(torch, system)

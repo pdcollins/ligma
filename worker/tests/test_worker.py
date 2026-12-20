@@ -452,6 +452,33 @@ class WorkerProtocolTests(unittest.TestCase):
         updated = pipe.language_model._update_model_kwargs_for_generation(fake_outputs, {})
         self.assertEqual(updated.get("past_key_values"), "dummy_dynamic_cache")
 
+    def test_hunyuan_foley_config_resolution_prefers_snapshot_and_falls_back(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import os
+        from worker.adapters.hunyuan_foley import _resolve_config_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snap_dir = root / "snap"
+            snap_dir.mkdir()
+            prev_hf = os.environ.get("HF_HOME")
+            try:
+                os.environ["HF_HOME"] = str(root / "hf_home")
+                fallback = Path(_resolve_config_path(str(snap_dir)))
+                self.assertTrue(fallback.is_file())
+                self.assertIn("HunyuanVideo-Foley-XXL", fallback.read_text(encoding="utf-8"))
+
+                # When the checkpoint directory ships a YAML, prefer it over fallback.
+                snap_yaml = snap_dir / "hunyuanvideo-foley-xxl.yaml"
+                snap_yaml.write_text("model_config: {}\n", encoding="utf-8")
+                self.assertEqual(_resolve_config_path(str(snap_dir)), str(snap_yaml))
+            finally:
+                if prev_hf is None:
+                    os.environ.pop("HF_HOME", None)
+                else:
+                    os.environ["HF_HOME"] = prev_hf
+
 
 if __name__ == "__main__":
     unittest.main()

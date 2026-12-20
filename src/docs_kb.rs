@@ -312,7 +312,7 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
             KbSection {
                 heading: "Fixing 'No module named torch'",
                 body: "This error means ligma's isolated Python virtual environment (`.venv/` in a git checkout, or OS app-data `.venv` in packaged builds) hasn't been created or populated with PyTorch yet.\n\
-Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **Install Required Dependencies** (or **Check for Updates** / **Update** anytime to pull the latest compatible `diffusers`, `transformers`, and `mmaudio`).",
+Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **Install Required Dependencies** (or **Check for Updates** / **Update** anytime to pull the latest compatible `diffusers`, `transformers`, `mmaudio`, `hunyuanvideo_foley`, and `tangoflux`).",
             },
             KbSection {
                 heading: "How the Stack Fits Together",
@@ -321,8 +321,8 @@ Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **
 • **Diffusers (`diffusers` git main) & PEFT (`peft`)**: Image, video, and audio pipelines (`FLUX.2`, `FLUX.1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL`, `SD 3.5`, `SD 1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`/`LTX-Video`, `HunyuanVideo`, `CogVideoX`, `Stable Audio`, `AudioLDM 2`) plus LoRA adapters.\n\
 • **Transformers (`transformers`) & Accelerate (`accelerate`)**: Language/vision encoders (`Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `UMT5-XXL`, `Llama-3.1`), `MusicGen`/`Bark` audio models, and CPU/GPU memory offloading.\n\
 • **Quantization (`bitsandbytes`, `gguf`)**: 4-bit NF4 and K-quant weight loading for 12–16 GB VRAM.\n\
-• **Media & Audio I/O (`pillow`, `opencv-python`, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `soundfile`, `scipy`, `torchsde`)**: Image resizing, MP4 encoding, PyAV video frame extraction/probing, Wan prompt cleaning, WAV I/O, and FFmpeg video+audio muxing.\n\
-• **Optional V2A Foley (`mmaudio`)**: Installed via `--no-deps` so NumPy/PyTorch versions stay untouched.\n\
+• **Media & Audio I/O (`pillow`, `opencv-python`, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `soundfile`, `scipy`, `torchsde`, `librosa`, `einops`, `pyyaml`, `tiktoken`)**: Image resizing, MP4 encoding, PyAV video frame extraction/probing, Wan prompt cleaning, WAV I/O, and FFmpeg video+audio muxing.\n\
+• **Optional V2A Foley & Flow Audio (`mmaudio`, `hunyuanvideo_foley` + `audiotools`, `tangoflux` + `datasets`)**: Installed via `--no-deps` alongside safe runtime deps so modern PyTorch/Transformers/NumPy/Protobuf versions stay untouched.\n\
 • **Native Video Preview**: Works out of the box on macOS (AVFoundation) and Windows (Media Foundation); on Linux, install GStreamer plugins (`gstreamer`, `gst-plugins-base/good/bad`, `gst-libav`).\n\
 • **`llama.cpp` (`llama-server`)**: Optional fast C++ server for local GGUF prompt expansion and Vision I2T.",
             },
