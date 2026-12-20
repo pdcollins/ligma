@@ -8,9 +8,7 @@ use rune::{
     text_input,
 };
 
-use crate::hf::cache::{self, ModelCategory};
 use crate::icons::{ICON_LANDSCAPE, ICON_PORTRAIT, ICON_REFRESH, ICON_SQUARE};
-use crate::models::model_option_tooltip;
 use crate::project::{InputRole, ModelAdapter, PromptFormat, WorkInput, WorkItemKind};
 use crate::ui::widgets::{
     secondary_button_tx, section_header_with_help, simple_dropdown, simple_field_row,
@@ -27,103 +25,27 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     let Some(item) = handle.project.work_items.iter().find(|w| w.id == item_id) else {
         return col();
     };
+    if !item.has_model_selected() {
+        return col()
+            .key("simple-tuning-disabled")
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .padding(16.0)
+            .center()
+            .child(
+                text("Select a cached model in the work item tree above to configure tuning parameters.")
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+    }
     let caps = item.adapter.capabilities(&item.model_id);
-    let llm_enabled = handle.project.system.local_llm.enabled;
+    let llm_enabled = handle.project.system.local_llm.enabled
+        && !handle.project.system.local_llm.model_id.trim().is_empty();
     let id_for_cb = item.id.clone();
 
-    let target_cat = match item.kind {
-        WorkItemKind::ImageGenerate => Some(ModelCategory::ImageGeneration),
-        WorkItemKind::VideoGenerate => Some(ModelCategory::VideoGeneration),
-        WorkItemKind::AudioGenerate => Some(ModelCategory::AudioGeneration),
-        WorkItemKind::VideoConcat => None,
-    };
-
     let eff_models = s.effective_cached_models();
-    let mut model_opts: Vec<(String, String, String)> = Vec::new();
-    if let Some(cat) = target_cat {
-        for m in eff_models.iter().filter(|m| {
-            m.supports_category(cat)
-                && m.supported
-                && (item.kind != WorkItemKind::AudioGenerate
-                    || m.detected_adapter
-                        .map(|a| a.is_valid_for_kind(WorkItemKind::AudioGenerate))
-                        .unwrap_or_else(|| {
-                            ModelAdapter::infer_for_audio_model(&m.repo_id)
-                                .is_valid_for_kind(WorkItemKind::AudioGenerate)
-                        }))
-        }) {
-            model_opts.push((
-                m.repo_id.clone(),
-                format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
-                model_option_tooltip(&m.repo_id, m.size_bytes),
-            ));
-        }
-        let curated: &[&str] = match cat {
-            ModelCategory::ImageGeneration => &[
-                "black-forest-labs/FLUX.2-klein-9b-kv",
-                "black-forest-labs/FLUX.2-klein-4B",
-                "black-forest-labs/FLUX.1-dev",
-                "black-forest-labs/FLUX.1-schnell",
-                "black-forest-labs/FLUX.1-Kontext-dev",
-                "black-forest-labs/FLUX.2-dev",
-                "Tongyi-MAI/Z-Image-Turbo",
-                "Tongyi-MAI/Z-Image",
-                "Qwen/Qwen-Image-2.1",
-                "Qwen/Qwen-Image-2512",
-                "Qwen/Qwen-Image-Edit-2511",
-                "ideogram-ai/Ideogram-4.6-dev",
-                "stabilityai/stable-diffusion-xl-base-1.0",
-                "stabilityai/stable-diffusion-3.5-large",
-                "stabilityai/stable-diffusion-3.5-medium",
-                "stable-diffusion-v1-5/stable-diffusion-v1-5",
-                "HiDream-ai/HiDream-I1-Full",
-            ],
-            ModelCategory::VideoGeneration => &[
-                "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
-                "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
-                "MiniMaxAI/MiniMax-H3",
-                "Lightricks/LTX-2.5-Diffusers",
-                "diffusers/LTX-2.3-Diffusers",
-                "Lightricks/LTX-Video",
-                "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
-                "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_i2v",
-                "zai-org/CogVideoX-5b",
-                "zai-org/CogVideoX-5b-I2V",
-            ],
-            ModelCategory::AudioGeneration => &[
-                "cvssp/audioldm2-large",
-                "cvssp/audioldm2",
-                "cvssp/audioldm2-music",
-                "ucsd-reach/musicldm",
-                "stabilityai/stable-audio-open-1.0",
-                "stabilityai/stable-audio-open-small",
-                "facebook/musicgen-stereo-medium",
-                "facebook/musicgen-stereo-large",
-                "facebook/musicgen-small",
-                "facebook/musicgen-stereo-melody",
-                "hkchengrex/MMAudio",
-                "tencent/HunyuanVideo-Foley",
-                "declare-lab/TangoFlux",
-                "suno/bark-small",
-                "suno/bark",
-            ],
-            _ => &[],
-        };
-        for repo in curated {
-            if !model_opts.iter().any(|(id, _, _)| id == repo) {
-                model_opts.push((
-                    (*repo).to_owned(),
-                    (*repo).to_owned(),
-                    model_option_tooltip(repo, 0),
-                ));
-            }
-        }
-        model_opts.push((
-            "mock/test".to_owned(),
-            "mock/test (Offline Mock)".to_owned(),
-            model_option_tooltip("mock/test", 0),
-        ));
-    }
 
     let mut form = col()
         .key("simple-tuning-config")
@@ -143,33 +65,47 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         ));
 
     if item.kind != WorkItemKind::VideoConcat {
-        let id_model = id_for_cb.clone();
-        form = form.child(simple_dropdown(
-            "wi-model",
-            "Model",
-            "Pick any installed or supported model — ligma automatically chooses the matching Python diffusion pipeline and resets model-specific defaults (hover options for details)",
-            item.model_id.clone(),
-            model_opts,
-            s.open_dropdown.as_deref() == Some("wi-model"),
+        form = form.child(tip(
+            row()
+                .key("wi-model-locked")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text("Model")
+                        .w(108.0)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(60.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .radius(radius::SM)
+                        .fill(t.card.alpha(0.65))
+                        .border(1.0, t.card_border)
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(item.model_id.clone())
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(item.adapter.label())
+                                .font(type_::MONO_CAPTION)
+                                .color(accent),
+                        ),
+                ),
             tips,
-            t,
-            accent,
-            move |s, val| {
-                let detected = s
-                    .effective_cached_models()
-                    .iter()
-                    .find(|m| m.repo_id == val)
-                    .and_then(|m| m.detected_adapter);
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_model)
-                {
-                    wi.select_model(val, detected);
-                    s.sync_simple_edits_from_selection();
-                    s.sync_json_editor_from_selection();
-                    s.mark_project_dirty();
-                    s.schedule_autosave();
-                }
-            },
+            "Locked to the model selected in the work item tree. Switch models from the work item's Model dropdown above.",
         ));
 
         if caps.uses_gguf_file {

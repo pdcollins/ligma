@@ -8,12 +8,15 @@ use rune::{
     text_input,
 };
 
-use crate::hf::cache;
+use crate::hf::cache::{self, ModelCategory};
+use crate::models::model_option_tooltip;
 use crate::project::{self, ModelAdapter, WorkInput, WorkItem, WorkItemKind};
 use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{compact_button, tip, tree_row, tree_row_owned};
 use crate::workspace::TreeSelection;
-use crate::{ContextMenuState, ContextMenuTarget, LigmaDragItem, RenameOutputSource, State};
+use crate::{
+    ContextMenuState, ContextMenuTarget, LigmaDragItem, MenuTab, RenameOutputSource, State,
+};
 
 pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
@@ -138,6 +141,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 ("Image 1".to_owned(), "outputs/image-1.png".to_owned())
                             });
                         let mut item = WorkItem::new_image(id, label);
+                        item.model_id.clear();
                         item.output_path = out_path;
                         s.work_items_collapsed = false;
                         s.add_work_item(item);
@@ -166,6 +170,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 ("Video 1".to_owned(), "outputs/video-1.mp4".to_owned())
                             });
                         let mut item = WorkItem::new_video(id, label);
+                        item.model_id.clear();
+                        item.audio.model_id.clear();
                         item.output_path = out_path;
                         s.work_items_collapsed = false;
                         s.add_work_item(item);
@@ -194,6 +200,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 ("Audio 1".to_owned(), "outputs/audio-1.wav".to_owned())
                             });
                         let mut item = WorkItem::new_audio(id, label);
+                        item.model_id.clear();
                         item.output_path = out_path;
                         s.work_items_collapsed = false;
                         s.add_work_item(item);
@@ -620,12 +627,82 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         .or_else(|| s.project_files.file_sizes.get(&out_rel).copied())
                         .filter(|&b| b > 0)
                         .map(cache::format_bytes);
-                    let inputs_meta =
-                        format!("{} in · {}", item.inputs.len(), item.adapter.label());
+                    let model_selected = item.has_model_selected();
+                    let inputs_meta = if model_selected {
+                        format!("{} in · {}", item.inputs.len(), item.adapter.label())
+                    } else {
+                        "select model".to_owned()
+                    };
+
+                    // 0. Model selection FIRST in work item fields (cached models only)
+                    if item.kind != WorkItemKind::VideoConcat {
+                        let (target_cat, empty_hint) = match item.kind {
+                            WorkItemKind::ImageGenerate => (
+                                ModelCategory::ImageGeneration,
+                                "No cached image models found",
+                            ),
+                            WorkItemKind::VideoGenerate => (
+                                ModelCategory::VideoGeneration,
+                                "No cached video models found",
+                            ),
+                            WorkItemKind::AudioGenerate => (
+                                ModelCategory::AudioGeneration,
+                                "No cached audio models found",
+                            ),
+                            WorkItemKind::VideoConcat => unreachable!(),
+                        };
+                        let cached_opts: Vec<(String, String, String, Option<ModelAdapter>)> = s
+                            .effective_cached_models()
+                            .iter()
+                            .filter(|m| {
+                                m.supports_category(target_cat)
+                                    && m.supported
+                                    && (item.kind != WorkItemKind::AudioGenerate
+                                        || m.detected_adapter
+                                            .map(|a| {
+                                                a.is_valid_for_kind(WorkItemKind::AudioGenerate)
+                                            })
+                                            .unwrap_or_else(|| {
+                                                ModelAdapter::infer_for_audio_model(&m.repo_id)
+                                                    .is_valid_for_kind(WorkItemKind::AudioGenerate)
+                                            }))
+                            })
+                            .map(|m| {
+                                (
+                                    m.repo_id.clone(),
+                                    format!(
+                                        "{} ({})",
+                                        m.repo_id,
+                                        cache::format_bytes(m.size_bytes)
+                                    ),
+                                    model_option_tooltip(&m.repo_id, m.size_bytes),
+                                    m.detected_adapter,
+                                )
+                            })
+                            .collect();
+                        let dd_id = format!("wi-model-{}", item.id);
+                        wi_section = wi_section.child(tree_model_dropdown(
+                            dd_id.clone(),
+                            format!("dd-wi-model-{idx}"),
+                            format!("dd-opt-wi-model-{idx}"),
+                            item.model_id.clone(),
+                            "Select model...",
+                            empty_hint,
+                            "Choose an available cached model for this work item (tuning is disabled until a model is selected; changing models resets tuning defaults)",
+                            cached_opts,
+                            18.0,
+                            s.open_dropdown.as_deref() == Some(dd_id.as_str()),
+                            tips,
+                            t,
+                            accent,
+                            item.id.clone(),
+                            false,
+                        ));
+                    }
 
                     if caps.uses_prompt {
                         let id_exp_neg = item.id.clone();
-                        // 1. User-authored Prompt first (#26)
+                        // 1. User-authored Prompt (#26)
                         wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-prompt"),
@@ -643,8 +720,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         "Primary prompt describing what to generate or edit (always preserved verbatim)",
                     ));
 
-                        // 2. User-authored Negative Prompt (when model supports negative prompts) (#5)
-                        if caps.uses_negative_prompt {
+                        // 2. User-authored Negative Prompt (when model selected & supports negative prompts) (#5)
+                        if model_selected && caps.uses_negative_prompt {
                             wi_section = wi_section.child(tip(
                                 tree_row_owned(
                                     format!("tree-wi-{idx}-neg"),
@@ -844,22 +921,42 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         wi_section = wi_section.child(tip(exp_neg_row, tips, exp_neg_tip));
                     }
 
-                    wi_section = wi_section.child(tip(
-                    tree_row_owned(
-                        format!("tree-wi-{idx}-config"),
-                        "Tuning".to_owned(),
-                        Some(inputs_meta),
-                        s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
-                        18.0,
-                        t,
-                        accent,
-                        move |s: &mut State| {
-                            s.select_tree_node(TreeSelection::WorkItemConfig(id_c.clone()));
-                        },
-                    ),
-                    tips,
-                    "Model selection, chained inputs, resolution, seed, steps, and model-specific tuning parameters",
-                ));
+                    let tuning_row = if model_selected {
+                        tip(
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-config"),
+                                "Tuning".to_owned(),
+                                Some(inputs_meta),
+                                s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
+                                18.0,
+                                t,
+                                accent,
+                                move |s: &mut State| {
+                                    s.select_tree_node(TreeSelection::WorkItemConfig(id_c.clone()));
+                                },
+                            ),
+                            tips,
+                            "Locked to the selected model: chained inputs, resolution, seed, steps, and model-specific tuning parameters",
+                        )
+                    } else {
+                        tip(
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-config"),
+                                "Tuning".to_owned(),
+                                Some(inputs_meta),
+                                false,
+                                18.0,
+                                t,
+                                t.text_secondary,
+                                |_| {},
+                            )
+                            .opacity(0.45)
+                            .aria_disabled(true),
+                            tips,
+                            "Tuning (disabled): Select a cached model above before configuring tuning parameters.",
+                        )
+                    };
+                    wi_section = wi_section.child(tuning_row);
 
                     // Reference images / inputs directly inside the work item dropdown (also a drop target).
                     let ref_drop_key = format!("wi-refs-drop-{}", item.id);
@@ -1117,12 +1214,17 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     // Collapsible Audio sub-section on Video work items (below References, above Output).
                     if item.kind == WorkItemKind::VideoGenerate {
                         let audio_expanded = s.expanded_audio_sections.contains(&item.id);
+                        let audio_model_selected = item.audio.has_model_selected();
                         let audio_eff_adapter = item.audio.effective_adapter();
                         let audio_caps = item.audio.capabilities();
                         let audio_on = item.audio.enabled;
                         let audio_chevron = if audio_expanded { "▾" } else { "▸" };
                         let audio_meta_text = if audio_on {
-                            format!("on · {}", audio_eff_adapter.label())
+                            if audio_model_selected {
+                                format!("on · {}", audio_eff_adapter.label())
+                            } else {
+                                "on · select model".to_owned()
+                            }
                         } else if item.has_builtin_video_audio() {
                             if item.adapter == ModelAdapter::MiniMaxH3 {
                                 "built-in (MiniMax-H3)".to_owned()
@@ -1253,6 +1355,51 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             let id_a_exp_toggle = item.id.clone();
                             let id_a_browse = item.id.clone();
 
+                            // 0. Audio Model selection FIRST (available cached audio-capable models)
+                            let audio_cached_opts: Vec<(
+                                String,
+                                String,
+                                String,
+                                Option<ModelAdapter>,
+                            )> = s
+                                .effective_cached_models()
+                                .iter()
+                                .filter(|m| {
+                                    m.supports_category(ModelCategory::AudioGeneration)
+                                        && m.supported
+                                })
+                                .map(|m| {
+                                    (
+                                        m.repo_id.clone(),
+                                        format!(
+                                            "{} ({})",
+                                            m.repo_id,
+                                            cache::format_bytes(m.size_bytes)
+                                        ),
+                                        model_option_tooltip(&m.repo_id, m.size_bytes),
+                                        m.detected_adapter,
+                                    )
+                                })
+                                .collect();
+                            let audio_dd_id = format!("wi-audio-model-{}", item.id);
+                            wi_section = wi_section.child(tree_model_dropdown(
+                                audio_dd_id.clone(),
+                                format!("dd-wi-audio-model-{idx}"),
+                                format!("dd-opt-wi-audio-model-{idx}"),
+                                item.audio.model_id.clone(),
+                                "Select audio model...",
+                                "No cached audio models found",
+                                "Choose an available cached audio model for this video (Audio Tuning is disabled until a model is selected; changing models resets audio tuning defaults)",
+                                audio_cached_opts,
+                                32.0,
+                                s.open_dropdown.as_deref() == Some(audio_dd_id.as_str()),
+                                tips,
+                                t,
+                                accent,
+                                item.id.clone(),
+                                true,
+                            ));
+
                             // 1. Audio Prompt
                             wi_section = wi_section.child(tip(
                                 tree_row_owned(
@@ -1275,7 +1422,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             ));
 
                             // 2. Audio Negative Prompt
-                            if audio_caps.uses_negative_prompt {
+                            if audio_model_selected && audio_caps.uses_negative_prompt {
                                 wi_section = wi_section.child(tip(
                                     tree_row_owned(
                                         format!("tree-wi-{idx}-audio-neg"),
@@ -1478,31 +1625,55 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 "Audio negative prompt auto-generated by the local LLM for the selected audio model",
                             ));
 
-                            // 5. Audio Tuning
-                            let audio_inputs_meta = format!(
-                                "{} in · {}",
-                                item.audio.inputs.len(),
-                                audio_eff_adapter.label()
-                            );
-                            wi_section = wi_section.child(tip(
-                                tree_row_owned(
-                                    format!("tree-wi-{idx}-audio-config"),
-                                    "Tuning".to_owned(),
-                                    Some(audio_inputs_meta),
-                                    s.tree_selection
-                                        == TreeSelection::WorkItemAudioConfig(item.id.clone()),
-                                    32.0,
-                                    t,
-                                    accent,
-                                    move |s: &mut State| {
-                                        s.select_tree_node(TreeSelection::WorkItemAudioConfig(
-                                            id_a_cfg.clone(),
-                                        ));
-                                    },
-                                ),
-                                tips,
-                                "Audio model selection, seed, steps, guidance, mix mode, and model-specific audio parameters (video duration & fps are inferred automatically)",
-                            ));
+                            // 5. Audio Tuning (disabled until an audio model is selected)
+                            let audio_inputs_meta = if audio_model_selected {
+                                format!(
+                                    "{} in · {}",
+                                    item.audio.inputs.len(),
+                                    audio_eff_adapter.label()
+                                )
+                            } else {
+                                "select model".to_owned()
+                            };
+                            let audio_tuning_row = if audio_model_selected {
+                                tip(
+                                    tree_row_owned(
+                                        format!("tree-wi-{idx}-audio-config"),
+                                        "Tuning".to_owned(),
+                                        Some(audio_inputs_meta),
+                                        s.tree_selection
+                                            == TreeSelection::WorkItemAudioConfig(item.id.clone()),
+                                        32.0,
+                                        t,
+                                        accent,
+                                        move |s: &mut State| {
+                                            s.select_tree_node(TreeSelection::WorkItemAudioConfig(
+                                                id_a_cfg.clone(),
+                                            ));
+                                        },
+                                    ),
+                                    tips,
+                                    "Locked to the selected audio model: seed, steps, guidance, mix mode, and model-specific audio parameters (video duration & fps are inferred automatically)",
+                                )
+                            } else {
+                                tip(
+                                    tree_row_owned(
+                                        format!("tree-wi-{idx}-audio-config"),
+                                        "Tuning".to_owned(),
+                                        Some(audio_inputs_meta),
+                                        false,
+                                        32.0,
+                                        t,
+                                        t.text_secondary,
+                                        |_| {},
+                                    )
+                                    .opacity(0.45)
+                                    .aria_disabled(true),
+                                    tips,
+                                    "Audio Tuning (disabled): Select a cached audio model above before configuring audio tuning parameters.",
+                                )
+                            };
+                            wi_section = wi_section.child(audio_tuning_row);
 
                             // 6. Audio References header & dropzone
                             let a_ref_drop_key = format!("wi-audio-refs-drop-{}", item.id);
@@ -2417,4 +2588,201 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     tree = tree.child(outputs_section);
 
     tree
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_model_dropdown(
+    dropdown_id: String,
+    trigger_key: String,
+    opt_key_prefix: String,
+    current_model_id: String,
+    placeholder: &'static str,
+    empty_hint: &'static str,
+    tooltip: &'static str,
+    options: Vec<(String, String, String, Option<ModelAdapter>)>,
+    indent: f32,
+    is_open: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    work_item_id: String,
+    is_audio: bool,
+) -> El {
+    let has_selection = !current_model_id.trim().is_empty();
+    let current_display = if has_selection {
+        current_model_id.clone()
+    } else {
+        placeholder.to_owned()
+    };
+    let dd_toggle = dropdown_id.clone();
+
+    let trigger = tip(
+        row()
+            .w_full()
+            .pl(8.0 + indent)
+            .pr(8.0)
+            .py(3.0)
+            .items_center()
+            .justify_between()
+            .gap(6.0)
+            .child(text("Model").font(type_::BODY).color(if has_selection {
+                t.text_secondary
+            } else {
+                t.text
+            }))
+            .child(
+                el().key(trigger_key)
+                    .role("button")
+                    .label(format!("Model: {current_display}"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .grow(1.0)
+                    .min_w(60.0)
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .hover_fill(t.hover)
+                    .border(1.0, if is_open { accent } else { t.card_border })
+                    .on_press(move |s: &mut State| {
+                        if s.open_dropdown.as_deref() == Some(dd_toggle.as_str()) {
+                            s.open_dropdown = None;
+                        } else {
+                            s.open_dropdown = Some(dd_toggle.clone());
+                        }
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(current_display)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if has_selection {
+                                        t.text
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .truncate(),
+                            )
+                            .child(
+                                text(if is_open { "^" } else { "v" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    ),
+            ),
+        tips,
+        tooltip,
+    );
+
+    let mut wrapper = col().w_full().gap(3.0).child(trigger);
+    if is_open {
+        let mut menu = col()
+            .key(format!("dd-menu-{dropdown_id}"))
+            .w_full()
+            .max_h(180.0)
+            .scroll(ScrollSpec::default())
+            .padding(4.0)
+            .gap(2.0)
+            .radius(radius::SM)
+            .fill(t.card)
+            .border(1.0, accent.alpha(0.6));
+
+        if options.is_empty() {
+            menu = menu
+                .child(
+                    text(empty_hint)
+                        .px(6.0)
+                        .py(4.0)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(
+                    el().key(format!("{opt_key_prefix}-open-hf"))
+                        .role("button")
+                        .label("Open Hugging Face to download models")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .px(6.0)
+                        .py(4.0)
+                        .radius(4.0)
+                        .fill(accent.alpha(0.14))
+                        .hover_fill(accent.alpha(0.24))
+                        .on_press(|s: &mut State| {
+                            s.open_dropdown = None;
+                            s.active_menu = Some(MenuTab::HuggingFace);
+                        })
+                        .child(
+                            text("Open Hugging Face to download models...")
+                                .font(type_::MONO_CAPTION)
+                                .color(accent)
+                                .truncate(),
+                        ),
+                );
+        } else {
+            for (i, (repo_id, display, opt_tip, detected)) in options.into_iter().enumerate() {
+                let selected = repo_id == current_model_id;
+                let wi_id = work_item_id.clone();
+                let val_clone = repo_id.clone();
+                let item_el = el()
+                    .key(format!("{opt_key_prefix}-{i}"))
+                    .role("button")
+                    .label(display.clone())
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(7.0)
+                    .py(4.0)
+                    .radius(4.0)
+                    .fill(if selected {
+                        accent.alpha(0.18)
+                    } else {
+                        t.control_track.alpha(0.02)
+                    })
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut State| {
+                        s.request_model_change(
+                            wi_id.clone(),
+                            is_audio,
+                            val_clone.clone(),
+                            detected,
+                        );
+                    })
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(display)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if selected { accent } else { t.text })
+                                    .truncate(),
+                            )
+                            .child(
+                                text(if selected { "*" } else { "" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                    );
+                menu = menu.child(if opt_tip.is_empty() {
+                    item_el
+                } else {
+                    tip(item_el, tips, opt_tip)
+                });
+            }
+        }
+        wrapper = wrapper.child(col().w_full().pl(8.0 + indent).pr(8.0).child(menu));
+    }
+    wrapper
 }

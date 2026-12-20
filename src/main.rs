@@ -224,6 +224,7 @@ fn has_blocking_modal(s: &State) -> bool {
         || s.delete_work_item_confirm.is_some()
         || s.delete_output_confirm.is_some()
         || s.delete_asset_confirm.is_some()
+        || s.model_change_confirm.is_some()
         || s.restore_output_modal.is_some()
         || s.new_project_modal_open
         || s.clear_outputs_modal_open
@@ -280,6 +281,10 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         if s.delete_asset_confirm.is_some() {
             s.delete_asset_confirm = None;
+            return true;
+        }
+        if s.model_change_confirm.is_some() {
+            s.model_change_confirm = None;
             return true;
         }
         if s.restore_output_modal.is_some() {

@@ -18,8 +18,9 @@ use crate::ui::widgets::{field_input, primary_button, secondary_button, secondar
 use crate::workspace::TreeSelection;
 use crate::{
     ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteOutputConfirmState,
-    DeleteProjectConfirmState, DeleteWorkItemConfirmState, PreflightPromptState,
-    RenameOutputSource, RestoreOutputModalState, State, default_projects_parent_dir,
+    DeleteProjectConfirmState, DeleteWorkItemConfirmState, ModelChangeConfirmState,
+    PreflightPromptState, RenameOutputSource, RestoreOutputModalState, State,
+    default_projects_parent_dir,
 };
 
 pub(crate) fn delete_project_confirm_modal(
@@ -407,6 +408,120 @@ pub(crate) fn delete_asset_confirm_modal(
 
     col()
         .key("delete-asset-confirm-backdrop")
+        .w_full()
+        .h_full()
+        .center()
+        .absolute(0.0, 0.0)
+        .fill(Color::srgba(0x00000073))
+        .child(dialog)
+}
+
+pub(crate) fn model_change_confirm_modal(
+    confirm: &ModelChangeConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let warn = tok::accent(1, dark);
+    let dont_ask = confirm.dont_ask_again;
+    let title = if confirm.is_audio {
+        "Change Audio Model & Reset Tuning?"
+    } else {
+        "Change Model & Reset Tuning?"
+    };
+    let scope_desc = if confirm.is_audio {
+        format!("{} (Audio)", confirm.work_item_name)
+    } else {
+        confirm.work_item_name.clone()
+    };
+
+    let dialog = col()
+        .key("model-change-confirm-modal")
+        .w(460.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, warn.alpha(0.55))
+        .shadow(10.0, 28.0, t.shadow)
+        .child(text(title).font(type_::TITLE).color(warn))
+        .child(
+            text(format!(
+                "Switching {scope_desc} from `{}` to `{}` will reset all tuning parameters to the new model's defaults.",
+                confirm.from_model_id, confirm.to_model_id
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        )
+        .child(
+            text("Any custom steps, guidance, resolution, video timing, LoRA, or cached expanded prompts for this item will be reset.")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("model-change-dont-ask-row")
+                .items_center()
+                .gap(8.0)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    if let Some(c) = s.model_change_confirm.as_mut() {
+                        c.dont_ask_again = !c.dont_ask_again;
+                    }
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(if dont_ask { accent } else { t.control_off })
+                        .border(1.0, t.card_border)
+                        .child(
+                            text(if dont_ask { "✓" } else { "" })
+                                .font(type_::MONO_CAPTION)
+                                .color(Color::WHITE),
+                        ),
+                )
+                .child(
+                    text("Don't warn again on model change (can be re-enabled in Settings)")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(secondary_button(
+                    "model-change-cancel",
+                    "Cancel",
+                    t,
+                    accent,
+                    |s: &mut State| s.model_change_confirm = None,
+                ))
+                .child(primary_button(
+                    "model-change-confirm",
+                    "Change Model",
+                    warn,
+                    Color::WHITE,
+                    |s: &mut State| {
+                        if let Some(c) = s.model_change_confirm.clone() {
+                            s.execute_model_change(
+                                c.work_item_id,
+                                c.is_audio,
+                                c.to_model_id,
+                                c.detected_adapter,
+                                c.dont_ask_again,
+                            );
+                        }
+                    },
+                )),
+        );
+
+    col()
+        .key("model-change-confirm-backdrop")
         .w_full()
         .h_full()
         .center()

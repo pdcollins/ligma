@@ -209,7 +209,6 @@ impl SimpleSystemEdits {
 
 #[derive(Default)]
 pub(crate) struct SimpleTuningEdits {
-    pub(crate) model_id: TextEdit,
     pub(crate) seed: TextEdit,
     pub(crate) width: TextEdit,
     pub(crate) height: TextEdit,
@@ -221,7 +220,6 @@ pub(crate) struct SimpleTuningEdits {
 impl SimpleTuningEdits {
     pub(crate) fn from_item(item: &WorkItem) -> Self {
         Self {
-            model_id: TextEdit::new(&item.model_id),
             seed: TextEdit::new(item.tuning.seed.to_string()),
             width: TextEdit::new(item.tuning.width.to_string()),
             height: TextEdit::new(item.tuning.height.to_string()),
@@ -233,15 +231,10 @@ impl SimpleTuningEdits {
 
     pub(crate) fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
         // Only apply fields that are actually edited via TextEdit in Simple Tuning.
-        // Slider/radio/pill fields (steps, guidance_scale, guidance_scale_2, true_cfg_scale,
-        // flow_shift, num_frames, fps, max_reference_dim) mutate `item.tuning` directly via
-        // `mutate_work_item_autosave` and must never be overwritten by stale TextEdits (#2, #3, #4).
+        // Model selection lives in the work item tree (locked here), and slider/radio/pill
+        // fields mutate `item.tuning` directly via `mutate_work_item_autosave`.
         let caps = item.adapter.capabilities(&item.model_id);
 
-        let mid = self.model_id.text.trim();
-        if !mid.is_empty() {
-            item.model_id = mid.to_owned();
-        }
         let out = self.output_path.text.trim();
         if out.is_empty() {
             return Err("Output path cannot be empty".to_owned());
@@ -385,6 +378,17 @@ pub(crate) struct DeleteAssetConfirmState {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ModelChangeConfirmState {
+    pub(crate) work_item_id: String,
+    pub(crate) work_item_name: String,
+    pub(crate) is_audio: bool,
+    pub(crate) from_model_id: String,
+    pub(crate) to_model_id: String,
+    pub(crate) detected_adapter: Option<crate::project::ModelAdapter>,
+    pub(crate) dont_ask_again: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct RestoreOutputModalState {
     pub(crate) record_id: String,
     pub(crate) output_name: String,
@@ -458,6 +462,7 @@ pub(crate) struct State {
     pub(crate) delete_asset_confirm: Option<DeleteAssetConfirmState>,
     pub(crate) delete_output_confirm: Option<DeleteOutputConfirmState>,
     pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
+    pub(crate) model_change_confirm: Option<ModelChangeConfirmState>,
     pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
     pub(crate) project_new_name: TextEdit,
     pub(crate) project_new_dir: TextEdit,
@@ -603,6 +608,7 @@ impl Default for State {
             delete_asset_confirm: None,
             delete_output_confirm: None,
             delete_project_confirm: None,
+            model_change_confirm: None,
             restore_output_modal: None,
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),

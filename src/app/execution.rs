@@ -463,6 +463,27 @@ impl State {
 
         let mut warnings = Vec::new();
         let mut missing_deps = false;
+        for step in &steps {
+            if !step.item.has_model_selected() {
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: step.item.name.clone(),
+                    title: "No model selected".to_owned(),
+                    suggestion: "Choose a cached model from the Model dropdown at the top of this work item before running.".to_owned(),
+                });
+            }
+            if step.item.kind == crate::project::WorkItemKind::VideoGenerate
+                && step.item.audio.enabled
+                && !step.item.audio.has_model_selected()
+            {
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: format!("{} (Audio)", step.item.name),
+                    title: "Audio is enabled but no audio model is selected".to_owned(),
+                    suggestion: "Choose a cached audio model from the Audio Model dropdown (or disable Audio on this video work item).".to_owned(),
+                });
+            }
+        }
         let has_real_gpu_work = steps.iter().any(|s| {
             !matches!(
                 s.item.adapter,

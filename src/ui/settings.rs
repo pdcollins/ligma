@@ -268,6 +268,25 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         },
                     ))
                     .child(hairline(t.separator))
+                    .child(simple_toggle_row(
+                        "settings-confirm-model-change",
+                        "settings-confirm-model-change-knob",
+                        "Confirm Model Change",
+                        "Warn before changing a work item or audio model that tuning parameters will be reset to the new model's defaults",
+                        s.config.confirm_model_change_reset,
+                        tips,
+                        t,
+                        accent,
+                        |s: &mut State| {
+                            s.config.confirm_model_change_reset =
+                                !s.config.confirm_model_change_reset;
+                            s.settings_json_edit = rune::TextEdit::new(
+                                serde_json::to_string_pretty(&s.config).unwrap_or_default(),
+                            );
+                            s.spawn_save_config();
+                        },
+                    ))
+                    .child(hairline(t.separator))
                     .child(
                         col()
                             .w_full()

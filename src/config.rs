@@ -185,6 +185,8 @@ pub struct AppConfig {
     pub confirm_delete_asset: bool,
     #[serde(default = "default_true")]
     pub confirm_delete_output: bool,
+    #[serde(default = "default_true")]
+    pub confirm_model_change_reset: bool,
     #[serde(default)]
     pub has_completed_tour: bool,
     #[serde(default)]
@@ -213,6 +215,7 @@ impl Default for AppConfig {
             preview_audio_muted: false,
             confirm_delete_asset: true,
             confirm_delete_output: true,
+            confirm_model_change_reset: true,
             has_completed_tour: false,
             restore_behavior: RestoreBehavior::Ask,
             autosave_enabled: true,

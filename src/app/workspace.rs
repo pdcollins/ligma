@@ -12,9 +12,9 @@ use crate::workspace::{
 };
 use crate::{
     AppEvent, DeleteAssetConfirmState, DeleteOutputConfirmState, DeleteWorkItemConfirmState,
-    LigmaDragItem, RenameOutputSource, RestoreOutputModalState, SimpleAudioTuningEdits,
-    SimpleSystemEdits, SimpleTuningEdits, State, reveal_path_in_os_file_manager,
-    slugify_folder_name,
+    LigmaDragItem, ModelChangeConfirmState, RenameOutputSource, RestoreOutputModalState,
+    SimpleAudioTuningEdits, SimpleSystemEdits, SimpleTuningEdits, State,
+    reveal_path_in_os_file_manager, slugify_folder_name,
 };
 
 impl State {
@@ -878,6 +878,126 @@ impl State {
                 s.status_text = format!("Asset picker unavailable: {err}");
             }
         });
+    }
+
+    pub(crate) fn request_model_change(
+        &mut self,
+        work_item_id: String,
+        is_audio: bool,
+        new_model_id: String,
+        detected_adapter: Option<crate::project::ModelAdapter>,
+    ) {
+        self.open_dropdown = None;
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let Some(wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+        else {
+            return;
+        };
+        let current_model_id = if is_audio {
+            wi.audio.model_id.clone()
+        } else {
+            wi.model_id.clone()
+        };
+        if current_model_id == new_model_id {
+            return;
+        }
+        // First-time model selection (tuning was disabled) applies immediately without warning.
+        if !current_model_id.trim().is_empty() && self.config.confirm_model_change_reset {
+            self.model_change_confirm = Some(ModelChangeConfirmState {
+                work_item_id,
+                work_item_name: wi.name.clone(),
+                is_audio,
+                from_model_id: current_model_id,
+                to_model_id: new_model_id,
+                detected_adapter,
+                dont_ask_again: false,
+            });
+            return;
+        }
+        self.execute_model_change(
+            work_item_id,
+            is_audio,
+            new_model_id,
+            detected_adapter,
+            false,
+        );
+    }
+
+    pub(crate) fn execute_model_change(
+        &mut self,
+        work_item_id: String,
+        is_audio: bool,
+        new_model_id: String,
+        detected_adapter: Option<crate::project::ModelAdapter>,
+        disable_warning: bool,
+    ) {
+        self.model_change_confirm = None;
+        if disable_warning && self.config.confirm_model_change_reset {
+            self.config.confirm_model_change_reset = false;
+            self.settings_json_edit =
+                TextEdit::new(serde_json::to_string_pretty(&self.config).unwrap_or_default());
+            self.spawn_save_config();
+        }
+        let mut redirect_sel: Option<TreeSelection> = None;
+        let status_label;
+        if let Some(handle) = self.active_project.as_mut()
+            && let Some(wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == work_item_id)
+        {
+            if is_audio {
+                wi.audio
+                    .select_model_with_adapter(new_model_id.clone(), detected_adapter);
+                if !wi.audio.capabilities().uses_negative_prompt
+                    && matches!(
+                        &self.tree_selection,
+                        TreeSelection::WorkItemAudioNegative(id)
+                            | TreeSelection::WorkItemAudioExpandedNegativePrompt(id)
+                            if id == &work_item_id
+                    )
+                {
+                    redirect_sel = Some(TreeSelection::WorkItemAudioPrompt(work_item_id.clone()));
+                }
+                status_label = format!(
+                    "Set {} audio model to {} (tuning reset to defaults)",
+                    wi.name, new_model_id
+                );
+            } else {
+                wi.select_model(new_model_id.clone(), detected_adapter);
+                if !wi.adapter.capabilities(&wi.model_id).uses_negative_prompt
+                    && matches!(
+                        &self.tree_selection,
+                        TreeSelection::WorkItemNegative(id)
+                            | TreeSelection::WorkItemExpandedNegativePrompt(id)
+                            if id == &work_item_id
+                    )
+                {
+                    redirect_sel = Some(TreeSelection::WorkItemPrompt(work_item_id.clone()));
+                }
+                status_label = format!(
+                    "Set {} model to {} (tuning reset to defaults)",
+                    wi.name, new_model_id
+                );
+            }
+        } else {
+            return;
+        }
+        if let Some(sel) = redirect_sel {
+            self.tree_selection = sel;
+        }
+        self.sync_simple_edits_from_selection();
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.schedule_autosave();
+        self.status_text = status_label;
     }
 
     pub(crate) fn request_delete_output(

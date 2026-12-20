@@ -1008,6 +1008,11 @@ impl Default for VideoAudioConfig {
 }
 
 impl VideoAudioConfig {
+    /// Returns true when an audio model has been explicitly selected for this audio sub-item.
+    pub fn has_model_selected(&self) -> bool {
+        !self.model_id.trim().is_empty()
+    }
+
     /// Returns the active audio adapter, preserving a valid persisted adapter (including
     /// `detected_adapter` for custom-named fine-tunes) and only re-inferring from `model_id`
     /// if the persisted adapter is not audio-capable.
@@ -1182,6 +1187,7 @@ impl VideoAudioConfig {
         self.model_id = model_id;
         self.adapter = next_adapter;
         if model_changed {
+            self.tuning = AudioTuning::default();
             match next_adapter {
                 ModelAdapter::StableAudio => {
                     self.tuning.steps = if lower.contains("small") { 8 } else { 100 };
@@ -1193,6 +1199,7 @@ impl VideoAudioConfig {
                         Some(if lower.contains("musicldm") { 2.0 } else { 3.5 });
                 }
                 ModelAdapter::MusicGen => {
+                    self.tuning.steps = 100;
                     self.tuning.guidance_scale = Some(3.0);
                     self.tuning.temperature = Some(1.0);
                     self.tuning.top_k = Some(250);
@@ -1214,7 +1221,13 @@ impl VideoAudioConfig {
                     self.tuning.guidance_scale = Some(3.0);
                 }
                 ModelAdapter::Bark => {
+                    self.tuning.steps = 100;
+                    self.tuning.guidance_scale = None;
                     self.tuning.temperature = Some(0.7);
+                }
+                ModelAdapter::Mock => {
+                    self.tuning.steps = 4;
+                    self.tuning.guidance_scale = None;
                 }
                 _ => {}
             }
@@ -1380,16 +1393,20 @@ impl Default for WorkItem {
 }
 
 impl WorkItem {
-    /// Updates `model_id` and `adapter` cleanly, resetting model-specific tuning parameters
-    /// (steps, spatial/temporal grid alignment, CFG/flow-shift overrides, GGUF file, Ideogram
-    /// JSON prompt format, and cached prompt expansions) so switching models never leaves
-    /// invalid or cross-model parameters behind.
+    /// Returns true when a model is selected (or the item is a model-free `VideoConcat`).
+    pub fn has_model_selected(&self) -> bool {
+        self.kind == WorkItemKind::VideoConcat || !self.model_id.trim().is_empty()
+    }
+
+    /// Updates `model_id` and `adapter` cleanly, resetting all tuning parameters to the new
+    /// model's defaults (seed, steps, resolution, video timing, guidance/CFG/flow-shift,
+    /// scheduler, LoRA, GGUF file, Ideogram JSON format, and cached prompt expansions) so
+    /// switching models never leaves stale or cross-model parameters behind.
     pub fn select_model(&mut self, model_id: String, detected_adapter: Option<ModelAdapter>) {
         let next_adapter = detected_adapter
             .filter(|a| a.is_valid_for_kind(self.kind))
             .unwrap_or_else(|| ModelAdapter::infer_for_model(self.kind, &model_id));
         let model_changed = self.model_id != model_id || self.adapter != next_adapter;
-        let adapter_changed = self.adapter != next_adapter;
         let lower = model_id.to_ascii_lowercase();
         self.model_id = model_id;
         self.adapter = next_adapter;
@@ -1397,78 +1414,126 @@ impl WorkItem {
             return;
         }
 
-        // Reset steps to variant/adapter default whenever the model changes.
-        if self.kind == WorkItemKind::AudioGenerate {
-            let (_, _, default_audio_steps) =
-                crate::workspace::audio_steps_range(next_adapter, &self.model_id);
-            self.tuning.steps = default_audio_steps;
-            let (d_min, d_max, d_def) =
-                crate::workspace::audio_duration_range(next_adapter, &self.model_id);
-            self.tuning.duration_s = Some(
-                self.tuning
-                    .duration_s
-                    .map(|d| d.clamp(d_min, d_max))
-                    .unwrap_or(d_def),
-            );
-            self.tuning.temperature = None;
-            self.tuning.top_k = None;
-            self.tuning.audio_strength = None;
-            self.tuning.voice_preset = None;
-        } else {
-            let (_, _, default_steps) = crate::workspace::steps_range(next_adapter);
-            self.tuning.steps = match next_adapter {
-                ModelAdapter::Flux1 if lower.contains("schnell") => 4,
-                ModelAdapter::ZImage if lower.contains("turbo") => 8,
-                ModelAdapter::ZImage => 28,
-                ModelAdapter::Sd35 if lower.contains("turbo") => 4,
-                ModelAdapter::Sdxl if lower.contains("turbo") => 4,
-                ModelAdapter::HiDreamI1 if lower.contains("fast") => 16,
-                ModelAdapter::HiDreamI1 if lower.contains("dev") => 28,
-                ModelAdapter::HiDreamI1 => 50,
-                ModelAdapter::Ideogram46 => 12,
-                _ => default_steps,
-            };
-        }
+        // Start from clean defaults so no previous model's overrides leak across switches.
+        self.tuning = ModelTuning::default();
 
-        // Snap spatial dimensions to the new model's pixel grid (32px vs 16px).
-        if !matches!(
-            self.kind,
-            WorkItemKind::VideoConcat | WorkItemKind::AudioGenerate
-        ) {
-            self.tuning.width =
-                crate::models::snap_dimension_to_grid(next_adapter, self.tuning.width);
-            self.tuning.height =
-                crate::models::snap_dimension_to_grid(next_adapter, self.tuning.height);
-        }
-
-        // Snap video temporal timing to the new video model's frame grid & FPS presets.
-        if self.kind == WorkItemKind::VideoGenerate {
-            let timing = crate::workspace::video_timing_spec(next_adapter);
-            if adapter_changed {
+        match self.kind {
+            WorkItemKind::AudioGenerate => {
+                let (_, _, default_audio_steps) =
+                    crate::workspace::audio_steps_range(next_adapter, &self.model_id);
+                let (_, _, d_def) =
+                    crate::workspace::audio_duration_range(next_adapter, &self.model_id);
+                self.tuning.steps = default_audio_steps;
+                self.tuning.duration_s = Some(d_def);
+                match next_adapter {
+                    ModelAdapter::StableAudio => {
+                        self.tuning.guidance_scale = Some(7.0);
+                    }
+                    ModelAdapter::AudioLdm2 => {
+                        self.tuning.guidance_scale =
+                            Some(if lower.contains("musicldm") { 2.0 } else { 3.5 });
+                    }
+                    ModelAdapter::MusicGen => {
+                        self.tuning.guidance_scale = Some(3.0);
+                        self.tuning.temperature = Some(1.0);
+                        self.tuning.top_k = Some(250);
+                    }
+                    ModelAdapter::MmAudio
+                    | ModelAdapter::TangoFlux
+                    | ModelAdapter::HunyuanFoley => {
+                        self.tuning.guidance_scale = Some(4.5);
+                    }
+                    ModelAdapter::Bark => {
+                        self.tuning.temperature = Some(0.7);
+                    }
+                    _ => {}
+                }
+            }
+            WorkItemKind::VideoGenerate => {
+                let timing = crate::workspace::video_timing_spec(next_adapter);
+                let (_, _, default_steps) = crate::workspace::steps_range(next_adapter);
+                self.tuning.steps = default_steps;
                 self.tuning.num_frames = Some(timing.default_frames);
                 self.tuning.fps = Some(timing.default_fps);
-            } else {
+                match next_adapter {
+                    ModelAdapter::Wan22 => {
+                        if lower.contains("a14b") || lower.contains("1.3b") {
+                            self.tuning.width = 832;
+                            self.tuning.height = 480;
+                            self.tuning.num_frames = Some(81);
+                            self.tuning.fps = Some(16);
+                        } else {
+                            self.tuning.width = 704;
+                            self.tuning.height = 1280;
+                        }
+                        self.tuning.guidance_scale = Some(3.5);
+                        self.tuning.flow_shift = Some(3.5);
+                        self.tuning.scheduler = Some("unipc".to_owned());
+                    }
+                    ModelAdapter::MiniMaxH3 => {
+                        self.tuning.width = 1024;
+                        self.tuning.height = 576;
+                    }
+                    ModelAdapter::LtxVideo => {
+                        self.tuning.width = 768;
+                        self.tuning.height = 512;
+                        self.tuning.guidance_scale = Some(3.0);
+                    }
+                    ModelAdapter::HunyuanVideo => {
+                        self.tuning.width = 832;
+                        self.tuning.height = 480;
+                    }
+                    ModelAdapter::CogVideoX => {
+                        self.tuning.width = 720;
+                        self.tuning.height = 480;
+                    }
+                    _ => {
+                        self.tuning.width = 704;
+                        self.tuning.height = 1280;
+                    }
+                }
                 if let Some(f) = self.tuning.num_frames {
                     self.tuning.num_frames =
                         Some(crate::models::snap_video_frames(next_adapter, f));
                 }
-                if let Some(fps) = self.tuning.fps
-                    && !timing.fps_presets.contains(&fps)
-                {
-                    self.tuning.fps = Some(timing.default_fps);
+                self.tuning.width =
+                    crate::models::snap_dimension_to_grid(next_adapter, self.tuning.width);
+                self.tuning.height =
+                    crate::models::snap_dimension_to_grid(next_adapter, self.tuning.height);
+            }
+            WorkItemKind::ImageGenerate => {
+                let (_, _, default_steps) = crate::workspace::steps_range(next_adapter);
+                self.tuning.steps = match next_adapter {
+                    ModelAdapter::Flux1 if lower.contains("schnell") => 4,
+                    ModelAdapter::ZImage if lower.contains("turbo") => 8,
+                    ModelAdapter::ZImage => 28,
+                    ModelAdapter::Sd35 if lower.contains("turbo") => 4,
+                    ModelAdapter::Sdxl if lower.contains("turbo") => 4,
+                    ModelAdapter::HiDreamI1 if lower.contains("fast") => 16,
+                    ModelAdapter::HiDreamI1 if lower.contains("dev") => 28,
+                    ModelAdapter::HiDreamI1 => 50,
+                    ModelAdapter::Ideogram46 => 12,
+                    _ => default_steps,
+                };
+                if next_adapter == ModelAdapter::Sd15 {
+                    self.tuning.width = 512;
+                    self.tuning.height = 512;
+                } else {
+                    self.tuning.width = 1024;
+                    self.tuning.height = 1024;
                 }
+                self.tuning.width =
+                    crate::models::snap_dimension_to_grid(next_adapter, self.tuning.width);
+                self.tuning.height =
+                    crate::models::snap_dimension_to_grid(next_adapter, self.tuning.height);
+            }
+            WorkItemKind::VideoConcat => {
+                self.tuning.steps = 1;
+                self.tuning.fps = Some(24);
             }
         }
 
-        // Clear model-specific overrides so the new pipeline uses its native defaults.
-        self.tuning.guidance_scale = None;
-        self.tuning.guidance_scale_2 = None;
-        self.tuning.true_cfg_scale = None;
-        self.tuning.flow_shift = None;
-        self.tuning.gguf_file = None;
-        if next_adapter != ModelAdapter::Ideogram46 {
-            self.prompt_format = PromptFormat::Plain;
-        }
+        self.prompt_format = PromptFormat::Plain;
         self.expanded_prompt = None;
         self.expanded_negative_prompt = None;
         self.expanded_source_hash = None;

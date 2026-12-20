@@ -8,9 +8,7 @@ use rune::{
     text_input,
 };
 
-use crate::hf::cache::{self, ModelCategory};
 use crate::icons::ICON_REFRESH;
-use crate::models::model_option_tooltip;
 use crate::project::{AudioMixMode, WorkInput};
 use crate::ui::widgets::{
     secondary_button_tx, section_header_with_help, simple_dropdown, simple_slider_row,
@@ -28,57 +26,26 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
         return col();
     };
     let audio = &item.audio;
+    if !audio.has_model_selected() {
+        return col()
+            .key("simple-audio-tuning-disabled")
+            .grow(1.0)
+            .w_full()
+            .min_h(0.0)
+            .padding(16.0)
+            .center()
+            .child(
+                text("Select a cached audio model in the Audio sub-item above to configure audio tuning parameters.")
+                    .font(type_::BODY)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+    }
     let adapter = audio.effective_adapter();
     let caps = audio.capabilities();
-    let llm_enabled = handle.project.system.local_llm.enabled;
+    let llm_enabled = handle.project.system.local_llm.enabled
+        && !handle.project.system.local_llm.model_id.trim().is_empty();
     let id_for_cb = item.id.clone();
-
-    let eff_models = s.effective_cached_models();
-    let mut model_opts: Vec<(String, String, String)> = Vec::new();
-    for m in eff_models
-        .iter()
-        .filter(|m| m.supports_category(ModelCategory::AudioGeneration) && m.supported)
-    {
-        model_opts.push((
-            m.repo_id.clone(),
-            format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
-            model_option_tooltip(&m.repo_id, m.size_bytes),
-        ));
-    }
-    let curated_audio = [
-        "cvssp/audioldm2-large",
-        "cvssp/audioldm2",
-        "cvssp/audioldm2-music",
-        "ucsd-reach/musicldm",
-        "stabilityai/stable-audio-open-1.0",
-        "stabilityai/stable-audio-open-small",
-        "facebook/musicgen-stereo-medium",
-        "facebook/musicgen-stereo-large",
-        "facebook/musicgen-small",
-        "facebook/musicgen-stereo-melody",
-        "hkchengrex/MMAudio",
-        "tencent/HunyuanVideo-Foley",
-        "declare-lab/TangoFlux",
-        "suno/bark-small",
-        "suno/bark",
-        "MiniMaxAI/MiniMax-H3",
-        "Lightricks/LTX-2.5-Diffusers",
-        "diffusers/LTX-2.3-Diffusers",
-    ];
-    for repo in curated_audio {
-        if !model_opts.iter().any(|(id, _, _)| id == repo) {
-            model_opts.push((
-                repo.to_owned(),
-                repo.to_owned(),
-                model_option_tooltip(repo, 0),
-            ));
-        }
-    }
-    model_opts.push((
-        "mock/test".to_owned(),
-        "mock/test (Offline Mock)".to_owned(),
-        model_option_tooltip("mock/test", 0),
-    ));
 
     // Read-only inferred video summary (duration & fps are fed automatically from rendered video).
     let timing_spec = workspace::video_timing_spec(item.adapter);
@@ -102,7 +69,6 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
     };
 
     let id_en = id_for_cb.clone();
-    let id_model = id_for_cb.clone();
     let mut form = col()
         .key("simple-audio-tuning-config")
         .grow(1.0)
@@ -134,26 +100,47 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
                 });
             },
         ))
-        .child(simple_dropdown(
-            "wi-audio-model",
-            "Audio Model",
-            "Pick an installed or Hugging Face audio model — ligma automatically selects the matching pipeline and shows only parameters this model supports",
-            audio.model_id.clone(),
-            model_opts,
-            s.open_dropdown.as_deref() == Some("wi-audio-model"),
+        .child(tip(
+            row()
+                .key("wi-audio-model-locked")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text("Audio Model")
+                        .w(108.0)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(60.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .radius(radius::SM)
+                        .fill(t.card.alpha(0.65))
+                        .border(1.0, t.card_border)
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(audio.model_id.clone())
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(adapter.label())
+                                .font(type_::MONO_CAPTION)
+                                .color(accent),
+                        ),
+                ),
             tips,
-            t,
-            accent,
-            move |s, val| {
-                let detected = s
-                    .effective_cached_models()
-                    .iter()
-                    .find(|m| m.repo_id == val)
-                    .and_then(|m| m.detected_adapter);
-                s.mutate_work_item_autosave(&id_model, |wi| {
-                    wi.audio.select_model_with_adapter(val, detected);
-                });
-            },
+            "Locked to the audio model selected in the Audio sub-item tree. Switch models from the Audio Model dropdown above.",
         ))
         .child(
             col()

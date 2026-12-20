@@ -380,6 +380,18 @@ fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
     assert!(handle_r[1] < editor_r[1]);
 
     // Add an Image item and a Video item, then chain Image output into Video.
+    rt.state.hf_cached_models.push(CachedModel {
+        repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        category: ModelCategory::ImageGeneration,
+        size_bytes: 18_000_000_000,
+        snapshot_count: 1,
+        path: PathBuf::from("/tmp/flux2-klein"),
+        gguf_files: Vec::new(),
+        supported: true,
+        detected_adapter: Some(ModelAdapter::Flux2KleinKv),
+        supported_categories: vec![ModelCategory::ImageGeneration],
+        incomplete: false,
+    });
     let (ix, iy) = rt.find("wi-add-image").unwrap();
     rt.pointer_down(ix, iy);
     rt.pointer_up(ix, iy);
@@ -392,6 +404,9 @@ fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
 
     let proj = &rt.state.active_project.as_ref().unwrap().project;
     assert_eq!(proj.work_items.len(), 2);
+    assert!(proj.work_items[0].model_id.is_empty());
+    assert!(proj.work_items[1].model_id.is_empty());
+    assert!(proj.work_items[1].audio.model_id.is_empty());
     let first_id = proj.work_items[0].id.clone();
     assert_eq!(first_id.len(), 36); // RFC 4122 UUID v4
 
@@ -408,6 +423,23 @@ fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
             work_item_id: first_id.clone(),
             role: InputRole::FirstFrame,
         }
+    );
+
+    // Tuning is disabled until a cached model is selected on the first work item.
+    rt.click("tree-wi-0-config");
+    assert_ne!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemConfig(first_id.clone()),
+        "Tuning must remain disabled until a model is selected"
+    );
+
+    // Select a cached model from the work item's first-field Model dropdown (no warning on first select).
+    rt.click("dd-wi-model-0");
+    rt.click("dd-opt-wi-model-0-0");
+    assert!(rt.find("model-change-confirm-modal").is_none());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].model_id,
+        "black-forest-labs/FLUX.2-klein-9b-kv"
     );
 
     // Edit prompt in bottom editor and apply.
@@ -517,11 +549,13 @@ fn simple_advanced_modes_model_specific_fields_tooltips_rename_and_reports_work(
     assert!(qwen_caps.uses_true_cfg_scale);
     assert!(qwen_caps.uses_gguf_file);
 
-    // Open Tuning for vid-001 via tree click -> defaults to Simple mode.
+    // Open Tuning for vid-001 via tree click -> defaults to Simple mode, locked to selected model.
+    assert!(rt.find("dd-wi-model-1").is_some());
     rt.click("tree-wi-1-config");
     assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Simple);
     assert!(rt.find("simple-tuning-config").is_some());
-    assert!(rt.find("dd-wi-model").is_some());
+    assert!(rt.find("dd-wi-model").is_none());
+    assert!(rt.find("wi-model-locked").is_some());
     assert!(rt.find("wi-true-cfg").is_none());
 
     // Toggle Advanced mode -> raw JSON editor appears; toggle back -> Simple form appears.
@@ -689,8 +723,9 @@ fn title_warnings_preflight_modal_adapter_hidden_and_knowledge_base_work() {
     assert!(rt.find("title-hw-warning").is_some());
     assert!(rt.find("title-deps-warning").is_some());
 
-    // Simple Tuning view must NOT show a manual Adapter dropdown (auto-selected from Model).
-    assert!(rt.find("dd-wi-model").is_some());
+    // Simple Tuning view is locked to the work item's selected model (no Model or Adapter dropdowns).
+    assert!(rt.find("wi-model-locked").is_some());
+    assert!(rt.find("dd-wi-model").is_none());
     assert!(rt.find("dd-wi-adapter").is_none());
 
     // Knowledge Base icon is pinned at the bottom of the left menu rail below HF.
@@ -1312,8 +1347,9 @@ fn video_audio_section_is_collapsible_ordered_and_hides_video_inferred_controls(
         ..State::default()
     };
     init_state.expanded_items.insert("vid-1".to_owned());
+    init_state.workspace_editor_split_frac = 0.62;
 
-    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1400.0), env);
     rt.frame(0.0);
 
     // Audio header sits strictly below References and strictly above Output.
@@ -1615,23 +1651,33 @@ fn multi_capability_minimax_h3_is_selectable_in_both_video_and_audio_dropdowns()
     init_state
         .expanded_audio_sections
         .insert("vid-1".to_owned());
+    init_state.workspace_editor_split_frac = 0.62;
     init_state.select_tree_node(TreeSelection::WorkItemAudioConfig("vid-1".to_owned()));
 
-    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1400.0), env);
     rt.frame(0.0);
 
-    // On a Wan 2.2 Video work item, MiniMax-H3 appears first (cached) in the Audio Model dropdown!
-    rt.click("dd-wi-audio-model");
-    rt.click("dd-opt-wi-audio-model-0");
+    // Tuning menu is locked to the selected model; model dropdowns live in the work item tree.
+    assert!(rt.find("wi-audio-model-locked").is_some());
+    assert!(rt.find("dd-wi-audio-model").is_none());
+
+    // On a Wan 2.2 Video work item, MiniMax-H3 appears first (cached) in the Audio Model dropdown.
+    // Changing an already-selected model pops the reset warning modal first.
+    rt.click("dd-wi-audio-model-0");
+    rt.click("dd-opt-wi-audio-model-0-0");
+    assert!(rt.find("model-change-confirm-modal").is_some());
+    rt.click("model-change-confirm");
+    assert!(rt.find("model-change-confirm-modal").is_none());
     let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
     assert_eq!(wi.adapter, crate::project::ModelAdapter::Wan22);
     assert_eq!(wi.audio.model_id, "MiniMaxAI/MiniMax-H3");
     assert_eq!(wi.audio.adapter, crate::project::ModelAdapter::MiniMaxH3);
 
     // And MiniMax-H3 ALSO appears first (cached) in the Video Model dropdown!
-    rt.click("tree-wi-0-config");
-    rt.click("dd-wi-model");
-    rt.click("dd-opt-wi-model-0");
+    rt.click("dd-wi-model-0");
+    rt.click("dd-opt-wi-model-0-0");
+    assert!(rt.find("model-change-confirm-modal").is_some());
+    rt.click("model-change-confirm");
     let wi2 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
     assert_eq!(wi2.model_id, "MiniMaxAI/MiniMax-H3");
     assert_eq!(wi2.adapter, crate::project::ModelAdapter::MiniMaxH3);
@@ -1819,12 +1865,22 @@ fn standalone_audio_work_item_tuning_and_non_autoplaying_preview() {
         .unwrap()
         .clone();
     assert_eq!(audio_item.kind, project::WorkItemKind::AudioGenerate);
+    assert!(audio_item.model_id.is_empty());
     assert!(audio_item.output_path.ends_with(".wav"));
     assert_eq!(audio_item.tuning.duration_s, Some(10.0));
 
-    // Select Model Tuning for the new Audio item and verify standalone audio controls appear
+    // Select a model first so Audio Tuning unlocks, then verify standalone audio controls appear
     // without image/video width/height controls.
     let mut st2 = rt.state;
+    if let Some(h) = st2.active_project.as_mut()
+        && let Some(wi) = h
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.id == audio_item.id)
+    {
+        wi.select_model("cvssp/audioldm2-large".to_owned(), None);
+    }
     st2.select_tree_node(TreeSelection::WorkItemConfig(audio_item.id.clone()));
     let mut rt2 = Runtime::new(
         st2,
@@ -1836,7 +1892,8 @@ fn standalone_audio_work_item_tuning_and_non_autoplaying_preview() {
         },
     );
     rt2.frame(0.0);
-    assert!(rt2.find("dd-wi-model").is_some());
+    assert!(rt2.find("dd-wi-model").is_none());
+    assert!(rt2.find("wi-model-locked").is_some());
     assert!(rt2.find("wi-duration").is_some());
     assert!(rt2.find("wi-steps").is_some());
     assert!(rt2.find("wi-guidance").is_some());
@@ -1909,4 +1966,218 @@ fn standalone_audio_work_item_tuning_and_non_autoplaying_preview() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Model Reset Warning");
+    let mut vid = WorkItem::new_video("vid-1", "Scene Clip");
+    vid.model_id.clear();
+    vid.audio.model_id.clear();
+    vid.audio.enabled = true;
+    proj.work_items.push(vid);
+
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/model-warn"),
+            project: proj,
+        }),
+        hf_cached_models: vec![
+            CachedModel {
+                repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+                category: ModelCategory::VideoGeneration,
+                size_bytes: 11_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/tmp/wan22"),
+                gguf_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(ModelAdapter::Wan22),
+                supported_categories: vec![ModelCategory::VideoGeneration],
+                incomplete: false,
+            },
+            CachedModel {
+                repo_id: "Lightricks/LTX-Video".to_owned(),
+                category: ModelCategory::VideoGeneration,
+                size_bytes: 5_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/tmp/ltx"),
+                gguf_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(ModelAdapter::LtxVideo),
+                supported_categories: vec![ModelCategory::VideoGeneration],
+                incomplete: false,
+            },
+            CachedModel {
+                repo_id: "cvssp/audioldm2-large".to_owned(),
+                category: ModelCategory::AudioGeneration,
+                size_bytes: 5_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/tmp/audioldm2"),
+                gguf_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(ModelAdapter::AudioLdm2),
+                supported_categories: vec![ModelCategory::AudioGeneration],
+                incomplete: false,
+            },
+            CachedModel {
+                repo_id: "facebook/musicgen-stereo-medium".to_owned(),
+                category: ModelCategory::AudioGeneration,
+                size_bytes: 3_500_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/tmp/musicgen"),
+                gguf_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(ModelAdapter::MusicGen),
+                supported_categories: vec![ModelCategory::AudioGeneration],
+                incomplete: false,
+            },
+        ],
+        ..State::default()
+    };
+    init_state.expanded_items.insert("vid-1".to_owned());
+    init_state
+        .expanded_audio_sections
+        .insert("vid-1".to_owned());
+    init_state.workspace_editor_split_frac = 0.65;
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1400.0), env);
+    rt.frame(0.0);
+
+    // Model dropdown is strictly the FIRST field in both the work item and its Audio sub-item.
+    let model_y = rt.find("dd-wi-model-0").expect("work item model dd").1;
+    let prompt_y = rt.find("tree-wi-0-prompt").expect("work item prompt").1;
+    assert!(
+        model_y < prompt_y,
+        "Model selection must appear before Prompt"
+    );
+
+    let audio_model_y = rt
+        .find("dd-wi-audio-model-0")
+        .expect("audio sub-item model dd")
+        .1;
+    let audio_prompt_y = rt
+        .find("tree-wi-0-audio-prompt")
+        .expect("audio sub-item prompt")
+        .1;
+    assert!(
+        audio_model_y < audio_prompt_y,
+        "Audio Model selection must appear before Audio Prompt"
+    );
+
+    // Tuning is disabled for both main work item and audio sub-item until a model is selected.
+    rt.click("tree-wi-0-config");
+    assert_ne!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemConfig("vid-1".to_owned())
+    );
+    rt.click("tree-wi-0-audio-config");
+    assert_ne!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemAudioConfig("vid-1".to_owned())
+    );
+
+    // First-time model selection applies immediately with no warning modal and unlocks Tuning.
+    rt.click("dd-wi-model-0");
+    rt.click("dd-opt-wi-model-0-0");
+    assert!(rt.find("model-change-confirm-modal").is_none());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].model_id,
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+    );
+
+    // Customize tuning parameters so we can verify full reset on model switch.
+    {
+        let wi = &mut rt.state.active_project.as_mut().unwrap().project.work_items[0];
+        wi.tuning.seed = 777;
+        wi.tuning.steps = 45;
+        wi.tuning.lora_weights = Some("custom/lora".to_owned());
+        wi.tuning.drop_first_frame = true;
+    }
+
+    // Switching to another cached video model pops the warning modal; Cancel preserves settings.
+    rt.click("dd-wi-model-0");
+    rt.click("dd-opt-wi-model-0-1");
+    assert!(rt.find("model-change-confirm-modal").is_some());
+    rt.click("model-change-cancel");
+    assert!(rt.find("model-change-confirm-modal").is_none());
+    {
+        let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert_eq!(wi.model_id, "Wan-AI/Wan2.2-TI2V-5B-Diffusers");
+        assert_eq!(wi.tuning.seed, 777);
+        assert_eq!(wi.tuning.steps, 45);
+        assert_eq!(wi.tuning.lora_weights.as_deref(), Some("custom/lora"));
+    }
+
+    // Confirming the model change switches models and resets all tuning fields to LTX defaults.
+    rt.click("dd-wi-model-0");
+    rt.click("dd-opt-wi-model-0-1");
+    rt.click("model-change-confirm");
+    assert!(rt.find("model-change-confirm-modal").is_none());
+    {
+        let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert_eq!(wi.model_id, "Lightricks/LTX-Video");
+        assert_eq!(wi.adapter, ModelAdapter::LtxVideo);
+        assert_eq!(wi.tuning.seed, 42);
+        assert_eq!(wi.tuning.steps, 30);
+        assert_eq!((wi.tuning.width, wi.tuning.height), (768, 512));
+        assert_eq!(wi.tuning.lora_weights, None);
+        assert!(!wi.tuning.drop_first_frame);
+        assert_eq!(wi.tuning.scheduler, None);
+    }
+
+    // Now test identical flow on the Audio sub-item + "Don't warn again" checkbox.
+    rt.click("dd-wi-audio-model-0");
+    rt.click("dd-opt-wi-audio-model-0-0");
+    assert!(rt.find("model-change-confirm-modal").is_none());
+    {
+        let wi = &mut rt.state.active_project.as_mut().unwrap().project.work_items[0];
+        assert_eq!(wi.audio.model_id, "cvssp/audioldm2-large");
+        wi.audio.tuning.seed = 999;
+        wi.audio.tuning.gain_db = -4.5;
+    }
+
+    // Switch audio model -> warning appears -> check "Don't warn again" -> confirm.
+    rt.click("dd-wi-audio-model-0");
+    rt.click("dd-opt-wi-audio-model-0-1");
+    assert!(rt.find("model-change-confirm-modal").is_some());
+    rt.click("model-change-dont-ask-row");
+    rt.click("model-change-confirm");
+    assert!(rt.find("model-change-confirm-modal").is_none());
+    assert!(!rt.state.config.confirm_model_change_reset);
+    {
+        let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert_eq!(wi.audio.model_id, "facebook/musicgen-stereo-medium");
+        assert_eq!(wi.audio.adapter, ModelAdapter::MusicGen);
+        assert_eq!(wi.audio.tuning.seed, 42);
+        assert_eq!(wi.audio.tuning.gain_db, 0.0);
+        assert_eq!(wi.audio.tuning.temperature, Some(1.0));
+        assert_eq!(wi.audio.tuning.top_k, Some(250));
+    }
+
+    // Subsequent model switch skips the warning because global setting is now false.
+    rt.click("dd-wi-audio-model-0");
+    rt.click("dd-opt-wi-audio-model-0-0");
+    assert!(rt.find("model-change-confirm-modal").is_none());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .audio
+            .model_id,
+        "cvssp/audioldm2-large"
+    );
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .audio
+            .tuning
+            .top_k,
+        None
+    );
+
+    // Re-enable warning in Settings -> Confirm Model Change toggle.
+    rt.click("menu-settings");
+    rt.click("settings-confirm-model-change");
+    assert!(rt.state.config.confirm_model_change_reset);
 }
