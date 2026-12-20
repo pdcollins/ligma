@@ -793,10 +793,12 @@ pub(crate) fn context_menu_overlay(
             work_item_id,
             input_idx,
             rel_path,
+            is_audio,
         } => {
             let id_prev = work_item_id.clone();
             let id_rm = work_item_id.clone();
             let idx_copy = *input_idx;
+            let is_audio_copy = *is_audio;
 
             let mut c = col()
                 .key("ref-context-menu")
@@ -815,10 +817,17 @@ pub(crate) fn context_menu_overlay(
                     t.hover,
                     move |s| {
                         s.context_menu = None;
-                        s.select_tree_node(TreeSelection::WorkItemInput {
-                            work_item_id: id_prev.clone(),
-                            input_idx: idx_copy,
-                        });
+                        if is_audio_copy {
+                            s.select_tree_node(TreeSelection::WorkItemAudioInput {
+                                work_item_id: id_prev.clone(),
+                                input_idx: idx_copy,
+                            });
+                        } else {
+                            s.select_tree_node(TreeSelection::WorkItemInput {
+                                work_item_id: id_prev.clone(),
+                                input_idx: idx_copy,
+                            });
+                        }
                     },
                 ));
 
@@ -850,12 +859,20 @@ pub(crate) fn context_menu_overlay(
                     s.context_menu = None;
                     if let Some(h) = s.active_project.as_mut()
                         && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_rm)
-                        && idx_copy < wi.inputs.len()
                     {
-                        wi.remove_input(idx_copy);
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                        s.spawn_save_project();
+                        if is_audio_copy {
+                            if idx_copy < wi.audio.inputs.len() {
+                                wi.audio.remove_input(idx_copy);
+                                s.sync_json_editor_from_selection();
+                                s.mark_project_dirty();
+                                s.spawn_save_project();
+                            }
+                        } else if idx_copy < wi.inputs.len() {
+                            wi.remove_input(idx_copy);
+                            s.sync_json_editor_from_selection();
+                            s.mark_project_dirty();
+                            s.spawn_save_project();
+                        }
                     }
                 },
             ))

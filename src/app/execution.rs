@@ -268,6 +268,65 @@ impl State {
         });
     }
 
+    pub(crate) fn spawn_expand_single_audio_prompt(&mut self, work_item_id: String) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is already running — wait for it to finish or cancel it."
+                    .to_owned();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let llm_cfg = handle.project.system.local_llm.clone();
+        if !llm_cfg.enabled || llm_cfg.model_id.trim().is_empty() {
+            self.status_text =
+                "Enable Local LLM and select a GGUF model in System Config first.".to_owned();
+            return;
+        }
+        let Some(mut wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+            .cloned()
+        else {
+            return;
+        };
+        if wi.audio.adapter != crate::project::ModelAdapter::Mock {
+            wi.audio.adapter =
+                crate::project::ModelAdapter::infer_for_audio_model(&wi.audio.model_id);
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.on_demand_gpu_task = Some(format!("Expanding audio prompt for {}...", wi.name));
+        self.on_demand_gpu_cancel = Some(cancel.clone());
+        self.status_text = format!("Expanding audio prompt for {} with Local LLM...", wi.name);
+        let hf_home = self.config.hf_cache_dir.clone();
+
+        let _ = rune::task::spawn("llm-expand-single-audio", move || {
+            let store = rune::credentials::Credentials::system();
+            let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+            let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+            let result = crate::prompt_expand::expand_single_audio_prompt(
+                &llm_cfg,
+                &hub_dir,
+                hf_token.as_deref(),
+                &wi,
+                &cancel,
+            );
+            let _ = tx.send(AppEvent::OnDemandAudioPromptExpanded {
+                work_item_id,
+                result,
+            });
+            waker();
+        });
+    }
+
     pub(crate) fn spawn_run_queue(&mut self) {
         if self.is_gpu_busy() {
             self.status_text =
@@ -502,6 +561,27 @@ impl State {
             && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id)
         {
             match self.simple_tuning.apply_to(wi) {
+                Ok(()) => {
+                    self.editor_error = None;
+                    self.mark_project_dirty();
+                    self.spawn_save_project();
+                }
+                Err(err) => {
+                    self.editor_error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Attempts to apply the currently edited Simple Audio Tuning text fields immediately on edit.
+    pub(crate) fn autosave_simple_audio_tuning_from_edits(&mut self) {
+        let TreeSelection::WorkItemAudioConfig(id) = self.tree_selection.clone() else {
+            return;
+        };
+        if let Some(h) = self.active_project.as_mut()
+            && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id)
+        {
+            match self.simple_audio_tuning.apply_to(&mut wi.audio) {
                 Ok(()) => {
                     self.editor_error = None;
                     self.mark_project_dirty();

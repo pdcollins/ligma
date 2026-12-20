@@ -1246,3 +1246,82 @@ fn help_drawer_renders_markdown_without_raw_delimiters() {
     assert!(!a11y.contains("**Expand Now**"));
     assert!(!a11y.contains("`llama-server`"));
 }
+
+#[test]
+fn video_audio_section_is_collapsible_ordered_and_hides_video_inferred_controls() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Audio UX Test");
+    proj.work_items
+        .push(WorkItem::new_video("vid-1", "Hearth Clip"));
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/audio-ux"),
+            project: proj,
+        }),
+        ..State::default()
+    };
+    init_state.expanded_items.insert("vid-1".to_owned());
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    rt.frame(0.0);
+
+    // Audio header sits strictly below References and strictly above Output.
+    let refs_pos = rt.find("tree-wi-0-refs-header").expect("refs header");
+    let audio_pos = rt.find("tree-wi-0-audio-header").expect("audio header");
+    let out_pos = rt.find("tree-wi-0-output").expect("output row");
+    assert!(
+        audio_pos.1 > refs_pos.1,
+        "Audio row must sit below References"
+    );
+    assert!(out_pos.1 > audio_pos.1, "Output row must sit below Audio");
+    assert!(
+        rt.find("tree-wi-0-audio-prompt").is_none(),
+        "Audio starts collapsed"
+    );
+
+    // Enabling Audio switch turns audio on and auto-expands the Audio tree children.
+    let sw = rt
+        .find("tree-wi-0-audio-enable")
+        .expect("audio enable switch");
+    rt.pointer_down(sw.0, sw.1);
+    rt.pointer_up(sw.0, sw.1);
+    rt.frame(0.016);
+    assert!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .audio
+            .enabled
+    );
+    assert!(rt.find("tree-wi-0-audio-prompt").is_some());
+    assert!(rt.find("tree-wi-0-audio-neg").is_some());
+    assert!(rt.find("tree-wi-0-audio-expand-toggle").is_some());
+    assert!(rt.find("tree-wi-0-audio-expanded").is_some());
+    assert!(rt.find("tree-wi-0-audio-expanded-neg").is_some());
+    assert!(rt.find("tree-wi-0-audio-config").is_some());
+    assert!(rt.find("tree-wi-0-audio-refs-header").is_some());
+
+    // Clicking Audio Tuning opens Simple Audio Tuning without video-inferred fps/frames/width controls.
+    let cfg_btn = rt.find("tree-wi-0-audio-config").expect("audio tuning row");
+    rt.pointer_down(cfg_btn.0, cfg_btn.1);
+    rt.pointer_up(cfg_btn.0, cfg_btn.1);
+    rt.frame(0.016);
+    assert!(rt.find("simple-audio-tuning-config").is_some());
+    assert!(rt.find("wi-audio-enabled").is_some());
+    assert!(rt.find("wi-audio-inferred-summary").is_some());
+    assert!(rt.find("wi-audio-seed").is_some());
+    assert!(rt.find("wi-fps").is_none());
+    assert!(rt.find("wi-frames").is_none());
+    assert!(rt.find("wi-width").is_none());
+
+    // Switching to Advanced JSON shows the serialized Audio Tuning JSON patch.
+    let adv_btn = rt
+        .find("editor-mode-advanced")
+        .expect("advanced mode toggle");
+    rt.pointer_down(adv_btn.0, adv_btn.1);
+    rt.pointer_up(adv_btn.0, adv_btn.1);
+    rt.frame(0.016);
+    assert!(rt.state.editor_text.text.contains("\"enabled\": true"));
+    assert!(rt.state.editor_text.text.contains("\"mix_mode\""));
+}

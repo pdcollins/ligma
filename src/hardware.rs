@@ -1922,9 +1922,11 @@ mod tests {
             unified_memory: false,
             tier: HardwareTier::LowVram,
         };
-        let mut sys = SystemConfig::default();
-        sys.dtype = DTypeMode::Float16;
-        sys.offload_mode = OffloadMode::None;
+        let sys = SystemConfig {
+            dtype: DTypeMode::Float16,
+            offload_mode: OffloadMode::None,
+            ..SystemConfig::default()
+        };
 
         let mut vid = WorkItem::new_video("vid-a", "Clip With Audio");
         vid.adapter = ModelAdapter::Mock;

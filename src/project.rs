@@ -498,19 +498,6 @@ impl ModelAdapter {
         }
     }
 
-    pub fn is_audio_model(self) -> bool {
-        matches!(
-            self,
-            ModelAdapter::StableAudio
-                | ModelAdapter::AudioLdm2
-                | ModelAdapter::MusicGen
-                | ModelAdapter::MmAudio
-                | ModelAdapter::HunyuanFoley
-                | ModelAdapter::TangoFlux
-                | ModelAdapter::Bark
-        )
-    }
-
     /// Infers the best audio adapter for a Hugging Face audio repo ID.
     pub fn infer_for_audio_model(model_id: &str) -> ModelAdapter {
         let lower = model_id.to_ascii_lowercase();
@@ -528,8 +515,6 @@ impl ModelAdapter {
             ModelAdapter::MusicGen
         } else if lower.contains("bark") {
             ModelAdapter::Bark
-        } else if lower.contains("audioldm") || lower.contains("musicldm") {
-            ModelAdapter::AudioLdm2
         } else {
             ModelAdapter::AudioLdm2
         }
@@ -1001,13 +986,6 @@ impl VideoAudioConfig {
 
     pub fn input_description(&self, idx: usize) -> &str {
         self.input_descriptions
-            .get(idx)
-            .map(String::as_str)
-            .unwrap_or("")
-    }
-
-    pub fn input_description_hash(&self, idx: usize) -> &str {
-        self.input_description_hashes
             .get(idx)
             .map(String::as_str)
             .unwrap_or("")

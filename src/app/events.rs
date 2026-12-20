@@ -193,6 +193,7 @@ impl State {
             }
             AppEvent::AssetImported {
                 work_item_id,
+                is_audio,
                 result,
             } => match result {
                 Ok(rels) => {
@@ -205,20 +206,41 @@ impl State {
                                 handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
                         {
                             for rel in rels {
-                                let role = workspace::default_chain_role(item);
-                                let input = WorkInput::AssetFile { path: rel, role };
-                                if !item.inputs.contains(&input) {
-                                    item.inputs.push(input);
+                                if is_audio {
+                                    let input = WorkInput::AssetFile {
+                                        path: rel,
+                                        role: crate::project::InputRole::AudioReference,
+                                    };
+                                    if !item.audio.inputs.contains(&input) {
+                                        item.audio.inputs.push(input);
+                                    }
+                                    last_idx = item.audio.inputs.len().checked_sub(1);
+                                } else {
+                                    let role = workspace::default_chain_role(item);
+                                    let input = WorkInput::AssetFile { path: rel, role };
+                                    if !item.inputs.contains(&input) {
+                                        item.inputs.push(input);
+                                    }
+                                    last_idx = item.inputs.len().checked_sub(1);
                                 }
-                                last_idx = item.inputs.len().checked_sub(1);
                             }
                         }
                         self.expanded_items.insert(wi_id.clone());
+                        if is_audio {
+                            self.expanded_audio_sections.insert(wi_id.clone());
+                        }
                         if let Some(idx) = last_idx {
-                            self.select_tree_node(TreeSelection::WorkItemInput {
-                                work_item_id: wi_id,
-                                input_idx: idx,
-                            });
+                            if is_audio {
+                                self.select_tree_node(TreeSelection::WorkItemAudioInput {
+                                    work_item_id: wi_id,
+                                    input_idx: idx,
+                                });
+                            } else {
+                                self.select_tree_node(TreeSelection::WorkItemInput {
+                                    work_item_id: wi_id,
+                                    input_idx: idx,
+                                });
+                            }
                         }
                         self.mark_project_dirty();
                         self.spawn_save_project();
@@ -798,6 +820,58 @@ impl State {
                         self.status_text = format!("Prompt expansion failed: {}", failure.summary);
                         self.notice_modal = Some((
                             "Prompt Expansion Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
+            AppEvent::OnDemandAudioPromptExpanded {
+                work_item_id,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                match result {
+                    Ok(exp) => {
+                        if let Some(handle) = self.active_project.as_mut() {
+                            let llm_model = handle.project.system.local_llm.model_id.clone();
+                            if let Some(item) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                            {
+                                let video_ctx = item.composite_prompt();
+                                item.audio.expanded_prompt = Some(exp.prompt);
+                                if let Some(neg) = exp.negative_prompt {
+                                    item.audio.expanded_negative_prompt = Some(neg);
+                                }
+                                item.audio.expanded_source_hash =
+                                    Some(item.audio.expansion_fingerprint(&video_ctx, &llm_model));
+                                if self.tree_selection
+                                    == TreeSelection::WorkItemAudioExpandedPrompt(
+                                        work_item_id.clone(),
+                                    )
+                                    || self.tree_selection
+                                        == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                            work_item_id.clone(),
+                                        )
+                                {
+                                    self.sync_json_editor_from_selection();
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
+                            }
+                        }
+                        self.status_text =
+                            format!("Expanded audio prompt ready for {work_item_id}");
+                    }
+                    Err(failure) => {
+                        self.status_text =
+                            format!("Audio prompt expansion failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Audio Prompt Expansion Failed".to_owned(),
                             format!("{}\n\n{}", failure.summary, failure.details),
                         ));
                     }

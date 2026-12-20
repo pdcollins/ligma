@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -89,6 +89,7 @@ pub(crate) enum AppEvent {
     PromptFileSaved(Result<String, String>),
     AssetImported {
         work_item_id: Option<String>,
+        is_audio: bool,
         result: Result<Vec<String>, String>,
     },
     FileExported(Result<PathBuf, String>),
@@ -118,6 +119,13 @@ pub(crate) enum AppEvent {
         result: Result<String, crate::prompt_expand::ExpansionFailure>,
     },
     OnDemandPromptExpanded {
+        work_item_id: String,
+        result: Result<
+            crate::prompt_expand::ExpandedPromptResult,
+            crate::prompt_expand::ExpansionFailure,
+        >,
+    },
+    OnDemandAudioPromptExpanded {
         work_item_id: String,
         result: Result<
             crate::prompt_expand::ExpandedPromptResult,
@@ -280,6 +288,32 @@ impl SimpleTuningEdits {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SimpleAudioTuningEdits {
+    pub(crate) seed: TextEdit,
+}
+
+impl SimpleAudioTuningEdits {
+    pub(crate) fn from_audio(audio: &crate::project::VideoAudioConfig) -> Self {
+        Self {
+            seed: TextEdit::new(audio.tuning.seed.to_string()),
+        }
+    }
+
+    pub(crate) fn apply_to(
+        &self,
+        audio: &mut crate::project::VideoAudioConfig,
+    ) -> Result<(), String> {
+        audio.tuning.seed = self
+            .seed
+            .text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Audio seed must be a non-negative integer".to_owned())?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ContextMenuTarget {
     WorkItem {
@@ -294,6 +328,7 @@ pub(crate) enum ContextMenuTarget {
         work_item_id: String,
         input_idx: usize,
         rel_path: Option<String>,
+        is_audio: bool,
     },
     PreviewArea,
     Asset {
@@ -426,12 +461,14 @@ pub(crate) struct State {
     pub(crate) autosave_in_flight: bool,
     pub(crate) tree_selection: TreeSelection,
     pub(crate) expanded_items: ExpandedWorkItems,
+    pub(crate) expanded_audio_sections: BTreeSet<String>,
     pub(crate) editor_config_mode: ConfigEditMode,
     pub(crate) open_dropdown: Option<String>,
     pub(crate) editor_text: TextEdit,
     pub(crate) editor_error: Option<String>,
     pub(crate) simple_sys: SimpleSystemEdits,
     pub(crate) simple_tuning: SimpleTuningEdits,
+    pub(crate) simple_audio_tuning: SimpleAudioTuningEdits,
     pub(crate) renaming_work_item_id: Option<String>,
     pub(crate) rename_edit: TextEdit,
     pub(crate) renaming_output_rel_path: Option<String>,
@@ -564,12 +601,14 @@ impl Default for State {
             autosave_in_flight: false,
             tree_selection: TreeSelection::None,
             expanded_items: ExpandedWorkItems::new(),
+            expanded_audio_sections: BTreeSet::new(),
             editor_config_mode: ConfigEditMode::Simple,
             open_dropdown: None,
             editor_text: TextEdit::default(),
             editor_error: None,
             simple_sys: SimpleSystemEdits::from_system(&SystemConfig::default()),
             simple_tuning: SimpleTuningEdits::default(),
+            simple_audio_tuning: SimpleAudioTuningEdits::default(),
             renaming_work_item_id: None,
             rename_edit: TextEdit::default(),
             renaming_output_rel_path: None,
