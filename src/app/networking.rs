@@ -214,12 +214,16 @@ impl State {
             .hf_cached_models
             .iter()
             .find(|m| {
-                m.repo_id
-                    .eq_ignore_ascii_case("black-forest-labs/FLUX.2-klein-4B")
+                !m.incomplete
+                    && m.supported
+                    && m.repo_id
+                        .eq_ignore_ascii_case("black-forest-labs/FLUX.2-klein-4B")
             })
             .or_else(|| {
                 self.hf_cached_models.iter().find(|m| {
-                    m.category == crate::hf::cache::ModelCategory::ImageGeneration
+                    !m.incomplete
+                        && m.supported
+                        && m.category == crate::hf::cache::ModelCategory::ImageGeneration
                         && m.repo_id.to_ascii_lowercase().contains("flux")
                 })
             })

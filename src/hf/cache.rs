@@ -60,6 +60,9 @@ pub struct CachedModel {
     /// Exact diffusion/audio adapter detected from `model_index.json` / `config.json` or repo ID.
     #[serde(default)]
     pub detected_adapter: Option<ModelAdapter>,
+    /// True when `.incomplete` blobs or missing sharded weights were detected in this cache entry.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 #[derive(Debug)]
@@ -405,6 +408,7 @@ pub fn detect_supported_repo_id(repo_id: &str) -> Option<(ModelCategory, ModelAd
 struct SnapshotMeta {
     pipeline_class: Option<String>,
     config_classes: Vec<String>,
+    missing_weights: bool,
 }
 
 fn resolve_cached_model_support(
@@ -479,6 +483,8 @@ pub fn scan_hf_cache(
 
         let snapshots_dir = path.join("snapshots");
         let (snapshot_count, snapshot_files, gguf_files, meta) = inspect_snapshots(&snapshots_dir);
+        let has_incomplete_blobs = has_incomplete_blob_files(&path.join("blobs"));
+        let incomplete = has_incomplete_blobs || meta.missing_weights;
 
         let (_, size_bytes) = collect_model_files(&path);
 
@@ -499,6 +505,7 @@ pub fn scan_hf_cache(
             gguf_files,
             supported,
             detected_adapter,
+            incomplete,
         });
     }
 
@@ -545,6 +552,74 @@ pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), Cach
         prune_unreferenced_shared_blobs(&hub_canon, &shared_dir, &candidate_shared);
     }
     Ok(())
+}
+
+fn has_incomplete_blob_files(blobs_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(blobs_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(".incomplete"))
+    })
+}
+
+fn snapshot_has_missing_weights(snap_root: &Path) -> bool {
+    let weight_subdirs = [
+        "transformer",
+        "unet",
+        "text_encoder",
+        "text_encoder_2",
+        "vae",
+    ];
+    for sub in weight_subdirs {
+        let dir = snap_root.join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        // Check sharded safetensors index files for missing shard symlinks/files.
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut has_config = false;
+        let mut has_weight_file = false;
+        for item in entries.flatten() {
+            let name = item.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            let lower = s.to_ascii_lowercase();
+            if lower == "config.json" {
+                has_config = true;
+            }
+            if lower.ends_with(".safetensors.index.json")
+                && let Some(idx_val) = read_json_small(&item.path())
+                && let Some(map) = idx_val.get("weight_map").and_then(|v| v.as_object())
+            {
+                let mut checked = HashSet::new();
+                for shard in map.values().filter_map(|v| v.as_str()) {
+                    if checked.insert(shard) && !dir.join(shard).exists() {
+                        return true;
+                    }
+                }
+            }
+            if (lower.ends_with(".safetensors")
+                || lower.ends_with(".bin")
+                || lower.ends_with(".gguf")
+                || lower.ends_with(".pt")
+                || lower.ends_with(".ckpt"))
+                && item.path().exists()
+            {
+                has_weight_file = true;
+            }
+        }
+        if has_config && !has_weight_file {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_json_small(path: &Path) -> Option<serde_json::Value> {
@@ -595,6 +670,9 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
                 if let Some(mt) = val.get("model_type").and_then(|v| v.as_str()) {
                     meta.config_classes.push(mt.to_owned());
                 }
+            }
+            if !meta.missing_weights && snapshot_has_missing_weights(&snap_root) {
+                meta.missing_weights = true;
             }
             collect_gguf_entries(&snap_root, &snap_root, &mut seen_gguf, &mut gguf_files);
         }
@@ -1170,6 +1248,28 @@ mod tests {
 
         let wh = by_id("openai/whisper-large-v3");
         assert!(!wh.supported);
+
+        // 6. Partial download with `.incomplete` blob or missing shard -> incomplete = true!
+        let partial_root = hub.join("models--black-forest-labs--FLUX.2-klein-4B");
+        let partial_blobs = partial_root.join("blobs");
+        let partial_snap = partial_root.join("snapshots").join("rev1");
+        fs::create_dir_all(&partial_blobs).unwrap();
+        fs::create_dir_all(partial_snap.join("transformer")).unwrap();
+        fs::write(partial_blobs.join("abc123.incomplete"), b"partial").unwrap();
+        fs::write(
+            partial_snap.join("model_index.json"),
+            r#"{"_class_name": "Flux2KleinPipeline"}"#,
+        )
+        .unwrap();
+        fs::write(partial_snap.join("transformer/config.json"), r#"{}"#).unwrap();
+
+        let models2 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        let klein = models2
+            .iter()
+            .find(|m| m.repo_id == "black-forest-labs/FLUX.2-klein-4B")
+            .unwrap();
+        assert!(klein.supported);
+        assert!(klein.incomplete);
 
         let _ = fs::remove_dir_all(&hub);
     }

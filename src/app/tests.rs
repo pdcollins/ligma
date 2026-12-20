@@ -240,6 +240,7 @@ fn hf_menu_toggles_and_clears_token_on_submit() {
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                incomplete: false,
             }])))
     );
     let (hx, hy) = rt.find("menu-hf").unwrap();
@@ -884,6 +885,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             gguf_files: Vec::new(),
             supported: true,
             detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+            incomplete: false,
         }],
         queue: Vec::new(),
     };
@@ -1448,6 +1450,7 @@ fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
             gguf_files: Vec::new(),
             supported: false,
             detected_adapter: None,
+            incomplete: false,
         }],
         ..State::default()
     };

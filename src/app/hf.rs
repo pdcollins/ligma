@@ -208,6 +208,14 @@ impl State {
     }
 
     pub(crate) fn is_model_cached(&self, repo_id: &str) -> bool {
-        self.hf_cached_models.iter().any(|m| m.repo_id == repo_id)
+        self.hf_cached_models
+            .iter()
+            .any(|m| m.repo_id == repo_id && !m.incomplete)
+    }
+
+    pub(crate) fn is_model_incomplete(&self, repo_id: &str) -> bool {
+        self.hf_cached_models
+            .iter()
+            .any(|m| m.repo_id == repo_id && m.incomplete)
     }
 }

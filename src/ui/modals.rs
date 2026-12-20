@@ -1685,13 +1685,16 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
     }
 
     let starter_model_id = "black-forest-labs/FLUX.2-klein-4B";
+    let starter_incomplete = s.is_model_incomplete(starter_model_id);
     let cached_starter_name = s
         .hf_cached_models
         .iter()
-        .find(|m| m.repo_id.eq_ignore_ascii_case(starter_model_id))
+        .find(|m| !m.incomplete && m.supported && m.repo_id.eq_ignore_ascii_case(starter_model_id))
         .or_else(|| {
             s.hf_cached_models.iter().find(|m| {
-                m.category == ModelCategory::ImageGeneration
+                !m.incomplete
+                    && m.supported
+                    && m.category == ModelCategory::ImageGeneration
                     && m.repo_id.to_ascii_lowercase().contains("flux")
             })
         })
@@ -1983,12 +1986,16 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                         .child(
                             text(if let Some(cached) = &cached_starter_name {
                                 format!("Image model already cached: {cached}")
+                            } else if starter_incomplete {
+                                format!("Incomplete download detected: {starter_model_id} (resume to finish missing weights)")
                             } else {
                                 format!("Recommended: {starter_model_id}")
                             })
                             .font(type_::MONO_CAPTION)
                             .color(if has_cached_image_model {
                                 ok_color
+                            } else if starter_incomplete {
+                                warn_color
                             } else {
                                 accent
                             })
@@ -2012,6 +2019,8 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                             "tour-download-starter",
                             if is_running {
                                 "Downloading..."
+                            } else if starter_incomplete {
+                                "Resume FLUX.2-klein-4B"
                             } else {
                                 "Download FLUX.2-klein-4B"
                             },

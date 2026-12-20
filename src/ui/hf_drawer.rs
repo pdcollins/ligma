@@ -388,6 +388,7 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
 
     for (idx, item) in models.iter().enumerate() {
         let cached = s.is_model_cached(item.repo_id);
+        let incomplete = s.is_model_incomplete(item.repo_id);
         let downloading_this = s.hf_download.active_repo() == Some(item.repo_id);
         let repo_for_dl = item.repo_id.to_owned();
         let repo_for_ctx = item.repo_id.to_owned();
@@ -399,9 +400,10 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
         } else if downloading_this {
             text("Active").font(type_::MONO_CAPTION).color(accent)
         } else {
+            let btn_label = if incomplete { "Resume" } else { "Get" };
             el().key(format!("hf-suggested-download-{idx}"))
                 .role("button")
-                .label(format!("Download {}", item.repo_id))
+                .label(format!("{btn_label} {}", item.repo_id))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .px(10.0)
@@ -413,7 +415,7 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
                 .press_fill(accent.mix(Color::BLACK, 0.14))
                 .motion(motion::SNAPPY)
                 .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
-                .child(text("Get").font(type_::MONO_CAPTION).color(t.knob))
+                .child(text(btn_label).font(type_::MONO_CAPTION).color(t.knob))
         };
 
         let meta_text = format!(
@@ -774,12 +776,16 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
         let mut results_col = col().key("hf-search-results").w_full().gap(6.0);
         for (idx, item) in visible.iter().take(8).enumerate() {
             let cached = s.is_model_cached(&item.repo_id);
+            let incomplete = s.is_model_incomplete(&item.repo_id);
             let downloading_this = s.hf_download.active_repo() == Some(item.repo_id.as_str());
             let repo_for_dl = item.repo_id.clone();
 
             let mut meta_text = item.category.label().to_owned();
             if item.gated {
                 meta_text.push_str(" · gated");
+            }
+            if incomplete {
+                meta_text.push_str(" · incomplete");
             }
             if !item.supported {
                 meta_text.push_str(" · unsupported");
@@ -792,9 +798,10 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
             } else if downloading_this {
                 text("Active").font(type_::MONO_CAPTION).color(accent)
             } else {
+                let btn_label = if incomplete { "Resume" } else { "Get" };
                 el().key(format!("hf-download-{idx}"))
                     .role("button")
-                    .label(format!("Download {}", item.repo_id))
+                    .label(format!("{btn_label} {}", item.repo_id))
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .px(10.0)
@@ -819,7 +826,7 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                     .motion(motion::SNAPPY)
                     .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
                     .child(
-                        text("Get")
+                        text(btn_label)
                             .font(type_::MONO_CAPTION)
                             .color(if item.supported { t.knob } else { t.text }),
                     )
@@ -1039,16 +1046,24 @@ fn hf_category_group(
             .child(header_row)
             .child(hairline(t.separator));
 
+        let warn_color = tok::accent(3, true);
         for (idx, model) in items.into_iter().enumerate() {
             let model_for_del = model.clone();
             let model_for_ctx = model.clone();
             let repo_for_ctx = model.repo_id.clone();
+            let repo_for_resume = model.repo_id.clone();
             let unsupported = !model.supported;
+            let incomplete = model.incomplete;
             let del_tip = format!(
                 "Delete `{}` from your local Hugging Face model cache (asks for confirmation first)",
                 model.repo_id
             );
-            let name_tip = if unsupported {
+            let name_tip = if incomplete {
+                format!(
+                    "{} (Incomplete) · Download was interrupted and weight shards are missing. Click Resume to finish downloading or delete it from cache.",
+                    model.repo_id
+                )
+            } else if unsupported {
                 format!(
                     "{} (Unsupported) · Not recognized as a supported diffusion/audio adapter or GGUF LLM — kept here so you can inspect disk usage or delete it. Right-click for actions.",
                     model.repo_id
@@ -1077,7 +1092,28 @@ fn hf_category_group(
                         })
                         .truncate(),
                 );
-            if unsupported {
+            if incomplete {
+                name_row = name_row.child(
+                    el().key(format!("hf-incomplete-{group_key}-{idx}"))
+                        .role("button")
+                        .label(format!("Resume incomplete download for {}", model.repo_id))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(warn_color.alpha(0.22))
+                        .hover_fill(warn_color.alpha(0.35))
+                        .on_press(move |s: &mut State| {
+                            s.spawn_hf_download(repo_for_resume.clone());
+                        })
+                        .child(
+                            text("Incomplete · Resume")
+                                .font(type_::MONO_CAPTION)
+                                .color(warn_color),
+                        ),
+                );
+            } else if unsupported {
                 name_row = name_row.child(
                     el().key(format!("hf-unsupported-{group_key}-{idx}"))
                         .px(4.0)

@@ -184,6 +184,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 ],
                 supported: true,
                 detected_adapter: None,
+                incomplete: false,
             },
             CachedModel {
                 repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
@@ -194,6 +195,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                incomplete: false,
             },
             CachedModel {
                 repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
@@ -204,6 +206,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
+                incomplete: false,
             },
             CachedModel {
                 repo_id: "cvssp/audioldm2-large".to_owned(),
@@ -214,6 +217,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
+                incomplete: false,
             },
         ];
         s.hf_search_input.text = "flux".to_owned();
@@ -271,6 +275,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             gguf_files: Vec::new(),
             supported: true,
             detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+            incomplete: false,
         }];
         s.hf_download = DownloadState::Downloading {
             repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
@@ -310,6 +315,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 ],
                 supported: true,
                 detected_adapter: None,
+                incomplete: false,
             },
             CachedModel {
                 repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
@@ -320,6 +326,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                incomplete: false,
             },
             CachedModel {
                 repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
@@ -330,6 +337,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
+                incomplete: false,
             },
             CachedModel {
                 repo_id: "cvssp/audioldm2-large".to_owned(),
@@ -340,6 +348,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
+                incomplete: false,
             },
         ];
         s.active_project = Some(ProjectHandle {
@@ -379,6 +388,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
+                incomplete: false,
             },
             CachedModel {
                 repo_id: "cvssp/audioldm2-large".to_owned(),
@@ -389,6 +399,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
+                incomplete: false,
             },
             CachedModel {
                 repo_id: "facebook/musicgen-medium".to_owned(),
@@ -399,6 +410,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 gguf_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::MusicGen),
+                incomplete: false,
             },
         ];
         s.active_project = Some(ProjectHandle {
@@ -432,6 +444,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             gguf_files: vec!["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned()],
             supported: true,
             detected_adapter: None,
+            incomplete: false,
         }];
         s.active_project = Some(ProjectHandle {
             root: PathBuf::from("/projects/editorial-studio"),
