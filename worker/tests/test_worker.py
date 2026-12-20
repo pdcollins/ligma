@@ -479,6 +479,31 @@ class WorkerProtocolTests(unittest.TestCase):
                 else:
                     os.environ["HF_HOME"] = prev_hf
 
+    def test_hunyuan_foley_compat_shim_restores_removed_symbols(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import types
+        from unittest.mock import patch
+        from worker.adapters.hunyuan_foley import _ensure_hunyuan_foley_compat
+
+        fake_torch = types.SimpleNamespace(jit=types.SimpleNamespace())
+        fake_tpu = types.SimpleNamespace()
+        fake_transformers = types.SimpleNamespace(pytorch_utils=fake_tpu)
+        with patch.dict(
+            sys.modules,
+            {
+                "torch": fake_torch,
+                "transformers": fake_transformers,
+                "transformers.pytorch_utils": fake_tpu,
+            },
+        ):
+            _ensure_hunyuan_foley_compat()
+            self.assertTrue(callable(getattr(fake_torch.jit, "script", None)))
+            fn = lambda x: x  # noqa: E731
+            self.assertIs(fake_torch.jit.script(fn), fn)
+            self.assertTrue(callable(getattr(fake_tpu, "find_pruneable_heads_and_indices", None)))
+            self.assertTrue(callable(getattr(fake_tpu, "prune_linear_layer", None)))
+
 
 if __name__ == "__main__":
     unittest.main()

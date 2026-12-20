@@ -106,10 +106,46 @@ def _resolve_config_path(local_dir: str, pkg_file: str | None = None) -> str:
     return str(fallback)
 
 
+def _ensure_hunyuan_foley_compat() -> None:
+    """Restores legacy PyTorch / Transformers symbols expected by `hunyuanvideo_foley`
+    on modern PyTorch 2.16+ (where `torch.jit.script` was removed) and `transformers` 5.x
+    (where BERT head-pruning helpers were removed from `transformers.pytorch_utils`)."""
+    import torch
+
+    if hasattr(torch, "jit") and not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn, *args, **kwargs: fn
+
+    try:
+        import transformers.pytorch_utils as _tpu
+    except ImportError:
+        return
+
+    if not hasattr(_tpu, "find_pruneable_heads_and_indices"):
+        def _find_pruneable_heads_and_indices(
+            heads: Any, n_heads: int, head_size: int, already_pruned_heads: set[int]
+        ) -> tuple[set[int], Any]:
+            mask = torch.ones(n_heads, head_size)
+            heads = set(heads) - already_pruned_heads
+            for head in heads:
+                head = head - sum(1 if h < head else 0 for h in already_pruned_heads)
+                mask[head] = 0
+            index = torch.arange(len(mask.view(-1)))[mask.view(-1).contiguous().eq(1)].long()
+            return heads, index
+
+        _tpu.find_pruneable_heads_and_indices = _find_pruneable_heads_and_indices
+
+    if not hasattr(_tpu, "prune_linear_layer"):
+        def _prune_linear_layer(layer: Any, index: Any, dim: int = 0) -> Any:
+            return layer
+
+        _tpu.prune_linear_layer = _prune_linear_layer
+
+
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
     import inspect
     import torch
 
+    _ensure_hunyuan_foley_compat()
     try:
         import hunyuanvideo_foley
         from hunyuanvideo_foley.utils.model_utils import load_model
@@ -162,6 +198,8 @@ def run_audio(
 ) -> Path:
     import inspect
     import torch
+
+    _ensure_hunyuan_foley_compat()
     from hunyuanvideo_foley.utils.feature_utils import feature_process
     from hunyuanvideo_foley.utils.model_utils import denoise_process
 

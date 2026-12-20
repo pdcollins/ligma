@@ -211,6 +211,18 @@ for m in mods:
         out[m] = None
         continue
     try:
+        if m == "hunyuanvideo_foley":
+            _torch = __import__("torch")
+            if hasattr(_torch, "jit") and not hasattr(_torch.jit, "script"):
+                _torch.jit.script = lambda fn, *a, **kw: fn
+            try:
+                _tpu = __import__("transformers.pytorch_utils", fromlist=["*"])
+                if not hasattr(_tpu, "find_pruneable_heads_and_indices"):
+                    _tpu.find_pruneable_heads_and_indices = lambda h, n, s, a: (set(), None)
+                if not hasattr(_tpu, "prune_linear_layer"):
+                    _tpu.prune_linear_layer = lambda l, i, dim=0: l
+            except Exception:
+                pass
         mod = __import__(m)
         ver = getattr(mod, "__version__", "installed")
         if m == "mmaudio":
@@ -666,7 +678,7 @@ pub fn check_dependencies_with_updates(
             name: Cow::Borrowed("MMAudio (V2A Foley)"),
             required: false,
             installed: mmaudio_ok,
-            detail: if mmaudio_ok {
+            detail: if mmaudio_ok || mmaudio_det.starts_with("error:") {
                 mmaudio_det
             } else {
                 "optional (installed via Install/Update button)".to_owned()
@@ -681,7 +693,7 @@ pub fn check_dependencies_with_updates(
             name: Cow::Borrowed("HunyuanVideo-Foley (V2A)"),
             required: false,
             installed: hvf_ok,
-            detail: if hvf_ok {
+            detail: if hvf_ok || hvf_det.starts_with("error:") {
                 hvf_det
             } else {
                 "optional (installed via Install/Update button)".to_owned()
@@ -696,7 +708,7 @@ pub fn check_dependencies_with_updates(
             name: Cow::Borrowed("TangoFlux (Flow Audio)"),
             required: false,
             installed: tangoflux_ok,
-            detail: if tangoflux_ok {
+            detail: if tangoflux_ok || tangoflux_det.starts_with("error:") {
                 tangoflux_det
             } else {
                 "optional (installed via Install/Update button)".to_owned()
@@ -1182,6 +1194,7 @@ pub fn install_dependencies_blocking<F>(
         "flatten-dict",
         "markdown2",
         "randomname",
+        "tensorboard",
     ];
     if let Err(err) = run_streaming_step(&py, &hvf_runtime_deps, cancel, &mut |line| {
         on_event(DepInstallEvent::LogLine(line))
