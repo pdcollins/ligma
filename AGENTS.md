@@ -29,12 +29,14 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/wan22.md`](docs/context/wan22.md) — `Wan 2.2` TI2V-5B / I2V-A14B (`WanImageToVideoPipeline`, FP32 `AutoencoderKLWan`, `4n+1` frames).
 - [`docs/context/ltx-video.md`](docs/context/ltx-video.md) — `LTX-2` / `2.3` / `2.5` (`LTX2Pipeline` audio-video) & `LTX-Video` (`LTXPipeline`, `8n+1` frames).
 - [`docs/context/hunyuan-and-cogvideo.md`](docs/context/hunyuan-and-cogvideo.md) — `HunyuanVideo-1.5` / `v1` (`HunyuanVideo15Pipeline`) & `CogVideoX` / `1.5` (`CogVideoXPipeline`).
+- [`docs/context/audio-models.md`](docs/context/audio-models.md) — Audio models (`StableAudio`, `AudioLDM2`/`MusicLDM`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, `Bark`) & FFmpeg video+audio muxing.
 
 **Prompt Engineering (for Local LLM Expansion & Agents):**
 - [`docs/context/prompt-engineering.md`](docs/context/prompt-engineering.md) — Cross-model image prompting across all supported image adapters.
 - [`docs/context/ideogram-4.6-json.md`](docs/context/ideogram-4.6-json.md) — Ideogram 4.6 T2I & edit JSON schemas (`bbox` 0–1000 grid), validator, NL→JSON system prompt.
 - [`docs/context/wan22-prompting.md`](docs/context/wan22-prompting.md) — Wan 2.2 TI2V/I2V 4-layer prompt formula, negative prompts, multi-clip continuity.
 - [`docs/context/video-prompting.md`](docs/context/video-prompting.md) — Cross-model video prompting for LTX-2.x (with audio cues), LTX-Video, HunyuanVideo-1.5, and CogVideoX.
+- [`docs/context/audio-prompting.md`](docs/context/audio-prompting.md) — Cross-model audio prompting for Foley, ambience, music, and speech.
 
 Overview: [`docs/architecture.md`](docs/architecture.md). Dependencies & install guide: [`docs/dependencies.md`](docs/dependencies.md). Changelog: [`CHANGELOG.md`](CHANGELOG.md).
 
