@@ -1479,19 +1479,79 @@ impl State {
         self.spawn_save_config();
     }
 
-    pub(crate) fn toggle_local_llm_enabled(&mut self) {
-        let first_llm_id = self
+    pub(crate) fn is_likely_vision_llm_repo(repo_id: &str) -> bool {
+        let lower = repo_id.to_ascii_lowercase();
+        [
+            "-vl",
+            "_vl",
+            "vision",
+            "llava",
+            "pixtral",
+            "minicpm-v",
+            "internvl",
+            "molmo",
+            "gemma-3",
+            "gemma3",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    }
+
+    pub(crate) fn default_local_llm_model_id(&self) -> Option<String> {
+        let eligible: Vec<&crate::hf::cache::CachedModel> = self
             .effective_cached_models()
             .iter()
-            .find(|m| m.category == crate::hf::cache::ModelCategory::LocalInference)
-            .map(|m| m.repo_id.clone());
+            .filter(|m| {
+                m.supports_category(crate::hf::cache::ModelCategory::LocalInference)
+                    && m.supported
+                    && m.detected_adapter.is_none()
+            })
+            .collect();
+        eligible
+            .iter()
+            .find(|m| !m.incomplete && !Self::is_likely_vision_llm_repo(&m.repo_id))
+            .or_else(|| eligible.iter().find(|m| !m.incomplete))
+            .or_else(|| {
+                eligible
+                    .iter()
+                    .find(|m| !Self::is_likely_vision_llm_repo(&m.repo_id))
+            })
+            .or_else(|| eligible.first())
+            .map(|m| m.repo_id.clone())
+    }
+
+    pub(crate) fn default_vision_llm_model_id(&self) -> Option<String> {
+        let eligible: Vec<&crate::hf::cache::CachedModel> = self
+            .effective_cached_models()
+            .iter()
+            .filter(|m| {
+                m.supports_category(crate::hf::cache::ModelCategory::LocalInference)
+                    && m.supported
+                    && m.detected_adapter.is_none()
+            })
+            .collect();
+        eligible
+            .iter()
+            .find(|m| !m.incomplete && Self::is_likely_vision_llm_repo(&m.repo_id))
+            .or_else(|| eligible.iter().find(|m| !m.incomplete))
+            .or_else(|| {
+                eligible
+                    .iter()
+                    .find(|m| Self::is_likely_vision_llm_repo(&m.repo_id))
+            })
+            .or_else(|| eligible.first())
+            .map(|m| m.repo_id.clone())
+    }
+
+    pub(crate) fn toggle_local_llm_enabled(&mut self) {
+        let first_llm_id = self.default_local_llm_model_id();
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
         let next = !handle.project.system.local_llm.enabled;
         handle.project.system.local_llm.enabled = next;
         if next
-            && handle.project.system.local_llm.model_id.is_empty()
+            && handle.project.system.local_llm.model_id.trim().is_empty()
             && let Some(first_llm) = first_llm_id
         {
             handle.project.system.local_llm.model_id = first_llm;

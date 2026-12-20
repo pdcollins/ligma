@@ -1073,7 +1073,8 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
             .child(
                 text("Detecting GPU and system memory...")
                     .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
+                    .color(t.text_secondary)
+                    .wrap(),
             ),
     };
 
@@ -1106,7 +1107,9 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
                 danger_color,
                 |s: &mut State| s.cancel_install_dependencies(),
             )
-            .grow(1.0),
+            .grow(3.0)
+            .min_w(206.0)
+            .max_w_full(),
             tips,
             "Stop the active dependency installation process",
         )
@@ -1119,7 +1122,9 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
                 t.knob,
                 |s: &mut State| s.spawn_install_dependencies(),
             )
-            .grow(1.0),
+            .grow(3.0)
+            .min_w(206.0)
+            .max_w_full(),
             tips,
             "Creates/updates .venv/ and installs or upgrades PyTorch, Diffusers (git HEAD), Transformers, Accelerate, Pillow, GGUF, OpenCV, ImageIO-FFmpeg, Audio I/O, PyAV, and optional MMAudio",
         )
@@ -1130,22 +1135,33 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
             .role("button")
             .label("Checking dependencies and updates")
             .aria_disabled(true)
+            .grow(1.0)
+            .min_w(92.0)
+            .max_w_full()
             .px(10.0)
-            .py(5.0)
+            .py(6.0)
             .radius(radius::SM)
+            .clip_rounded(radius::SM)
+            .center()
             .fill(t.control_track)
+            .border(1.0, t.card_border)
             .opacity(0.7)
             .child(
                 text("Checking...")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary),
+                    .shrink()
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .truncate(),
             )
     } else {
         tip(
             secondary_button("deps-recheck-btn", "Check", t, accent, |s: &mut State| {
                 s.spawn_check_dependencies_with_updates(true);
                 s.spawn_detect_hardware();
-            }),
+            })
+            .grow(1.0)
+            .min_w(92.0)
+            .max_w_full(),
             tips,
             "Rescan installed Python packages, check PyPI & git upstreams for available updates, and refresh GPU hardware",
         )
@@ -1154,6 +1170,7 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
     deps_card = deps_card.child(
         row()
             .w_full()
+            .flex_wrap()
             .gap(6.0)
             .items_center()
             .child(install_btn)
@@ -1195,7 +1212,8 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
         deps_card = deps_card.child(
             text("Checking Python .venv, PyTorch, Diffusers, and FFmpeg...")
                 .font(type_::MONO_CAPTION)
-                .color(t.text_secondary),
+                .color(t.text_secondary)
+                .wrap(),
         );
     } else {
         for dep in &s.deps.items {

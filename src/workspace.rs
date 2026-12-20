@@ -889,52 +889,68 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
     }
 }
 
-/// Model-specific Simple Mode `(min, max, default)` denoising steps range (integer snap).
-pub fn steps_range(adapter: ModelAdapter) -> (u32, u32, u32) {
+/// Model-variant-aware Simple Mode `(min, max, default)` guidance scale range.
+pub fn guidance_range_for_model(adapter: ModelAdapter, model_id: &str) -> (f32, f32, f32) {
+    let lower = model_id.to_ascii_lowercase();
+    match adapter {
+        ModelAdapter::Flux1 if lower.contains("kontext") => (0.0, 10.0, 2.5),
+        ModelAdapter::AudioLdm2 if lower.contains("musicldm") => (1.0, 10.0, 2.0),
+        _ => guidance_range(adapter),
+    }
+}
+
+/// Model-variant-aware Simple Mode `(min, max, default)` denoising steps range (integer snap).
+pub fn steps_range_for_model(adapter: ModelAdapter, model_id: &str) -> (u32, u32, u32) {
+    let lower = model_id.to_ascii_lowercase();
     match adapter {
         ModelAdapter::Flux2KleinKv => (1, 16, 4),
         ModelAdapter::Flux2Dev => (10, 60, 28),
+        ModelAdapter::Flux1 if lower.contains("schnell") => (1, 50, 4),
         ModelAdapter::Flux1 => (1, 50, 28),
-        ModelAdapter::Ideogram46 => (4, 50, 28),
+        ModelAdapter::Ideogram46 => (4, 50, 12),
         ModelAdapter::QwenImageEdit => (4, 50, 20),
         ModelAdapter::QwenImage => (8, 60, 40),
-        ModelAdapter::ZImage => (4, 50, 8),
+        ModelAdapter::ZImage if lower.contains("turbo") => (4, 50, 8),
+        ModelAdapter::ZImage => (4, 50, 30),
+        ModelAdapter::Sdxl if lower.contains("turbo") => (1, 60, 4),
         ModelAdapter::Sdxl | ModelAdapter::Sd15 => (1, 60, 30),
+        ModelAdapter::Sd35 if lower.contains("turbo") => (4, 60, 4),
         ModelAdapter::Sd35 => (4, 60, 28),
-        ModelAdapter::HiDreamI1 => (8, 60, 28),
+        ModelAdapter::HiDreamI1 if lower.contains("fast") => (8, 60, 16),
+        ModelAdapter::HiDreamI1 if lower.contains("dev") => (8, 60, 28),
+        ModelAdapter::HiDreamI1 => (8, 60, 50),
         ModelAdapter::Wan22 => (10, 60, 30),
         ModelAdapter::MiniMaxH3 => (10, 60, 50),
         ModelAdapter::LtxVideo => (8, 60, 30),
         ModelAdapter::HunyuanVideo => (10, 60, 30),
         ModelAdapter::CogVideoX => (10, 60, 50),
+        ModelAdapter::StableAudio if lower.contains("small") => (4, 24, 8),
         ModelAdapter::StableAudio | ModelAdapter::AudioLdm2 => (10, 200, 100),
         ModelAdapter::MmAudio | ModelAdapter::TangoFlux => (10, 60, 25),
         ModelAdapter::HunyuanFoley => (10, 60, 30),
-        ModelAdapter::MusicGen
-        | ModelAdapter::Bark
-        | ModelAdapter::VideoConcat
-        | ModelAdapter::Mock => (1, 50, 8),
+        ModelAdapter::Mock => (1, 50, 4),
+        ModelAdapter::MusicGen | ModelAdapter::Bark | ModelAdapter::VideoConcat => (1, 50, 8),
     }
 }
 
 /// Audio-model-specific `(min, max, default)` steps range, accounting for fast variants like `stable-audio-open-small`.
 pub fn audio_steps_range(adapter: ModelAdapter, model_id: &str) -> (u32, u32, u32) {
-    let lower = model_id.to_ascii_lowercase();
-    if adapter == ModelAdapter::StableAudio && lower.contains("small") {
-        (4, 24, 8)
-    } else {
-        steps_range(adapter)
-    }
+    steps_range_for_model(adapter, model_id)
 }
 
 /// Audio-model-specific `(min, max, default)` guidance range.
 pub fn audio_guidance_range(adapter: ModelAdapter, model_id: &str) -> (f32, f32, f32) {
-    let lower = model_id.to_ascii_lowercase();
-    if adapter == ModelAdapter::AudioLdm2 && lower.contains("musicldm") {
-        (1.0, 10.0, 2.0)
-    } else {
-        guidance_range(adapter)
-    }
+    guidance_range_for_model(adapter, model_id)
+}
+
+/// Returns true when an optional float tuning field is unset (`None`) or equals the model default.
+pub fn is_default_opt_f32(val: Option<f32>, default: f32) -> bool {
+    val.is_none_or(|v| (v - default).abs() < 0.005)
+}
+
+/// Returns true when an optional integer tuning field is unset (`None`) or equals the model default.
+pub fn is_default_opt_u32(val: Option<u32>, default: u32) -> bool {
+    val.is_none_or(|v| v == default)
 }
 
 /// Audio sampling temperature `(min, max, default)` for autoregressive audio models (`MusicGen`, `Bark`).
@@ -1001,8 +1017,11 @@ pub fn true_cfg_range() -> (f32, f32, f32) {
 }
 
 /// Simple Mode `(min, max, default)` img2img denoise strength range (snaps to 0.05).
-pub fn strength_range() -> (f32, f32, f32) {
-    (0.05, 1.0, 0.75)
+pub fn strength_range_for_model(adapter: ModelAdapter) -> (f32, f32, f32) {
+    match adapter {
+        ModelAdapter::ZImage => (0.05, 1.0, 0.65),
+        _ => (0.05, 1.0, 0.75),
+    }
 }
 
 /// Video frame-count and FPS presets for a specific video model adapter.

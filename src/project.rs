@@ -1188,45 +1188,39 @@ impl VideoAudioConfig {
         self.adapter = next_adapter;
         if model_changed {
             self.tuning = AudioTuning::default();
+            let (_, _, default_audio_steps) =
+                crate::workspace::audio_steps_range(next_adapter, &self.model_id);
+            self.tuning.steps = default_audio_steps;
             match next_adapter {
                 ModelAdapter::StableAudio => {
-                    self.tuning.steps = if lower.contains("small") { 8 } else { 100 };
                     self.tuning.guidance_scale = Some(7.0);
                 }
                 ModelAdapter::AudioLdm2 => {
-                    self.tuning.steps = 100;
                     self.tuning.guidance_scale =
                         Some(if lower.contains("musicldm") { 2.0 } else { 3.5 });
                 }
                 ModelAdapter::MusicGen => {
-                    self.tuning.steps = 100;
                     self.tuning.guidance_scale = Some(3.0);
                     self.tuning.temperature = Some(1.0);
                     self.tuning.top_k = Some(250);
                 }
                 ModelAdapter::MmAudio | ModelAdapter::TangoFlux => {
-                    self.tuning.steps = 25;
                     self.tuning.guidance_scale = Some(4.5);
                 }
                 ModelAdapter::HunyuanFoley => {
-                    self.tuning.steps = 30;
                     self.tuning.guidance_scale = Some(4.5);
                 }
                 ModelAdapter::MiniMaxH3 => {
-                    self.tuning.steps = 50;
                     self.tuning.guidance_scale = None;
                 }
                 ModelAdapter::LtxVideo => {
-                    self.tuning.steps = 30;
                     self.tuning.guidance_scale = Some(3.0);
                 }
                 ModelAdapter::Bark => {
-                    self.tuning.steps = 100;
                     self.tuning.guidance_scale = None;
                     self.tuning.temperature = Some(0.7);
                 }
                 ModelAdapter::Mock => {
-                    self.tuning.steps = 4;
                     self.tuning.guidance_scale = None;
                 }
                 _ => {}
@@ -1451,7 +1445,8 @@ impl WorkItem {
             }
             WorkItemKind::VideoGenerate => {
                 let timing = crate::workspace::video_timing_spec(next_adapter);
-                let (_, _, default_steps) = crate::workspace::steps_range(next_adapter);
+                let (_, _, default_steps) =
+                    crate::workspace::steps_range_for_model(next_adapter, &self.model_id);
                 self.tuning.steps = default_steps;
                 self.tuning.num_frames = Some(timing.default_frames);
                 self.tuning.fps = Some(timing.default_fps);
@@ -1475,12 +1470,12 @@ impl WorkItem {
                         self.tuning.height = 576;
                     }
                     ModelAdapter::LtxVideo => {
-                        self.tuning.width = 768;
-                        self.tuning.height = 512;
+                        self.tuning.width = 832;
+                        self.tuning.height = 480;
                         self.tuning.guidance_scale = Some(3.0);
                     }
                     ModelAdapter::HunyuanVideo => {
-                        self.tuning.width = 832;
+                        self.tuning.width = 848;
                         self.tuning.height = 480;
                     }
                     ModelAdapter::CogVideoX => {
@@ -1488,8 +1483,13 @@ impl WorkItem {
                         self.tuning.height = 480;
                     }
                     _ => {
-                        self.tuning.width = 704;
-                        self.tuning.height = 1280;
+                        let (pw, ph) = crate::workspace::dimensions_for_preset(
+                            next_adapter,
+                            crate::workspace::AspectPreset::Landscape16x9,
+                            crate::workspace::SizePreset::Medium,
+                        );
+                        self.tuning.width = pw;
+                        self.tuning.height = ph;
                     }
                 }
                 if let Some(f) = self.tuning.num_frames {
@@ -1502,19 +1502,9 @@ impl WorkItem {
                     crate::models::snap_dimension_to_grid(next_adapter, self.tuning.height);
             }
             WorkItemKind::ImageGenerate => {
-                let (_, _, default_steps) = crate::workspace::steps_range(next_adapter);
-                self.tuning.steps = match next_adapter {
-                    ModelAdapter::Flux1 if lower.contains("schnell") => 4,
-                    ModelAdapter::ZImage if lower.contains("turbo") => 8,
-                    ModelAdapter::ZImage => 28,
-                    ModelAdapter::Sd35 if lower.contains("turbo") => 4,
-                    ModelAdapter::Sdxl if lower.contains("turbo") => 4,
-                    ModelAdapter::HiDreamI1 if lower.contains("fast") => 16,
-                    ModelAdapter::HiDreamI1 if lower.contains("dev") => 28,
-                    ModelAdapter::HiDreamI1 => 50,
-                    ModelAdapter::Ideogram46 => 12,
-                    _ => default_steps,
-                };
+                let (_, _, default_steps) =
+                    crate::workspace::steps_range_for_model(next_adapter, &self.model_id);
+                self.tuning.steps = default_steps;
                 if next_adapter == ModelAdapter::Sd15 {
                     self.tuning.width = 512;
                     self.tuning.height = 512;

@@ -61,7 +61,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
             tree_row(
                 "tree-system-config",
                 "System Config",
-                Some("project.json"),
+                None,
                 sys_selected,
                 0.0,
                 t,

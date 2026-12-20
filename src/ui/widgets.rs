@@ -564,13 +564,14 @@ pub(crate) fn primary_button(
         .px(12.0)
         .py(6.0)
         .radius(radius::SM)
+        .clip_rounded(radius::SM)
         .center()
         .fill(accent)
         .hover_fill(accent.mix(Color::WHITE, 0.14))
         .press_fill(accent.mix(Color::BLACK, 0.14))
         .motion(motion::SNAPPY)
         .on_press(on_press)
-        .child(text(label).font(type_::LABEL).color(fg))
+        .child(text(label).shrink().font(type_::LABEL).color(fg).truncate())
 }
 
 pub(crate) fn secondary_button(
@@ -588,6 +589,7 @@ pub(crate) fn secondary_button(
         .px(10.0)
         .py(6.0)
         .radius(radius::SM)
+        .clip_rounded(radius::SM)
         .center()
         .fill(t.control_track)
         .hover_fill(t.control_track.mix(t.text, 0.12))
@@ -596,7 +598,13 @@ pub(crate) fn secondary_button(
         .hover_border(accent.alpha(0.6))
         .motion(motion::SNAPPY)
         .on_press(on_press)
-        .child(text(label).font(type_::LABEL).color(t.text))
+        .child(
+            text(label)
+                .shrink()
+                .font(type_::LABEL)
+                .color(t.text)
+                .truncate(),
+        )
 }
 
 pub(crate) fn secondary_button_tx(
@@ -614,6 +622,7 @@ pub(crate) fn secondary_button_tx(
         .px(10.0)
         .py(6.0)
         .radius(radius::SM)
+        .clip_rounded(radius::SM)
         .center()
         .fill(t.control_track)
         .hover_fill(t.control_track.mix(t.text, 0.12))
@@ -622,7 +631,13 @@ pub(crate) fn secondary_button_tx(
         .hover_border(accent.alpha(0.6))
         .motion(motion::SNAPPY)
         .on_press(on_press)
-        .child(text(label).font(type_::LABEL).color(t.text))
+        .child(
+            text(label)
+                .shrink()
+                .font(type_::LABEL)
+                .color(t.text)
+                .truncate(),
+        )
 }
 
 pub(crate) fn panel_header(title: &'static str, t: Theme) -> El {

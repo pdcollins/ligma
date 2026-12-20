@@ -346,7 +346,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
 
         // Duration (seconds) slider for standalone audio items
         let (d_min, d_max, d_def) = workspace::audio_duration_range(adapter, &item.model_id);
-        let use_def_dur = item.tuning.duration_s.is_none();
+        let use_def_dur = workspace::is_default_opt_f32(item.tuning.duration_s, d_def);
         let cur_dur = item.tuning.duration_s.unwrap_or(d_def);
         let dur_out_of_range = !use_def_dur && (cur_dur < d_min || cur_dur > d_max);
         let id_dur_set = id_for_cb.clone();
@@ -374,11 +374,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_dur_def, |wi| {
-                    wi.tuning.duration_s = if wi.tuning.duration_s.is_some() {
-                        None
-                    } else {
-                        Some(d_def)
-                    };
+                    wi.tuning.duration_s = None;
                 });
             }),
         ));
@@ -412,15 +408,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 },
                 Some(move |s: &mut State| {
                     s.mutate_work_item_autosave(&id_st_def, |wi| {
-                        wi.tuning.steps = if wi.tuning.steps == st_def {
-                            if st_def < st_max {
-                                st_def + 5
-                            } else {
-                                st_def.saturating_sub(5).max(st_min)
-                            }
-                        } else {
-                            st_def
-                        };
+                        wi.tuning.steps = st_def;
                     });
                 }),
             ));
@@ -663,7 +651,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         );
 
         // Steps slider (#16)
-        let (st_min, st_max, st_def) = workspace::steps_range(adapter);
+        let (st_min, st_max, st_def) = workspace::steps_range_for_model(adapter, &item.model_id);
         let cur_steps = item.tuning.steps;
         let steps_out_of_range = cur_steps < st_min || cur_steps > st_max;
         let id_steps_set = id_for_cb.clone();
@@ -691,16 +679,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_steps_def, |wi| {
-                    if wi.tuning.steps == st_def {
-                        // Stepping off default by +1 (or -1 if at max) enables manual slider immediately.
-                        wi.tuning.steps = if st_def < st_max {
-                            st_def + 1
-                        } else {
-                            st_def.saturating_sub(1).max(st_min)
-                        };
-                    } else {
-                        wi.tuning.steps = st_def;
-                    }
+                    wi.tuning.steps = st_def;
                 });
             }),
         );
@@ -741,12 +720,9 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     }
 
     if caps.uses_guidance_scale {
-        let (g_min, g_max, g_def) = if item.kind == WorkItemKind::AudioGenerate {
-            workspace::audio_guidance_range(item.adapter, &item.model_id)
-        } else {
-            workspace::guidance_range(item.adapter)
-        };
-        let use_def = item.tuning.guidance_scale.is_none();
+        let (g_min, g_max, g_def) =
+            workspace::guidance_range_for_model(item.adapter, &item.model_id);
+        let use_def = workspace::is_default_opt_f32(item.tuning.guidance_scale, g_def);
         let cur_g = item.tuning.guidance_scale.unwrap_or(g_def);
         let out_of_range = !use_def && (cur_g < g_min || cur_g > g_max);
         let id_g_set = id_for_cb.clone();
@@ -774,11 +750,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_g_def, |wi| {
-                    wi.tuning.guidance_scale = if wi.tuning.guidance_scale.is_some() {
-                        None
-                    } else {
-                        Some(g_def)
-                    };
+                    wi.tuning.guidance_scale = None;
                 });
             }),
         ));
@@ -786,7 +758,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     if item.kind == WorkItemKind::AudioGenerate {
         if caps.uses_audio_temperature {
             let (t_min, t_max, t_def) = workspace::audio_temperature_range(item.adapter);
-            let use_def = item.tuning.temperature.is_none();
+            let use_def = workspace::is_default_opt_f32(item.tuning.temperature, t_def);
             let cur_t = item.tuning.temperature.unwrap_or(t_def);
             let out_of_range = !use_def && (cur_t < t_min || cur_t > t_max);
             let id_t_set = id_for_cb.clone();
@@ -814,18 +786,14 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 },
                 Some(move |s: &mut State| {
                     s.mutate_work_item_autosave(&id_t_def, |wi| {
-                        wi.tuning.temperature = if wi.tuning.temperature.is_some() {
-                            None
-                        } else {
-                            Some(t_def)
-                        };
+                        wi.tuning.temperature = None;
                     });
                 }),
             ));
         }
         if caps.uses_audio_top_k {
             let (k_min, k_max, k_def) = workspace::audio_top_k_range();
-            let use_def = item.tuning.top_k.is_none();
+            let use_def = workspace::is_default_opt_u32(item.tuning.top_k, k_def);
             let cur_k = item.tuning.top_k.unwrap_or(k_def);
             let out_of_range = !use_def && (cur_k < k_min || cur_k > k_max);
             let id_k_set = id_for_cb.clone();
@@ -853,17 +821,13 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 },
                 Some(move |s: &mut State| {
                     s.mutate_work_item_autosave(&id_k_def, |wi| {
-                        wi.tuning.top_k = if wi.tuning.top_k.is_some() {
-                            None
-                        } else {
-                            Some(k_def)
-                        };
+                        wi.tuning.top_k = None;
                     });
                 }),
             ));
         }
         if caps.uses_audio_strength {
-            let use_def = item.tuning.audio_strength.is_none();
+            let use_def = workspace::is_default_opt_f32(item.tuning.audio_strength, 0.75);
             let cur_as = item.tuning.audio_strength.unwrap_or(0.75);
             let out_of_range = !use_def && !(0.05..=1.0).contains(&cur_as);
             let id_as_set = id_for_cb.clone();
@@ -891,11 +855,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 },
                 Some(move |s: &mut State| {
                     s.mutate_work_item_autosave(&id_as_def, |wi| {
-                        wi.tuning.audio_strength = if wi.tuning.audio_strength.is_some() {
-                            None
-                        } else {
-                            Some(0.75)
-                        };
+                        wi.tuning.audio_strength = None;
                     });
                 }),
             ));
@@ -931,7 +891,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     }
 
     if caps.uses_guidance_scale_2 {
-        let use_def = item.tuning.guidance_scale_2.is_none();
+        let use_def = workspace::is_default_opt_f32(item.tuning.guidance_scale_2, 3.5);
         let cur_g2 = item.tuning.guidance_scale_2.unwrap_or(3.5);
         let out_of_range = !use_def && !(1.0..=10.0).contains(&cur_g2);
         let id_g2_set = id_for_cb.clone();
@@ -959,18 +919,14 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_g2_def, |wi| {
-                    wi.tuning.guidance_scale_2 = if wi.tuning.guidance_scale_2.is_some() {
-                        None
-                    } else {
-                        Some(3.5)
-                    };
+                    wi.tuning.guidance_scale_2 = None;
                 });
             }),
         ));
     }
     if caps.uses_true_cfg_scale {
         let (tc_min, tc_max, tc_def) = workspace::true_cfg_range();
-        let use_def = item.tuning.true_cfg_scale.is_none();
+        let use_def = workspace::is_default_opt_f32(item.tuning.true_cfg_scale, tc_def);
         let cur_tc = item.tuning.true_cfg_scale.unwrap_or(tc_def);
         let out_of_range = !use_def && (cur_tc < tc_min || cur_tc > tc_max);
         let id_tc_set = id_for_cb.clone();
@@ -998,18 +954,14 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_tc_def, |wi| {
-                    wi.tuning.true_cfg_scale = if wi.tuning.true_cfg_scale.is_some() {
-                        None
-                    } else {
-                        Some(tc_def)
-                    };
+                    wi.tuning.true_cfg_scale = None;
                 });
             }),
         ));
     }
     if caps.uses_flow_shift {
         let (fs_min, fs_max, fs_def) = workspace::flow_shift_range(item.adapter);
-        let use_def = item.tuning.flow_shift.is_none();
+        let use_def = workspace::is_default_opt_f32(item.tuning.flow_shift, fs_def);
         let cur_fs = item.tuning.flow_shift.unwrap_or(fs_def);
         let out_of_range = !use_def && (cur_fs < fs_min || cur_fs > fs_max);
         let id_fs_set = id_for_cb.clone();
@@ -1037,18 +989,14 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_fs_def, |wi| {
-                    wi.tuning.flow_shift = if wi.tuning.flow_shift.is_some() {
-                        None
-                    } else {
-                        Some(fs_def)
-                    };
+                    wi.tuning.flow_shift = None;
                 });
             }),
         ));
     }
     if caps.uses_strength {
-        let (st_min, st_max, st_def) = workspace::strength_range();
-        let use_def = item.tuning.strength.is_none();
+        let (st_min, st_max, st_def) = workspace::strength_range_for_model(item.adapter);
+        let use_def = workspace::is_default_opt_f32(item.tuning.strength, st_def);
         let cur_st = item.tuning.strength.unwrap_or(st_def);
         let out_of_range = !use_def && (cur_st < st_min || cur_st > st_max);
         let id_st_set = id_for_cb.clone();
@@ -1076,11 +1024,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_st_def, |wi| {
-                    wi.tuning.strength = if wi.tuning.strength.is_some() {
-                        None
-                    } else {
-                        Some(st_def)
-                    };
+                    wi.tuning.strength = None;
                 });
             }),
         ));

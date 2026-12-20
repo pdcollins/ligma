@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Replaced manual token paste as the primary sign-in path with a 1-click **Sign in with Hugging Face** desktop OAuth 2.0 Authorization Code + PKCE (`S256`) loopback flow (`http://127.0.0.1:<port>/callback`, scopes `openid profile read-repos gated-repos`), automatic refresh-token rotation stored securely in the OS keychain (`rune::credentials`), and a compact collapsible **Or paste token ▸** fallback for headless/CI or custom tokens (configurable via `HF_OAUTH_CLIENT_ID` or `LIGMA_HF_OAUTH_CLIENT_ID`).
 
 ### Fixed
+- **Tuning Default Selection, Audio Tuning & System Config UX Cleanup:**
+  - Fixed Simple Tuning & Audio Tuning so every slider's **Use Default** button and every preset radio group (**Aspect Ratio**, **Output Size**, **Frames**, **FPS**, **Max Ref Dim**, **Audio Merge**) are accurately selected whenever model defaults are loaded (including explicit default values in `project.json` and model-variant step/guidance/dimension defaults for `Ideogram 4.6`, `FLUX.1-schnell`/`Kontext`, `Z-Image`, `SD 3.5 Turbo`, `SDXL Turbo`, `HiDream-I1`, `LTX-Video`/`LTX-2`, `HunyuanVideo`, `Wan 2.2`, and all audio models).
+  - Removed the redundant **Enable Audio Generation** toggle from Video `Audio Tuning` (it duplicates the inline toggle on the work item's `Audio` sub-row).
+  - Removed the unnecessary `project.json` label anchored to the right of the **System Config** button in the Workspace tree.
 - **Full Python Adapter Dependency Audit & Installer Coverage:**
   - Audited all 23 image, video, and audio adapters and updated the one-click `.venv` installer (`src/deps.rs`), status probes, git update checks, and Queue Preflight checks to cover every required and optional Python dependency: moved `librosa`, `einops`, `pyyaml`, and `tiktoken` into core installs, enabled `bitsandbytes` on Windows CUDA alongside Linux CUDA, and added isolated `--no-deps` installation + compatible runtime deps for **HunyuanVideo-Foley** (`hunyuanvideo_foley` + `descriptinc/audiotools`) and **TangoFlux** (`tangoflux` + `datasets`) alongside **MMAudio**.
   - Fixed `worker/adapters/hunyuan_foley.py` to resolve `hunyuanvideo-foley-xxl.yaml` (with an embedded fallback cached under `HF_HOME`), pass `torch.device` + `enable_offload` to `load_model`, and route `neg_prompt` to `feature_process` instead of `denoise_process`.
@@ -28,6 +32,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Reset `active_step` and `active_total` in `JobCoordinator` and client-side `remote_queue` mirroring on `ItemStatus` and non-step stage transitions (and avoided duplicating `(step/total)` when already present in the message), preventing stale video step counters like `(30/30)` from lingering alongside post-video audio progress such as `(20/24)`.
 - **LAN Server Bearer Token Copy UI:**
   - Removed the overflowing inline bearer token string from Settings → Client / Server Networking and replaced it with a compact **Copy** button (copies directly to clipboard) alongside **Regenerate**.
+- **Local LLM & Vision LLM Default Model Selection:**
+  - Enabling **Local LLM** or **Vision LLM (I2T)** in System Config now filters cached `LocalInference` entries to supported, non-adapter GGUF models (preferring complete text LLMs for Local LLM and vision/VL GGUF repos for Vision LLM), preventing unsupported cached models (such as safetensors checkpoints with `config.json`) from being auto-selected as the default.
+- **Settings → Runtime Dependencies Button Layout:**
+  - Made the **Install / Update Dependencies** and **Check / Checking...** action row wrap cleanly within the Runtime Dependencies card across all drawer widths, unified the disabled `Checking...` state styling and minimum width so text never overruns the button, and wrapped the hardware/dependency status probe lines inside their cards.
 
 ### Added (Earlier in Unreleased)
 - **LAN Server Bearer-Token Authentication & Security Hardening:**

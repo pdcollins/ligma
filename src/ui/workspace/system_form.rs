@@ -155,7 +155,11 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
     let eff_models = s.effective_cached_models();
     let mut llm_model_opts: Vec<(String, String, String)> = eff_models
         .iter()
-        .filter(|m| m.supports_category(ModelCategory::LocalInference) && m.supported)
+        .filter(|m| {
+            m.supports_category(ModelCategory::LocalInference)
+                && m.supported
+                && m.detected_adapter.is_none()
+        })
         .map(|m| {
             let size_str = cache::format_bytes(m.size_bytes);
             (
@@ -665,7 +669,11 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
     let mut vision_model_opts: Vec<(String, String, String)> = s
         .effective_cached_models()
         .iter()
-        .filter(|m| m.supports_category(ModelCategory::LocalInference) && m.supported)
+        .filter(|m| {
+            m.supports_category(ModelCategory::LocalInference)
+                && m.supported
+                && m.detected_adapter.is_none()
+        })
         .map(|m| {
             let sz = cache::format_bytes(m.size_bytes);
             (

@@ -23,11 +23,7 @@ impl State {
     }
 
     pub(crate) fn toggle_vision_llm_enabled(&mut self) {
-        let first_llm_id = self
-            .effective_cached_models()
-            .iter()
-            .find(|m| m.category == crate::hf::cache::ModelCategory::LocalInference)
-            .map(|m| m.repo_id.clone());
+        let first_llm_id = self.default_vision_llm_model_id();
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };

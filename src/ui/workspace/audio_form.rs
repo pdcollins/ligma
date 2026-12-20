@@ -68,7 +68,6 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
         )
     };
 
-    let id_en = id_for_cb.clone();
     let mut form = col()
         .key("simple-audio-tuning-config")
         .grow(1.0)
@@ -84,21 +83,6 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             tips,
             t,
             accent,
-        ))
-        .child(simple_toggle_row(
-            "wi-audio-enabled",
-            "wi-audio-enabled-knob",
-            "Enable Audio Generation",
-            "Generate an audio track after this video renders and merge it into the final MP4",
-            audio.enabled,
-            tips,
-            t,
-            accent,
-            move |s| {
-                s.mutate_work_item_autosave(&id_en, |wi| {
-                    wi.audio.enabled = !wi.audio.enabled;
-                });
-            },
         ))
         .child(tip(
             row()
@@ -262,11 +246,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
         },
         Some(move |s: &mut State| {
             s.mutate_work_item_autosave(&id_gain_def, |wi| {
-                wi.audio.tuning.gain_db = if wi.audio.tuning.gain_db.abs() < 0.05 {
-                    -3.0
-                } else {
-                    0.0
-                };
+                wi.audio.tuning.gain_db = 0.0;
             });
         }),
     ));
@@ -420,15 +400,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_st_def, |wi| {
-                    wi.audio.tuning.steps = if wi.audio.tuning.steps == st_def {
-                        if st_def < st_max {
-                            st_def + 5
-                        } else {
-                            st_def.saturating_sub(5).max(st_min)
-                        }
-                    } else {
-                        st_def
-                    };
+                    wi.audio.tuning.steps = st_def;
                 });
             }),
         ));
@@ -436,7 +408,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
 
     if caps.uses_guidance_scale {
         let (g_min, g_max, g_def) = workspace::audio_guidance_range(adapter, &audio.model_id);
-        let use_def = audio.tuning.guidance_scale.is_none();
+        let use_def = workspace::is_default_opt_f32(audio.tuning.guidance_scale, g_def);
         let cur_g = audio.tuning.guidance_scale.unwrap_or(g_def);
         let out_of_range = !use_def && (cur_g < g_min || cur_g > g_max);
         let id_g_set = id_for_cb.clone();
@@ -464,11 +436,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_g_def, |wi| {
-                    wi.audio.tuning.guidance_scale = if wi.audio.tuning.guidance_scale.is_some() {
-                        None
-                    } else {
-                        Some(g_def)
-                    };
+                    wi.audio.tuning.guidance_scale = None;
                 });
             }),
         ));
@@ -476,7 +444,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
 
     if caps.uses_audio_temperature {
         let (t_min, t_max, t_def) = workspace::audio_temperature_range(adapter);
-        let use_def = audio.tuning.temperature.is_none();
+        let use_def = workspace::is_default_opt_f32(audio.tuning.temperature, t_def);
         let cur_t = audio.tuning.temperature.unwrap_or(t_def);
         let out_of_range = !use_def && (cur_t < t_min || cur_t > t_max);
         let id_t_set = id_for_cb.clone();
@@ -504,11 +472,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_t_def, |wi| {
-                    wi.audio.tuning.temperature = if wi.audio.tuning.temperature.is_some() {
-                        None
-                    } else {
-                        Some(t_def)
-                    };
+                    wi.audio.tuning.temperature = None;
                 });
             }),
         ));
@@ -516,7 +480,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
 
     if caps.uses_audio_top_k {
         let (k_min, k_max, k_def) = workspace::audio_top_k_range();
-        let use_def = audio.tuning.top_k.is_none();
+        let use_def = workspace::is_default_opt_u32(audio.tuning.top_k, k_def);
         let cur_k = audio.tuning.top_k.unwrap_or(k_def);
         let out_of_range = !use_def && (cur_k < k_min || cur_k > k_max);
         let id_k_set = id_for_cb.clone();
@@ -544,18 +508,14 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_k_def, |wi| {
-                    wi.audio.tuning.top_k = if wi.audio.tuning.top_k.is_some() {
-                        None
-                    } else {
-                        Some(k_def)
-                    };
+                    wi.audio.tuning.top_k = None;
                 });
             }),
         ));
     }
 
     if caps.uses_audio_strength {
-        let use_def = audio.tuning.audio_strength.is_none();
+        let use_def = workspace::is_default_opt_f32(audio.tuning.audio_strength, 0.75);
         let cur_as = audio.tuning.audio_strength.unwrap_or(0.75);
         let out_of_range = !use_def && !(0.05..=1.0).contains(&cur_as);
         let id_as_set = id_for_cb.clone();
@@ -583,11 +543,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             },
             Some(move |s: &mut State| {
                 s.mutate_work_item_autosave(&id_as_def, |wi| {
-                    wi.audio.tuning.audio_strength = if wi.audio.tuning.audio_strength.is_some() {
-                        None
-                    } else {
-                        Some(0.75)
-                    };
+                    wi.audio.tuning.audio_strength = None;
                 });
             }),
         ));

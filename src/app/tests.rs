@@ -1393,7 +1393,7 @@ fn video_audio_section_is_collapsible_ordered_and_hides_video_inferred_controls(
     rt.pointer_up(cfg_btn.0, cfg_btn.1);
     rt.frame(0.016);
     assert!(rt.find("simple-audio-tuning-config").is_some());
-    assert!(rt.find("wi-audio-enabled").is_some());
+    assert!(rt.find("wi-audio-enabled").is_none());
     assert!(rt.find("wi-audio-inferred-summary").is_some());
     assert!(rt.find("wi-audio-seed").is_some());
     assert!(rt.find("wi-fps").is_none());
@@ -2124,7 +2124,7 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
         assert_eq!(wi.adapter, ModelAdapter::LtxVideo);
         assert_eq!(wi.tuning.seed, 42);
         assert_eq!(wi.tuning.steps, 30);
-        assert_eq!((wi.tuning.width, wi.tuning.height), (768, 512));
+        assert_eq!((wi.tuning.width, wi.tuning.height), (832, 480));
         assert_eq!(wi.tuning.lora_weights, None);
         assert!(!wi.tuning.drop_first_frame);
         assert_eq!(wi.tuning.scheduler, None);
@@ -2287,4 +2287,670 @@ fn prompt_expansion_collapses_under_toggle_and_disables_without_local_llm() {
     );
     assert!(rt.find("tree-wi-0-audio-expanded").is_none());
     assert!(rt.find("tree-wi-0-audio-expanded-neg").is_none());
+}
+
+#[test]
+fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
+    let dir = std::env::temp_dir().join(format!(
+        "ligma-llm-default-supported-{}",
+        project::new_uuid_v4()
+    ));
+    let handle = project::Project::create(&dir, "LLM Default").unwrap();
+
+    let mut s = State {
+        active_project: Some(handle),
+        hf_cached_models: vec![
+            CachedModel {
+                repo_id: "nvidia/NVIDIA-Nemotron-Nano-9B-v2".to_owned(),
+                category: ModelCategory::LocalInference,
+                size_bytes: 9_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/tmp/models--nvidia--nemotron"),
+                gguf_files: Vec::new(),
+                supported: false,
+                detected_adapter: None,
+                supported_categories: vec![ModelCategory::LocalInference],
+                incomplete: false,
+            },
+            CachedModel {
+                repo_id: "Qwen/Qwen3-VL-8B-Instruct-GGUF".to_owned(),
+                category: ModelCategory::LocalInference,
+                size_bytes: 5_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/tmp/models--qwen--vl"),
+                gguf_files: vec!["Qwen3-VL-8B-Q4_K_M.gguf".to_owned()],
+                supported: true,
+                detected_adapter: None,
+                supported_categories: vec![ModelCategory::LocalInference],
+                incomplete: false,
+            },
+            CachedModel {
+                repo_id: "unsloth/Qwen3-8B-GGUF".to_owned(),
+                category: ModelCategory::LocalInference,
+                size_bytes: 5_200_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/tmp/models--unsloth--qwen3"),
+                gguf_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
+                supported: true,
+                detected_adapter: None,
+                supported_categories: vec![ModelCategory::LocalInference],
+                incomplete: false,
+            },
+        ],
+        ..State::default()
+    };
+
+    s.toggle_local_llm_enabled();
+    assert_eq!(
+        s.active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .system
+            .local_llm
+            .model_id,
+        "unsloth/Qwen3-8B-GGUF",
+        "Local LLM toggle must skip unsupported cached models and prefer a supported text LLM"
+    );
+
+    s.toggle_vision_llm_enabled();
+    assert_eq!(
+        s.active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .system
+            .vision_llm
+            .model_id,
+        "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+        "Vision LLM toggle must skip unsupported cached models and prefer a supported vision LLM"
+    );
+
+    // If ONLY unsupported LocalInference models are cached, leave model_id empty.
+    let dir2 = std::env::temp_dir().join(format!(
+        "ligma-llm-default-unsupported-only-{}",
+        project::new_uuid_v4()
+    ));
+    let handle2 = project::Project::create(&dir2, "Unsupported Only").unwrap();
+    let mut s2 = State {
+        active_project: Some(handle2),
+        hf_cached_models: vec![CachedModel {
+            repo_id: "nvidia/NVIDIA-Nemotron-Nano-9B-v2".to_owned(),
+            category: ModelCategory::LocalInference,
+            size_bytes: 9_000_000_000,
+            snapshot_count: 1,
+            path: PathBuf::from("/tmp/models--nvidia--nemotron"),
+            gguf_files: Vec::new(),
+            supported: false,
+            detected_adapter: None,
+            supported_categories: vec![ModelCategory::LocalInference],
+            incomplete: false,
+        }],
+        ..State::default()
+    };
+    s2.toggle_local_llm_enabled();
+    s2.toggle_vision_llm_enabled();
+    let sys2 = &s2.active_project.as_ref().unwrap().project.system;
+    assert!(
+        sys2.local_llm.model_id.is_empty(),
+        "unsupported model must not be auto-selected for Local LLM"
+    );
+    assert!(
+        sys2.vision_llm.model_id.is_empty(),
+        "unsupported model must not be auto-selected for Vision LLM"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn deps_check_button_stays_within_card_bounds_when_idle_and_checking() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    for drawer_w in [crate::MIN_DRAWER_W, crate::DEFAULT_DRAWER_W, 360.0] {
+        for all_installed in [false, true] {
+            for dep_checking in [false, true] {
+                let mut init_state = State {
+                    active_menu: Some(MenuTab::Settings),
+                    drawer_width: drawer_w,
+                    dep_checking,
+                    ..State::default()
+                };
+                if all_installed {
+                    init_state.deps = deps::DependencyReport {
+                        checked: true,
+                        venv_exists: true,
+                        python_bin_used: ".venv/bin/python".to_owned(),
+                        items: vec![deps::DependencyItem {
+                            id: std::borrow::Cow::Borrowed("torch"),
+                            name: std::borrow::Cow::Borrowed("PyTorch"),
+                            required: true,
+                            installed: true,
+                            detail: "2.6.0".to_owned(),
+                            tooltip: std::borrow::Cow::Borrowed("PyTorch"),
+                            update_available: None,
+                        }],
+                    };
+                }
+
+                let mut rt = Runtime::new(init_state, view, (1280.0, 1600.0), env);
+                rt.frame(0.0);
+
+                let (card_r, _) = rt
+                    .presented("settings-deps-card")
+                    .expect("settings-deps-card must be presented");
+                let (inst_r, _) = rt
+                    .presented("deps-install-btn")
+                    .expect("deps-install-btn must be presented");
+                let (chk_r, _) = rt
+                    .presented("deps-recheck-btn")
+                    .expect("deps-recheck-btn must be presented");
+
+                let card_left = card_r[0];
+                let card_right = card_r[0] + card_r[2];
+                let card_top = card_r[1];
+                let card_bottom = card_r[1] + card_r[3];
+
+                // Both buttons must stay strictly inside settings-deps-card with padding.
+                assert!(
+                    inst_r[0] >= card_left + 9.0 && inst_r[0] + inst_r[2] <= card_right - 9.0,
+                    "install button out of card bounds at drawer_w={drawer_w} all_installed={all_installed} dep_checking={dep_checking}: card=[{card_left}..{card_right}], inst=[{}..{}]",
+                    inst_r[0],
+                    inst_r[0] + inst_r[2]
+                );
+                assert!(
+                    chk_r[0] >= card_left + 9.0 && chk_r[0] + chk_r[2] <= card_right - 9.0,
+                    "check button out of card bounds at drawer_w={drawer_w} all_installed={all_installed} dep_checking={dep_checking}: card=[{card_left}..{card_right}], chk=[{}..{}]",
+                    chk_r[0],
+                    chk_r[0] + chk_r[2]
+                );
+                assert!(
+                    chk_r[1] >= card_top + 9.0 && chk_r[1] + chk_r[3] <= card_bottom - 9.0,
+                    "check button vertically out of card bounds at drawer_w={drawer_w}: card_y=[{card_top}..{card_bottom}], chk_y=[{}..{}]",
+                    chk_r[1],
+                    chk_r[1] + chk_r[3]
+                );
+
+                // Check button must be wide enough for "Checking..." without text clipping.
+                assert!(
+                    chk_r[2] >= 90.0,
+                    "check button too narrow ({}) at drawer_w={drawer_w} dep_checking={dep_checking}",
+                    chk_r[2]
+                );
+
+                // Install and Check buttons must never overlap each other.
+                let horiz_overlap =
+                    inst_r[0] < chk_r[0] + chk_r[2] && chk_r[0] < inst_r[0] + inst_r[2];
+                let vert_overlap =
+                    inst_r[1] < chk_r[1] + chk_r[3] && chk_r[1] < inst_r[1] + inst_r[3];
+                assert!(
+                    !(horiz_overlap && vert_overlap),
+                    "install and check buttons overlap at drawer_w={drawer_w} dep_checking={dep_checking}"
+                );
+            }
+        }
+    }
+}
+
+fn collect_a11y_nodes<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+    out.push(node);
+    if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+        for ch in children {
+            collect_a11y_nodes(ch, out);
+        }
+    }
+}
+
+#[test]
+fn tuning_default_buttons_selected_for_all_models_and_ux_cleanup() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    // 1. Verify System Config tree row no longer displays "project.json".
+    {
+        let mut proj = Project::new("Clean Tree");
+        proj.work_items.push(WorkItem::new_image("img-1", "Img 1"));
+        let init_state = State {
+            active_project: Some(ProjectHandle {
+                root: PathBuf::from("/workspace/clean-tree"),
+                project: proj,
+            }),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(init_state, view, (1280.0, 900.0), env);
+        rt.frame(0.0);
+        let a11y: serde_json::Value =
+            serde_json::from_str(&rt.accessibility_json().to_string()).unwrap();
+        let mut nodes = Vec::new();
+        collect_a11y_nodes(&a11y, &mut nodes);
+        let sys_node = nodes
+            .iter()
+            .find(|n| n.get("key").and_then(|k| k.as_str()) == Some("tree-system-config"))
+            .expect("tree-system-config node must exist");
+        assert!(
+            !sys_node.to_string().contains("project.json"),
+            "System Config button should not display project.json metadata: {sys_node}"
+        );
+    }
+
+    // Helper to assert every rendered slider "Use Default" checkbox is checked and
+    // applicable radio button groups have a selected default.
+    let is_checked = |n: &serde_json::Value| {
+        n.get("states")
+            .and_then(|s| s.as_array())
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("checked")))
+    };
+    let assert_tuning_defaults_checked = |rt: &Runtime<State>, context: &str, expect_dims: bool| {
+        let a11y: serde_json::Value =
+            serde_json::from_str(&rt.accessibility_json().to_string()).unwrap();
+        let mut nodes = Vec::new();
+        collect_a11y_nodes(&a11y, &mut nodes);
+
+        let default_checkboxes: Vec<_> = nodes
+            .iter()
+            .filter(|n| {
+                n.get("role").and_then(|r| r.as_str()) == Some("check-box")
+                    && n.get("key")
+                        .and_then(|k| k.as_str())
+                        .is_some_and(|k| k.ends_with("-default"))
+            })
+            .collect();
+        assert!(
+            !default_checkboxes.is_empty(),
+            "Expected at least one Use Default slider checkbox for {context}"
+        );
+        for cb in &default_checkboxes {
+            let key = cb.get("key").and_then(|k| k.as_str()).unwrap_or("?");
+            assert!(
+                is_checked(cb),
+                "Expected Use Default button `{key}` to be selected at startup for {context}, node={cb}"
+            );
+        }
+
+        if expect_dims {
+            let has_aspect = nodes.iter().any(|n| {
+                n.get("key")
+                    .and_then(|k| k.as_str())
+                    .is_some_and(|k| k.starts_with("wi-aspect-"))
+                    && is_checked(n)
+            });
+            let has_size = nodes.iter().any(|n| {
+                n.get("key")
+                    .and_then(|k| k.as_str())
+                    .is_some_and(|k| k.starts_with("wi-size-"))
+                    && is_checked(n)
+            });
+            assert!(
+                has_aspect,
+                "Expected an Aspect Ratio radio button selected at startup for {context}"
+            );
+            assert!(
+                has_size,
+                "Expected an Output Size radio button selected at startup for {context}"
+            );
+        }
+
+        // If frame / FPS / max-ref / audio-mix radio groups are present, each must have a checked radio.
+        for (prefix, group_name) in [
+            ("wi-frames-", "Frames"),
+            ("wi-fps-", "FPS"),
+            ("wi-max-ref-", "Max Ref Dim"),
+            ("wi-audio-mix-", "Audio Merge"),
+        ] {
+            let radios: Vec<_> = nodes
+                .iter()
+                .filter(|n| {
+                    n.get("role").and_then(|r| r.as_str()) == Some("radio-button")
+                        && n.get("key")
+                            .and_then(|k| k.as_str())
+                            .is_some_and(|k| k.starts_with(prefix))
+                })
+                .collect();
+            if !radios.is_empty() {
+                assert!(
+                    radios.iter().any(|r| is_checked(r)),
+                    "Expected a {group_name} radio button selected at startup for {context}"
+                );
+            }
+        }
+    };
+
+    // 2. Test all image, video, standalone audio, and concat model variants via `select_model`.
+    let cases: &[(&str, project::WorkItemKind, &str)] = &[
+        (
+            "flux2-klein",
+            project::WorkItemKind::ImageGenerate,
+            "black-forest-labs/FLUX.2-klein-9b-kv",
+        ),
+        (
+            "flux2-dev",
+            project::WorkItemKind::ImageGenerate,
+            "black-forest-labs/FLUX.2-dev",
+        ),
+        (
+            "flux1-dev",
+            project::WorkItemKind::ImageGenerate,
+            "black-forest-labs/FLUX.1-dev",
+        ),
+        (
+            "flux1-schnell",
+            project::WorkItemKind::ImageGenerate,
+            "black-forest-labs/FLUX.1-schnell",
+        ),
+        (
+            "flux1-kontext",
+            project::WorkItemKind::ImageGenerate,
+            "black-forest-labs/FLUX.1-Kontext-dev",
+        ),
+        (
+            "ideogram46",
+            project::WorkItemKind::ImageGenerate,
+            "ideogram-ai/Ideogram-4.6-dev",
+        ),
+        (
+            "qwen-edit",
+            project::WorkItemKind::ImageGenerate,
+            "unsloth/Qwen-Image-Edit-2511-GGUF",
+        ),
+        (
+            "qwen-image",
+            project::WorkItemKind::ImageGenerate,
+            "Qwen/Qwen-Image",
+        ),
+        (
+            "qwen-21",
+            project::WorkItemKind::ImageGenerate,
+            "Qwen/Qwen-Image-2.1",
+        ),
+        (
+            "zimage-turbo",
+            project::WorkItemKind::ImageGenerate,
+            "Tongyi-MAI/Z-Image-Turbo",
+        ),
+        (
+            "zimage-base",
+            project::WorkItemKind::ImageGenerate,
+            "Tongyi-MAI/Z-Image",
+        ),
+        (
+            "sdxl",
+            project::WorkItemKind::ImageGenerate,
+            "stabilityai/stable-diffusion-xl-base-1.0",
+        ),
+        (
+            "sdxl-turbo",
+            project::WorkItemKind::ImageGenerate,
+            "stabilityai/sdxl-turbo",
+        ),
+        (
+            "sd35",
+            project::WorkItemKind::ImageGenerate,
+            "stabilityai/stable-diffusion-3.5-large",
+        ),
+        (
+            "sd35-turbo",
+            project::WorkItemKind::ImageGenerate,
+            "stabilityai/stable-diffusion-3.5-large-turbo",
+        ),
+        (
+            "sd15",
+            project::WorkItemKind::ImageGenerate,
+            "runwayml/stable-diffusion-v1-5",
+        ),
+        (
+            "hidream-fast",
+            project::WorkItemKind::ImageGenerate,
+            "HiDream-ai/HiDream-I1-Fast",
+        ),
+        (
+            "hidream-dev",
+            project::WorkItemKind::ImageGenerate,
+            "HiDream-ai/HiDream-I1-Dev",
+        ),
+        (
+            "hidream-full",
+            project::WorkItemKind::ImageGenerate,
+            "HiDream-ai/HiDream-I1-Full",
+        ),
+        (
+            "wan22-5b",
+            project::WorkItemKind::VideoGenerate,
+            "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        ),
+        (
+            "wan22-a14b",
+            project::WorkItemKind::VideoGenerate,
+            "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+        ),
+        (
+            "minimax-h3",
+            project::WorkItemKind::VideoGenerate,
+            "MiniMaxAI/MiniMax-H3",
+        ),
+        (
+            "ltx-video",
+            project::WorkItemKind::VideoGenerate,
+            "Lightricks/LTX-Video",
+        ),
+        (
+            "ltx-25",
+            project::WorkItemKind::VideoGenerate,
+            "Lightricks/LTX-2.5-Diffusers",
+        ),
+        (
+            "hunyuan-15",
+            project::WorkItemKind::VideoGenerate,
+            "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+        ),
+        (
+            "hunyuan-v1",
+            project::WorkItemKind::VideoGenerate,
+            "tencent/HunyuanVideo",
+        ),
+        (
+            "cogvideox",
+            project::WorkItemKind::VideoGenerate,
+            "THUDM/CogVideoX-5b",
+        ),
+        (
+            "stable-audio",
+            project::WorkItemKind::AudioGenerate,
+            "stabilityai/stable-audio-open-1.0",
+        ),
+        (
+            "stable-audio-small",
+            project::WorkItemKind::AudioGenerate,
+            "stabilityai/stable-audio-open-small",
+        ),
+        (
+            "audioldm2",
+            project::WorkItemKind::AudioGenerate,
+            "cvssp/audioldm2-large",
+        ),
+        (
+            "musicldm",
+            project::WorkItemKind::AudioGenerate,
+            "ucsd-reach/musicldm",
+        ),
+        (
+            "musicgen",
+            project::WorkItemKind::AudioGenerate,
+            "facebook/musicgen-stereo-medium",
+        ),
+        (
+            "mmaudio",
+            project::WorkItemKind::AudioGenerate,
+            "hkchengrex/MMAudio",
+        ),
+        (
+            "hunyuan-foley",
+            project::WorkItemKind::AudioGenerate,
+            "tencent/HunyuanVideo-Foley",
+        ),
+        (
+            "tangoflux",
+            project::WorkItemKind::AudioGenerate,
+            "declare-lab/TangoFlux",
+        ),
+        (
+            "bark",
+            project::WorkItemKind::AudioGenerate,
+            "suno/bark-small",
+        ),
+    ];
+
+    for &(tag, kind, model_id) in cases {
+        let mut wi = match kind {
+            project::WorkItemKind::ImageGenerate => WorkItem::new_image("wi-1", "Item"),
+            project::WorkItemKind::VideoGenerate => WorkItem::new_video("wi-1", "Item"),
+            project::WorkItemKind::AudioGenerate => WorkItem::new_audio("wi-1", "Item"),
+            project::WorkItemKind::VideoConcat => WorkItem::new_concat("wi-1", "Item"),
+        };
+        wi.model_id.clear();
+        wi.select_model(model_id.to_owned(), None);
+        let mut proj = Project::new("Defaults Check");
+        proj.work_items.push(wi);
+        let mut st = State {
+            active_project: Some(ProjectHandle {
+                root: PathBuf::from("/workspace/defaults-check"),
+                project: proj,
+            }),
+            ..State::default()
+        };
+        st.select_tree_node(TreeSelection::WorkItemConfig("wi-1".to_owned()));
+        let mut rt = Runtime::new(st, view, (1280.0, 2000.0), env);
+        rt.frame(0.0);
+        let expect_dims = matches!(
+            kind,
+            project::WorkItemKind::ImageGenerate | project::WorkItemKind::VideoGenerate
+        );
+        assert_tuning_defaults_checked(&rt, tag, expect_dims);
+    }
+
+    // 3. Test Video Audio sub-item tuning across all audio models (and verify no Enable Audio Generation toggle).
+    let audio_models = [
+        "stabilityai/stable-audio-open-1.0",
+        "stabilityai/stable-audio-open-small",
+        "cvssp/audioldm2-large",
+        "ucsd-reach/musicldm",
+        "facebook/musicgen-stereo-medium",
+        "hkchengrex/MMAudio",
+        "tencent/HunyuanVideo-Foley",
+        "declare-lab/TangoFlux",
+        "suno/bark-small",
+        "Lightricks/LTX-2.5-Diffusers",
+        "MiniMaxAI/MiniMax-H3",
+    ];
+    for model_id in audio_models {
+        let mut vid = WorkItem::new_video("vid-1", "Video");
+        vid.audio.enabled = true;
+        vid.audio.model_id.clear();
+        vid.audio
+            .select_model_with_adapter(model_id.to_owned(), None);
+        let mut proj = Project::new("Audio Defaults");
+        proj.work_items.push(vid);
+        let mut st = State {
+            active_project: Some(ProjectHandle {
+                root: PathBuf::from("/workspace/audio-defaults"),
+                project: proj,
+            }),
+            ..State::default()
+        };
+        st.select_tree_node(TreeSelection::WorkItemAudioConfig("vid-1".to_owned()));
+        let mut rt = Runtime::new(st, view, (1280.0, 2000.0), env);
+        rt.frame(0.0);
+        assert!(
+            rt.find("wi-audio-enabled").is_none(),
+            "Audio tuning should not duplicate Enable Audio Generation toggle for {model_id}"
+        );
+        assert_tuning_defaults_checked(&rt, model_id, false);
+    }
+
+    // 4. Test fresh constructors (`new_image`, `new_video`, `new_audio`, `new_concat`) and
+    // SystemConfig defaults (Local LLM + Vision LLM radio groups).
+    for (label, wi, expect_dims, expect_sliders) in [
+        ("new_image", WorkItem::new_image("wi-1", "Img"), true, true),
+        ("new_video", WorkItem::new_video("wi-1", "Vid"), true, true),
+        ("new_audio", WorkItem::new_audio("wi-1", "Aud"), false, true),
+        (
+            "new_concat",
+            WorkItem::new_concat("wi-1", "Cat"),
+            false,
+            false,
+        ),
+    ] {
+        let mut proj = Project::new("Fresh Defaults");
+        proj.work_items.push(wi);
+        let mut st = State {
+            active_project: Some(ProjectHandle {
+                root: PathBuf::from("/workspace/fresh-defaults"),
+                project: proj,
+            }),
+            ..State::default()
+        };
+        st.select_tree_node(TreeSelection::WorkItemConfig("wi-1".to_owned()));
+        let mut rt = Runtime::new(st, view, (1280.0, 2000.0), env);
+        rt.frame(0.0);
+        if expect_sliders {
+            assert_tuning_defaults_checked(&rt, label, expect_dims);
+        } else {
+            let a11y: serde_json::Value =
+                serde_json::from_str(&rt.accessibility_json().to_string()).unwrap();
+            let mut nodes = Vec::new();
+            collect_a11y_nodes(&a11y, &mut nodes);
+            assert!(
+                nodes.iter().any(|n| {
+                    n.get("key")
+                        .and_then(|k| k.as_str())
+                        .is_some_and(|k| k.starts_with("wi-fps-"))
+                        && is_checked(n)
+                }),
+                "Expected FPS radio button selected for {label}"
+            );
+        }
+    }
+
+    {
+        let mut proj = Project::new("Sys Defaults");
+        proj.system.local_llm.enabled = true;
+        proj.system.vision_llm.enabled = true;
+        let mut st = State {
+            active_project: Some(ProjectHandle {
+                root: PathBuf::from("/workspace/sys-defaults"),
+                project: proj,
+            }),
+            ..State::default()
+        };
+        st.select_tree_node(TreeSelection::SystemConfig);
+        let mut rt = Runtime::new(st, view, (1280.0, 2000.0), env);
+        rt.frame(0.0);
+        let a11y: serde_json::Value =
+            serde_json::from_str(&rt.accessibility_json().to_string()).unwrap();
+        let mut nodes = Vec::new();
+        collect_a11y_nodes(&a11y, &mut nodes);
+        for prefix in [
+            "sys-llm-ctx-",
+            "sys-llm-tok-",
+            "sys-llm-ngl-",
+            "sys-vision-ctx-",
+            "sys-vision-tok-",
+            "sys-vision-ngl-",
+        ] {
+            assert!(
+                nodes.iter().any(|n| {
+                    n.get("key")
+                        .and_then(|k| k.as_str())
+                        .is_some_and(|k| k.starts_with(prefix))
+                        && is_checked(n)
+                }),
+                "Expected default radio selected for System Config group `{prefix}`"
+            );
+        }
+    }
 }
