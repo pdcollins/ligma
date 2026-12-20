@@ -390,12 +390,12 @@ def inputs_by_role(project_root: Path, resolved_inputs: list[dict[str, Any]], ro
 
 
 def maybe_resize_output(img: Any, tuning: dict[str, Any]) -> Any:
-    from PIL import Image
-
     resize_out = tuning.get("resize_output")
     if isinstance(resize_out, list) and len(resize_out) == 2:
         rw, rh = int(resize_out[0]), int(resize_out[1])
         if img.size != (rw, rh):
+            from PIL import Image
+
             return img.resize((rw, rh), Image.Resampling.LANCZOS)
     return img
 

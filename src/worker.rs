@@ -128,6 +128,78 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
     Err("could not locate worker/main.py".to_owned())
 }
 
+/// Drains a worker stderr byte stream, capturing LF (`\n`) and Windows CRLF (`\r\n`) lines into
+/// `buf` while treating standalone CR (`\r`, e.g. tqdm progress overwrites) as live status-only
+/// updates so crash logs on Windows are never lost.
+fn drain_worker_stderr(
+    mut reader: impl std::io::Read,
+    buf: &Arc<Mutex<Vec<String>>>,
+    status_tx: &std::sync::mpsc::Sender<String>,
+) {
+    let mut pending = Vec::<u8>::with_capacity(256);
+    let mut chunk = [0u8; 512];
+    let mut saw_cr = false;
+
+    let flush_segment = |bytes: &[u8], is_newline: bool| {
+        let text = String::from_utf8_lossy(bytes);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(pretty) = parse_worker_stderr_progress(trimmed) {
+            let _ = status_tx.send(pretty);
+        }
+        if is_newline && let Ok(mut guard) = buf.lock() {
+            guard.push(trimmed.to_owned());
+            if guard.len() > 250 {
+                let drain = guard.len() - 250;
+                guard.drain(0..drain);
+            }
+        }
+    };
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                if !pending.is_empty() {
+                    flush_segment(&pending, true);
+                    pending.clear();
+                }
+                break;
+            }
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if saw_cr {
+                        saw_cr = false;
+                        if b == b'\n' {
+                            // Windows CRLF (`\r\n`) is a real line terminator.
+                            flush_segment(&pending, true);
+                            pending.clear();
+                            continue;
+                        }
+                        // Standalone CR (`\r`) without LF: tqdm carriage-return overwrite.
+                        flush_segment(&pending, false);
+                        pending.clear();
+                    }
+                    if b == b'\r' {
+                        saw_cr = true;
+                    } else if b == b'\n' {
+                        flush_segment(&pending, true);
+                        pending.clear();
+                    } else {
+                        pending.push(b);
+                        if pending.len() > 4096 {
+                            flush_segment(&pending, true);
+                            pending.clear();
+                        }
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 /// RAII wrapper around the Python worker child process. Guarantees stdout/stderr are continuously
 /// drained (never deadlocking on full pipes or blocking cancellation) and the child is killed
 /// and reaped on Drop.
@@ -137,6 +209,7 @@ struct ManagedWorker {
     stdout_rx: std::sync::mpsc::Receiver<String>,
     stderr_status_rx: std::sync::mpsc::Receiver<String>,
     stderr_log: Arc<Mutex<Vec<String>>>,
+    stderr_done: Arc<AtomicBool>,
 }
 
 impl ManagedWorker {
@@ -178,61 +251,17 @@ impl ManagedWorker {
             .ok_or_else(|| "failed to open worker stdout pipe".to_owned())?;
 
         let stderr_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_done = Arc::new(AtomicBool::new(false));
         let (stderr_status_tx, stderr_status_rx) = std::sync::mpsc::channel::<String>();
         if let Some(stderr) = child.stderr.take() {
             let buf = Arc::clone(&stderr_log);
+            let done = Arc::clone(&stderr_done);
             std::thread::spawn(move || {
-                use std::io::Read;
-                let mut reader = BufReader::new(stderr);
-                let mut pending = Vec::<u8>::with_capacity(256);
-                let mut chunk = [0u8; 512];
-                let flush_segment = |bytes: &[u8],
-                                     buf: &Arc<Mutex<Vec<String>>>,
-                                     status_tx: &std::sync::mpsc::Sender<String>,
-                                     is_newline: bool| {
-                    let text = String::from_utf8_lossy(bytes);
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        return;
-                    }
-                    if let Some(pretty) = parse_worker_stderr_progress(trimmed) {
-                        let _ = status_tx.send(pretty);
-                    }
-                    if is_newline && let Ok(mut guard) = buf.lock() {
-                        guard.push(trimmed.to_owned());
-                        if guard.len() > 250 {
-                            let drain = guard.len() - 250;
-                            guard.drain(0..drain);
-                        }
-                    }
-                };
-                loop {
-                    match reader.read(&mut chunk) {
-                        Ok(0) => {
-                            if !pending.is_empty() {
-                                flush_segment(&pending, &buf, &stderr_status_tx, true);
-                                pending.clear();
-                            }
-                            break;
-                        }
-                        Ok(n) => {
-                            for &b in &chunk[..n] {
-                                if b == b'\n' || b == b'\r' {
-                                    flush_segment(&pending, &buf, &stderr_status_tx, b == b'\n');
-                                    pending.clear();
-                                } else {
-                                    pending.push(b);
-                                    if pending.len() > 4096 {
-                                        flush_segment(&pending, &buf, &stderr_status_tx, true);
-                                        pending.clear();
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
+                drain_worker_stderr(BufReader::new(stderr), &buf, &stderr_status_tx);
+                done.store(true, Ordering::Release);
             });
+        } else {
+            stderr_done.store(true, Ordering::Release);
         }
 
         let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<String>();
@@ -251,7 +280,15 @@ impl ManagedWorker {
             stdout_rx,
             stderr_status_rx,
             stderr_log,
+            stderr_done,
         })
+    }
+
+    fn wait_for_stderr_drain(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.stderr_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn kill_now(&mut self) {
@@ -815,9 +852,9 @@ pub fn run_queue_blocking<F>(
                         worker_crashed = true;
                         break;
                     }
-                    // Brief grace window so stderr reader thread finishes draining crash output.
-                    std::thread::sleep(Duration::from_millis(60));
+                    // Wait for child exit & stderr reader EOF so crash output is never truncated.
                     let code = w.exit_code();
+                    w.wait_for_stderr_drain(Duration::from_millis(500));
                     let details = w.stderr_since(stderr_mark);
                     worker_crashed = true;
                     failed += 1;
@@ -1368,5 +1405,26 @@ mod tests {
             parse_worker_stderr_progress("100%|██████████| 4/4 [00:05<00:00]"),
             None
         );
+    }
+
+    #[test]
+    fn drain_worker_stderr_captures_windows_crlf_and_handles_tqdm_cr() {
+        let input = b"Loading pipeline components...:  50%|#####     | 2/4 [00:01<00:01]\rLoading pipeline components...: 100%|##########| 4/4 [00:02<00:00]\r\nSimulated fatal worker crash on `crash`\r\n";
+        let buf = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+        drain_worker_stderr(std::io::Cursor::new(&input[..]), &buf, &tx);
+
+        let statuses: Vec<String> = rx.try_iter().collect();
+        assert_eq!(
+            statuses,
+            vec![
+                "Loading pipeline components: 50% (2/4)".to_owned(),
+                "Loading pipeline components: 100% (4/4)".to_owned(),
+            ]
+        );
+        let lines = buf.lock().unwrap().clone();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("Simulated fatal worker crash"));
     }
 }
