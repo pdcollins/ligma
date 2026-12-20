@@ -30,55 +30,8 @@ use crate::workspace::ExecutionReport;
 pub const DISCOVERY_MAGIC: &[u8] = b"LIGMA_DISCOVER_V1";
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JOB_BUNDLE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB safety limit
-const MAX_NET_LOG_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
-
-// ---------------------------------------------------------------------------
-// Diagnostic Network Logging (Client + Server)
-// ---------------------------------------------------------------------------
-
-/// Path to the persistent client/server LAN diagnostic log (`network.log`).
-pub fn network_log_path() -> PathBuf {
-    crate::config::default_config_path()
-        .parent()
-        .map(|p| p.join("network.log"))
-        .unwrap_or_else(|| std::env::temp_dir().join("ligma-network.log"))
-}
-
-fn net_log(role: &str, msg: &str) {
-    static LOG_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let line = format!(
-        "[{}.{:03}] [pid={}] [{role}] {msg}\n",
-        now.as_secs(),
-        now.subsec_millis(),
-        std::process::id()
-    );
-    if std::env::var_os("LIGMA_NET_DEBUG").is_some() {
-        eprint!("{line}");
-    }
-    if cfg!(test) {
-        return;
-    }
-    let lock = LOG_LOCK.get_or_init(|| Mutex::new(()));
-    let Ok(_guard) = lock.lock() else {
-        return;
-    };
-    let path = network_log_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_NET_LOG_BYTES) {
-        let backup = path.with_extension("log.prev");
-        let _ = fs::rename(&path, &backup);
-    }
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = f.write_all(line.as_bytes());
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Hostname, LAN IP, and Firewall Initialization Helpers
@@ -920,14 +873,6 @@ impl JobCoordinator {
                 .collect();
 
             let job_id = task.job_id.clone();
-            net_log(
-                "SERVER",
-                &format!(
-                    "job {job_id} started ({} step(s), root={})",
-                    task.steps.len(),
-                    task.project_root.display()
-                ),
-            );
             worker::run_queue_blocking(
                 &task.project_root,
                 &task.system,
@@ -1040,12 +985,6 @@ impl JobCoordinator {
                                 );
                                 rec.summary.completed_items += 1;
                                 rec.summary.active_message = format!("Completed {output_path}");
-                                net_log(
-                                    "SERVER",
-                                    &format!(
-                                        "job {job_id} item {work_item_id} done: {output_path} ({size_bytes} bytes, skipped={skipped}, {elapsed_ms}ms)"
-                                    ),
-                                );
                                 rec.outputs.push(RemoteOutputMeta {
                                     work_item_id: work_item_id.clone(),
                                     rel_path: output_path.clone(),
@@ -1070,10 +1009,6 @@ impl JobCoordinator {
                                 rec.reports.insert(work_item_id.clone(), report.clone());
                                 rec.summary.failed_items += 1;
                                 rec.summary.active_message = format!("Failed: {message}");
-                                net_log(
-                                    "SERVER",
-                                    &format!("job {job_id} item {work_item_id} failed: {message}"),
-                                );
                             }
                             QueueRunEvent::QueueFinished { completed, failed } => {
                                 rec.summary.completed_items = *completed;
@@ -1086,19 +1021,11 @@ impl JobCoordinator {
                                 rec.summary.active_item_name = None;
                                 rec.summary.active_message =
                                     format!("{completed} done, {failed} failed");
-                                net_log(
-                                    "SERVER",
-                                    &format!(
-                                        "job {job_id} finished: phase={:?} completed={completed} failed={failed}",
-                                        rec.summary.phase
-                                    ),
-                                );
                             }
                             QueueRunEvent::QueueCancelled => {
                                 rec.summary.phase = JobPhase::Cancelled;
                                 rec.summary.active_item_name = None;
                                 rec.summary.active_message = "Cancelled".to_owned();
-                                net_log("SERVER", &format!("job {job_id} cancelled"));
                             }
                         }
                     }
@@ -1186,13 +1113,6 @@ impl LanServerHandle {
             .name("ligma-lan-http".to_owned())
             .spawn(move || http_accept_loop(listener, stop_h, node_h, coord_h))
             .map_err(|e| format!("Failed to spawn HTTP accept thread: {e}"))?;
-
-        net_log(
-            "SERVER",
-            &format!(
-                "LAN HTTP server listening on 0.0.0.0:{actual_port} (udp_discovery={discovery_active}, disc_port={actual_disc_port})"
-            ),
-        );
 
         Ok(Self {
             port: actual_port,
@@ -1455,10 +1375,6 @@ fn write_json_response<T: Serialize>(stream: &mut TcpStream, status: &str, value
             let _ = write_http_response(stream, status, "application/json", &bytes);
         }
         Err(e) => {
-            net_log(
-                "SERVER",
-                &format!("write_json_response serialization error: {e}"),
-            );
             let _ = write_http_response(
                 stream,
                 "500 Internal Server Error",
@@ -1524,29 +1440,18 @@ fn handle_http_connection(
 ) {
     // Listener is non-blocking; on macOS/BSD accepted sockets inherit O_NONBLOCK.
     // Explicitly switch the accepted stream to blocking mode before reading/writing.
-    if let Err(e) = stream.set_nonblocking(false) {
-        net_log(
-            "SERVER",
-            &format!("peer={peer} failed set_nonblocking(false): {e}"),
-        );
-    }
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
     let Ok(mut writer_stream) = stream.try_clone() else {
-        net_log("SERVER", &format!("peer={peer} failed stream.try_clone()"));
         return;
     };
     let mut reader = BufReader::new(stream);
     let head = match read_http_head(&mut reader) {
         Ok(h) => h,
-        Err(e) => {
-            if e != "empty connection" {
-                net_log("SERVER", &format!("peer={peer} read_http_head error: {e}"));
-            }
-            return;
-        }
+        Err(_) => return,
     };
 
     let (path, query) = head
@@ -1777,24 +1682,12 @@ fn handle_http_connection(
             };
             match unpack_res {
                 Ok(spec) => {
-                    let step_count = spec.steps.len();
                     let job_id =
                         coordinator.enqueue_remote(peer.ip().to_string(), staging_dir, spec);
-                    net_log(
-                        "SERVER",
-                        &format!(
-                            "POST /api/v1/jobs peer={peer} -> job_id={job_id} ({step_count} step(s), content_length={:?}, chunked={})",
-                            head.content_length, head.chunked
-                        ),
-                    );
                     let resp = serde_json::json!({ "job_id": job_id });
                     write_json_response(&mut writer_stream, "201 Created", &resp);
                 }
                 Err(e) => {
-                    net_log(
-                        "SERVER",
-                        &format!("POST /api/v1/jobs peer={peer} unpack error: {e}"),
-                    );
                     let _ = fs::remove_dir_all(&staging_dir);
                     let _ = write_http_response(
                         &mut writer_stream,
@@ -1844,7 +1737,6 @@ fn handle_http_connection(
                 }) {
                     Ok((mut file, len)) => {
                         let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(600)));
-                        let started = std::time::Instant::now();
                         let (status_line, start_offset, send_len, extra_headers) = if let Some(
                             offset,
                         ) =
@@ -1856,12 +1748,6 @@ fn handle_http_connection(
                                 );
                                 let _ = writer_stream.write_all(resp.as_bytes());
                                 let _ = writer_stream.flush();
-                                net_log(
-                                    "SERVER",
-                                    &format!(
-                                        "GET /output job={job_id} path={rel} peer={peer} 416 range_start={offset} >= len={len}"
-                                    ),
-                                );
                                 return;
                             }
                             let end = len - 1;
@@ -1874,15 +1760,7 @@ fn handle_http_connection(
                         } else {
                             ("200 OK", 0, len, String::new())
                         };
-                        if start_offset > 0
-                            && let Err(e) = file.seek(SeekFrom::Start(start_offset))
-                        {
-                            net_log(
-                                "SERVER",
-                                &format!(
-                                    "GET /output job={job_id} path={rel} seek({start_offset}) error: {e}"
-                                ),
-                            );
+                        if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
                             let _ = write_http_response(
                                 &mut writer_stream,
                                 "500 Internal Server Error",
@@ -1894,38 +1772,12 @@ fn handle_http_connection(
                         let header = format!(
                             "HTTP/1.1 {status_line}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n{extra_headers}Content-Length: {send_len}\r\nConnection: close\r\n\r\n"
                         );
-                        match writer_stream
-                            .write_all(header.as_bytes())
-                            .and_then(|()| io::copy(&mut file, &mut writer_stream))
-                            .and_then(|copied| writer_stream.flush().map(|()| copied))
-                        {
-                            Ok(copied) => {
-                                net_log(
-                                    "SERVER",
-                                    &format!(
-                                        "GET /output job={job_id} path={rel} peer={peer} {status_line} offset={start_offset} sent={copied}/{send_len} bytes in {}ms",
-                                        started.elapsed().as_millis()
-                                    ),
-                                );
-                            }
-                            Err(e) => {
-                                net_log(
-                                    "SERVER",
-                                    &format!(
-                                        "GET /output job={job_id} path={rel} peer={peer} TRANSFER ERROR (offset={start_offset}, expected={send_len}, elapsed={}ms): {e}",
-                                        started.elapsed().as_millis()
-                                    ),
-                                );
-                            }
+                        if writer_stream.write_all(header.as_bytes()).is_ok() {
+                            let _ = io::copy(&mut file, &mut writer_stream);
+                            let _ = writer_stream.flush();
                         }
                     }
-                    Err(e) => {
-                        net_log(
-                            "SERVER",
-                            &format!(
-                                "GET /output job={job_id} path={rel} peer={peer} 404 open failed: {e}"
-                            ),
-                        );
+                    Err(_) => {
                         let _ = write_http_response(
                             &mut writer_stream,
                             "404 Not Found",
@@ -1955,10 +1807,6 @@ fn handle_http_connection(
                 if let Some(status) = coordinator.get_remote_job_status(rest) {
                     write_json_response(&mut writer_stream, "200 OK", &status);
                 } else {
-                    net_log(
-                        "SERVER",
-                        &format!("GET /api/v1/jobs/{rest} peer={peer} -> 404 job not found"),
-                    );
                     let _ = write_http_response(
                         &mut writer_stream,
                         "404 Not Found",
@@ -1968,10 +1816,6 @@ fn handle_http_connection(
                 }
             } else if !rest.contains('/') && head.method == "DELETE" {
                 let cleaned = coordinator.cleanup_remote_job(rest);
-                net_log(
-                    "SERVER",
-                    &format!("DELETE /api/v1/jobs/{rest} peer={peer} -> cleaned={cleaned}"),
-                );
                 write_json_response(
                     &mut writer_stream,
                     "200 OK",
@@ -2393,13 +2237,6 @@ fn download_remote_output(
             req
         };
 
-        net_log(
-            "CLIENT",
-            &format!(
-                "download attempt {attempt}/{MAX_ATTEMPTS} job={job_id} path={remote_rel_path} resume_from={resume_from} expected={expected_size_bytes}"
-            ),
-        );
-
         match req.call() {
             Ok(mut resp) => {
                 let status_code = resp.status().as_u16();
@@ -2432,20 +2269,10 @@ fn download_remote_output(
                             last_err = format!(
                                 "Truncated download for `{remote_rel_path}`: received {total_len}/{expected_size_bytes} bytes"
                             );
-                            net_log(
-                                "CLIENT",
-                                &format!("download truncated job={job_id}: {last_err}"),
-                            );
                         } else {
                             fs::rename(&part_path, local_dest_path).map_err(|e| {
                                 format!("Failed finalizing downloaded output file: {e}")
                             })?;
-                            net_log(
-                                "CLIENT",
-                                &format!(
-                                    "download complete job={job_id} path={remote_rel_path} bytes={total_len}"
-                                ),
-                            );
                             return Ok(total_len);
                         }
                     }
@@ -2454,19 +2281,17 @@ fn download_remote_output(
                         last_err = format!(
                             "Failed streaming output `{remote_rel_path}` (at {partial_now} bytes): {e}"
                         );
-                        net_log(
-                            "CLIENT",
-                            &format!("download stream error job={job_id}: {last_err}"),
-                        );
                     }
                 }
             }
+            Err(ureq::Error::StatusCode(404)) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!(
+                    "Output `{remote_rel_path}` was not found on server (404)"
+                ));
+            }
             Err(e) => {
                 last_err = format!("Failed downloading `{remote_rel_path}` from server: {e}");
-                net_log(
-                    "CLIENT",
-                    &format!("download HTTP error job={job_id}: {last_err}"),
-                );
             }
         }
 
@@ -2552,7 +2377,6 @@ pub fn run_remote_queue_blocking<F>(
 
     if let Err(err) = bundle::pack_job_bundle_to_file(project_root, &spec, &tmp_bundle) {
         let _ = fs::remove_file(&tmp_bundle);
-        net_log("CLIENT", &format!("pack_job_bundle failed: {err}"));
         fail_all(
             "Failed to package work items into job bundle".to_owned(),
             err.to_string(),
@@ -2561,7 +2385,6 @@ pub fn run_remote_queue_blocking<F>(
         return;
     }
 
-    let bundle_bytes = fs::metadata(&tmp_bundle).map(|m| m.len()).unwrap_or(0);
     if let Some(first) = steps.first() {
         on_event(QueueRunEvent::ItemStatus {
             work_item_id: first.item.id.clone(),
@@ -2583,13 +2406,6 @@ pub fn run_remote_queue_blocking<F>(
     };
 
     let submit_url = format!("http://{host}:{port}/api/v1/jobs");
-    net_log(
-        "CLIENT",
-        &format!(
-            "POST {submit_url} ({bundle_bytes} bytes, {} step(s), project={project_name})",
-            steps.len()
-        ),
-    );
     let submit_agent = short_http_agent(300);
     let submit_res = submit_agent
         .post(&submit_url)
@@ -2604,15 +2420,8 @@ pub fn run_remote_queue_blocking<F>(
             .ok()
             .and_then(|s| serde_json::from_str::<SubmitJobResponse>(&s).ok())
         {
-            Some(parsed) => {
-                net_log("CLIENT", &format!("submitted job_id={}", parsed.job_id));
-                parsed.job_id
-            }
+            Some(parsed) => parsed.job_id,
             None => {
-                net_log(
-                    "CLIENT",
-                    &format!("POST {submit_url} returned invalid JSON response"),
-                );
                 fail_all(
                     format!("Invalid response submitting job to {server_display_name}"),
                     "Server returned unexpected response for POST /api/v1/jobs".to_owned(),
@@ -2622,7 +2431,6 @@ pub fn run_remote_queue_blocking<F>(
             }
         },
         Err(err) => {
-            net_log("CLIENT", &format!("POST {submit_url} failed: {err}"));
             fail_all(
                 format!("Could not connect to server {server_display_name} ({host}:{port})"),
                 err.to_string(),
@@ -2647,12 +2455,7 @@ pub fn run_remote_queue_blocking<F>(
         downloaded_keys: Vec::new(),
         submitted_at_unix,
     };
-    if let Err(e) = save_pending_remote_job(project_root, &pending) {
-        net_log(
-            "CLIENT",
-            &format!("warning: failed to persist pending remote job: {e}"),
-        );
-    }
+    let _ = save_pending_remote_job(project_root, &pending);
 
     attach_remote_job_blocking(pending, project_root, cancel, on_event);
 }
@@ -2678,18 +2481,8 @@ pub fn attach_remote_job_blocking<F>(
     let status_url = format!("http://{host}:{port}/api/v1/jobs/{job_id}");
     let cancel_url = format!("http://{host}:{port}/api/v1/jobs/{job_id}/cancel");
 
-    net_log(
-        "CLIENT",
-        &format!(
-            "attached to remote job={job_id} at {host}:{port} ({} step(s), {} already downloaded)",
-            steps.len(),
-            pending.downloaded_keys.len()
-        ),
-    );
-
     let mut poll_agent = short_http_agent(30);
     let mut last_states: BTreeMap<String, WorkItemRunState> = BTreeMap::new();
-    let mut last_phase: Option<JobPhase> = None;
     let mut emitted_ref_descs: BTreeSet<(String, usize, String)> = BTreeSet::new();
     let mut emitted_expanded: BTreeSet<String> = BTreeSet::new();
     let mut emitted_failed: BTreeSet<String> = BTreeSet::new();
@@ -2739,7 +2532,6 @@ pub fn attach_remote_job_blocking<F>(
 
     loop {
         if cancel.load(Ordering::Relaxed) && !cancel_sent {
-            net_log("CLIENT", &format!("sending cancel for job={job_id}"));
             let _ = poll_agent.post(&cancel_url).send_empty();
             cancel_sent = true;
         }
@@ -2764,28 +2556,12 @@ pub fn attach_remote_job_blocking<F>(
 
         let status: RemoteJobStatus = match poll_res {
             Ok(st) => {
-                if poll_errors > 0 {
-                    let down_secs = disconnected_since
-                        .map(|t| t.elapsed().as_secs())
-                        .unwrap_or(0);
-                    net_log(
-                        "CLIENT",
-                        &format!(
-                            "reconnected to job={job_id} after {down_secs}s ({poll_errors} errors); phase={:?}",
-                            st.summary.phase
-                        ),
-                    );
-                }
                 poll_errors = 0;
                 disconnected_since = None;
                 st
             }
             Err((fatal, err_msg)) => {
                 if fatal {
-                    net_log(
-                        "CLIENT",
-                        &format!("fatal poll error for job={job_id}: {err_msg}"),
-                    );
                     clear_pending_remote_job(project_root);
                     fail_remaining(
                         format!("Server {server_display_name} lost job `{job_id}`"),
@@ -2801,23 +2577,10 @@ pub fn attach_remote_job_blocking<F>(
                 poll_errors += 1;
                 let since = *disconnected_since.get_or_insert_with(std::time::Instant::now);
                 let elapsed = since.elapsed();
-                if poll_errors <= 5 || poll_errors.is_multiple_of(5) {
-                    net_log(
-                        "CLIENT",
-                        &format!(
-                            "poll error #{poll_errors} (disconnected {}s) job={job_id} url={status_url}: {err_msg}",
-                            elapsed.as_secs()
-                        ),
-                    );
-                }
                 // Rebuild agent so stale DNS/socket state is cleared after Wi-Fi roam or sleep.
                 poll_agent = short_http_agent(30);
 
                 if cancel.load(Ordering::Relaxed) {
-                    net_log(
-                        "CLIENT",
-                        &format!("user cancelled while disconnected from job={job_id}"),
-                    );
                     let _ = poll_agent.post(&cancel_url).send_empty();
                     clear_pending_remote_job(project_root);
                     on_event(QueueRunEvent::QueueCancelled);
@@ -2859,21 +2622,6 @@ pub fn attach_remote_job_blocking<F>(
                 continue;
             }
         };
-
-        if last_phase != Some(status.summary.phase) {
-            net_log(
-                "CLIENT",
-                &format!(
-                    "job={job_id} phase {:?} -> {:?} (completed={}, failed={}, outputs={})",
-                    last_phase,
-                    status.summary.phase,
-                    status.summary.completed_items,
-                    status.summary.failed_items,
-                    status.outputs.len()
-                ),
-            );
-            last_phase = Some(status.summary.phase);
-        }
 
         // Emit newly generated reference descriptions BEFORE expanded prompts so the client
         // updates input_descriptions first and computes a matching expansion_fingerprint.
@@ -2943,9 +2691,30 @@ pub fn attach_remote_job_blocking<F>(
         }
 
         // Download any newly produced outputs into retained client paths.
+        // Skipped outputs already exist locally on the client, so emit ItemDone immediately
+        // without downloading or creating a duplicate retained copy.
         for out_meta in &status.outputs {
             let key = format!("{}::{}", out_meta.work_item_id, out_meta.rel_path);
             if downloaded_outputs.contains(&key) {
+                continue;
+            }
+            if out_meta.skipped {
+                downloaded_outputs.insert(key.clone());
+                pending.downloaded_keys.push(key);
+                let _ = save_pending_remote_job(project_root, &pending);
+                let local_bytes = fs::metadata(project_root.join(&out_meta.rel_path))
+                    .map(|m| m.len())
+                    .unwrap_or(out_meta.size_bytes);
+                completed_count += 1;
+                on_event(QueueRunEvent::ItemDone {
+                    work_item_id: out_meta.work_item_id.clone(),
+                    output_path: out_meta.rel_path.clone(),
+                    size_bytes: local_bytes,
+                    skipped: true,
+                    elapsed_ms: out_meta.elapsed_ms,
+                    produced_item: Box::new(out_meta.produced_item.clone()),
+                    upstream_items: out_meta.upstream_items.clone(),
+                });
                 continue;
             }
             on_event(QueueRunEvent::ItemStatus {
@@ -2975,7 +2744,7 @@ pub fn attach_remote_job_blocking<F>(
                         work_item_id: out_meta.work_item_id.clone(),
                         output_path: local_rel,
                         size_bytes: written_bytes,
-                        skipped: out_meta.skipped,
+                        skipped: false,
                         elapsed_ms: out_meta.elapsed_ms,
                         produced_item: Box::new(produced_item),
                         upstream_items: out_meta.upstream_items.clone(),
@@ -3003,19 +2772,8 @@ pub fn attach_remote_job_blocking<F>(
 
         if !status.summary.phase.is_active() {
             if all_downloads_ok {
-                net_log(
-                    "CLIENT",
-                    &format!("job={job_id} complete and all outputs downloaded; sending DELETE"),
-                );
                 let _ = poll_agent.delete(&status_url).call();
                 clear_pending_remote_job(project_root);
-            } else {
-                net_log(
-                    "CLIENT",
-                    &format!(
-                        "job={job_id} finished on server but at least one output download failed; skipping DELETE and keeping pending handle for re-attach"
-                    ),
-                );
             }
             if status.summary.phase == JobPhase::Cancelled || cancel_sent {
                 on_event(QueueRunEvent::QueueCancelled);
@@ -3300,5 +3058,109 @@ mod tests {
         server.stop();
         let _ = fs::remove_dir_all(&client_dir);
         let _ = fs::remove_dir_all(&server_stage);
+    }
+
+    #[test]
+    fn skipped_upstream_remote_item_is_not_redownloaded_and_downstream_succeeds() {
+        let client_dir = temp_dir("skipped-chain");
+        let mut handle = Project::create(&client_dir, "Skipped Chain".to_owned()).unwrap();
+        handle.project.system.skip_existing_outputs = true;
+
+        let mut wi1 = WorkItem::new_image("img-1", "Base Shot");
+        wi1.adapter = ModelAdapter::Mock;
+        wi1.model_id = "mock/image".to_owned();
+        wi1.output_path = "outputs/base.png".to_owned();
+
+        let mut wi2 = WorkItem::new_image("img-2", "Downstream Shot");
+        wi2.adapter = ModelAdapter::Mock;
+        wi2.model_id = "mock/image".to_owned();
+        wi2.output_path = "outputs/downstream.png".to_owned();
+        wi2.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::Reference,
+        });
+
+        // Simulate wi1 having already been produced at a retained versioned path (`_r2.png`).
+        fs::create_dir_all(handle.root.join("outputs")).unwrap();
+        let existing_rel = "outputs/base_r2.png";
+        fs::write(handle.root.join(existing_rel), b"EXISTING-IMAGE-BYTES").unwrap();
+        let mut produced_wi1 = wi1.clone();
+        produced_wi1.output_path = existing_rel.to_owned();
+        handle
+            .project
+            .record_output(existing_rel.to_owned(), 20, produced_wi1, Vec::new());
+
+        handle.project.work_items = vec![wi1, wi2];
+        handle.project.save(&handle.root).unwrap();
+
+        let mut steps = crate::queue::plan_execution_with_history(
+            &handle.project.work_items,
+            &handle.project.output_history,
+            &["img-2".to_owned()],
+            true,
+        )
+        .unwrap();
+        crate::queue::annotate_unchanged_steps(
+            &handle.root,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps,
+        );
+        assert_eq!(
+            steps[0].skip_unchanged_output.as_deref(),
+            Some(existing_rel)
+        );
+        assert_eq!(steps[1].skip_unchanged_output, None);
+
+        let node = Arc::new(RwLock::new(LocalNodeSnapshot::default()));
+        let coordinator = JobCoordinator::new(Arc::clone(&node));
+        let mut server = LanServerHandle::start(0, 0, Arc::clone(&node), Arc::clone(&coordinator))
+            .expect("start ephemeral LAN server");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut done_events: Vec<(String, String, bool)> = Vec::new();
+        let mut finished = None;
+
+        run_remote_queue_blocking(
+            &RemoteQueueRequest {
+                server_id: "srv-test",
+                host: "127.0.0.1",
+                port: server.port,
+                server_display_name: "Desktop RTX",
+                project_root: &handle.root,
+                project_name: &handle.project.name,
+                system: &handle.project.system,
+                steps: &steps,
+            },
+            &cancel,
+            |ev| match ev {
+                QueueRunEvent::ItemDone {
+                    work_item_id,
+                    output_path,
+                    skipped,
+                    ..
+                } => done_events.push((work_item_id, output_path, skipped)),
+                QueueRunEvent::QueueFinished { completed, failed } => {
+                    finished = Some((completed, failed));
+                }
+                _ => {}
+            },
+        );
+
+        assert_eq!(finished, Some((2, 0)));
+        assert_eq!(done_events.len(), 2);
+        // Step 1 was skipped: kept its exact existing path and did NOT create a duplicate `_r3.png`.
+        assert_eq!(
+            done_events[0],
+            ("img-1".to_owned(), existing_rel.to_owned(), true)
+        );
+        assert!(!handle.root.join("outputs/base_r3.png").exists());
+        // Step 2 ran on the server using the staged `base_r2.png` and downloaded cleanly.
+        assert_eq!(done_events[1].0, "img-2");
+        assert!(!done_events[1].2);
+        assert!(handle.root.join(&done_events[1].1).is_file());
+
+        server.stop();
+        let _ = fs::remove_dir_all(&client_dir);
     }
 }

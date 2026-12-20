@@ -390,6 +390,11 @@ pub fn pack_job_bundle_to_writer<W: Write>(
         {
             rel_paths.insert(pf.trim().to_owned());
         }
+        if let Some(existing) = &step.skip_unchanged_output
+            && !existing.trim().is_empty()
+        {
+            rel_paths.insert(existing.trim().to_owned());
+        }
         for inp in &step.resolved_inputs {
             // Include every referenced asset file, plus any upstream output that already exists
             // on disk (either not being regenerated in this batch, or usable when skip_existing is on).
