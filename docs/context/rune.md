@@ -6,15 +6,18 @@ Native GPU-rendered Rust UI (`#forbid(unsafe_code)` in apps). Depend on `rune` a
 ## Dependency (`Cargo.toml`)
 
 ```toml
-rune = { git = "https://github.com/anomalyco/rune", rev = "477074258972d2fed0321a2c11b7a625d91f47d7", default-features = true }
+rune = { git = "https://github.com/anomalyco/rune", rev = "477074258972d2fed0321a2c11b7a625d91f47d7", default-features = true, features = ["native-file-dialog", "ogg-audio"] }
 ```
 
 No `[patch.crates-io]` entries needed.
 
 ## Platform runtime libs
 
-- **macOS:** Xcode Command Line Tools only (uses native Metal + AppKit).
-- **Arch Linux:** `sudo pacman -S libxkbcommon wayland` (loaded via `dlopen` at runtime; no `-dev` headers). Headless `--snap` needs no display server.
+- **macOS:** Xcode Command Line Tools only (native Metal + AppKit + AVFoundation).
+- **Arch Linux:** `sudo pacman -S libxkbcommon wayland` (+ optional `gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav` for native MP4 preview).
+- **Ubuntu / Debian:** `sudo apt install libxkbcommon0 libwayland-client0` (+ optional `gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav`).
+- **Windows:** Visual Studio Build Tools (MSVC); native Win32 + Media Foundation.
+- Headless `--snap` and `--tree` require no display server.
 
 ## Minimal app shape
 
@@ -59,7 +62,7 @@ fn main() {
 - One-off work: `rune::task::spawn`. Long-lived workers (e.g., Python subprocess): `rune::task::serve`.
 - Debounced latest-wins queries: `rune::Latest<T>` (wakes `poll` with newest result).
 - 60–120 Hz values without rebuilding `view`: `Live<f32>` (`El::live_opacity`, `El::live_translate`, `El::live_scale`) + `Tx::live_only()`.
-- Slow startup work (spawn worker, network, indexing): defer to `App::on_ready` (runs after frame 1).
+- Slow startup work (spawn worker, network, indexing): kick off inside `AppSpec.setup` via `rune::task::spawn` + `Waker` (never block the first frame).
 - `poll` must return `true` only when visible state changed so idle windows draw nothing.
 - Modal/timed flows: `rune::machine` (`enum State` + `fn step(&mut State, Event) -> Effects<Effect>`).
 - Never do blocking file I/O on the UI thread during frames/input/animation.

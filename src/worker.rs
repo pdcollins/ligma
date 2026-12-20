@@ -93,19 +93,15 @@ pub fn resolve_python_bin(configured: &str) -> String {
             return trimmed.to_owned();
         }
     }
+    if let Some(venv_py) = crate::deps::find_venv_python() {
+        return venv_py.to_string_lossy().into_owned();
+    }
     #[cfg(target_os = "windows")]
     {
-        let win_venv = Path::new(".venv").join("Scripts").join("python.exe");
-        if win_venv.is_file() {
-            return win_venv.to_string_lossy().into_owned();
-        }
         "python".to_owned()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if Path::new(".venv/bin/python").is_file() {
-            return ".venv/bin/python".to_owned();
-        }
         "python3".to_owned()
     }
 }
@@ -315,12 +311,15 @@ impl Drop for ManagedWorker {
     }
 }
 
-/// Executes `steps` in two phases:
-/// 1. **Prompt expansion phase** (if any step has `expand_prompt: true`): starts `llama-server`,
-///    expands all opted-in work item prompts using packaged guides, emits `ItemPromptExpanded`,
-///    then shuts `llama-server` down completely to free GPU VRAM.
+/// Executes `steps` in three VRAM-safe phases (plus automatic post-video audio muxing):
+/// 0. **Vision I2T phase** (`vision_llm.auto_generate_on_queue`): starts `llama-server --mmproj`,
+///    generates target-model-tailored descriptions for uncached image references, then shuts down.
+/// 1. **Prompt expansion phase** (`expand_prompt` / `audio.expand_prompt`): starts `llama-server`,
+///    expands primary and audio prompts using packaged guides, emits `ItemPromptExpanded` /
+///    `ItemAudioPromptExpanded`, then shuts `llama-server` down completely to free GPU VRAM.
 /// 2. **Generation phase**: runs each runnable step inside a managed Python worker process,
-///    streaming JSONL progress/status/done/error events. If an item fails or the Python worker
+///    streaming JSONL progress/status/done/error events (and running post-video `run_audio` +
+///    FFmpeg muxing when `item.audio.enabled` is true). If an item fails or the Python worker
 ///    crashes, records a detailed `ExecutionReport`, skips only downstream dependents of failed
 ///    items, automatically respawns a fresh worker if needed, and continues independent items.
 pub fn run_queue_blocking<F>(
@@ -336,14 +335,14 @@ pub fn run_queue_blocking<F>(
 {
     let mut working_steps: Vec<PlannedStep> = steps.to_vec();
     for step in &mut working_steps {
-        if step.item.adapter != crate::project::ModelAdapter::Mock {
+        // Preserve persisted `adapter` (including `detected_adapter` from `model_index.json`
+        // for custom-named fine-tunes) whenever it is valid for `step.item.kind`.
+        if !step.item.adapter.is_valid_for_kind(step.item.kind) {
             step.item.adapter =
                 crate::project::ModelAdapter::infer_for_model(step.item.kind, &step.item.model_id);
         }
-        if step.item.audio.enabled && step.item.audio.adapter != crate::project::ModelAdapter::Mock
-        {
-            step.item.audio.adapter =
-                crate::project::ModelAdapter::infer_for_audio_model(&step.item.audio.model_id);
+        if step.item.audio.enabled {
+            step.item.audio.adapter = step.item.audio.effective_adapter();
         }
     }
     let mut failed_ids: HashSet<String> = HashSet::new();
@@ -529,13 +528,18 @@ pub fn run_queue_blocking<F>(
             continue;
         }
 
-        // Check if any upstream work item dependency failed.
-        if let Some(failed_dep) = step.resolved_inputs.iter().find_map(|inp| {
-            inp.from_work_item
-                .as_ref()
-                .filter(|dep| failed_ids.contains(*dep))
-                .cloned()
-        }) {
+        // Check if any upstream work item dependency (primary or audio) failed.
+        if let Some(failed_dep) = step
+            .resolved_inputs
+            .iter()
+            .chain(step.audio_resolved_inputs.iter())
+            .find_map(|inp| {
+                inp.from_work_item
+                    .as_ref()
+                    .filter(|dep| failed_ids.contains(*dep))
+                    .cloned()
+            })
+        {
             failed += 1;
             failed_ids.insert(item_id.clone());
             let summary = format!("Skipped because upstream work item `{failed_dep}` failed");
@@ -588,38 +592,12 @@ pub fn run_queue_blocking<F>(
             })
             .collect();
 
-        // If `skip_existing_outputs` is enabled AND Rust verified this work item (plus all
-        // upstream inputs) is identical to a prior recorded run whose output file still exists
-        // on disk, skip it cleanly without touching the Python worker.
-        if let Some(existing_path) = &step.skip_unchanged_output {
-            let size_bytes = std::fs::metadata(project_root.join(existing_path))
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let mut skipped_item = step.item.clone();
-            skipped_item.output_path = existing_path.clone();
-            produced_outputs.insert(item_id.clone(), existing_path.clone());
-            produced_snapshots.insert(item_id.clone(), skipped_item.clone());
-            completed += 1;
-            on_event(QueueRunEvent::ItemDone {
-                work_item_id: item_id,
-                output_path: existing_path.clone(),
-                size_bytes,
-                skipped: true,
-                elapsed_ms: 0,
-                produced_item: Box::new(skipped_item),
-                upstream_items: Vec::new(),
-            });
-            continue;
-        }
-
-        let mut effective_item = step.item.clone();
-        effective_item.output_path =
-            project::allocate_retained_output_path(project_root, &step.item.output_path);
-
-        // Collect transitive upstream snapshots (in topological execution order) for OutputRecord restore.
+        // Collect transitive upstream snapshots (in topological execution order) for OutputRecord
+        // restore across both primary inputs and audio inputs — including for skipped items so
+        // downstream items retain full transitive provenance (`A -> B(skipped) -> C`).
         let mut upstream_items: Vec<WorkItem> = Vec::new();
         let mut seen_up: HashSet<String> = HashSet::new();
-        for inp in &effective_inputs {
+        for inp in effective_inputs.iter().chain(effective_audio_inputs.iter()) {
             if let Some(up_id) = &inp.from_work_item {
                 if let Some(grandparents) = produced_upstreams.get(up_id) {
                     for gp in grandparents {
@@ -635,6 +613,35 @@ pub fn run_queue_blocking<F>(
                 }
             }
         }
+
+        // If `skip_existing_outputs` is enabled AND Rust verified this work item (plus all
+        // upstream inputs) is identical to a prior recorded run whose output file still exists
+        // on disk, skip it cleanly without touching the Python worker.
+        if let Some(existing_path) = &step.skip_unchanged_output {
+            let size_bytes = std::fs::metadata(project_root.join(existing_path))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mut skipped_item = step.item.clone();
+            skipped_item.output_path = existing_path.clone();
+            produced_outputs.insert(item_id.clone(), existing_path.clone());
+            produced_snapshots.insert(item_id.clone(), skipped_item.clone());
+            produced_upstreams.insert(item_id.clone(), upstream_items.clone());
+            completed += 1;
+            on_event(QueueRunEvent::ItemDone {
+                work_item_id: item_id,
+                output_path: existing_path.clone(),
+                size_bytes,
+                skipped: true,
+                elapsed_ms: 0,
+                produced_item: Box::new(skipped_item),
+                upstream_items,
+            });
+            continue;
+        }
+
+        let mut effective_item = step.item.clone();
+        effective_item.output_path =
+            project::allocate_retained_output_path(project_root, &step.item.output_path);
 
         // Lazily spawn (or respawn after a crash) the Python worker.
         if worker.is_none() {
@@ -888,6 +895,15 @@ pub fn run_queue_blocking<F>(
                             let size_bytes = std::fs::metadata(project_root.join(&output_path))
                                 .map(|m| m.len())
                                 .unwrap_or(0);
+                            let extra_paths: Vec<String> = val
+                                .get("extra_output_paths")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| x.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             produced_outputs.insert(item_id.clone(), output_path.clone());
                             let mut snapshot_item = effective_item.clone();
                             snapshot_item.output_path = output_path.clone();
@@ -903,6 +919,23 @@ pub fn run_queue_blocking<F>(
                                 produced_item: Box::new(snapshot_item),
                                 upstream_items: upstream_items.clone(),
                             });
+                            // Record additional batch images (`Num Images > 1`) in output history.
+                            for extra_path in extra_paths {
+                                let extra_size = std::fs::metadata(project_root.join(&extra_path))
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
+                                let mut extra_snap = effective_item.clone();
+                                extra_snap.output_path = extra_path.clone();
+                                on_event(QueueRunEvent::ItemDone {
+                                    work_item_id: item_id.clone(),
+                                    output_path: extra_path,
+                                    size_bytes: extra_size,
+                                    skipped: false,
+                                    elapsed_ms,
+                                    produced_item: Box::new(extra_snap),
+                                    upstream_items: upstream_items.clone(),
+                                });
+                            }
                             break;
                         }
                         "cancelled" => {

@@ -42,31 +42,42 @@ def run_item(
     all_same_audio = len(set(audio_flags)) <= 1
 
     if all_same_audio:
-        concat_list = out_path.with_suffix(".concat.txt")
-        with open(concat_list, "w", encoding="utf-8") as fh:
-            for clip in clips:
-                escaped = str(clip.resolve()).replace("'", "'\\''")
-                fh.write(f"file '{escaped}'\n")
-        subprocess.run(
-            [
-                ffmpeg_bin,
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_list),
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-                str(out_path),
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        concat_list = out_path.with_name(f".{out_path.stem}.concat.txt")
+        try:
+            with open(concat_list, "w", encoding="utf-8") as fh:
+                for clip in clips:
+                    escaped = clip.resolve().as_posix().replace("'", "'\\''")
+                    fh.write(f"file '{escaped}'\n")
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list),
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"ffmpeg concat failed (exit {proc.returncode}): {proc.stderr.strip()}"
+                )
+        finally:
+            try:
+                if concat_list.exists():
+                    concat_list.unlink()
+            except OSError:
+                pass
     else:
         # Mixed silent and audio-bearing clips: synthesize silent audio for silent clips so
         # audio tracks from audio-bearing clips are preserved cleanly across the concatenation.
@@ -107,7 +118,13 @@ def run_item(
             "+faststart",
             str(out_path),
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        proc = subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg mixed-audio concat failed (exit {proc.returncode}): {proc.stderr.strip()}"
+            )
 
     on_progress(2, 2, "Concatenation complete")
     return out_path

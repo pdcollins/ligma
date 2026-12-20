@@ -9,11 +9,13 @@
 mod app;
 mod bundle;
 mod config;
+mod coordinator;
 mod deps;
 mod docs_kb;
 mod hardware;
 mod hf;
 mod icons;
+mod models;
 mod network;
 mod project;
 mod prompt_expand;
@@ -136,8 +138,8 @@ pub(crate) fn default_projects_parent_dir(active: Option<&ProjectHandle>) -> Pat
     {
         return parent.to_path_buf();
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join("Projects");
+    if let Some(home) = crate::config::user_home_dir() {
+        return home.join("Projects");
     }
     PathBuf::from(".")
 }
@@ -216,10 +218,35 @@ fn poll(s: &mut State, dt: f64, _tx: &mut Tx) -> bool {
     changed
 }
 
+fn has_blocking_modal(s: &State) -> bool {
+    s.notice_modal.is_some()
+        || s.delete_project_confirm.is_some()
+        || s.delete_work_item_confirm.is_some()
+        || s.delete_output_confirm.is_some()
+        || s.delete_asset_confirm.is_some()
+        || s.restore_output_modal.is_some()
+        || s.new_project_modal_open
+        || s.clear_outputs_modal_open
+        || s.hf_confirm_delete.is_some()
+        || s.preflight_modal.is_some()
+        || s.tour_open
+}
+
 pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if (ev.mods.cmd || ev.mods.ctrl)
         && matches!(&ev.key, Key::Text(ch) if ch.eq_ignore_ascii_case("s"))
     {
+        if has_blocking_modal(s) {
+            return true;
+        }
+        if s.active_menu == Some(MenuTab::Settings) {
+            if s.settings_edit_mode == crate::workspace::ConfigEditMode::Advanced {
+                s.apply_advanced_settings_json();
+            } else {
+                s.apply_simple_settings();
+            }
+            return true;
+        }
         s.save_current_work();
         return true;
     }
@@ -234,20 +261,9 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
     }
     if ev.key == Key::Escape {
-        if s.renaming_work_item_id.is_some() {
-            s.cancel_rename_work_item();
-            return true;
-        }
-        if s.renaming_output_rel_path.is_some() {
-            s.cancel_rename_output();
-            return true;
-        }
-        if s.context_menu.is_some() {
-            s.context_menu = None;
-            return true;
-        }
-        if s.open_dropdown.is_some() {
-            s.open_dropdown = None;
+        // Strictly matches the top-down z-order rendered in `src/ui/mod.rs`.
+        if s.notice_modal.is_some() {
+            s.notice_modal = None;
             return true;
         }
         if s.delete_project_confirm.is_some() {
@@ -270,28 +286,44 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             s.restore_output_modal = None;
             return true;
         }
-        if s.tour_open {
-            s.finish_welcome_tour();
-            return true;
-        }
-        if s.notice_modal.is_some() {
-            s.notice_modal = None;
+        if s.new_project_modal_open {
+            s.close_new_project_modal();
             return true;
         }
         if s.clear_outputs_modal_open {
             s.clear_outputs_modal_open = false;
             return true;
         }
-        if s.preflight_modal.is_some() {
-            s.preflight_modal = None;
-            return true;
-        }
         if s.hf_confirm_delete.is_some() {
             s.hf_confirm_delete = None;
             return true;
         }
-        if s.new_project_modal_open {
-            s.close_new_project_modal();
+        if s.preflight_modal.is_some() {
+            s.preflight_modal = None;
+            return true;
+        }
+        if s.tour_open {
+            s.finish_welcome_tour();
+            return true;
+        }
+        if s.context_menu.is_some() {
+            s.context_menu = None;
+            return true;
+        }
+        if s.open_dropdown.is_some() {
+            s.open_dropdown = None;
+            return true;
+        }
+        if s.renaming_work_item_id.is_some() {
+            s.cancel_rename_work_item();
+            return true;
+        }
+        if s.renaming_output_rel_path.is_some() {
+            s.cancel_rename_output();
+            return true;
+        }
+        if s.active_menu.is_some() {
+            s.active_menu = None;
             return true;
         }
     }
@@ -299,7 +331,7 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 }
 
 fn main() {
-    rune::set_app_id("dev.ligma.app");
+    rune::set_app_id("dev.pdcollins.ligma");
     rune::run(AppSpec::<State> {
         min_size: Some((720.0, 480.0)),
         setup: Some(setup),

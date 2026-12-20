@@ -1,0 +1,1045 @@
+//! LAN client: UDP server discovery, info probing, on-demand remote Vision/LLM RPCs,
+//! and streaming bundle job submission / re-attachment.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::net::UdpSocket;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::bundle::{self, JobBundleSpec};
+use crate::network::lan_diag::{
+    detect_lan_ipv4_addresses, format_host_port_for_url, local_hostname,
+};
+use crate::network::protocol::{
+    DISCOVERY_MAGIC, DiscoveredServer, DiscoveryBeacon, JOB_SEQ, JobPhase, PendingRemoteJob,
+    RemoteExpandPromptRequest, RemoteExpandPromptResponse, RemoteJobStatus,
+    RemoteVisionDescribeRequest, RemoteVisionDescribeResponse, ServerInfo, SubmitJobResponse,
+    clear_pending_remote_job, save_pending_remote_job,
+};
+use crate::network::server::percent_encode_query;
+use crate::project::{self, SystemConfig};
+use crate::queue::{PlannedStep, WorkItemRunState};
+use crate::worker::QueueRunEvent;
+use crate::workspace::ExecutionReport;
+
+// ---------------------------------------------------------------------------
+// LAN Client: Discovery, Info Probe, and Remote Streaming Execution
+// ---------------------------------------------------------------------------
+
+fn short_http_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .max_idle_connections(0)
+        .build()
+        .into()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn remote_describe_reference(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+    vision_llm: &crate::project::VisionLlmConfig,
+    image_path: &Path,
+    adapter: crate::project::ModelAdapter,
+    ref_idx: usize,
+    role_label: &str,
+) -> Result<String, crate::prompt_expand::ExpansionFailure> {
+    let bytes = fs::read(image_path).map_err(|e| crate::prompt_expand::ExpansionFailure {
+        summary: format!("Failed to read reference image: {e}"),
+        details: image_path.display().to_string(),
+        exit_code: None,
+    })?;
+    let image_ext = image_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_owned();
+    let req = RemoteVisionDescribeRequest {
+        vision_llm: vision_llm.clone(),
+        adapter,
+        ref_idx,
+        role_label: role_label.to_owned(),
+        image_ext,
+        image_b64: crate::prompt_expand::encode_base64(&bytes),
+    };
+    let req_json =
+        serde_json::to_string(&req).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Failed serializing remote vision request: {e}"),
+            details: String::new(),
+            exit_code: None,
+        })?;
+    let url = format!(
+        "http://{}/api/v1/vision-describe",
+        format_host_port_for_url(host, port)
+    );
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(
+            vision_llm.request_timeout_secs.max(180) + 60,
+        )))
+        .build()
+        .new_agent();
+    let mut http_req = agent.post(&url).header("Content-Type", "application/json");
+    if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        http_req = http_req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let mut resp = http_req
+        .send(req_json)
+        .map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Remote Vision LLM request failed: {e}"),
+            details: format!("Target server: {url}"),
+            exit_code: None,
+        })?;
+    let text =
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| crate::prompt_expand::ExpansionFailure {
+                summary: format!("Failed reading remote Vision LLM response: {e}"),
+                details: String::new(),
+                exit_code: None,
+            })?;
+    let parsed: RemoteVisionDescribeResponse =
+        serde_json::from_str(&text).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Invalid JSON from remote Vision LLM: {e}"),
+            details: text.clone(),
+            exit_code: None,
+        })?;
+    if parsed.ok {
+        parsed
+            .description
+            .ok_or_else(|| crate::prompt_expand::ExpansionFailure {
+                summary: "Remote Vision LLM returned empty description".to_owned(),
+                details: String::new(),
+                exit_code: None,
+            })
+    } else {
+        Err(crate::prompt_expand::ExpansionFailure {
+            summary: parsed
+                .summary
+                .unwrap_or_else(|| "Remote Vision LLM failed".to_owned()),
+            details: parsed.details.unwrap_or_default(),
+            exit_code: None,
+        })
+    }
+}
+
+pub fn remote_expand_prompt(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+    local_llm: &crate::project::LocalLlmConfig,
+    item: &crate::project::WorkItem,
+) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
+    remote_expand_prompt_inner(host, port, auth_token, local_llm, item, false)
+}
+
+pub fn remote_expand_audio_prompt(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+    local_llm: &crate::project::LocalLlmConfig,
+    item: &crate::project::WorkItem,
+) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
+    remote_expand_prompt_inner(host, port, auth_token, local_llm, item, true)
+}
+
+fn remote_expand_prompt_inner(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+    local_llm: &crate::project::LocalLlmConfig,
+    item: &crate::project::WorkItem,
+    is_audio: bool,
+) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
+    let req = RemoteExpandPromptRequest {
+        local_llm: local_llm.clone(),
+        item: item.clone(),
+        is_audio,
+    };
+    let req_json =
+        serde_json::to_string(&req).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Failed serializing remote expand request: {e}"),
+            details: String::new(),
+            exit_code: None,
+        })?;
+    let url = format!(
+        "http://{}/api/v1/expand-prompt",
+        format_host_port_for_url(host, port)
+    );
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(
+            local_llm.request_timeout_secs.max(180) + 60,
+        )))
+        .build()
+        .new_agent();
+    let mut http_req = agent.post(&url).header("Content-Type", "application/json");
+    if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        http_req = http_req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let mut resp = http_req
+        .send(req_json)
+        .map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Remote Prompt Expansion request failed: {e}"),
+            details: format!("Target server: {url}"),
+            exit_code: None,
+        })?;
+    let text =
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| crate::prompt_expand::ExpansionFailure {
+                summary: format!("Failed reading remote Prompt Expansion response: {e}"),
+                details: String::new(),
+                exit_code: None,
+            })?;
+    let parsed: RemoteExpandPromptResponse =
+        serde_json::from_str(&text).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Invalid JSON from remote Prompt Expansion: {e}"),
+            details: text.clone(),
+            exit_code: None,
+        })?;
+    if parsed.ok {
+        Ok(crate::prompt_expand::ExpandedPromptResult {
+            prompt: parsed.prompt.unwrap_or_default(),
+            negative_prompt: parsed.negative_prompt,
+        })
+    } else {
+        Err(crate::prompt_expand::ExpansionFailure {
+            summary: parsed
+                .summary
+                .unwrap_or_else(|| "Remote Prompt Expansion failed".to_owned()),
+            details: parsed.details.unwrap_or_default(),
+            exit_code: None,
+        })
+    }
+}
+
+/// Fetches full `ServerInfo` (hardware, dependencies, cached models, queue) from a LAN server.
+pub fn fetch_server_info(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+) -> Result<ServerInfo, String> {
+    let url = format!(
+        "http://{}/api/v1/info",
+        format_host_port_for_url(host, port)
+    );
+    let agent = short_http_agent(8);
+    let mut req = agent.get(&url);
+    if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let mut resp = req
+        .call()
+        .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed reading server response: {e}"))?;
+    serde_json::from_str::<ServerInfo>(&body)
+        .map_err(|e| format!("Invalid server info JSON from {host}:{port}: {e}"))
+}
+
+/// Broadcasts UDP discovery packets on the LAN and probes responding `ligma` servers.
+pub fn discover_lan_servers(discovery_port: u16) -> Vec<DiscoveredServer> {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+
+    let mut targets = vec![
+        format!("255.255.255.255:{discovery_port}"),
+        format!("127.0.0.1:{discovery_port}"),
+    ];
+    // Also send to subnet broadcast for each detected /24 LAN interface.
+    for ip in detect_lan_ipv4_addresses() {
+        let parts: Vec<&str> = ip.split('.').collect();
+        if parts.len() == 4 {
+            targets.push(format!(
+                "{}.{}.{}.255:{discovery_port}",
+                parts[0], parts[1], parts[2]
+            ));
+        }
+    }
+
+    for target in &targets {
+        let _ = sock.send_to(DISCOVERY_MAGIC, target);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+    let mut by_id: HashMap<String, (String, DiscoveryBeacon)> = HashMap::new();
+    let mut buf = [0u8; 2048];
+
+    while std::time::Instant::now() < deadline {
+        if let Ok((n, peer)) = sock.recv_from(&mut buf)
+            && let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..n])
+        {
+            let peer_ip = peer.ip().to_string();
+            let replace = match by_id.get(&beacon.server_id) {
+                None => true,
+                // Prefer non-loopback LAN IP when both 127.0.0.1 and LAN reply.
+                Some((existing_ip, _)) => existing_ip == "127.0.0.1" && peer_ip != "127.0.0.1",
+            };
+            if replace {
+                by_id.insert(beacon.server_id.clone(), (peer_ip, beacon));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_id.len());
+    for (_, (host, beacon)) in by_id {
+        let port = beacon.port;
+        let info = fetch_server_info(&host, port, None).ok();
+        out.push(DiscoveredServer {
+            host,
+            port,
+            beacon,
+            info,
+        });
+    }
+    out.sort_by(|a, b| a.beacon.server_name.cmp(&b.beacon.server_name));
+    out
+}
+
+/// Parses user-entered `host`, `host:port`, `[ipv6]:port`, or bare `ipv6` text into `(host, port)`.
+pub fn parse_host_and_port(input: &str, default_port: u16) -> Result<(String, u16), String> {
+    let trimmed = input
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter a server hostname or IP address".to_owned());
+    }
+    // Bracketed IPv6: `[::1]:47820` or `[::1]`
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once(']') else {
+            return Err("Unclosed IPv6 bracket `[`".to_owned());
+        };
+        if h.is_empty() {
+            return Err("Enter a server hostname or IP address".to_owned());
+        }
+        if let Some(p) = after.strip_prefix(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port `{p}`"))?;
+            return Ok((h.to_owned(), port));
+        }
+        if !after.is_empty() {
+            return Err(format!(
+                "Unexpected characters `{after}` after IPv6 address"
+            ));
+        }
+        return Ok((h.to_owned(), default_port));
+    }
+    // Bare IPv6 address (contains 2+ colons): treat entire string as host with `default_port`.
+    if trimmed.bytes().filter(|&b| b == b':').count() >= 2 {
+        return Ok((trimmed.to_owned(), default_port));
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':')
+        && !h.is_empty()
+    {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port `{p}`"))?;
+        return Ok((h.to_owned(), port));
+    }
+    Ok((trimmed.to_owned(), default_port))
+}
+
+fn sleep_cancelable(dur: Duration, cancel: &AtomicBool) {
+    let deadline = std::time::Instant::now() + dur;
+    while std::time::Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn download_remote_output(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+    job_id: &str,
+    remote_rel_path: &str,
+    expected_size_bytes: u64,
+    local_dest_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    let encoded = percent_encode_query(remote_rel_path);
+    let url = format!(
+        "http://{}/api/v1/jobs/{job_id}/output?path={encoded}",
+        format_host_port_for_url(host, port)
+    );
+    if let Some(parent) = local_dest_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating local output dir: {e}"))?;
+    }
+
+    let mut part_name = local_dest_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("output"));
+    part_name.push(".part");
+    let part_path = local_dest_path.with_file_name(part_name);
+
+    const MAX_ATTEMPTS: usize = 10;
+    let mut last_err = String::new();
+
+    for attempt in 1..=MAX_ATTEMPTS {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&part_path);
+            return Err("Download cancelled".to_owned());
+        }
+
+        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let resume_from = if existing_len > 0
+            && (expected_size_bytes == 0 || existing_len < expected_size_bytes)
+        {
+            existing_len
+        } else {
+            0
+        };
+
+        let agent = short_http_agent(600);
+        let mut req = agent.get(&url);
+        if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let req = if resume_from > 0 {
+            req.header("Range", format!("bytes={resume_from}-"))
+        } else {
+            req
+        };
+
+        match req.call() {
+            Ok(mut resp) => {
+                let status_code = resp.status().as_u16();
+                let (file_res, base_offset) = if status_code == 206 && resume_from > 0 {
+                    (
+                        fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&part_path),
+                        resume_from,
+                    )
+                } else {
+                    (File::create(&part_path), 0)
+                };
+                let file = match file_res {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return Err(format!("Failed opening local temp file: {e}"));
+                    }
+                };
+                let mut out = BufWriter::new(file);
+                let mut body_reader = resp.body_mut().as_reader();
+                match io::copy(&mut body_reader, &mut out)
+                    .and_then(|written| out.flush().map(|()| written))
+                {
+                    Ok(written) => {
+                        drop(out);
+                        let total_len = base_offset.saturating_add(written);
+                        if expected_size_bytes > 0 && total_len < expected_size_bytes {
+                            last_err = format!(
+                                "Truncated download for `{remote_rel_path}`: received {total_len}/{expected_size_bytes} bytes"
+                            );
+                        } else {
+                            fs::rename(&part_path, local_dest_path).map_err(|e| {
+                                format!("Failed finalizing downloaded output file: {e}")
+                            })?;
+                            return Ok(total_len);
+                        }
+                    }
+                    Err(e) => {
+                        let partial_now = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                        last_err = format!(
+                            "Failed streaming output `{remote_rel_path}` (at {partial_now} bytes): {e}"
+                        );
+                    }
+                }
+            }
+            Err(ureq::Error::StatusCode(404)) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!(
+                    "Output `{remote_rel_path}` was not found on server (404)"
+                ));
+            }
+            Err(e) => {
+                last_err = format!("Failed downloading `{remote_rel_path}` from server: {e}");
+            }
+        }
+
+        if attempt < MAX_ATTEMPTS {
+            let backoff_secs = (1u64 << (attempt.min(4))).min(15);
+            sleep_cancelable(Duration::from_secs(backoff_secs), cancel);
+        }
+    }
+
+    let _ = fs::remove_file(&part_path);
+    Err(last_err)
+}
+
+/// Parameters for executing a planned project batch on a remote LAN `ligma` server.
+pub struct RemoteQueueRequest<'a> {
+    pub server_id: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+    pub auth_token: Option<&'a str>,
+    pub server_display_name: &'a str,
+    pub project_root: &'a Path,
+    pub project_name: &'a str,
+    pub system: &'a SystemConfig,
+    pub steps: &'a [PlannedStep],
+}
+
+/// Bundles a queued batch of work items, submits them to a connected LAN `ligma` server,
+/// persists the pending job handle, and attaches to stream progress and download outputs.
+pub fn run_remote_queue_blocking<F>(
+    req: &RemoteQueueRequest<'_>,
+    cancel: &Arc<AtomicBool>,
+    mut on_event: F,
+) where
+    F: FnMut(QueueRunEvent),
+{
+    let host = req.host;
+    let port = req.port;
+    let server_display_name = req.server_display_name;
+    let project_root = req.project_root;
+    let project_name = req.project_name;
+    let system = req.system;
+    let steps = req.steps;
+    let fail_all = |summary: String, details: String, on_event: &mut F| {
+        for step in steps {
+            let report = ExecutionReport {
+                work_item_id: step.item.id.clone(),
+                work_item_name: step.item.name.clone(),
+                stage: format!("Remote Server ({server_display_name})"),
+                summary: summary.clone(),
+                details: details.clone(),
+                exit_code: None,
+            };
+            on_event(QueueRunEvent::ItemFailed {
+                work_item_id: step.item.id.clone(),
+                message: summary.clone(),
+                report,
+            });
+        }
+        on_event(QueueRunEvent::QueueFinished {
+            completed: 0,
+            failed: steps.len(),
+        });
+    };
+
+    if let Some(first) = steps.first() {
+        on_event(QueueRunEvent::ItemStatus {
+            work_item_id: first.item.id.clone(),
+            message: format!("Bundling inputs for {server_display_name}..."),
+        });
+    }
+
+    let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_bundle = std::env::temp_dir().join(format!(
+        "ligma-client-job-{}-{seq}.ligma-bundle",
+        std::process::id()
+    ));
+
+    let spec = JobBundleSpec {
+        project_name: project_name.to_owned(),
+        client_name: local_hostname(),
+        system: system.clone(),
+        steps: steps.to_vec(),
+    };
+
+    if let Err(err) = bundle::pack_job_bundle_to_file(project_root, &spec, &tmp_bundle) {
+        let _ = fs::remove_file(&tmp_bundle);
+        fail_all(
+            "Failed to package work items into job bundle".to_owned(),
+            err.to_string(),
+            &mut on_event,
+        );
+        return;
+    }
+
+    if let Some(first) = steps.first() {
+        on_event(QueueRunEvent::ItemStatus {
+            work_item_id: first.item.id.clone(),
+            message: format!("Uploading bundle to {server_display_name}..."),
+        });
+    }
+
+    let upload_file = match File::open(&tmp_bundle) {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_bundle);
+            fail_all(
+                "Failed to open temporary job bundle".to_owned(),
+                err.to_string(),
+                &mut on_event,
+            );
+            return;
+        }
+    };
+
+    let submit_url = format!(
+        "http://{}/api/v1/jobs",
+        format_host_port_for_url(host, port)
+    );
+    let submit_agent = short_http_agent(300);
+    let mut submit_req = submit_agent
+        .post(&submit_url)
+        .header("Content-Type", "application/octet-stream");
+    if let Some(tok) = req.auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        submit_req = submit_req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let submit_res = submit_req.send(upload_file);
+    let _ = fs::remove_file(&tmp_bundle);
+
+    let job_id = match submit_res {
+        Ok(mut resp) => match resp
+            .body_mut()
+            .read_to_string()
+            .ok()
+            .and_then(|s| serde_json::from_str::<SubmitJobResponse>(&s).ok())
+        {
+            Some(parsed) => parsed.job_id,
+            None => {
+                fail_all(
+                    format!("Invalid response submitting job to {server_display_name}"),
+                    "Server returned unexpected response for POST /api/v1/jobs".to_owned(),
+                    &mut on_event,
+                );
+                return;
+            }
+        },
+        Err(err) => {
+            fail_all(
+                format!("Could not connect to server {server_display_name} ({host}:{port})"),
+                err.to_string(),
+                &mut on_event,
+            );
+            return;
+        }
+    };
+
+    let submitted_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let pending = PendingRemoteJob {
+        job_id,
+        server_id: req.server_id.to_owned(),
+        server_name: server_display_name.to_owned(),
+        host: host.to_owned(),
+        port,
+        auth_token: req.auth_token.map(str::to_owned),
+        project_name: project_name.to_owned(),
+        steps: steps.to_vec(),
+        downloaded_keys: Vec::new(),
+        submitted_at_unix,
+    };
+    let _ = save_pending_remote_job(project_root, &pending);
+
+    attach_remote_job_blocking(pending, project_root, cancel, on_event);
+}
+
+/// Attaches to an already-submitted remote LAN job (either right after submission or after
+/// re-opening a project / recovering from a disconnect), streams live progress and reports,
+/// downloads completed outputs with HTTP Range resume, and only cleans up the server job
+/// once all outputs are safely downloaded locally.
+pub fn attach_remote_job_blocking<F>(
+    mut pending: PendingRemoteJob,
+    project_root: &Path,
+    cancel: &Arc<AtomicBool>,
+    mut on_event: F,
+) where
+    F: FnMut(QueueRunEvent),
+{
+    let host = pending.host.clone();
+    let port = pending.port;
+    let auth_token = pending.auth_token.clone();
+    let job_id = pending.job_id.clone();
+    let server_display_name = pending.server_name.clone();
+    let steps = pending.steps.clone();
+
+    let host_port = format_host_port_for_url(&host, port);
+    let status_url = format!("http://{host_port}/api/v1/jobs/{job_id}");
+    let cancel_url = format!("http://{host_port}/api/v1/jobs/{job_id}/cancel");
+
+    let mut poll_agent = short_http_agent(30);
+    let mut last_states: BTreeMap<String, WorkItemRunState> = BTreeMap::new();
+    let mut emitted_ref_descs: BTreeSet<(String, usize, String)> = BTreeSet::new();
+    let mut emitted_expanded: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_audio_expanded: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_failed: BTreeSet<String> = BTreeSet::new();
+    let mut downloaded_outputs: BTreeSet<String> =
+        pending.downloaded_keys.iter().cloned().collect();
+    let mut cancel_sent = false;
+    let mut completed_count = downloaded_outputs.len();
+    let mut failed_count = 0usize;
+    let mut all_downloads_ok = true;
+    let mut poll_errors = 0usize;
+    let mut disconnected_since: Option<std::time::Instant> = None;
+
+    let fail_remaining = |summary: String,
+                          details: String,
+                          emitted_failed: &BTreeSet<String>,
+                          downloaded_outputs: &BTreeSet<String>,
+                          completed_count: usize,
+                          mut failed_count: usize,
+                          on_event: &mut F| {
+        for step in &steps {
+            let already_done = downloaded_outputs
+                .iter()
+                .any(|k| k.starts_with(&format!("{}::", step.item.id)));
+            if already_done || emitted_failed.contains(&step.item.id) {
+                continue;
+            }
+            failed_count += 1;
+            let report = ExecutionReport {
+                work_item_id: step.item.id.clone(),
+                work_item_name: step.item.name.clone(),
+                stage: format!("Remote Server ({server_display_name})"),
+                summary: summary.clone(),
+                details: details.clone(),
+                exit_code: None,
+            };
+            on_event(QueueRunEvent::ItemFailed {
+                work_item_id: step.item.id.clone(),
+                message: summary.clone(),
+                report,
+            });
+        }
+        on_event(QueueRunEvent::QueueFinished {
+            completed: completed_count,
+            failed: failed_count,
+        });
+    };
+
+    loop {
+        if cancel.load(Ordering::Relaxed) && !cancel_sent {
+            let mut req = poll_agent.post(&cancel_url);
+            if let Some(tok) = auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                req = req.header("Authorization", format!("Bearer {tok}"));
+            }
+            let _ = req.send_empty();
+            cancel_sent = true;
+        }
+
+        let mut get_req = poll_agent.get(&status_url);
+        if let Some(tok) = auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            get_req = get_req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let poll_res: Result<RemoteJobStatus, (bool, String)> = match get_req.call() {
+            Ok(mut r) => match r.body_mut().read_to_string() {
+                Ok(s) => serde_json::from_str::<RemoteJobStatus>(&s)
+                    .map_err(|e| (false, format!("Invalid status JSON: {e}"))),
+                Err(e) => Err((false, format!("Failed reading status body: {e}"))),
+            },
+            Err(ureq::Error::StatusCode(404)) => Err((
+                true,
+                format!(
+                    "Job `{job_id}` no longer exists on {server_display_name} (server may have restarted or cleared finished jobs)."
+                ),
+            )),
+            Err(e) => Err((false, e.to_string())),
+        };
+
+        let status: RemoteJobStatus = match poll_res {
+            Ok(st) => {
+                poll_errors = 0;
+                disconnected_since = None;
+                st
+            }
+            Err((fatal, err_msg)) => {
+                if fatal {
+                    clear_pending_remote_job(project_root);
+                    fail_remaining(
+                        format!("Server {server_display_name} lost job `{job_id}`"),
+                        err_msg,
+                        &emitted_failed,
+                        &downloaded_outputs,
+                        completed_count,
+                        failed_count,
+                        &mut on_event,
+                    );
+                    return;
+                }
+                poll_errors += 1;
+                let since = *disconnected_since.get_or_insert_with(std::time::Instant::now);
+                let elapsed = since.elapsed();
+                // Rebuild agent so stale DNS/socket state is cleared after Wi-Fi roam or sleep.
+                poll_agent = short_http_agent(30);
+
+                if cancel.load(Ordering::Relaxed) {
+                    let mut req = poll_agent.post(&cancel_url);
+                    if let Some(tok) = auth_token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        req = req.header("Authorization", format!("Bearer {tok}"));
+                    }
+                    let _ = req.send_empty();
+                    clear_pending_remote_job(project_root);
+                    on_event(QueueRunEvent::QueueCancelled);
+                    return;
+                }
+                if (poll_errors == 1 || poll_errors.is_multiple_of(5))
+                    && let Some(active_id) = steps
+                        .iter()
+                        .map(|s| s.item.id.as_str())
+                        .find(|id| {
+                            matches!(last_states.get(*id), Some(WorkItemRunState::Running { .. }))
+                        })
+                        .or_else(|| steps.first().map(|s| s.item.id.as_str()))
+                {
+                    let elapsed_s = elapsed.as_secs();
+                    let msg = if elapsed_s >= 5 {
+                        format!(
+                            "[{server_display_name}] Reconnecting ({elapsed_s}s, attempt {poll_errors}) — server continues rendering..."
+                        )
+                    } else {
+                        format!(
+                            "[{server_display_name}] Connection interrupted — reconnecting (attempt {poll_errors})..."
+                        )
+                    };
+                    on_event(QueueRunEvent::ItemStatus {
+                        work_item_id: active_id.to_owned(),
+                        message: msg,
+                    });
+                }
+                // Exponential backoff: 500ms -> 5s, rising to 10s after 2 minutes offline.
+                // Never gives up automatically; user can cancel anytime.
+                let cap_ms = if elapsed >= Duration::from_secs(120) {
+                    10_000
+                } else {
+                    5_000
+                };
+                let backoff_ms = (500u64 << (poll_errors.saturating_sub(1).min(4))).min(cap_ms);
+                sleep_cancelable(Duration::from_millis(backoff_ms), cancel);
+                continue;
+            }
+        };
+
+        // Emit newly generated reference descriptions BEFORE expanded prompts so the client
+        // updates input_descriptions first and computes a matching expansion_fingerprint.
+        for r in &status.reference_descriptions {
+            if emitted_ref_descs.insert((
+                r.work_item_id.clone(),
+                r.input_idx,
+                r.description.clone(),
+            )) {
+                on_event(QueueRunEvent::ItemReferenceDescribed {
+                    work_item_id: r.work_item_id.clone(),
+                    input_idx: r.input_idx,
+                    description: r.description.clone(),
+                    source_hash: r.source_hash.clone(),
+                });
+            }
+        }
+
+        // Emit newly expanded prompts.
+        for (id, (exp, exp_neg)) in &status.expanded_prompts {
+            if emitted_expanded.insert(id.clone()) {
+                on_event(QueueRunEvent::ItemPromptExpanded {
+                    work_item_id: id.clone(),
+                    expanded_prompt: exp.clone(),
+                    expanded_negative_prompt: exp_neg.clone(),
+                });
+            }
+        }
+        for (id, (exp, exp_neg)) in &status.expanded_audio_prompts {
+            if emitted_audio_expanded.insert(id.clone()) {
+                on_event(QueueRunEvent::ItemAudioPromptExpanded {
+                    work_item_id: id.clone(),
+                    expanded_prompt: exp.clone(),
+                    expanded_negative_prompt: exp_neg.clone(),
+                });
+            }
+        }
+
+        // Emit state transitions & live step progress.
+        for (id, st) in &status.item_states {
+            if last_states.get(id) != Some(st) {
+                last_states.insert(id.clone(), st.clone());
+                if let WorkItemRunState::Running {
+                    step,
+                    total,
+                    message,
+                } = st
+                {
+                    if *total > 0 {
+                        on_event(QueueRunEvent::ItemProgress {
+                            work_item_id: id.clone(),
+                            step: *step,
+                            total: *total,
+                            message: message.clone(),
+                        });
+                    } else {
+                        on_event(QueueRunEvent::ItemStatus {
+                            work_item_id: id.clone(),
+                            message: format!("[{server_display_name}] {message}"),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Emit failure reports.
+        for (id, report) in &status.reports {
+            if emitted_failed.insert(id.clone()) {
+                failed_count += 1;
+                on_event(QueueRunEvent::ItemFailed {
+                    work_item_id: id.clone(),
+                    message: report.summary.clone(),
+                    report: report.clone(),
+                });
+            }
+        }
+
+        // Download any newly produced outputs into retained client paths.
+        // Skipped outputs already exist locally on the client, so emit ItemDone immediately
+        // without downloading or creating a duplicate retained copy.
+        for out_meta in &status.outputs {
+            let key = format!("{}::{}", out_meta.work_item_id, out_meta.rel_path);
+            if downloaded_outputs.contains(&key) {
+                continue;
+            }
+            // Validate remote output relative path so a compromised server cannot traverse outside `project_root`.
+            if let Err(err) = bundle::validate_bundle_rel_path(&out_meta.rel_path) {
+                all_downloads_ok = false;
+                failed_count += 1;
+                let msg = format!(
+                    "Rejected unsafe remote output path `{}`: {err}",
+                    out_meta.rel_path
+                );
+                let report = ExecutionReport {
+                    work_item_id: out_meta.work_item_id.clone(),
+                    work_item_name: out_meta.produced_item.name.clone(),
+                    stage: format!("Output Download ({server_display_name})"),
+                    summary: "Rejected unsafe output path from remote server".to_owned(),
+                    details: msg.clone(),
+                    exit_code: None,
+                };
+                on_event(QueueRunEvent::ItemFailed {
+                    work_item_id: out_meta.work_item_id.clone(),
+                    message: msg,
+                    report,
+                });
+                continue;
+            }
+            if out_meta.skipped {
+                downloaded_outputs.insert(key.clone());
+                pending.downloaded_keys.push(key);
+                let _ = save_pending_remote_job(project_root, &pending);
+                let local_bytes = fs::metadata(project_root.join(&out_meta.rel_path))
+                    .map(|m| m.len())
+                    .unwrap_or(out_meta.size_bytes);
+                completed_count += 1;
+                on_event(QueueRunEvent::ItemDone {
+                    work_item_id: out_meta.work_item_id.clone(),
+                    output_path: out_meta.rel_path.clone(),
+                    size_bytes: local_bytes,
+                    skipped: true,
+                    elapsed_ms: out_meta.elapsed_ms,
+                    produced_item: Box::new(out_meta.produced_item.clone()),
+                    upstream_items: out_meta.upstream_items.clone(),
+                });
+                continue;
+            }
+            on_event(QueueRunEvent::ItemStatus {
+                work_item_id: out_meta.work_item_id.clone(),
+                message: format!("Downloading output from {server_display_name}..."),
+            });
+            let local_rel =
+                project::allocate_retained_output_path(project_root, &out_meta.rel_path);
+            let local_abs = project_root.join(&local_rel);
+            match download_remote_output(
+                &host,
+                port,
+                auth_token.as_deref(),
+                &job_id,
+                &out_meta.rel_path,
+                out_meta.size_bytes,
+                &local_abs,
+                cancel,
+            ) {
+                Ok(written_bytes) => {
+                    downloaded_outputs.insert(key.clone());
+                    pending.downloaded_keys.push(key);
+                    let _ = save_pending_remote_job(project_root, &pending);
+                    let mut produced_item = out_meta.produced_item.clone();
+                    produced_item.output_path = local_rel.clone();
+                    completed_count += 1;
+                    on_event(QueueRunEvent::ItemDone {
+                        work_item_id: out_meta.work_item_id.clone(),
+                        output_path: local_rel,
+                        size_bytes: written_bytes,
+                        skipped: false,
+                        elapsed_ms: out_meta.elapsed_ms,
+                        produced_item: Box::new(produced_item),
+                        upstream_items: out_meta.upstream_items.clone(),
+                    });
+                }
+                Err(err) => {
+                    all_downloads_ok = false;
+                    failed_count += 1;
+                    let report = ExecutionReport {
+                        work_item_id: out_meta.work_item_id.clone(),
+                        work_item_name: out_meta.produced_item.name.clone(),
+                        stage: format!("Output Download ({server_display_name})"),
+                        summary: "Failed to download generated output from server (output retained on server for retry)".to_owned(),
+                        details: err.clone(),
+                        exit_code: None,
+                    };
+                    on_event(QueueRunEvent::ItemFailed {
+                        work_item_id: out_meta.work_item_id.clone(),
+                        message: err,
+                        report,
+                    });
+                }
+            }
+        }
+
+        if !status.summary.phase.is_active() {
+            if all_downloads_ok {
+                let mut del_req = poll_agent.delete(&status_url);
+                if let Some(tok) = auth_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    del_req = del_req.header("Authorization", format!("Bearer {tok}"));
+                }
+                let _ = del_req.call();
+                clear_pending_remote_job(project_root);
+            }
+            if status.summary.phase == JobPhase::Cancelled || cancel_sent {
+                on_event(QueueRunEvent::QueueCancelled);
+            } else {
+                on_event(QueueRunEvent::QueueFinished {
+                    completed: completed_count,
+                    failed: failed_count,
+                });
+            }
+            return;
+        }
+
+        sleep_cancelable(Duration::from_millis(750), cancel);
+    }
+}

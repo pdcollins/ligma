@@ -1,13 +1,13 @@
 # AGENTS.md — ligma
 
-Local Image Generation and Media Application. Native Rust GPU-rendered UI built with Rune (`github.com/anomalyco/rune`) orchestrating PyTorch/diffusers (`FLUX.2-klein`, `Ideogram-4.6`, `Qwen-Image-Edit`, `Wan 2.2`), local Vision I2T & LLM prompt expansion (`llama-server`), `.ligma-bundle` archives, and LAN client/server offloading.
+Local Image Generation and Media Application. Native Rust GPU-rendered UI built with Rune (`github.com/anomalyco/rune`) orchestrating PyTorch/diffusers across 23 image, video, and audio adapters (`FLUX.2/1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL/3.5/1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`, `HunyuanVideo`, `CogVideoX`, `MMAudio`, `Stable Audio`, `AudioLDM 2`, `MusicGen`, `TangoFlux`, `Bark`), local Vision I2T & LLM prompt expansion (`llama-server`), `.ligma-bundle` archives, and authenticated LAN client/server offloading.
 
 ## Start here (short-context LLMs)
 
 Do not load everything at once. Read only the compact reference files you need in [`docs/context/`](docs/context/README.md):
 
 **Playbooks & Touch-Point Checklists (read first for these tasks):**
-- **Adding new model(s) (`X`, `Y`, `Z`):** [`docs/context/adding-models.md`](docs/context/adding-models.md) — exact end-to-end touch points (distilled context docs, Rust `ModelAdapter`/presets/preflight/HF cache, `prompt_expand.rs`, Python worker adapter, UI/KB, README/deps/changelog).
+- **Adding new model(s) (`X`, `Y`, `Z`):** [`docs/context/adding-models.md`](docs/context/adding-models.md) — exact end-to-end touch points (distilled context docs, `src/models.rs` + `src/project.rs` + `src/workspace.rs` + `src/hardware.rs` + `src/prompt_expand/` + `src/hf/suggested.rs`, Python worker adapter, UI/KB, README/deps/changelog).
 - **Adding features, changing UI, or polishing the repo:** [`docs/context/repo-polish-checklist.md`](docs/context/repo-polish-checklist.md) — touch-point matrix, headless screenshot & `tour.gif` refresh recipe, privacy hygiene, and verification commands.
 
 **Core UI, Rust & Worker:**
@@ -36,7 +36,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/prompt-engineering.md`](docs/context/prompt-engineering.md) — Cross-model image prompting across all supported image adapters.
 - [`docs/context/ideogram-4.6-json.md`](docs/context/ideogram-4.6-json.md) — Ideogram 4.6 T2I & edit JSON schemas (`bbox` 0–1000 grid), validator, NL→JSON system prompt.
 - [`docs/context/wan22-prompting.md`](docs/context/wan22-prompting.md) — Wan 2.2 TI2V/I2V 4-layer prompt formula, negative prompts, multi-clip continuity.
-- [`docs/context/video-prompting.md`](docs/context/video-prompting.md) — Cross-model video prompting for LTX-2.x (with audio cues), LTX-Video, HunyuanVideo-1.5, and CogVideoX.
+- [`docs/context/video-prompting.md`](docs/context/video-prompting.md) — Cross-model video prompting for MiniMax-H3, LTX-2.x (with audio cues), LTX-Video, HunyuanVideo-1.5, and CogVideoX.
 - [`docs/context/audio-prompting.md`](docs/context/audio-prompting.md) — Cross-model audio prompting for Foley, ambience, music, and speech.
 
 Overview: [`docs/architecture.md`](docs/architecture.md). Dependencies & install guide: [`docs/dependencies.md`](docs/dependencies.md). Changelog: [`CHANGELOG.md`](CHANGELOG.md).

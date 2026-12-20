@@ -16,6 +16,7 @@ use crate::icons::{
     ICON_VOLUME, ICON_VOLUME_LOW, ICON_VOLUME_MUTE, ICON_ZOOM_IN, ICON_ZOOM_OUT,
 };
 use crate::network::JobPhase;
+use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{secondary_button, tip};
 use crate::workspace::PreviewContent;
 use crate::{ContextMenuState, ContextMenuTarget, LigmaDragItem, RenameOutputSource, State};
@@ -511,6 +512,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         .center()
                         .child(
                             col()
+                                .max_w(440.0)
                                 .padding(16.0)
                                 .gap(6.0)
                                 .radius(radius::MD)
@@ -519,11 +521,12 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                 .cursor(Cursor::Grab)
                                 .drag_payload(drag_payload)
                                 .drag_preview_label(format!("Video: {fname}"))
-                                .child(text(title).font(type_::LABEL).color(t.text))
+                                .child(text(title).font(type_::LABEL).color(t.text).wrap())
                                 .child(
                                     text(rel_path.clone())
                                         .font(type_::MONO_CAPTION)
-                                        .color(accent),
+                                        .color(accent)
+                                        .wrap(),
                                 )
                                 .child(
                                     text(format!("File size: {}", cache::format_bytes(*bytes_len)))
@@ -546,9 +549,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                     )),
                                 ),
                         );
-                    body_col = body_col
-                        .child(card)
-                        .child(media_transport_bar(s, None, true, t, accent));
+                    body_col = body_col.child(card);
                     tip(
                         body_col,
                         tips,
@@ -1204,8 +1205,13 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         .iter()
         .chain(s.remote_queue.iter())
         .filter(|j| j.phase.is_active())
-        .count();
+        .count()
+        + usize::from(s.on_demand_gpu_task.is_some());
     let total_queue_jobs = s.coordinator_queue.len() + s.remote_queue.len();
+    let has_failed_items = s
+        .work_item_states
+        .values()
+        .any(|st| matches!(st, WorkItemRunState::Failed { .. }));
     let has_finished = s
         .coordinator_queue
         .iter()
@@ -1214,11 +1220,11 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         || !s.work_item_reports.is_empty();
 
     let header_title = if active_count > 0 {
-        format!("WORKING QUEUE ({active_count} active)")
+        format!("QUEUE ({active_count} active)")
     } else if let Some(srv) = &s.lan_server {
-        format!("WORKING QUEUE · LAN :{}", srv.port)
+        format!("QUEUE · LAN :{}", srv.port)
     } else if total_queue_jobs > 0 {
-        format!("WORKING QUEUE ({total_queue_jobs})")
+        format!("QUEUE ({total_queue_jobs})")
     } else {
         "WORKING QUEUE".to_owned()
     };
@@ -1271,6 +1277,19 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
     };
 
     let mut header_actions = row().items_center().gap(6.0);
+    if has_failed_items && !s.is_gpu_busy() {
+        header_actions = header_actions.child(tip(
+            secondary_button(
+                "working-queue-retry-failed-btn",
+                "Retry Failed",
+                t,
+                accent,
+                |s: &mut State| s.spawn_retry_failed_work_items(),
+            ),
+            tips,
+            "Re-run only the failed work items in this project",
+        ));
+    }
     if has_finished {
         header_actions = header_actions.child(tip(
             secondary_button(
@@ -1316,7 +1335,48 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         .py(8.0)
         .gap(6.0);
 
-    if s.coordinator_queue.is_empty() && s.remote_queue.is_empty() && s.work_item_reports.is_empty()
+    if let Some(task_label) = &s.on_demand_gpu_task {
+        list = list.child(
+            row()
+                .key("working-queue-ondemand-task")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(radius::SM)
+                .fill(t.card)
+                .border(1.0, accent.alpha(0.55))
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .fill(accent.alpha(0.18))
+                                .child(text("LLM").font(type_::MONO_CAPTION).color(accent)),
+                        )
+                        .child(
+                            text(task_label.clone())
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                ),
+        );
+    }
+
+    if s.coordinator_queue.is_empty()
+        && s.remote_queue.is_empty()
+        && s.work_item_reports.is_empty()
+        && s.on_demand_gpu_task.is_none()
     {
         let empty_msg = if let Some(srv) = &s.lan_server {
             format!(
@@ -1349,9 +1409,11 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
             } else {
                 accent
             };
+            let is_partial = job.phase == JobPhase::Completed && job.failed_items > 0;
             let phase_color = match job.phase {
                 JobPhase::Running => accent,
                 JobPhase::Queued => t.text_secondary,
+                JobPhase::Completed if is_partial => warn_color,
                 JobPhase::Completed => ok_color,
                 JobPhase::Failed => danger_color,
                 JobPhase::Cancelled => warn_color,
@@ -1368,6 +1430,11 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                     String::new()
                 };
                 format!("{item_part}{}{step_part}", job.active_message)
+            } else if is_partial {
+                format!(
+                    "Partial · {}/{} ({} failed)",
+                    job.completed_items, job.total_items, job.failed_items
+                )
             } else {
                 format!(
                     "{} · {}/{} items",
@@ -1376,6 +1443,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                     job.total_items
                 )
             };
+            let owner_badge = job.owner.badge(is_client_remote);
 
             let top_row = row()
                 .w_full()
@@ -1387,7 +1455,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         .radius(3.0)
                         .fill(owner_color.alpha(0.18))
                         .child(
-                            text(job.owner.badge())
+                            text(owner_badge)
                                 .font(type_::MONO_CAPTION)
                                 .color(owner_color),
                         ),
@@ -1617,8 +1685,8 @@ fn resource_meter_pill(
                 ),
             )
             .child(
-                el().w(44.0).h(5.0).radius(2.5).fill(t.control_track).child(
-                    el().w((44.0 * clamped).max(0.0))
+                el().w(32.0).h(5.0).radius(2.5).fill(t.control_track).child(
+                    el().w((32.0 * clamped).max(0.0))
                         .h(5.0)
                         .radius(2.5)
                         .fill(bar_color),
@@ -1662,67 +1730,100 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
         )
     };
 
-    let mut bar = row()
-        .key("queue-resource-monitor")
+    let local_scope = if s.selected_remote_server().is_some() {
+        " (Local host)"
+    } else {
+        ""
+    };
+    let row_top = row()
         .w_full()
-        .flex_wrap()
-        .px(8.0)
-        .py(4.0)
         .justify_between()
         .items_center()
         .gap(6.0)
-        .fill(t.card.alpha(0.75))
         .child(resource_meter_pill(
             "res-cpu",
             "CPU",
-            26.0,
+            28.0,
             cpu_str,
-            40.0,
+            36.0,
             cpu_frac,
-            format!("Host CPU utilization: {:.1}%", u.cpu_pct),
+            format!("Host CPU utilization{local_scope}: {:.1}%", u.cpu_pct),
             tips,
             dark,
             t,
             accent,
         ))
         .child(resource_meter_pill(
-            "res-ram", "RAM", 26.0, ram_str, 76.0, ram_frac, ram_tip, tips, dark, t, accent,
-        ));
-
-    if let Some(gpu_pct) = u.gpu_util_pct {
-        bar = bar.child(resource_meter_pill(
-            "res-gpu",
-            "GPU",
-            26.0,
-            format!("{gpu_pct:.0}%"),
-            40.0,
-            gpu_pct / 100.0,
-            format!("GPU compute utilization: {gpu_pct:.0}%"),
+            "res-ram",
+            "RAM",
+            32.0,
+            ram_str,
+            68.0,
+            ram_frac,
+            format!("{ram_tip}{local_scope}"),
             tips,
             dark,
             t,
             accent,
         ));
+
+    let mut bar = col()
+        .key("queue-resource-monitor")
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(4.0)
+        .fill(t.card.alpha(0.75))
+        .child(row_top);
+
+    let has_gpu = u.gpu_util_pct.is_some();
+    let has_vram = matches!((u.vram_used_mb, u.vram_total_mb), (Some(_), Some(vt)) if vt > 0);
+    if has_gpu || has_vram {
+        let mut row_bottom = row().w_full().justify_between().items_center().gap(6.0);
+        if let Some(gpu_pct) = u.gpu_util_pct {
+            row_bottom = row_bottom.child(resource_meter_pill(
+                "res-gpu",
+                "GPU",
+                28.0,
+                format!("{gpu_pct:.0}%"),
+                36.0,
+                gpu_pct / 100.0,
+                format!("GPU compute utilization{local_scope}: {gpu_pct:.0}%"),
+                tips,
+                dark,
+                t,
+                accent,
+            ));
+        }
+        if let (Some(v_used), Some(v_total)) = (u.vram_used_mb, u.vram_total_mb)
+            && v_total > 0
+        {
+            let used_gb = v_used as f32 / 1024.0;
+            let total_gb = v_total as f32 / 1024.0;
+            row_bottom = row_bottom.child(resource_meter_pill(
+                "res-vram",
+                "VRAM",
+                32.0,
+                format!("{used_gb:.1}/{total_gb:.0}G"),
+                68.0,
+                (v_used as f32 / v_total as f32).clamp(0.0, 1.0),
+                format!("GPU VRAM{local_scope}: {used_gb:.1} GB used of {total_gb:.1} GB total"),
+                tips,
+                dark,
+                t,
+                accent,
+            ));
+        }
+        bar = bar.child(row_bottom);
     }
 
-    if let (Some(v_used), Some(v_total)) = (u.vram_used_mb, u.vram_total_mb)
-        && v_total > 0
-    {
-        let used_gb = v_used as f32 / 1024.0;
-        let total_gb = v_total as f32 / 1024.0;
-        bar = bar.child(resource_meter_pill(
-            "res-vram",
-            "VRAM",
-            34.0,
-            format!("{used_gb:.1}/{total_gb:.0}G"),
-            76.0,
-            (v_used as f32 / v_total as f32).clamp(0.0, 1.0),
-            format!("GPU VRAM: {used_gb:.1} GB used of {total_gb:.1} GB total"),
-            tips,
-            dark,
-            t,
-            accent,
-        ));
+    if s.selected_remote_server().is_some() {
+        bar = bar.child(
+            text("Local machine telemetry (remote server executes queued jobs)")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        );
     }
 
     bar

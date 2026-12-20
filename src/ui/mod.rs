@@ -250,18 +250,22 @@ pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
         .child(el().w(12.0))
         .child(
             row()
+                .shrink()
+                .min_w(0.0)
                 .items_center()
                 .gap(8.0)
                 .child(icon(&ICON_APP_L, 20.0).key("app-logo-icon"))
                 .child(
                     text(s.title_text())
                         .key("title-bar-text")
+                        .shrink()
+                        .min_w(0.0)
                         .font(type_::TITLE)
                         .color(t.text)
                         .truncate(),
                 ),
         )
-        .child(warning_pills);
+        .child(warning_pills.shrink().min_w(0.0));
 
     let mut menu_bar = col()
         .key("menu-bar")
@@ -469,7 +473,9 @@ fn drawer_resize_handle(t: Theme, accent: Color) -> El {
             |s: &mut State, drag: &mut Drag, _tx: &mut Tx| match drag.phase {
                 Phase::Down => drag.data = s.drawer_width,
                 Phase::Move | Phase::Up => {
-                    s.drawer_width = (drag.data + drag.dx).clamp(MIN_DRAWER_W, MAX_DRAWER_W);
+                    let max_w =
+                        (s.window_size.0 - MENU_RAIL_W - 360.0).clamp(MIN_DRAWER_W, MAX_DRAWER_W);
+                    s.drawer_width = (drag.data + drag.dx).clamp(MIN_DRAWER_W, max_w);
                 }
             },
         )
@@ -533,9 +539,14 @@ fn menu_drawer(s: &State, tab: MenuTab, t: Theme, accent: Color) -> El {
         MenuTab::Help => help_drawer_content(s, t, accent),
     };
 
+    let eff_drawer_w = s.drawer_width.clamp(
+        MIN_DRAWER_W,
+        (s.window_size.0 - MENU_RAIL_W - 360.0).clamp(MIN_DRAWER_W, MAX_DRAWER_W),
+    );
+
     col()
         .key("menu-drawer")
-        .w(s.drawer_width)
+        .w(eff_drawer_w)
         .h_full()
         .min_h(0.0)
         .fill(t.card)

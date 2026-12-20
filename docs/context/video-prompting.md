@@ -1,4 +1,4 @@
-# Cross-Model Video Prompting Guide (LTX-2 / LTX-Video, HunyuanVideo & CogVideoX)
+# Cross-Model Video Prompting Guide (MiniMax-H3, LTX-2 / LTX-Video, HunyuanVideo & CogVideoX)
 
 Compact prompting reference for local LLMs ([local-llm.md](local-llm.md)) expanding prompts for video models beyond Wan 2.2 (for Wan 2.2, see [wan22-prompting.md](wan22-prompting.md)).
 

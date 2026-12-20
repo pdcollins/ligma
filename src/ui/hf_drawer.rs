@@ -200,18 +200,40 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
             .child(
                 text("DOWNLOADED MODELS")
                     .shrink()
+                    .min_w(0.0)
                     .font(type_::SECTION)
                     .color(t.text_secondary)
                     .truncate(),
             )
             .child(refresh_btn),
     );
+    if let Some((srv, _)) = s.selected_remote_server() {
+        cache_section = cache_section.child(
+            el().key("hf-remote-cache-note")
+                .w_full()
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(accent.alpha(0.10))
+                .border(1.0, accent.alpha(0.35))
+                .child(
+                    text(format!(
+                        "Note: Downloads here save to this machine's local HF cache. Jobs targeting LAN server `{}` use models installed on that server.",
+                        srv.display_name()
+                    ))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+                ),
+        );
+    }
 
     for category in ModelCategory::PRIMARY {
         cache_section = cache_section.child(hf_category_group(
             category,
             &s.hf_cached_models,
             s.hf_size_col_w,
+            s.config.dark_mode,
+            tips,
             t,
             accent,
         ));
@@ -224,6 +246,8 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
             ModelCategory::Other,
             &s.hf_cached_models,
             s.hf_size_col_w,
+            s.config.dark_mode,
+            tips,
             t,
             accent,
         ));
@@ -971,6 +995,8 @@ fn hf_category_group(
     category: ModelCategory,
     models: &[CachedModel],
     size_col_w: f32,
+    dark_mode: bool,
+    tips: bool,
     t: Theme,
     accent: Color,
 ) -> El {
@@ -1053,14 +1079,14 @@ fn hf_category_group(
             )
             .child(el().w(DELETE_COL_W).h(1.0));
 
-        let danger = tok::accent(2, true);
+        let danger = tok::accent(2, dark_mode);
         let mut table = col()
             .w_full()
             .gap(4.0)
             .child(header_row)
             .child(hairline(t.separator));
 
-        let warn_color = tok::accent(3, true);
+        let warn_color = tok::accent(3, dark_mode);
         for (idx, model) in items.into_iter().enumerate() {
             let model_for_del = model.clone();
             let model_for_ctx = model.clone();
@@ -1184,7 +1210,7 @@ fn hf_category_group(
                             y: pos.y,
                         });
                     })
-                    .child(tip(name_row, true, name_tip).grow(1.0).min_w(0.0))
+                    .child(tip(name_row, tips, name_tip).grow(1.0).min_w(0.0))
                     .child(
                         el().w(8.0)
                             .h(16.0)
@@ -1215,7 +1241,7 @@ fn hf_category_group(
                                     s.hf_confirm_delete = Some(model_for_del.clone());
                                 })
                                 .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                            true,
+                            tips,
                             del_tip,
                         )),
                     ),

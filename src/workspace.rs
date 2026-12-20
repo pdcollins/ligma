@@ -1030,7 +1030,7 @@ pub fn video_timing_spec(adapter: ModelAdapter) -> VideoTimingSpec {
         },
         ModelAdapter::CogVideoX => VideoTimingSpec {
             frame_label: "Frames (4n+1)",
-            frame_presets: &[(25, "~3s"), (49, "~6s"), (81, "~5s")],
+            frame_presets: &[(25, "~3s @8fps"), (49, "~6s @8fps"), (81, "~5s @16fps")],
             fps_presets: &[8, 16],
             default_frames: 49,
             default_fps: 8,

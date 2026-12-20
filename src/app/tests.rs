@@ -549,22 +549,24 @@ fn simple_advanced_modes_model_specific_fields_tooltips_rename_and_reports_work(
     let orig_prompt = rt.state.active_project.as_ref().unwrap().project.work_items[0]
         .prompt
         .clone();
-    assert!(rt.state.apply_event(AppEvent::QueueEvent(
-        QueueRunEvent::ItemReferenceDescribed {
+    let proj_root = rt.state.active_project.as_ref().unwrap().root.clone();
+    assert!(rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: proj_root.clone(),
+        event: QueueRunEvent::ItemReferenceDescribed {
             work_item_id: "img-001".to_owned(),
             input_idx: 0,
             description: "Reference 1: studio subject".to_owned(),
             source_hash: Some("deadbeef12345678".to_owned()),
-        }
-    )));
-    assert!(
-        rt.state
-            .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemPromptExpanded {
-                work_item_id: "img-001".to_owned(),
-                expanded_prompt: "Expanded rich studio lighting portrait".to_owned(),
-                expanded_negative_prompt: None,
-            }))
-    );
+        },
+    }));
+    assert!(rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: proj_root.clone(),
+        event: QueueRunEvent::ItemPromptExpanded {
+            work_item_id: "img-001".to_owned(),
+            expanded_prompt: "Expanded rich studio lighting portrait".to_owned(),
+            expanded_negative_prompt: None,
+        },
+    }));
     let llm_model = rt
         .state
         .active_project
@@ -594,14 +596,14 @@ fn simple_advanced_modes_model_specific_fields_tooltips_rename_and_reports_work(
         details: "Traceback: OOM".to_owned(),
         exit_code: Some(1),
     };
-    assert!(
-        rt.state
-            .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemFailed {
-                work_item_id: "vid-001".to_owned(),
-                message: "CUDA OOM".to_owned(),
-                report: rep,
-            }))
-    );
+    assert!(rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: proj_root,
+        event: QueueRunEvent::ItemFailed {
+            work_item_id: "vid-001".to_owned(),
+            message: "CUDA OOM".to_owned(),
+            report: rep,
+        },
+    }));
     // Trigger UI click on the failed badge to open the read-only report in Preview.
     let (e2x, e2y) = rt.find("tree-wi-expand-2").unwrap();
     rt.pointer_down(e2x, e2y);
@@ -902,6 +904,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
         remembered_id: None,
         host: "192.168.1.42".to_owned(),
         port: 47820,
+        auth_token: None,
         save_remembered: true,
         result: Ok(desktop_info),
     });
@@ -1156,13 +1159,21 @@ fn client_remote_queue_card_and_fixed_width_resource_meters_work() {
         vram_used_mb: Some(12_185),
         vram_total_mb: Some(12_288),
     };
-    rt.state
-        .apply_event(AppEvent::QueueEvent(QueueRunEvent::ItemProgress {
+    let remote_root = rt
+        .state
+        .active_project
+        .as_ref()
+        .map(|h| h.root.clone())
+        .unwrap_or_default();
+    rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: remote_root,
+        event: QueueRunEvent::ItemProgress {
             work_item_id: "vid-1".to_owned(),
             step: 15,
             total: 30,
             message: "Wan 2.2 step 15/30".to_owned(),
-        }));
+        },
+    });
     rt.frame(0.016);
 
     assert_eq!(rt.state.remote_queue[0].active_step, 15);
@@ -1376,42 +1387,12 @@ fn native_video_and_audio_preview_transport_controls_work() {
     let mut rt = Runtime::new(init_state, view, (1280.0, 900.0), env);
     rt.frame(0.0);
 
-    // Video preview renders the transport bar with play, loop, mute, and volume controls.
-    assert!(rt.find("preview-video-controls").is_some());
-    assert!(rt.find("preview-video-scrub").is_some());
-    assert!(rt.find("preview-video-play-btn").is_some());
-    assert!(rt.find("preview-video-loop-btn").is_some());
-    assert!(rt.find("preview-video-mute-btn").is_some());
-    assert!(rt.find("preview-video-volume").is_some());
+    // Without an active native video player (fallback card), hide the non-functional transport bar
+    // and present the Open in System Player action cleanly.
+    assert!(rt.find("preview-open-system-player-btn").is_some());
+    assert!(rt.find("preview-video-controls").is_none());
 
-    // Loop defaults to true and toggles cleanly via the Loop button.
-    assert!(rt.state.config.preview_video_loop);
-    rt.click("preview-video-loop-btn");
-    assert!(!rt.state.config.preview_video_loop);
-    rt.click("preview-video-loop-btn");
-    assert!(rt.state.config.preview_video_loop);
-
-    // Mute toggles and remembers previous non-zero volume; setting volume unmutes automatically.
-    assert!(!rt.state.config.preview_audio_muted);
-    assert_eq!(rt.state.config.preview_audio_volume_pct, 100);
-    rt.state.set_media_volume_pct(42);
-    rt.frame(0.016);
-    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
-    assert!(!rt.state.config.preview_audio_muted);
-
-    rt.click("preview-video-mute-btn");
-    assert!(rt.state.config.preview_audio_muted);
-    rt.click("preview-video-mute-btn");
-    assert!(!rt.state.config.preview_audio_muted);
-    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
-
-    rt.state.set_media_volume_pct(0);
-    assert!(rt.state.config.preview_audio_muted);
-    rt.click("preview-video-mute-btn");
-    assert!(!rt.state.config.preview_audio_muted);
-    assert_eq!(rt.state.config.preview_audio_volume_pct, 42);
-
-    // Standalone audio preview shows the audio player card + transport controls.
+    // Standalone audio preview shows the audio player card + working transport controls.
     let mut audio_state = State {
         active_project: rt.state.active_project.clone(),
         ..State::default()
@@ -1423,9 +1404,113 @@ fn native_video_and_audio_preview_transport_controls_work() {
     let mut rt_audio = Runtime::new(audio_state, view, (1280.0, 900.0), env);
     rt_audio.frame(0.0);
     assert!(rt_audio.find("preview-audio-body").is_some());
+    assert!(rt_audio.find("preview-video-controls").is_some());
+    assert!(rt_audio.find("preview-video-scrub").is_some());
     assert!(rt_audio.find("preview-video-play-btn").is_some());
     assert!(rt_audio.find("preview-video-loop-btn").is_some());
     assert!(rt_audio.find("preview-video-mute-btn").is_some());
+    assert!(rt_audio.find("preview-video-volume").is_some());
+
+    // Loop defaults to true and toggles cleanly via the Loop button.
+    assert!(rt_audio.state.config.preview_video_loop);
+    rt_audio.click("preview-video-loop-btn");
+    assert!(!rt_audio.state.config.preview_video_loop);
+    rt_audio.click("preview-video-loop-btn");
+    assert!(rt_audio.state.config.preview_video_loop);
+
+    // Mute toggles and remembers previous non-zero volume; setting volume unmutes automatically.
+    assert!(!rt_audio.state.config.preview_audio_muted);
+    assert_eq!(rt_audio.state.config.preview_audio_volume_pct, 100);
+    rt_audio.state.set_media_volume_pct(42);
+    rt_audio.frame(0.016);
+    assert_eq!(rt_audio.state.config.preview_audio_volume_pct, 42);
+    assert!(!rt_audio.state.config.preview_audio_muted);
+
+    rt_audio.click("preview-video-mute-btn");
+    assert!(rt_audio.state.config.preview_audio_muted);
+    rt_audio.click("preview-video-mute-btn");
+    assert!(!rt_audio.state.config.preview_audio_muted);
+    assert_eq!(rt_audio.state.config.preview_audio_volume_pct, 42);
+
+    rt_audio.state.set_media_volume_pct(0);
+    assert!(rt_audio.state.config.preview_audio_muted);
+    rt_audio.click("preview-video-mute-btn");
+    assert!(!rt_audio.state.config.preview_audio_muted);
+    assert_eq!(rt_audio.state.config.preview_audio_volume_pct, 42);
+}
+
+#[test]
+fn select_model_resets_parameters_and_snaps_grids() {
+    let mut img = WorkItem::new_image("img-1", "Shot 1");
+    img.adapter = project::ModelAdapter::Ideogram46;
+    img.model_id = "ideogram-ai/Ideogram-4.6-dev".to_owned();
+    img.prompt_format = project::PromptFormat::IdeogramJson;
+    img.tuning.width = 1000;
+    img.tuning.height = 1000;
+    img.tuning.guidance_scale = Some(4.5);
+    img.expanded_prompt = Some("stale".to_owned());
+
+    img.select_model("black-forest-labs/FLUX.1-schnell".to_owned(), None);
+    assert_eq!(img.adapter, project::ModelAdapter::Flux1);
+    assert_eq!(img.tuning.steps, 4);
+    assert_eq!(img.tuning.width % 16, 0);
+    assert_eq!(img.tuning.height % 16, 0);
+    assert_eq!(img.tuning.guidance_scale, None);
+    assert_eq!(img.prompt_format, project::PromptFormat::Plain);
+    assert!(img.expanded_prompt.is_none());
+
+    let mut vid = WorkItem::new_video("vid-1", "Clip 1");
+    vid.select_model("MiniMaxAI/MiniMax-H3".to_owned(), None);
+    assert_eq!(vid.adapter, project::ModelAdapter::MiniMaxH3);
+    assert_eq!(vid.tuning.num_frames, Some(124));
+    assert_eq!(vid.tuning.fps, Some(24));
+    assert_eq!(vid.tuning.width % 32, 0);
+    assert_eq!(vid.tuning.height % 32, 0);
+}
+
+#[test]
+fn project_switch_isolates_background_queue_events() {
+    let mut proj_a = Project::new("Project A");
+    proj_a
+        .work_items
+        .push(WorkItem::new_image("img-1", "Shot A"));
+    let mut proj_b = Project::new("Project B");
+    proj_b
+        .work_items
+        .push(WorkItem::new_image("img-1", "Shot B"));
+
+    let mut state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/project-b"),
+            project: proj_b,
+        }),
+        queue_running: true,
+        ..State::default()
+    };
+
+    // Event from Project A must NOT mutate Project B's work item!
+    state.apply_event(AppEvent::QueueEvent {
+        project_root: PathBuf::from("/workspace/project-a"),
+        event: QueueRunEvent::ItemPromptExpanded {
+            work_item_id: "img-1".to_owned(),
+            expanded_prompt: "LEAKED FROM A".to_owned(),
+            expanded_negative_prompt: None,
+        },
+    });
+    assert!(
+        state.active_project.as_ref().unwrap().project.work_items[0]
+            .expanded_prompt
+            .is_none()
+    );
+    // QueueFinished from Project A still clears global queue_running cleanly.
+    state.apply_event(AppEvent::QueueEvent {
+        project_root: PathBuf::from("/workspace/project-a"),
+        event: QueueRunEvent::QueueFinished {
+            completed: 1,
+            failed: 0,
+        },
+    });
+    assert!(!state.queue_running);
 }
 
 #[test]

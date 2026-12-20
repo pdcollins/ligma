@@ -10,7 +10,6 @@ use crate::queue::PlannedStep;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[allow(dead_code)]
 pub enum GpuBackend {
     Cuda,
     Rocm,
@@ -560,6 +559,52 @@ pub fn evaluate_queue_compatibility(
             && s.item.audio.effective_adapter() != ModelAdapter::Mock)
     });
 
+    // Required-input checks (checked even for CPU-only VideoConcat items).
+    for step in steps {
+        let item = &step.item;
+        let scope = item.name.clone();
+        let lower_model = item.model_id.to_ascii_lowercase();
+        match item.adapter {
+            ModelAdapter::VideoConcat => {
+                let has_clip = step
+                    .resolved_inputs
+                    .iter()
+                    .any(|inp| inp.role == crate::project::InputRole::VideoClip);
+                if !has_clip {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope,
+                        title: "Video Concat has no video clips attached".to_owned(),
+                        suggestion: "Attach at least one Video Clip (drag a video item or output onto this Concat item in the project tree).".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::QwenImageEdit => {
+                if step.resolved_inputs.is_empty() {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope,
+                        title: "Qwen-Image-Edit requires at least one reference image".to_owned(),
+                        suggestion: "Attach a reference image or upstream output to edit, or switch to Qwen-Image / FLUX for text-to-image.".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::Wan22 | ModelAdapter::HunyuanVideo | ModelAdapter::CogVideoX => {
+                let is_i2v_only = (lower_model.contains("-i2v") || lower_model.contains("_i2v"))
+                    && !lower_model.contains("ti2v");
+                if is_i2v_only && step.resolved_inputs.is_empty() {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope,
+                        title: format!("`{}` is an Image-to-Video checkpoint and requires a starting frame", item.model_id),
+                        suggestion: "Attach a First Frame image (from Assets or an upstream Image item), or switch to a T2V/TI2V checkpoint.".to_owned(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     if !has_gpu_work {
         return warnings;
     }
@@ -587,15 +632,22 @@ pub fn evaluate_queue_compatibility(
         });
     }
 
-    // Local LLM expansion check.
-    let any_expand = steps.iter().any(|s| s.item.expand_prompt);
-    if any_expand {
-        if !system.local_llm.enabled {
+    // Local LLM / Vision LLM configuration checks.
+    // Note: when `local_llm.enabled` is false, Phase 1 expansion is cleanly bypassed at runtime
+    // (no Critical catch-22 blocking the run).
+    let any_expand = steps.iter().any(|s| {
+        s.item.expand_prompt
+            || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                && s.item.audio.enabled
+                && s.item.audio.expand_prompt)
+    });
+    if any_expand && system.local_llm.enabled {
+        if system.local_llm.model_id.trim().is_empty() {
             warnings.push(PreflightWarning {
                 severity: WarningSeverity::Critical,
                 scope: "Local LLM".to_owned(),
-                title: "Prompt expansion is enabled on a work item, but Local LLM is disabled".to_owned(),
-                suggestion: "Enable Local LLM and pick a GGUF model in System Config, or turn off Expand Prompt on the work item.".to_owned(),
+                title: "Local LLM is enabled, but no GGUF model is selected".to_owned(),
+                suggestion: "Pick a cached GGUF model in System Config -> Local LLM Prompt Expansion, or disable Local LLM.".to_owned(),
             });
         } else {
             let llm_lower = system.local_llm.model_id.to_ascii_lowercase();
@@ -623,6 +675,20 @@ pub fn evaluate_queue_compatibility(
                 });
             }
         }
+    }
+    let any_vision_needed = system.vision_llm.enabled
+        && steps.iter().any(|s| {
+            !s.resolved_inputs.is_empty()
+                && s.item.kind != crate::project::WorkItemKind::VideoConcat
+        });
+    if any_vision_needed && system.vision_llm.model_id.trim().is_empty() {
+        warnings.push(PreflightWarning {
+            severity: WarningSeverity::Critical,
+            scope: "Vision LLM".to_owned(),
+            title: "Vision LLM (Image-to-Text) is enabled, but no Vision GGUF model is selected"
+                .to_owned(),
+            suggestion: "Select a Vision-Language GGUF model (with mmproj) in System Config, or disable Vision LLM.".to_owned(),
+        });
     }
 
     // Per-work-item model vs VRAM / RAM / dimension checks.
@@ -745,6 +811,17 @@ pub fn evaluate_queue_compatibility(
                         });
                     }
                 }
+                if !item.tuning.width.is_multiple_of(32) || !item.tuning.height.is_multiple_of(32) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 32",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "Ideogram 4.6 requires width and height divisible by 32 (e.g. 1024x1024, 1344x768).".to_owned(),
+                    });
+                }
             }
             ModelAdapter::QwenImageEdit => {
                 // Q4_K_M ~12.8 GB + Qwen2.5-VL ~16.6 GB; full BF16 ~58 GB.
@@ -772,6 +849,17 @@ pub fn evaluate_queue_compatibility(
                             suggestion: "Switch Offload Mode to Sequential CPU or Group Leaf in System Config for reliable 12 GB execution.".to_owned(),
                         });
                     }
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "Qwen-Image-Edit requires width and height divisible by 16 (e.g. 1024x1024).".to_owned(),
+                    });
                 }
             }
             ModelAdapter::Wan22 => {
@@ -1238,7 +1326,7 @@ pub fn evaluate_queue_compatibility(
                 }
             }
             ModelAdapter::LtxVideo => {
-                let is_ltx2 = lower_model.contains("ltx-2") || lower_model.contains("ltx2");
+                let is_ltx2 = crate::models::is_ltx2_repo(&lower_model);
                 let full_need = if is_ltx2 { 32.0 } else { 12.0 };
                 if hw.backend != GpuBackend::CpuOnly {
                     if system.offload_mode == OffloadMode::None && vram_gb < full_need && !is_nf4 {

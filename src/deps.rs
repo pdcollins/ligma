@@ -101,14 +101,71 @@ pub enum DepInstallEvent {
     },
 }
 
-fn find_venv_python() -> Option<PathBuf> {
+/// Returns the target `.venv` directory: repo-local `.venv` when running inside a checkout
+/// containing `worker/main.py`, otherwise an OS-appropriate writable app-data directory
+/// (avoiding read-only `/` when launched via macOS `Ligma.app`).
+pub fn default_venv_dir() -> PathBuf {
+    if Path::new("worker").join("main.py").is_file() {
+        return PathBuf::from(".venv");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = crate::config::user_home_dir() {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("ligma")
+                .join(".venv");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("ligma").join(".venv");
+        }
+        if let Some(home) = crate::config::user_home_dir() {
+            return home
+                .join(".local")
+                .join("share")
+                .join("ligma")
+                .join(".venv");
+        }
+    }
     #[cfg(target_os = "windows")]
-    let local = PathBuf::from(".venv").join("Scripts").join("python.exe");
-    #[cfg(not(target_os = "windows"))]
-    let local = PathBuf::from(".venv").join("bin").join("python");
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local).join("ligma").join(".venv");
+        }
+        if let Some(home) = crate::config::user_home_dir() {
+            return home.join(".ligma").join(".venv");
+        }
+    }
+    PathBuf::from(".venv")
+}
 
+pub fn venv_python_path(venv_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        venv_dir.join("Scripts").join("python.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        venv_dir.join("bin").join("python")
+    }
+}
+
+pub fn find_venv_python() -> Option<PathBuf> {
+    let local = venv_python_path(Path::new(".venv"));
     if local.is_file() {
         return Some(local);
+    }
+    let app_venv = venv_python_path(&default_venv_dir());
+    if app_venv.is_file() {
+        return Some(app_venv);
     }
     None
 }
@@ -696,14 +753,38 @@ where
 }
 
 /// Picks the best Python interpreter on the system for creating `.venv` (prefers 3.12/3.13
-/// when installed alongside bleeding-edge 3.14, otherwise uses `python3`).
+/// when installed alongside bleeding-edge 3.14, and supports `python` on Windows).
 fn pick_bootstrap_python() -> String {
-    for cand in ["python3.12", "python3.13", "python3.11", "python3"] {
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        "python3.12",
+        "python3.13",
+        "python3.11",
+        "python",
+        "python3",
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let candidates = [
+        "python3.12",
+        "python3.13",
+        "python3.11",
+        "python3",
+        "python",
+    ];
+
+    for cand in candidates {
         if command_version(cand, &["--version"]).is_some() {
             return cand.to_owned();
         }
     }
-    "python3".to_owned()
+    #[cfg(target_os = "windows")]
+    {
+        "python".to_owned()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "python3".to_owned()
+    }
 }
 
 /// One-click installer creating `.venv/` and installing PyTorch, Diffusers, Transformers,
@@ -737,27 +818,38 @@ pub fn install_dependencies_blocking<F>(
         }
         None => {
             let boot_py = pick_bootstrap_python();
+            let venv_dir = default_venv_dir();
+            if let Some(parent) = venv_dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let venv_str = venv_dir.to_string_lossy().into_owned();
             if let Err(err) =
-                run_streaming_step(&boot_py, &["-m", "venv", ".venv"], cancel, &mut |line| {
+                run_streaming_step(&boot_py, &["-m", "venv", &venv_str], cancel, &mut |line| {
                     on_event(DepInstallEvent::LogLine(line))
                 })
             {
-                let report = check_dependencies(".venv/bin/python");
+                let fallback = venv_python_path(&venv_dir).to_string_lossy().into_owned();
+                let report = check_dependencies(&fallback);
                 on_event(DepInstallEvent::Finished {
                     report,
                     ok: false,
-                    summary: format!("Failed to create .venv: {err}"),
+                    summary: format!("Failed to create .venv at {venv_str}: {err}"),
                 });
                 return;
             }
             match find_venv_python() {
                 Some(p) => p,
                 None => {
-                    let report = check_dependencies(".venv/bin/python");
+                    let fallback = venv_python_path(&venv_dir).to_string_lossy().into_owned();
+                    let report = check_dependencies(&fallback);
                     on_event(DepInstallEvent::Finished {
                         report,
                         ok: false,
-                        summary: ".venv created but python executable was not found".to_owned(),
+                        summary: format!(
+                            ".venv created at {venv_str} but python executable was not found"
+                        ),
                     });
                     return;
                 }
@@ -790,15 +882,32 @@ pub fn install_dependencies_blocking<F>(
         &mut on_event,
     );
     let torch_args: Vec<&str> = match hw.backend {
-        GpuBackend::Cuda => vec![
-            "-m",
-            "pip",
-            "install",
-            "--upgrade",
-            "torch",
-            "torchvision",
-            "torchaudio",
-        ],
+        GpuBackend::Cuda => {
+            if cfg!(target_os = "windows") {
+                // On Windows, default PyPI only ships CPU-only torch wheels; use PyTorch CUDA index.
+                vec![
+                    "-m",
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "--index-url",
+                    "https://download.pytorch.org/whl/cu126",
+                    "torch",
+                    "torchvision",
+                    "torchaudio",
+                ]
+            } else {
+                vec![
+                    "-m",
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "torch",
+                    "torchvision",
+                    "torchaudio",
+                ]
+            }
+        }
         GpuBackend::Rocm => vec![
             "-m",
             "pip",

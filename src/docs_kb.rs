@@ -1,7 +1,7 @@
 //! Embedded Wiki-style Knowledge Base for ligma.
 //! Provides searchable, cross-linked documentation covering supported models, diffusion
 //! concepts, local LLMs, hardware & VRAM trade-offs, every project/work-item setting,
-//! and the full dependency stack.
+//! keyboard shortcuts, and the full dependency stack.
 
 #[derive(Clone, Copy, Debug)]
 pub struct KbSection {
@@ -24,48 +24,56 @@ pub const KB_ARTICLES: &[KbArticle] = &[
         id: "overview",
         category: "Getting Started",
         title: "Welcome & How ligma Works",
-        summary: "Architecture overview: how the native Rust UI orchestrates local LLMs and PyTorch diffusion workers.",
+        summary: "Architecture overview: how the native Rust UI orchestrates Vision I2T, local LLM prompt expansion, and PyTorch diffusion + audio workers.",
         sections: &[
             KbSection {
                 heading: "What ligma Is",
-                body: "ligma (Local Image Generation and Media Application) is a native desktop orchestrator built in Rust with the Rune GPU UI engine. Every project is a portable folder containing a `project.json` manifest alongside `assets/`, `prompts/`, and `outputs/`.",
+                body: "ligma (Local Image Generation and Media Application) is a native desktop studio built in Rust with the Rune GPU UI engine. Every project is a portable folder containing a `project.json` manifest alongside `assets/`, `prompts/`, and `outputs/` — exportable anytime as a checksummed `.ligma-bundle` archive.",
             },
             KbSection {
-                heading: "Two-Phase Execution Pipeline",
-                body: "When you click Run Queue, ligma resolves all work item dependencies into a topological DAG (grouping consecutive items that share the same model for fast pipeline reuse) and executes in two VRAM-safe phases:\n\
-1. Phase 1 (Optional Local LLM Prompt Expansion): If any queued item enables Expand Prompt, ligma boots `llama-server` on loopback (127.0.0.1), refines each prompt using packaged model-specific prompting guides, saves the result separately so your original prompt is never overwritten, and shuts `llama-server` down completely to release 100% of VRAM.\n\
-2. Phase 2 (Python Diffusion Worker): ligma launches `worker/main.py` inside your `.venv/` over JSONL stdio, streams live step progress, captures full tracebacks/stderr on error, and automatically continues independent work items even if one item fails or crashes.",
+                heading: "Three-Phase Execution + Post-Video Audio Pipeline",
+                body: "When you click Run Queue, ligma resolves all work item dependencies into a topological DAG (grouping consecutive items that share the same model for fast pipeline reuse) and executes in three VRAM-safe phases:\n\
+1. Phase 0 (Optional Vision LLM Image-to-Text): If Vision LLM is enabled with `Auto-Generate on Queue`, ligma boots `llama-server` with `--mmproj` on loopback (`127.0.0.1`), captions attached reference images into concise descriptions (skipping unchanged hashes), and shuts down to free 100% of VRAM.\n\
+2. Phase 1 (Optional Local LLM Prompt & Audio Expansion): If any queued item enables `Prompt Expansion` (primary or Audio), ligma boots `llama-server` (`127.0.0.1:<free_port>`), refines each prompt using model-specific encoder-aligned contracts and structured JSON schemas (Ideogram 4.6), saves the result separately so your original prompt is never overwritten, and shuts down to release 100% of VRAM.\n\
+3. Phase 2 (Python Diffusion + Post-Video Audio & FFmpeg Merge): ligma launches `worker/main.py` inside your `.venv/` over JSONL stdio, streams live step progress, captures full tracebacks/stderr on error, and automatically continues independent work items even if one fails. For Video items with `Audio` enabled, the worker unloads the video pipeline first, runs the audio adapter conditioned on exact probed duration/FPS (and rendered video frames for V2A Foley), and muxes the soundtrack into the final MP4 via FFmpeg.",
             },
             KbSection {
                 heading: "Simple vs. Advanced Mode",
-                body: "Every JSON configuration (Application Config, System Config, and Work Item Tuning) opens in Simple mode by default—showing only dropdowns, toggles, and fields relevant to your chosen model. Flip to Advanced anytime to inspect or edit the underlying raw JSON directly.",
+                body: "Every JSON configuration (Application Config, System Config, Work Item Tuning, and Audio Tuning) opens in Simple mode by default — showing only dropdowns, toggles, sliders, and fields relevant to your chosen model. Flip to Advanced anytime to inspect or edit the underlying raw JSON directly.",
             },
         ],
-        related: &["hardware", "models", "work-items", "dependencies"],
+        related: &[
+            "hardware",
+            "models",
+            "work-items",
+            "shortcuts",
+            "dependencies",
+        ],
     },
     KbArticle {
         id: "hardware",
         category: "Getting Started",
         title: "Hardware, GPUs & VRAM Guide",
-        summary: "Understanding VRAM vs. System RAM, GPU architectures (Ampere/Ada/Blackwell/MPS/ROCm), and offload strategies.",
+        summary: "Understanding VRAM vs. System RAM, GPU architectures (Ampere/Ada/Blackwell/MPS/ROCm), and proven settings across 4–48+ GB VRAM tiers.",
         sections: &[
             KbSection {
                 heading: "Why VRAM Matters Most",
-                body: "Modern 9B–27B diffusion checkpoints weigh 15–40 GB in bfloat16. GPU VRAM is ultra-fast (~600–1000 GB/s), while system RAM is much larger (32–128 GB) but connected over PCIe (~16–32 GB/s). Offloading lets a 12 GB GPU run 38 GB models by keeping inactive layers in system RAM and streaming active layers to VRAM on demand.",
+                body: "Modern 6B–32B image and video checkpoints weigh 12–62 GB in bfloat16. GPU VRAM is ultra-fast (~600–1000 GB/s), while system RAM is much larger (32–128 GB) over PCIe (~16–32 GB/s). Offloading lets a 12 GB GPU run 38 GB+ models by keeping inactive layers in system RAM and streaming active layers to VRAM on demand.",
             },
             KbSection {
                 heading: "GPU Architecture Features",
-                body: "• NVIDIA Turing (RTX 2060–2080 Ti, sm_75): Supports FP16 tensor cores, NO native bfloat16—use Precision = float16.\n\
-• NVIDIA Ampere (RTX 3060–3090, RTX 3080 Ti 12 GB, sm_86): Native bfloat16 + TF32 (fast FP32 matmuls). No native FP8—prefer BF16 + offload or 4-bit NF4.\n\
+                body: "• NVIDIA Turing (RTX 2060–2080 Ti, sm_75): Supports FP16 tensor cores, NO native bfloat16 — use Precision = float16.\n\
+• NVIDIA Ampere (RTX 3060–3090, RTX 3080 Ti 12 GB, sm_86): Native bfloat16 + TF32. No native FP8 — prefer BF16 + offload or 4-bit NF4.\n\
 • NVIDIA Ada Lovelace (RTX 4060–4090, sm_89) & Blackwell (RTX 5070–5090, sm_120): Native BF16, TF32, and FP8.\n\
 • Apple Silicon (M1–M4 Pro/Max/Ultra): Uses Metal (MPS) unified memory (~75% of RAM usable by GPU). M2+ supports BF16; M1 works best in FP16.\n\
 • AMD ROCm (RX 7800/7900 XT/XTX, 9070 XT): Supported on Linux with ROCm PyTorch wheels.",
             },
             KbSection {
                 heading: "Proven Settings by VRAM Tier",
-                body: "• 8–12 GB VRAM (e.g. RTX 3080 Ti 12 GB + 64 GB RAM): Use Sequential CPU Offload or Group Leaf Offload (with `use_stream: false`) + VAE Tiling + VAE Slicing + `max_reference_dim: 768–1024`. For Ideogram 4.6, 4-bit NF4 + Model CPU Offload is much faster than unquantized sequential offload.\n\
-• 16–24 GB VRAM (RTX 4080 / 3090 / 4090): Model CPU Offload works great for FLUX.2-klein, Qwen-Image-Edit GGUF, and Wan 2.2 TI2V-5B.\n\
-• 32–48+ GB VRAM (RTX 5090 / A6000 / 64 GB+ Mac): Set Offload Mode = None for maximum speed on most models.",
+                body: "• 4–8 GB VRAM (RTX 2060 / 3060 8G / 4060 8G / 16 GB Mac): Great for `SD 1.5`, `SDXL` / `SDXL-Turbo`, `FLUX.2-klein-4B` (Sequential CPU Offload), `LTX-Video 2B`, `AudioLDM 2`, `MusicGen Small`, and `Bark`. Enable VAE Tiling + VAE Slicing.\n\
+• 10–16 GB VRAM (e.g. RTX 3080 Ti 12 GB / 4070 / 4080 + 32–64 GB RAM): Use Sequential CPU Offload or Group Leaf Offload (`group_offload_use_stream: false`) + VAE Tiling + VAE Slicing + `max_reference_dim: 768–1024`. Runs `FLUX.2-klein-9b-kv`, `Z-Image-Turbo`, `SD 3.5`, `Qwen-Image-Edit` GGUF, `Wan 2.2 TI2V-5B`, `CogVideoX-2b/5b`, `HunyuanVideo-1.5`, and `MMAudio`. For `Ideogram 4.6` or `FLUX.2-dev`, 4-bit NF4 + Model CPU Offload is much faster than unquantized sequential offload.\n\
+• 20–24 GB VRAM (RTX 3090 / 4090 / 32 GB Mac): Model CPU Offload runs `FLUX.1`, `FLUX.2-klein`, `Qwen-Image`, `HiDream-I1`, `Wan 2.2 TI2V-5B`, `LTX-2.x`, and `HunyuanVideo-1.5` swiftly.\n\
+• 32–48+ GB VRAM (RTX 5090 / A6000 / 64 GB+ Mac): Set Offload Mode = None for maximum speed on most image/video models (keep offload ON for 61.7 GB `MiniMax-H3`).",
             },
         ],
         related: &["system-config", "models", "diffusion"],
@@ -74,37 +82,37 @@ pub const KB_ARTICLES: &[KbArticle] = &[
         id: "models",
         category: "Models",
         title: "Supported Models Deep Dive",
-        summary: "How ligma's supported image and video diffusion adapters work—and what auto-selected adapters do.",
+        summary: "How ligma's 23 supported image, video, and audio adapters work — and how auto-detection handles custom fine-tunes.",
         sections: &[
             KbSection {
-                heading: "What Are Models vs. Adapters?",
-                body: "Each model family in Hugging Face `diffusers` has its own Python pipeline class and parameter contract (for example, Ideogram 4.6 expects nested `reference_images=[[...]]`, Qwen-Image-Edit requires `true_cfg_scale` + `negative_prompt`, LTX-2 outputs synchronized video + audio on an `8n+1` frame grid, and Wan 2.2 loads an FP32 VAE). In Simple mode, ligma hides this plumbing and automatically picks the matching internal adapter when you select any installed model.",
+                heading: "Models, Adapters & Custom Fine-Tunes",
+                body: "Each model family in Hugging Face `diffusers` or `transformers` has its own Python pipeline class and parameter contract (for example, `Ideogram 4.6` expects nested `reference_images=[[...]]`, `Qwen-Image-Edit` requires `true_cfg_scale` + `negative_prompt`, `LTX-2` outputs synchronized video + audio on an `8n+1` frame grid, and `Wan 2.2` loads an FP32 VAE). ligma inspects `model_index.json` / `modular_model_index.json` / `config.json` on disk so even custom-named community fine-tunes auto-route to the right adapter.",
             },
             KbSection {
                 heading: "FLUX.2-klein, FLUX.1 / Kontext & FLUX.2-dev",
-                body: "• FLUX.2-klein (4B / 9B-KV): Step-distilled 4–8 step flow-matching image & multi-ref editing (`Flux2KleinKVPipeline`, 16 px grid, no negative prompt).\n\
-• FLUX.1 (dev / schnell) & FLUX.1-Kontext-dev: 12B rectified-flow T2I/img2img (`FluxPipeline` / `FluxImg2ImgPipeline`, `schnell` 4 steps CFG 0, `dev` 28 steps CFG 3.5) and surgical single-ref editing (`FluxKontextPipeline`, CFG 2.5). Supports LoRA, GGUF, and 4-bit NF4.\n\
-• FLUX.2-dev: 32B flagship DiT + Mistral 3 encoder (`Flux2Pipeline`, 28–50 steps, CFG 4.0). Use 4-bit NF4 (`diffusers/FLUX.2-dev-bnb-4bit`) + offload on 16–24 GB GPUs.",
+                body: "• FLUX.2-klein (4B / 9B-KV): Step-distilled 4–8 step flow-matching image & multi-ref editing (`Flux2KleinKVPipeline`, 16 px grid, no CFG or negative prompt).\n\
+• FLUX.1 (dev / schnell) & FLUX.1-Kontext-dev: 12B rectified-flow T2I/img2img (`FluxPipeline` / `FluxImg2ImgPipeline`, `schnell` 4 steps, `dev` 28 steps CFG 3.5) and surgical single-ref editing (`FluxKontextPipeline`, CFG 2.5). Supports LoRA, GGUF, and 4-bit NF4.\n\
+• FLUX.2-dev: 32B flagship DiT + Mistral 3 encoder (`Flux2Pipeline`, 28–50 steps, CFG 4.0, multi-reference `image=[...]`). Use 4-bit NF4 (`diffusers/FLUX.2-dev-bnb-4bit`) + offload on 16–24 GB GPUs.",
             },
             KbSection {
                 heading: "Stable Diffusion XL (SDXL), SD 3.5 & SD 1.5",
-                body: "• SDXL (`stable-diffusion-xl-base-1.0` + community fine-tunes like `RealVisXL`, `Juggernaut-XL`, `SDXL-Turbo`): Fast ~3.5B T2I & img2img running smoothly on 6–8 GB VRAM with negative prompts, schedulers (DPM++ 2M Karras, Euler Ancestral, UniPC), and LoRAs.\n\
-• SD 3.5 (`Large`, `Large-Turbo`, `Medium`): 2.5B–8.1B MMDiT-X with CLIP + T5-XXL, negative prompts, flow shift, LoRA, img2img, and 4-bit NF4.\n\
+                body: "• SDXL (`stable-diffusion-xl-base-1.0` + community fine-tunes like `RealVisXL`, `Juggernaut-XL`, `Pony`, `SDXL-Turbo`): Fast ~3.5B T2I & img2img running smoothly on 6–8 GB VRAM with negative prompts, schedulers (DPM++ 2M Karras, Euler Ancestral, UniPC), and LoRAs.\n\
+• SD 3.5 (`Large`, `Large-Turbo`, `Medium`): 2.5B–8.1B MMDiT-X with CLIP + T5-XXL, negative prompts, flow shift, LoRA, GGUF, img2img, and 4-bit NF4.\n\
 • SD 1.5 (`stable-diffusion-v1-5` + fine-tunes): Classic ultra-lightweight 512–768 px T2I/img2img running on 4–6 GB VRAM.",
             },
             KbSection {
                 heading: "Z-Image / Turbo, Qwen-Image / 2.1, Ideogram 4.6 & HiDream-I1",
-                body: "• Z-Image & Z-Image-Turbo (`Tongyi-MAI`): Compact 6B Apache 2.0 single-stream DiT (`ZImagePipeline` / `ZImageImg2ImgPipeline`). `Z-Image-Turbo` produces sharp photorealism & bilingual text in 8 steps (CFG 0.0); `Z-Image` base adds negative prompts + CFG.\n\
-• Qwen-Image / 2.1 & Qwen-Image-Edit: `Qwen-Image-2.1` (7B `QwenImage21Pipeline`) unifies T2I and up to 10-ref editing; `Qwen-Image-2512` (`QwenImagePipeline`) and `Qwen-Image-Edit-2511` (`QwenImageEditPlusPipeline`) use `True CFG Scale` (~4.0) + `Negative Prompt` and support GGUF quants.\n\
-• Ideogram 4.6-dev (Gated): Typography, structured 0–1000 bbox JSON layout prompts, multi-turn edits, 4-bit NF4 / leaf-level offload, and TurboTime LoRA.\n\
-• HiDream-I1 (`Full` / `Dev` / `Fast`): 17B MIT-licensed sparse DiT (`HiDreamImagePipeline`) with Llama-3.1 + T5 + CLIP; supports 4-bit NF4 and LoRA.",
+                body: "• Z-Image & Z-Image-Turbo (`Tongyi-MAI`): Compact 6B Apache 2.0 single-stream DiT (`ZImagePipeline` / `ZImageImg2ImgPipeline`). `Z-Image-Turbo` produces sharp photorealism & bilingual text in 8 steps; `Z-Image` base adds negative prompts + CFG.\n\
+• Qwen-Image / 2.1 & Qwen-Image-Edit: `Qwen-Image-2.1` (7B `QwenImage21Pipeline`) unifies T2I and up to 10-ref editing (`<image1>` tokens); `Qwen-Image-2512` (`QwenImagePipeline`) and `Qwen-Image-Edit-2511` (`QwenImageEditPlusPipeline`, `Picture 1` tokens) use `True CFG Scale` (~4.0) + `Negative Prompt` and support GGUF quants.\n\
+• Ideogram 4.6-dev (Gated): Typography, structured 0–1000 bbox JSON layout prompts (and `instruction_caption` edit JSON), 32 px grid, 4-bit NF4 / leaf-level offload, and TurboTime LoRA.\n\
+• HiDream-I1 (`Full` / `Dev` / `Fast`): 17B MIT-licensed sparse DiT (`HiDreamImagePipeline`, `max_sequence_length=256`) with Llama-3.1 + T5 + CLIP; supports 4-bit NF4 and LoRA.",
             },
             KbSection {
                 heading: "Video Models: Wan 2.2, MiniMax-H3, LTX-2 / LTX-Video, HunyuanVideo & CogVideoX",
-                body: "• Wan 2.2 / 2.1 (`TI2V-5B`, `I2V-A14B`): T2V, I2V, and FLF2V with FP32 `AutoencoderKLWan`, `4n+1` frames, UniPC/FlowMatch schedulers, and dual CFG on A14B.\n\
-• MiniMax-H3 (`MiniMaxAI/MiniMax-H3`): Omni-modal `ModularPipeline` (`t2va`, `fl2va`, `ref2va` with image/video/audio references) generating 24 fps video (`17n+5` frames, 5–15s, 32 px grid, guidance-distilled) + synchronized 32 kHz stereo audio. Uses `ComponentsManager` CPU offload for its partitioned 61.7 GB transformers and can be selected in both Video and Audio dropdowns.\n\
+                body: "• Wan 2.2 / 2.1 (`TI2V-5B`, `I2V-A14B`): Pure T2V (`WanPipeline`) plus I2V and FLF2V (`WanImageToVideoPipeline`) with FP32 `AutoencoderKLWan`, `4n+1` frames, UniPC/FlowMatch schedulers, and dual CFG on A14B.\n\
+• MiniMax-H3 (`MiniMaxAI/MiniMax-H3`): Omni-modal `ModularPipeline` (`t2va`, `fl2va`, `ref2va` with `<Picture i>`/`<Video k>`/`<Audio j>` references) generating 24 fps video (`17n+5` frames, 5–15s, 32 px grid, guidance-distilled) + synchronized 32 kHz stereo audio. Selectable in both Video and Audio dropdowns.\n\
 • Lightricks LTX-2 / 2.3 / 2.5 & LTX-Video: Fast T2V/I2V on `8n+1` frames & 32 px grid (`LTX2Pipeline` / `LTXPipeline`). LTX-2.x synthesizes synchronized video + audio directly into MP4 and is selectable in both Video and Audio dropdowns; LTX-Video 2B runs fast on 8–12 GB GPUs.\n\
-• Tencent HunyuanVideo-1.5 & HunyuanVideo: Cinematic 480p/720p T2V & I2V (`HunyuanVideo15Pipeline`, `4n+1` frames, VAE tiling, consumer-GPU friendly 8.3B v1.5).\n\
+• Tencent HunyuanVideo-1.5 & HunyuanVideo: Cinematic 480p/720p T2V & I2V (`HunyuanVideo15Pipeline` with negative prompts; v1 `HunyuanVideoPipeline` with CFG + NF4, `4n+1` frames, VAE tiling).\n\
 • CogVideoX / 1.5 (`2b`, `5b`, `5b-I2V`): Prompt-faithful 2B/5B T2V & I2V (`CogVideoXPipeline`, `4n+1` frames, 8/16 fps) running cleanly on 12–16 GB GPUs with offload + VAE tiling.",
             },
             KbSection {
@@ -129,7 +137,7 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
             },
             KbSection {
                 heading: "Automatic Video Inference & Post-Video Execution",
-                body: "Dedicated audio models run automatically **after** the video finishes rendering—ligma unloads the video pipeline first to free 100% of VRAM, probes the rendered MP4 for its exact duration and framerate, and passes those values (plus the rendered video itself for V2A Foley models like `MMAudio` and `HunyuanVideo-Foley`) directly to the audio adapter.\n\
+                body: "Dedicated audio models run automatically **after** the video finishes rendering — ligma releases the video pipeline first to free 100% of VRAM, probes the rendered MP4 for its exact duration and framerate (via `ffprobe`, PyAV, or `ffmpeg`), and passes those values (plus the rendered video itself for V2A Foley models like `MMAudio` and `HunyuanVideo-Foley`) directly to the audio adapter.\n\
 Because duration, FPS, and resolution are inferred automatically from the video, Simple Audio Tuning hides those redundant fields and shows a read-only summary instead.",
             },
             KbSection {
@@ -137,11 +145,11 @@ Because duration, FPS, and resolution are inferred automatically from the video,
                 body: "• Multi-function models like `MiniMaxAI/MiniMax-H3` and `LTX-2 / 2.3 / 2.5` synthesize joint video + audio natively when `Audio` is OFF (`built-in (MiniMax-H3)` / `built-in (LTX-2)` badge), AND also appear in the **Audio** dropdown on *any* Video work item (for example, using `MiniMax-H3` `ref2va` to extract a 32 kHz stereo soundtrack conditioned on a rendered `Wan 2.2` clip).\n\
 • When `Audio` is ON, ligma merges the synthesized WAV into the final MP4 via FFmpeg:\n\
   - **Replace Audio**: replaces any existing audio stream with the generated track.\n\
-  - **Mix with Video Audio**: blends the generated track with the video's original soundtrack (`amix`), honoring your **Audio Gain (dB)** offset (`-24 dB` to `+12 dB`).",
+  - **Mix with Video Audio**: blends the generated track with the video's original soundtrack (`amix`), honoring your **Track Gain (dB)** offset (`-12 dB` to `+6 dB`).",
             },
             KbSection {
                 heading: "Audio Prompt Expansion with Video Context",
-                body: "Enabling `Prompt Expansion` inside the `Audio` section instructs the local `llama-server` LLM using ligma's embedded audio prompting guide AND injects the parent video's prompt as visual context—producing rich sonic descriptions (foreground Foley, ambience, acoustic space, and music cues) tailored to your selected audio model.",
+                body: "Enabling `Prompt Expansion` inside the `Audio` section instructs the local `llama-server` LLM using model-specific audio rules AND injects the parent video's prompt and duration as context — generating duration-fitted speech for `Bark`, instrumental scores for `MusicGen`/`MusicLDM`, or frame-synced Foley cues for `MMAudio`/`HunyuanVideo-Foley`.",
             },
         ],
         related: &["models", "work-items", "local-llm", "dependencies"],
@@ -154,24 +162,24 @@ Because duration, FPS, and resolution are inferred automatically from the video,
         sections: &[
             KbSection {
                 heading: "Latent Space & VAE",
-                body: "Diffusion models do not operate directly on raw RGB pixels. A Variational Autoencoder (VAE) compresses images/videos into a compact latent tensor (8x–16x smaller per side). After denoising completes, the VAE decodes latents back into pixels. Because VAE decode allocates huge temporary feature maps, enabling VAE Tiling and VAE Slicing prevents out-of-memory crashes at the final step.",
+                body: "Diffusion models operate in a compressed latent space via a Variational Autoencoder (VAE, 8x–16x smaller per side than RGB pixels). After denoising completes, the VAE decodes latents back into pixels. Because VAE decode allocates large temporary feature maps, enabling VAE Tiling and VAE Slicing prevents out-of-memory crashes at the final step.",
             },
             KbSection {
                 heading: "Steps & Distilled vs. Base Models",
-                body: "Generation starts from pure Gaussian noise (determined by your Seed) and iteratively predicts velocity/noise to reach the image described by your prompt.\n\
-• Distilled models (FLUX.2-klein, Ideogram TurboTime LoRA) bake the trajectory into 4–12 steps—raising steps too high wastes time and can over-sharpen or distort.\n\
-• Base/video models (Qwen-Image-Edit, Wan 2.2) typically need 25–50 steps for crisp motion and detail.",
+                body: "Generation starts from deterministic Gaussian noise (set by your Seed) and iteratively predicts velocity/noise to reach the image or video described by your prompt.\n\
+• Distilled models (`FLUX.2-klein`, `FLUX.1-schnell`, `Z-Image-Turbo`, `SD 3.5 Large-Turbo`, `SDXL-Turbo`, `Ideogram` TurboTime LoRA, `Stable Audio Open Small`) bake the trajectory into 4–12 steps — raising steps too high wastes time and can over-sharpen or degrade outputs.\n\
+• Base image/video models (`FLUX.1-dev`, `FLUX.2-dev`, `SDXL`, `SD 3.5`, `Qwen-Image`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`, `HunyuanVideo`, `CogVideoX`) typically need 20–50 steps.",
             },
             KbSection {
                 heading: "CFG, True CFG & Negative Prompts",
-                body: "Classifier-Free Guidance (CFG) runs two passes per step—one with your prompt and one with the Negative Prompt—and amplifies the difference by `guidance_scale`.\n\
-• Higher CFG adheres more strictly to the prompt, but too high causes oversaturated/burnt textures.\n\
-• Distilled models like FLUX.2-klein do NOT use CFG or negative prompts.\n\
-• Qwen-Image-Edit uses `true_cfg_scale` (set ~4.0 + a negative prompt).",
+                body: "Classifier-Free Guidance (CFG) runs conditional and unconditional passes per step and amplifies the difference by `guidance_scale`.\n\
+• Guidance-distilled models (`FLUX.2-klein`, `FLUX.1-schnell`, `Z-Image-Turbo`, `MiniMax-H3`) do NOT use CFG or negative prompts.\n\
+• `Qwen-Image-Edit` and `Qwen-Image-2512` use `true_cfg_scale` (~4.0 + a negative prompt); `Qwen-Image-2.1` omits CFG/negative prompts.\n\
+• `HunyuanVideo-1.5` uses negative prompts natively (no CFG slider), while `Wan 2.2 I2V-A14B` exposes dual high/low-noise CFG (`guidance_scale` + `guidance_scale_2`).",
             },
             KbSection {
-                heading: "Flow Shift & Schedulers (Wan 2.2)",
-                body: "Rectified flow models use a `flow_shift` parameter to allocate more denoising budget to global motion/composition early on (higher shift like 5.0 for 720p/14B; lower 3.0–3.5 for 480p/5B). `UniPC Multistep` converges smoothly in 25–40 steps, while `FlowMatch Euler` is simpler and deterministic.",
+                heading: "Flow Shift & Schedulers",
+                body: "Rectified flow models (`Wan 2.2`, `SD 3.5`) expose `flow_shift` to bias denoising budget toward early global composition/motion (higher shift like 5.0 for 720p/14B video; 3.0–3.5 for 480p/5B video or SD 3.5). `SDXL` / `SD 1.5` / `Wan 2.2` also expose scheduler selection (`UniPC`, `DPM++ 2M Karras`, `Euler Ancestral`, `FlowMatch Euler`).",
             },
         ],
         related: &["models", "system-config", "work-items"],
@@ -179,25 +187,25 @@ Because duration, FPS, and resolution are inferred automatically from the video,
     KbArticle {
         id: "local-llm",
         category: "Concepts",
-        title: "Local LLMs & Prompt Expansion",
-        summary: "How llama-server runs GGUF text models (like Qwen4), expands queued prompts with packaged guides, and frees VRAM.",
+        title: "Local LLMs, Vision I2T & Prompt Expansion",
+        summary: "How llama-server runs GGUF text and Vision-Language models (Qwen3 / Qwen2.5-VL), expands prompts, and frees VRAM.",
         sections: &[
             KbSection {
                 heading: "How Local LLM Inference Works",
-                body: "`llama.cpp` (`llama-server`) runs quantized GGUF large language models locally over a loopback-only HTTP OpenAI-compatible API (`127.0.0.1:<free_port>`). Models are compressed to 4–8 bits per weight (GGUF) so a 35B MoE model like `unsloth/Qwen4-35B-A3B-GGUF` runs efficiently across GPU VRAM + system RAM.",
+                body: "`llama.cpp` (`llama-server`) runs quantized GGUF large language models locally over a loopback-only OpenAI-compatible HTTP API (`127.0.0.1:<free_port>`). Models are compressed to 4–8 bits per weight (GGUF) so `Qwen/Qwen3-8B-GGUF` (~5 GB) fits effortlessly in 12 GB VRAM and larger checkpoints like `Qwen/Qwen3-32B-GGUF` split cleanly across VRAM + system RAM.",
             },
             KbSection {
                 heading: "GGUF Quants & GPU Layers (-ngl)",
                 body: "• `Q4_K_M` / `UD-Q4_K_M`: Best balance of quality and memory footprint.\n\
 • `Q6_K` / `Q8_0`: Near-lossless quality when memory allows.\n\
-• `GPU Layers (-ngl)`: Use `all` if the GGUF fits entirely in VRAM. On a 12 GB GPU running a 35B GGUF (~22 GB), set `-ngl` to a partial number (e.g., `24` or `auto`) so excess layers stay in your 64 GB system RAM cleanly without OOM.",
+• `GPU Layers (-ngl)`: Defaults to **`auto`** (lets `llama-server` fit as many layers as possible into VRAM and keep the rest in system RAM). Switch to `all` when a model fits completely in VRAM, `24` for manual partial split, or `0` for CPU-only.",
             },
             KbSection {
-                heading: "Packaged Prompt Guides, Vision I2T & GPU Mutual Exclusion",
-                body: "ligma compiles its model-specific prompting guides directly into the application binary and supports two Local LLM scopes in System Config:\n\
-• Prompt Expansion LLM: Enable per-work-item `Prompt Expansion` beneath `Prompt` / `Negative Prompt`, or click **Expand Now** in the editor to review the result before queuing. Unchanged prompts auto-skip re-expansion on subsequent runs, and editing the base prompt automatically clears stale expanded text.\n\
-• Vision LLM (Image-to-Text References): Configure a vision-capable GGUF model (companion `*mmproj*.gguf` is auto-detected from your HF cache) to click **Generate** in any Reference Description editor—or enable `Auto-Generate on Queue` so missing reference descriptions are generated in Phase 0 before Phase 1 expansion and Phase 2 diffusion.\n\
-• Strict GPU Mutual Exclusion: Only one GPU-intensive task (Queue Run, Vision I2T Generate, or Expand Now) runs at a time, shutting down `llama-server` between phases so 100% of VRAM is freed for diffusion.",
+                heading: "Encoder-Aligned Prompt Expansion, Vision I2T & GPU Mutual Exclusion",
+                body: "ligma uses distilled, model-specific prompting contracts (and `response_format` JSON Schema grammar for Ideogram 4.6 T2I/Edit JSON and `{prompt, negative_prompt}` outputs) across two Local LLM scopes in System Config:\n\
+• **Prompt Expansion LLM**: Enable per-work-item `Prompt Expansion` beneath `Prompt` / `Negative Prompt`, or click **Expand Now** in the editor to review the result before queuing. Short stubs (<15 words) expand richly, detailed prompts (>=40 words) are refined conservatively while preserving double-quoted signage verbatim, and unchanged prompts skip re-expansion via content hashing.\n\
+• **Vision LLM (Image-to-Text References)**: Configure a Vision-Language GGUF repo such as `Qwen/Qwen2.5-VL-7B-Instruct-GGUF` (companion `*mmproj*.gguf` is auto-detected recursively in your HF cache) to click **Generate** in any Reference Description editor — or enable `Auto-Generate on Queue` to caption references automatically in Phase 0.\n\
+• **Strict GPU Mutual Exclusion**: Only one GPU-intensive task (Queue Run, Vision I2T Generate, or Expand Now) runs at a time, and `llama-server` shuts down cleanly between phases so 100% of VRAM is freed for diffusion.",
             },
         ],
         related: &["system-config", "models", "dependencies"],
@@ -211,18 +219,18 @@ Because duration, FPS, and resolution are inferred automatically from the video,
             KbSection {
                 heading: "Device & Precision (dtype)",
                 body: concat!(
-                    "• Device (`Auto`, `CUDA`, `MPS`, `CPU`): Auto picks CUDA on Linux NVIDIA or MPS on Apple Silicon.\n",
+                    "• Device (`Auto`, `CUDA`, `MPS`, `CPU`): Auto picks CUDA on Linux/Windows NVIDIA, ROCm on Linux AMD, or MPS on Apple Silicon.\n",
                     "• Precision (`bfloat16`, `float16`, `float32`):\n",
                     "  - `bfloat16` (Recommended on RTX 30xx/40xx/50xx & M2+): Same wide dynamic range as FP32 (prevents NaN black frames) at half the memory.\n",
                     "  - `float16`: Best for older GPUs without native BF16 (RTX 20xx Turing, Apple M1).\n",
-                    "  - `float32`: Double the VRAM, much slower—rarely needed except internally for Wan's VAE (handled automatically).",
+                    "  - `float32`: Double the VRAM, much slower — rarely needed except internally for Wan's VAE (handled automatically).",
                 ),
             },
             KbSection {
                 heading: "VRAM Offload & Quantization",
                 body: "• Sequential CPU Offload: Streams individual layers on demand. Fits almost any model into 12 GB VRAM, slowest speed.\n\
 • Group Leaf Offload: Asynchronously streams leaf groups from pinned RAM. Much faster than sequential offload on 12 GB GPUs with 48–64 GB host RAM (keep `group_offload_use_stream: false` on 12 GB).\n\
-• Model CPU Offload: Swaps whole components (Text Encoder ↔ Transformer ↔ VAE). Ideal for 16–24 GB GPUs or 4-bit NF4 on 12 GB.\n\
+• Model CPU Offload: Swaps whole components (Text Encoder <-> Transformer <-> VAE). Ideal for 16–24 GB GPUs or 4-bit NF4 on 12 GB.\n\
 • None (Full GPU): Entire pipeline stays in VRAM (needs 24–48+ GB).\n\
 • Quantization (`None`, `4-bit NF4`, `GGUF`): Shrinks weights so large transformers fit in less VRAM.",
             },
@@ -230,7 +238,7 @@ Because duration, FPS, and resolution are inferred automatically from the video,
                 heading: "Memory & Workflow Toggles",
                 body: "• VAE Tiling / VAE Slicing: Splits final image/video decode into chunks to eliminate end-of-generation OOM spikes.\n\
 • Reuse Pipeline: Keeps the loaded model resident across consecutive queued items using the same checkpoint.\n\
-• Skip Existing Outputs: Lets you resume a multi-item batch without regenerating finished clips/frames (automatically re-queues if prompts, tuning, or Local LLM expansion state change).\n\
+• Skip Existing Outputs: Resumes a multi-item batch without regenerating finished clips/frames (automatically re-queues if prompts, tuning, Vision LLM, or Local LLM expansion state change).\n\
 • Per-Item Max Ref Dim: Configured per work item in Tuning (Small 512px / Medium 768px / Large 1024px) for reference-capable image models.",
             },
         ],
@@ -240,57 +248,78 @@ Because duration, FPS, and resolution are inferred automatically from the video,
         id: "work-items",
         category: "Reference",
         title: "Work Items, Tuning & Chaining",
-        summary: "Organizing multi-stage image/video workflows, chaining outputs into downstream inputs, and reading failure reports.",
+        summary: "Organizing multi-stage image/video/audio workflows, chaining outputs into downstream inputs, and reading failure reports.",
         sections: &[
             KbSection {
                 heading: "Work Item Types & Chaining (DAG)",
                 body: "Projects hold any number of Image (`IMG`), Video (`VID`), and Concat (`CAT`) work items. You can attach project files from `assets/` OR chain an upstream work item's output directly into a downstream item:\n\
-• Reference: Character/wardrobe/style reference for FLUX.2, Ideogram 4.6, or Qwen-Image-Edit.\n\
-• First Frame / Last Frame: Start and optional end keyframes for Wan 2.2 I2V / FLF2V bridges.\n\
-• Video Clip: Ordered video segments fed into a lossless FFmpeg Concat step.\n\
-When you run the queue, ligma automatically sorts dependencies in topological order and checks for cycles.",
+• **Reference**: Character, wardrobe, style, or multi-reference conditioning (`FLUX.2`, `FLUX.1-Kontext`, `Ideogram 4.6`, `Qwen-Image-Edit`, `Qwen-Image-2.1`, `Z-Image`, `SDXL`/`SD 3.5`/`SD 1.5`, `MiniMax-H3 ref2va`).\n\
+• **First Frame / Last Frame**: Start and optional end keyframes for `Wan 2.2`, `MiniMax-H3 fl2va`, `LTX-2`/`LTX-Video`, `HunyuanVideo`, and `CogVideoX`. Chaining an upstream `.mp4` into a downstream video's First Frame automatically extracts the final RGB frame for seamless multi-clip continuity.\n\
+• **Video Clip**: Ordered video segments fed into a lossless FFmpeg Concat step (reorderable with `^` / `v` buttons in Tuning).\n\
+• **Audio Reference**: Optional `.wav`/`.mp3`/`.flac`/`.ogg` conditioning clips inside a Video item's `Audio` section.\n\
+When you run the queue, ligma sorts dependencies topologically, catches missing inputs/cycles up front, and supports one-click **Retry Failed** if any item errors.",
             },
             KbSection {
-                heading: "Editing, Renaming, Assets & Restore",
-                body: "• All prompt, reference description, Simple Tuning, and Simple System Config edits autosave automatically; press `Ctrl+S` / `Cmd+S` anytime to save immediately.\n\
-• Click any Reference input in a work item to preview it and edit its optional reference description (composited ahead of the prompt during generation & LLM expansion), or click `x` to remove it.\n\
-• Newly created work items use consistent UUID output filenames (`outputs/<uuid>.png` / `.mp4`) and show `Output: n/a` until generated; double-click any work item or output to rename inline (`Enter` applies, `Esc` cancels, duplicates blocked).\n\
-• Drag previews, Outputs, or Assets onto any work item to attach them; delete project Assets or Outputs with `x` (confirmation dialog with optional `Don't Ask Again` in Settings).\n\
-• Restoring an Output lets you choose **Restore Entire Chain** vs **Restore Single Work Item** (with optional default preference in Settings).",
+                heading: "Editing, Batch Outputs, Renaming & Restore",
+                body: "• All prompt, reference description, Audio prompt, Simple Tuning, and Simple System Config edits autosave automatically; press `Ctrl+S` / `Cmd+S` anytime to save immediately.\n\
+• Setting `Num Images > 1` on supported image models saves every generated variation (`<stem>.png`, `<stem>_b2.png`, ...) and records all of them in `Outputs` history.\n\
+• Switching models in Simple Tuning automatically resets steps, snaps spatial/temporal grids (`16`/`32` px, `4n+1`/`8n+1`/`17n+5` frames), clears incompatible overrides, and invalidates stale expanded prompts.\n\
+• Click any Output row's inline **Restore** button (or right-click) to choose **Restore Entire Chain** vs **Restore Single Work Item** (configurable default in Settings).",
             },
             KbSection {
-                heading: "Preview Zoom/Pan, Native MP4 Video/Audio Player, Resource Monitor & Welcome Tour",
-                body: "• Preview Zoom & Pan: Scroll the mouse wheel or use the `-` / slider / `+` / `Reset` controls on the Preview bar (`100%`–`600%`). When zoomed in, left-click drag pans around the image or video; at `100%` fit view, dragging links the preview into work items.\n\
-• Native MP4 Video & Audio Previews: Generated `.mp4` / `.mov` videos play directly inside the Preview pane via Rune's hardware-accelerated media player (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux) with Play/Pause, click-and-drag timeline scrubbing, Loop On/Off toggle, Mute button, and a 0%–100% volume slider (persisted in Settings). Standalone audio files (`.wav`, `.mp3`, `.flac`, `.ogg`, `.m4a`) also play natively in-app, with an `Open in System Player` fallback whenever a codec or GStreamer plugin is missing.\n\
-• Working Queue & Live Resource Monitor: The bottom-right Working Queue hosts Run Queue, live progress, failed Error Reports (selectable/exportable), and a live GPU / VRAM / RAM / CPU utilization bar anchored to the bottom.\n\
-• Welcome Tour, Suggested Models & Hugging Face Manager: First-time users are guided through dependencies, browser-assisted Hugging Face Sign In / Account Creation, downloading a lightweight starter model (`FLUX.2-klein-4B`), and scaffolding an \"Orange Cat by the Fireplace\" test project. In the Hugging Face drawer, **Search & Download** defaults to **Supported only** (showing models matching ligma's image/video/audio adapters or `llama-server` GGUF, with a one-click toggle to browse all Hub models including custom-named fine-tunes), **Suggested Models** (`None` by default; switch to `Auto` or any VRAM tier) lists curated ungated picks, and **Downloaded Models** inspects `model_index.json` / `config.json` on disk so custom-named fine-tunes auto-route to the right adapter while unsupported cached checkpoints appear greyed out with an `Unsupported` badge (and remain deletable). Relaunch the tour anytime from Settings → Welcome Tour.",
+                heading: "Preview Zoom/Pan, Native Video/Audio Player & Suggested Models",
+                body: "• **Preview Zoom & Pan**: Scroll the mouse wheel or use `-` / slider / `+` / `Reset` (`100%`–`600%`). When zoomed in, left-click drag pans; at `100%` fit view, dragging links the preview into work items.\n\
+• **Native MP4 Video & Audio Previews**: Play `.mp4`/`.mov` videos and `.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a` audio directly in-app (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux) with Play/Pause, timeline scrub, Loop, Mute, and Volume — plus `Open in System Player` fallback if a codec is unavailable.\n\
+• **Hugging Face Manager**: **Search & Download** defaults to **Supported only** (toggleable to browse all Hub models), **Suggested Models** lists curated ungated Image, Video, Audio, Text LLM, and Vision I2T GGUF picks by VRAM tier, and **Downloaded Models** inspects on-disk metadata to auto-detect custom fine-tunes and flag incomplete downloads.",
             },
         ],
-        related: &["models", "audio", "diffusion", "system-config"],
+        related: &["models", "audio", "diffusion", "system-config", "shortcuts"],
+    },
+    KbArticle {
+        id: "shortcuts",
+        category: "Reference",
+        title: "Keyboard Shortcuts & Mouse Gestures",
+        summary: "Quick reference for every keyboard shortcut, drag-and-drop workflow, and mouse gesture in ligma.",
+        sections: &[
+            KbSection {
+                heading: "Global Keyboard Shortcuts",
+                body: "• `Ctrl+S` / `Cmd+S`: Save the active project (`project.json`, prompt file, or active Settings form) immediately.\n\
+• `Escape`: Dismisses the topmost visible overlay in strict visual order (Notice -> Confirmation Modal -> Preflight -> Welcome Tour -> Context Menu -> Dropdown -> Inline Rename -> Open Sidebar Drawer).\n\
+• `Enter`: Commits an active inline work-item or output rename (or inserts a newline inside multi-line prompt/JSON editors).",
+            },
+            KbSection {
+                heading: "Mouse, Drag-and-Drop & Preview Gestures",
+                body: "• **Double-click** a work item or output in the project tree to rename it inline.\n\
+• **Right-click** work items, outputs, assets, the Preview pane, or cached Hugging Face models for contextual actions (Run Item, Duplicate, Export, Restore, Reveal in File Browser, Open on Hugging Face, Delete).\n\
+• **Drag from OS File Manager** onto `ASSETS`, any work item, or the Tuning `INPUTS` card to copy reference images/videos/audio directly into `assets/`.\n\
+• **Drag from Preview (at 100% zoom), `OUTPUTS`, or `ASSETS`** onto any work item to attach it as an input (auto-selecting `First Frame`, `Last Frame`, `Reference`, or `Video Clip`).\n\
+• **Scroll Wheel** over an image/video preview zooms smoothly (`100%`–`600%`); **Left-drag** while zoomed pans around the frame.",
+            },
+        ],
+        related: &["overview", "work-items"],
     },
     KbArticle {
         id: "dependencies",
         category: "Architecture",
         title: "Dependencies & Libraries Explained",
-        summary: "Every tool and Python library ligma uses, how they fit together, and fixing 'No module named torch'.",
+        summary: "Every tool and Python library ligma uses, how one-click Setup & Updates work, and fixing 'No module named torch'.",
         sections: &[
             KbSection {
                 heading: "Fixing 'No module named torch'",
-                body: "This error means ligma's repo-local Python virtual environment (`.venv/`) hasn't been created or populated with PyTorch yet, so ligma fell back to your bare system `python3`.\n\
-Fix: Open the Settings menu (top-left gear icon) → scroll to Dependencies → click 'Install Required Dependencies'. ligma will create `.venv/`, install PyTorch for your GPU, and install Diffusers, Transformers, Accelerate, Pillow, GGUF, OpenCV, and ImageIO-FFmpeg automatically.",
+                body: "This error means ligma's isolated Python virtual environment (`.venv/` in a git checkout, or OS app-data `.venv` in packaged builds) hasn't been created or populated with PyTorch yet.\n\
+Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **Install Required Dependencies** (or **Check for Updates** / **Update** anytime to pull the latest compatible `diffusers`, `transformers`, and `mmaudio`).",
             },
             KbSection {
                 heading: "How the Stack Fits Together",
-                body: "• Rust + Rune: Renders the 60 FPS GPU interface, manages config/projects, runs hardware preflight checks, and supervises subprocesses so nothing is orphaned if ligma closes.\n\
-• PyTorch (`torch`): Executes GPU matrix math over CUDA (NVIDIA), ROCm (AMD), or MPS (Apple Silicon).\n\
-• Diffusers (`diffusers`): High-level image/video pipelines (FLUX.2, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2).\n\
-• Transformers (`transformers`): Runs the language/vision encoders (Qwen3, Qwen3-VL, Qwen2.5-VL, UMT5-XXL).\n\
-• Accelerate (`accelerate`): Coordinates CPU/GPU memory offloading.\n\
-• BitsAndBytes & GGUF: Enable 4-bit NF4 and K-quant weight loading for 12–16 GB VRAM.\n\
-• Pillow, OpenCV & FFmpeg (`imageio-ffmpeg`): Handle image resizing, video frame encoding, lossless clip concatenation, and video+audio MP4 muxing.\n\
-• Audio Stack (`torchaudio`, `soundfile`, `scipy`, `torchsde`): Installed automatically in `.venv/` for `Stable Audio`, `AudioLDM 2`, `MusicGen`, and `Bark`. Optional V2A/flow packages (`mmaudio`, `HunyuanVideo-Foley`, `TangoFlux`) can be installed into `.venv/` when using those checkpoints.\n\
-• Native Video Preview (Linux GStreamer): macOS (AVFoundation) and Windows (Media Foundation) work out of the box; on Linux, install GStreamer runtime plugins (`gstreamer`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad`, `gst-libav`) for native MP4 playback.\n\
-• `llama.cpp` (`llama-server`): Optional fast C++ server for local GGUF LLM prompt expansion.",
+                body: "• **Rust + Rune**: Renders the 60 FPS GPU interface, manages config/projects, runs hardware preflight checks, serves the LAN HTTP API, and supervises subprocesses so nothing is orphaned if ligma closes.\n\
+• **PyTorch (`torch`, `torchaudio`)**: Executes GPU tensor math over CUDA (Linux & Windows NVIDIA), ROCm (Linux AMD), or MPS (Apple Silicon).\n\
+• **Diffusers (`diffusers` git main) & PEFT (`peft`)**: Image, video, and audio pipelines (`FLUX.2`, `FLUX.1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL`, `SD 3.5`, `SD 1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`/`LTX-Video`, `HunyuanVideo`, `CogVideoX`, `Stable Audio`, `AudioLDM 2`) plus LoRA adapters.\n\
+• **Transformers (`transformers`) & Accelerate (`accelerate`)**: Language/vision encoders (`Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `UMT5-XXL`, `Llama-3.1`), `MusicGen`/`Bark` audio models, and CPU/GPU memory offloading.\n\
+• **Quantization (`bitsandbytes`, `gguf`)**: 4-bit NF4 and K-quant weight loading for 12–16 GB VRAM.\n\
+• **Media & Audio I/O (`pillow`, `opencv-python`, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `soundfile`, `scipy`, `torchsde`)**: Image resizing, MP4 encoding, PyAV video frame extraction/probing, Wan prompt cleaning, WAV I/O, and FFmpeg video+audio muxing.\n\
+• **Optional V2A Foley (`mmaudio`)**: Installed via `--no-deps` so NumPy/PyTorch versions stay untouched.\n\
+• **Native Video Preview**: Works out of the box on macOS (AVFoundation) and Windows (Media Foundation); on Linux, install GStreamer plugins (`gstreamer`, `gst-plugins-base/good/bad`, `gst-libav`).\n\
+• **`llama.cpp` (`llama-server`)**: Optional fast C++ server for local GGUF prompt expansion and Vision I2T.",
             },
         ],
         related: &["overview", "audio", "hardware", "local-llm", "networking"],
@@ -299,25 +328,25 @@ Fix: Open the Settings menu (top-left gear icon) → scroll to Dependencies → 
         id: "networking",
         category: "Networking",
         title: "Client / Server LAN Mode & Bundling",
-        summary: "Run ligma on a GPU desktop and offload work seamlessly from a laptop on your local network.",
+        summary: "Run ligma on a GPU desktop with automatic Bearer token authentication and offload work seamlessly from a laptop on your LAN.",
         sections: &[
             KbSection {
                 heading: "How Client / Server Mode Works",
-                body: "ligma lets you turn a GPU desktop into a local network execution server while working on projects from a laptop (even one with no GPU):\n\
-• On your GPU Desktop: Open Settings → Client / Server Networking → toggle 'Enable LAN Server' ON (default TCP port 47820, UDP discovery port 47821). This setting persists across restarts so the server starts automatically next time.\n\
-• Click 'Initialize LAN' on the desktop to verify your LAN IP, test port binding, and open OS firewall ports (`ufw` or `firewalld` on Linux; allow prompt on macOS).\n\
-• On your Laptop Client: Open Settings → Client / Server Networking → click 'Scan Local Network' (or enter `<desktop-ip>:47820` manually) and click 'Save'.\n\
-• In your Project's System Config: set 'Run On' to your saved server.",
+                body: "ligma lets you turn a GPU desktop into an authenticated local network execution server while working on projects from a laptop (even one with no GPU):\n\
+• **On your GPU Desktop**: Open **Settings -> Client / Server Networking** -> toggle **Enable LAN Server** ON (default TCP port `47820`, UDP discovery port `47821`). ligma automatically generates a 256-bit **Access Token** (copyable or regenerable in Settings) required via `Authorization: Bearer <token>` on all `/api/v1/*` routes, and ignores any client-supplied executable paths or extra CLI args.\n\
+• Click **Initialize LAN** on the desktop to verify your LAN IP, test port binding, and check OS firewall rules (`ufw` / `firewalld` on Linux, macOS Application Firewall, or Windows Firewall).\n\
+• **On your Laptop Client**: Open **Settings -> Client / Server Networking** -> click **Scan Local Network** (or enter `<desktop-ip>:47820` manually), paste the server's **Access Token**, and click **Connect**.\n\
+• **In your Project's System Config**: Set **Execution Target (`Run On`)** to your connected server.",
             },
             KbSection {
                 heading: "Server-Driven Status, Warnings & Models",
-                body: "When a project targets a connected LAN server, ligma evaluates title-bar hardware warnings, dependency warnings, preflight checks, and installed model dropdowns against the SERVER's GPU, packages, and Hugging Face cache — not your laptop's. A laptop with no GPU clears its local 'No GPU' warning as soon as the project targets a healthy GPU server.",
+                body: "When a project targets a connected LAN server, ligma evaluates title-bar hardware warnings, dependency warnings, preflight checks, `Auto-Adjust & Run`, and installed model dropdowns against the **server's** GPU, packages, and Hugging Face cache — not your laptop's. Note that the Hugging Face drawer always manages downloads on the local machine.",
             },
             KbSection {
-                heading: "Streaming Bundles & Shared Visual Queue",
-                body: "• Job Bundling: When you click 'Run Queue' on a client, ligma packs only the planned work items, System Config, and required reference assets into a checksummed `.ligma-bundle` stream, uploads it to the server, streams live progress/expanded-prompt/error reports back, and downloads generated outputs into your laptop's retained `outputs/` history.\n\
-• Unified Server Queue: A desktop running in Server Mode can still queue local projects normally. Both local and incoming remote LAN jobs share one serialized GPU queue visible in the Workspace's Working Queue bar (`[LOCAL]` vs `[REMOTE: <client>]`) with per-job Cancel controls.\n\
-• Manual Export/Import Bundles: You can also export an entire project (including `project.json`, `assets/`, `prompts/`, and `outputs/`) to a portable `.ligma-bundle` file from the Projects drawer and import it on another machine.",
+                heading: "Streaming Bundles, Auto Re-Attach & Shared Visual Queue",
+                body: "• **Job Bundling**: When you click **Run Queue** on a client, ligma packs only the planned work items, System Config, and required reference assets into a checksummed `.ligma-bundle` stream, uploads it to `/api/v1/jobs`, streams live status/expanded-prompt/error reports back, and downloads generated outputs into your laptop's `outputs/` history. In-flight jobs are recorded in `.ligma-remote-job.json` so clients automatically re-attach after sleep or restart.\n\
+• **Unified Server Queue**: A desktop running in Server Mode can still queue local projects normally. Both local and incoming remote jobs share one serialized GPU queue visible in the Working Queue (`[LOCAL]`, `[FROM: <client>]` on the server, `[SERVER: <host>]` on the client) with per-job Cancel controls.\n\
+• **Manual Export/Import Bundles**: Export an entire project (`project.json`, `assets/`, `prompts/`, `outputs/`) to a portable `.ligma-bundle` file from the Projects drawer and import it safely on another machine.",
             },
         ],
         related: &["overview", "hardware", "system-config", "dependencies"],
@@ -331,23 +360,32 @@ pub fn find_article(id: &str) -> &'static KbArticle {
         .unwrap_or(&KB_ARTICLES[0])
 }
 
-/// Filters Knowledge Base articles matching `query` across title, category, summary,
-/// section headings, and section body text (case-insensitive substring match).
+/// Filters Knowledge Base articles matching `query` using tokenized multi-word AND matching
+/// across title, category, summary, section headings, and section body text (case-insensitive).
 pub fn search_articles(query: &str) -> Vec<&'static KbArticle> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
         return KB_ARTICLES.iter().collect();
     }
     KB_ARTICLES
         .iter()
         .filter(|a| {
-            a.title.to_ascii_lowercase().contains(&q)
-                || a.category.to_ascii_lowercase().contains(&q)
-                || a.summary.to_ascii_lowercase().contains(&q)
-                || a.sections.iter().any(|s| {
-                    s.heading.to_ascii_lowercase().contains(&q)
-                        || s.body.to_ascii_lowercase().contains(&q)
-                })
+            let title = a.title.to_ascii_lowercase();
+            let category = a.category.to_ascii_lowercase();
+            let summary = a.summary.to_ascii_lowercase();
+            tokens.iter().all(|tok| {
+                title.contains(tok)
+                    || category.contains(tok)
+                    || summary.contains(tok)
+                    || a.sections.iter().any(|s| {
+                        s.heading.to_ascii_lowercase().contains(tok)
+                            || s.body.to_ascii_lowercase().contains(tok)
+                    })
+            })
         })
         .collect()
 }
@@ -358,7 +396,7 @@ mod tests {
 
     #[test]
     fn kb_articles_are_valid_searchable_and_cross_linked() {
-        assert!(KB_ARTICLES.len() >= 8);
+        assert!(KB_ARTICLES.len() >= 10);
         for article in KB_ARTICLES {
             assert!(!article.sections.is_empty());
             for rel_id in article.related {
@@ -377,5 +415,10 @@ mod tests {
         assert!(bf16_hits.iter().any(|a| a.id == "hardware"));
         let audio_hits = search_articles("HunyuanVideo-Foley");
         assert!(audio_hits.iter().any(|a| a.id == "audio"));
+        // Tokenized multi-word AND search matches terms across different sections/sentences.
+        let multi_hits = search_articles("group offload ideogram");
+        assert!(multi_hits.iter().any(|a| a.id == "hardware"));
+        let shortcut_hits = search_articles("Ctrl+S Escape");
+        assert!(shortcut_hits.iter().any(|a| a.id == "shortcuts"));
     }
 }

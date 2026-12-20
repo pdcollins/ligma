@@ -77,7 +77,12 @@ cargo run -- --snap target/ligma.png
 
 ## 3. Python Worker Environment (Required for Local Generation)
 
-Lives in repo-local `.venv/` (gitignored). You can install everything automatically from inside **ligma** via **Settings → Runtime Dependencies → Install Required Dependencies** (which creates `.venv/`, detects CUDA/ROCm/MPS, installs PyTorch + `diffusers` + `transformers` + `accelerate` + `pillow` + `gguf` + `opencv-python` + `imageio` + `imageio-ffmpeg` + `ftfy` + `bitsandbytes` + `torchaudio` + `soundfile` + `scipy` + `torchsde`, and verifies each package), or install manually below:
+Lives in repo-local `.venv/` when running inside a git checkout (`./worker/main.py` present), or automatically falls back to your OS app-data directory for packaged installs:
+- **macOS:** `~/Library/Application Support/ligma/.venv` (config: `~/Library/Application Support/ligma/config.json`)
+- **Linux:** `$XDG_DATA_HOME/ligma/.venv` or `~/.local/share/ligma/.venv` (config: `$XDG_CONFIG_HOME/ligma/config.json` or `~/.config/ligma/config.json`)
+- **Windows:** `%LOCALAPPDATA%\ligma\.venv` (config: `%APPDATA%\ligma\config.json`)
+
+You can install or update everything automatically from inside **ligma** via **Settings → Runtime Dependencies → Install Required Dependencies** (and **Check** / **Update** anytime). The installer creates `.venv/`, detects CUDA (Linux & Windows `cu126`), ROCm (Linux), or Apple Silicon MPS, installs PyTorch + `torchaudio` + `diffusers` (git `main`) + `transformers` + `accelerate` + `peft` + `pillow` + `gguf` + `opencv-python` + `imageio` + `imageio-ffmpeg` + `av` + `ftfy` + `bitsandbytes` + `soundfile` + `scipy` + `torchsde` + optional `--no-deps` `mmaudio`, and verifies each package. Manual setup:
 
 - **Python:** `3.10+` (macOS: `brew install python` or system Python; Arch: `sudo pacman -S python`; Ubuntu: `sudo apt install python3 python3-venv`; Windows: `winget install Python.Python.3.12`).
 
@@ -94,13 +99,13 @@ pip install --upgrade pip
 | `diffusers` (`main` git) | Required (local gen) | Image, video & audio pipelines: `Flux2KleinKVPipeline`, `Flux2Pipeline`, `FluxPipeline`, `FluxKontextPipeline`, `Ideogram46Pipeline`, `QwenImageEditPlusPipeline`, `QwenImage21Pipeline`, `QwenImagePipeline`, `ZImagePipeline`, `StableDiffusionXLPipeline`, `StableDiffusion3Pipeline`, `StableDiffusionPipeline`, `HiDreamImagePipeline`, `WanImageToVideoPipeline`, `LTX2Pipeline`, `LTXPipeline`, `HunyuanVideo15Pipeline`, `CogVideoXPipeline`, `StableAudioPipeline`, `AudioLDM2Pipeline`, `MusicLDMPipeline` (`pip install git+https://github.com/huggingface/diffusers.git`) |
 | `transformers` (`>=5.18.0` for Ideogram 4.6 / Qwen-Image-2.1; `>=4.51.3` for Qwen-Image-Edit) | Required (local gen) | Text/VLM encoders (`Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `Mistral 3`, `Llama-3.1`, `UMT5-XXL`, `T5-XXL`, `CLIP`) and native audio models (`MusicgenForConditionalGeneration`, `BarkModel`) |
 | `torchaudio` + `soundfile` + `scipy` + `torchsde` + `av` | Required (audio / omni-ref) | Audio tensor I/O, WAV writing, reference resampling, `StableAudioPipeline` SDE sampling, and `PyAV` (`av`) media decoding for `MiniMax-H3` video/audio references (installed automatically by one-click `.venv` installer) |
-| `mmaudio` / `hunyuanvideo_foley` / `tangoflux` | Optional (V2A Foley / Flow Audio) | Optional upstream packages for `hkchengrex/MMAudio`, `tencent/HunyuanVideo-Foley`, and `declare-lab/TangoFlux` (`pip install git+https://github.com/hkchengrex/MMAudio.git`, etc.) |
-| `peft` | Optional (LoRA) | Required by Diffusers `load_lora_weights()` for LoRA adapters |
+| `mmaudio` / `hunyuanvideo_foley` / `tangoflux` | Optional (V2A Foley / Flow Audio) | `mmaudio` is installed automatically by the one-click installer with `--no-deps` plus compatible runtime deps (`einops`, `open-clip-torch`, `timm`, `torchdiffeq`, `tensordict`, `librosa`) so NumPy/PyTorch versions stay intact; `hunyuanvideo_foley` and `tangoflux` can be installed into `.venv/` when using those checkpoints |
+| `peft` | Required (LoRA) | Installed automatically by the one-click `.venv` installer; required by Diffusers `load_lora_weights()` for LoRA adapters |
 | `accelerate` | Required (local gen) | Device placement, `enable_model_cpu_offload()`, `enable_group_offload()`, `enable_sequential_cpu_offload()` |
 | `Pillow` | Required (local gen) | RGB image loading, resizing to 16/32 px grids, and saving PNG outputs |
 | `gguf` | Required (Qwen-Image-Edit) | Loading GGUF-quantized transformers via `GGUFQuantizationConfig` |
 | `opencv-python` | Required (Ideogram 4.6) | Image preprocessing required by `Ideogram46Pipeline` |
-| `bitsandbytes` | Optional (≤16 GB VRAM) | 4-bit NF4 quantization (`BitsAndBytesConfig`) for `Ideogram-4.6-dev` / `FLUX.2-klein` on 12–16 GB GPUs |
+| `bitsandbytes` | Optional (≤16 GB VRAM) | 4-bit NF4 quantization (`BitsAndBytesConfig`) for `Ideogram-4.6-dev`, `FLUX.2`, `FLUX.1`, `SD 3.5`, `HiDream-I1`, and `HunyuanVideo` v1 on 12–16 GB GPUs (CUDA on Linux/Windows; note `HunyuanVideo-1.5` does not use NF4) |
 | `imageio` + `imageio-ffmpeg` | Required (video) | Exporting WAN frames to MP4 via `export_to_video` |
 | `ftfy` | Required (video) | Unicode prompt text normalization required by Diffusers `WanImageToVideoPipeline` / `WanPipeline` |
 | `mlx-lm` *(alternative)* | Optional (macOS only) | Apple Silicon-only prompt-expansion alternative |
@@ -148,7 +153,7 @@ Keep weights outside Git (default `~/.cache/huggingface` or custom `HF_HOME`).
 | `hkchengrex/MMAudio` | Audio (Video-to-Audio Foley) | Supported (Optional `mmaudio` pkg) | Synchronizes Foley directly to rendered video frames + text + negative prompt (`44.1 kHz`). |
 | `tencent/HunyuanVideo-Foley` | Audio (Video-to-Audio Foley) | Supported (Optional pkg) | High-fidelity 48 kHz video-synchronized Foley (`hunyuanvideo_foley`). |
 | `declare-lab/TangoFlux` | Audio (Fast Flow SFX) | Supported (Optional `tangoflux` pkg) | 44.1 kHz rectified-flow text-to-audio in ~25–50 steps. |
-| `suno/bark-small` / `suno/bark` | Audio (Speech & Vocals) | Supported (Ungated) | `BarkModel`, 24 kHz expressive speech, voice presets (`v2/en_speaker_*`), non-verbal cues (`[laughter]`, `[sighs]`). |
+| `suno/bark-small` / `suno/bark` | Audio (Speech & Vocals) | Supported (Ungated) | `BarkModel`, 24 kHz expressive speech, voice presets (`v2/en_speaker_*`), non-verbal cues (`[laughs]`, `[sighs]`, `[gasps]`, `[clears throat]`). |
 | Local GGUF Prompt Expansion LLM | Prompt Expansion (Phase 1) | Optional | GGUF via `llama-server`; expands image, video, and audio prompts (with parent video visual context); unloaded before diffusion loads. |
 | Local GGUF Vision I2T LLM (`*mmproj*.gguf`) | Reference Description (Phase 0) | Optional | Multimodal GGUF + projector via `llama-server --mmproj`; unloaded before Phase 1 / diffusion. |
 
@@ -171,9 +176,11 @@ No extra crates or daemons are required for LAN Server Mode or `.ligma-bundle` p
 
 | Port / Tool | Protocol | Default | Purpose |
 | --- | --- | --- | --- |
-| LAN Execution API | TCP | `47820` (configurable) | HTTP/1.1 API (`0.0.0.0:<port>`) for `/api/v1/info`, `/api/v1/queue`, `/api/v1/vision-describe`, `/api/v1/expand-prompt`, job bundle upload, status polling, and output download. |
+| LAN Execution API | TCP | `47820` (configurable) | Authenticated HTTP/1.1 API (`0.0.0.0:<port>`, `Authorization: Bearer <token>`) serving `/api/v1/info`, `/api/v1/queue`, `/api/v1/vision-describe`, `/api/v1/expand-prompt`, `POST /api/v1/jobs`, `GET /api/v1/jobs/<id>`, `POST /api/v1/jobs/<id>/cancel`, and `GET /api/v1/jobs/<id>/outputs?path=<rel>`. |
 | LAN Auto-Discovery | UDP | `47821` | Broadcast discovery beacon (`LIGMA_DISCOVER_V1`) so laptops automatically find desktop servers on the local network. |
-| `ufw` / `firewalld` + `pkexec` | Optional (Linux) | — | Used by Settings → **Initialize LAN** to open TCP `47820` & UDP `47821` if a local Linux firewall is active. |
+| `ufw` / `firewalld` + `pkexec` | Optional (Linux) | — | Used by Settings → **Initialize LAN** to open TCP `47820` & UDP `47821` if a local Linux firewall is active (Windows Firewall / macOS prompts are checked automatically). |
+
+> **Platform telemetry note:** Live GPU utilization & VRAM bars in the bottom-right Resource Monitor currently sample NVIDIA GPUs via `nvidia-smi` (Linux/Windows); CPU and RAM telemetry work on all platforms (macOS, Linux, Windows).
 
 ---
 

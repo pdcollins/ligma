@@ -14,10 +14,12 @@ from ..common import (
     inputs_by_role,
     load_reference_image,
     maybe_load_lora,
-    maybe_resize_output,
+    opt_float,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_prompt_text,
+    save_generated_images,
 )
 
 
@@ -54,12 +56,12 @@ def run_item(
     max_dim = int(tuning.get("max_reference_dim") or system.get("max_reference_dim", 512))
     ref_paths = inputs_by_role(project_root, resolved_inputs, "reference")
 
-    steps = int(tuning.get("steps", 30))
-    guidance = float(7.5 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
-    width = int(tuning.get("width", 512))
-    height = int(tuning.get("height", 512))
-    seed = int(tuning.get("seed", 42))
-    num_images = int(tuning.get("num_images_per_prompt", 1))
+    steps = opt_int(tuning, "steps", 30)
+    guidance = opt_float(tuning, "guidance_scale", 7.5)
+    width = opt_int(tuning, "width", 512)
+    height = opt_int(tuning, "height", 512)
+    seed = opt_int(tuning, "seed", 42)
+    num_images = max(1, opt_int(tuning, "num_images_per_prompt", 1))
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
         if is_cancelled():
@@ -96,8 +98,6 @@ def run_item(
     with torch.inference_mode():
         result = active_pipe(**call_kwargs)
 
-    img = maybe_resize_output(result.images[0].convert("RGB"), tuning)
     out_path = project_root / str(item["output_path"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path)
-    return out_path
+    saved = save_generated_images(list(result.images), out_path, tuning)
+    return saved if len(saved) > 1 else saved[0]

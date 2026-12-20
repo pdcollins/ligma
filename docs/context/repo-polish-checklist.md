@@ -24,10 +24,11 @@ Load this file whenever adding features, changing UI layout/behavior, adding dep
 
 Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use the `"Orange Cat by the Fireplace"` demo project + [`docs/media/demo-orange-cat.jpg`](../media/demo-orange-cat.jpg) so screenshots stay cohesive, visually populated, and free of personal paths, usernames, or hostnames.
 
-1. Build and re-render affected scenes headlessly (no display server required):
+1. Build and re-render all 8 showcase scenes headlessly (no display server required):
    ```sh
    cargo build
    ./target/debug/ligma --snap docs/media/workspace-tuning.png --scene tuning
+   ./target/debug/ligma --snap docs/media/audio-tuning.png --scene audio-tuning
    ./target/debug/ligma --snap docs/media/networking.png --scene networking
    ./target/debug/ligma --snap docs/media/outputs-history.png --scene outputs-history
    ./target/debug/ligma --snap docs/media/huggingface.png --scene hf
@@ -36,12 +37,13 @@ Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use the `"Ora
    ./target/debug/ligma --snap docs/media/light-theme.png --scene light
    ```
 2. **Inspect every re-rendered PNG** to check for clipped text, overlapping controls, empty preview panes, or personal info leakage.
-3. Regenerate `docs/media/tour.gif` when flagship UI screens change (using `.venv/bin/python` with Pillow):
+3. Regenerate `docs/media/tour.gif` (7 frames) and `docs/media/social-banner.png` when flagship UI screens change (using `.venv/bin/python` or system Python with Pillow):
    ```sh
-   .venv/bin/python -c "
+   python3 -c "
    from PIL import Image
    frames = [
        'docs/media/workspace-tuning.png',
+       'docs/media/audio-tuning.png',
        'docs/media/outputs-history.png',
        'docs/media/networking.png',
        'docs/media/huggingface.png',

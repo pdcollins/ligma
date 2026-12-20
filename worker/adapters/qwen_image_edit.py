@@ -12,9 +12,13 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_image,
+    opt_float,
+    opt_int,
     pick_device,
     pick_dtype,
+    resolve_gguf_source,
     resolve_prompt_text,
+    save_generated_images,
 )
 
 
@@ -30,17 +34,19 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     dtype = pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
-    gguf_file = tuning.get("gguf_file")
-    if gguf_file:
+    gguf_path, base_repo = resolve_gguf_source(
+        model_id, tuning.get("gguf_file"), "Qwen/Qwen-Image-Edit-2511"
+    )
+    if gguf_path:
         transformer = QwenImageTransformer2DModel.from_single_file(
-            str(gguf_file),
+            gguf_path,
             quantization_config=GGUFQuantizationConfig(compute_dtype=dtype),
             torch_dtype=dtype,
-            config=model_id,
+            config=base_repo,
             subfolder="transformer",
         )
         pipe = QwenImageEditPlusPipeline.from_pretrained(
-            model_id, transformer=transformer, torch_dtype=dtype
+            base_repo, transformer=transformer, torch_dtype=dtype
         )
     else:
         pipe = QwenImageEditPlusPipeline.from_pretrained(model_id, torch_dtype=dtype)
@@ -75,9 +81,9 @@ def run_item(
     if not references:
         raise ValueError("Qwen-Image-Edit requires at least one reference image input")
 
-    steps = int(tuning.get("steps", 40))
-    true_cfg = float(tuning.get("true_cfg_scale", 4.0))
-    seed = int(tuning.get("seed", 42))
+    steps = opt_int(tuning, "steps", 40)
+    true_cfg = opt_float(tuning, "true_cfg_scale", 4.0)
+    seed = opt_int(tuning, "seed", 42)
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
         if is_cancelled():
@@ -101,9 +107,8 @@ def run_item(
         call_kwargs["width"] = int(tuning["width"])
 
     with torch.inference_mode():
-        img = pipe(**call_kwargs).images[0].convert("RGB")
+        result = pipe(**call_kwargs)
 
     out_path = project_root / str(item["output_path"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path)
-    return out_path
+    saved = save_generated_images(list(result.images), out_path, tuning)
+    return saved if len(saved) > 1 else saved[0]

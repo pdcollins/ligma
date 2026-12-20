@@ -333,6 +333,18 @@ impl Default for SystemConfig {
     }
 }
 
+impl SystemConfig {
+    /// Resets untrusted executable binary paths and arbitrary extra CLI arguments when
+    /// accepting a `SystemConfig` from an imported `.ligma-bundle` or remote LAN client.
+    pub fn sanitize_untrusted_binaries(&mut self) {
+        self.python_bin = ".venv/bin/python".to_owned();
+        self.local_llm.server_bin = "llama-server".to_owned();
+        self.local_llm.extra_args.clear();
+        self.vision_llm.server_bin = "llama-server".to_owned();
+        self.vision_llm.extra_args.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkItemKind {
@@ -448,6 +460,39 @@ impl ModelCapabilities {
 }
 
 impl ModelAdapter {
+    /// Returns true if this adapter is compatible with `kind` (so persisted `detected_adapter`
+    /// values for custom-named fine-tunes are preserved at execution time instead of clobbered).
+    pub fn is_valid_for_kind(self, kind: WorkItemKind) -> bool {
+        if self == ModelAdapter::Mock {
+            return true;
+        }
+        match kind {
+            WorkItemKind::VideoConcat => self == ModelAdapter::VideoConcat,
+            WorkItemKind::VideoGenerate => matches!(
+                self,
+                ModelAdapter::Wan22
+                    | ModelAdapter::MiniMaxH3
+                    | ModelAdapter::LtxVideo
+                    | ModelAdapter::HunyuanVideo
+                    | ModelAdapter::CogVideoX
+            ),
+            WorkItemKind::ImageGenerate => matches!(
+                self,
+                ModelAdapter::Flux2KleinKv
+                    | ModelAdapter::Flux2Dev
+                    | ModelAdapter::Flux1
+                    | ModelAdapter::Ideogram46
+                    | ModelAdapter::QwenImageEdit
+                    | ModelAdapter::QwenImage
+                    | ModelAdapter::ZImage
+                    | ModelAdapter::Sdxl
+                    | ModelAdapter::Sd35
+                    | ModelAdapter::Sd15
+                    | ModelAdapter::HiDreamI1
+            ),
+        }
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             ModelAdapter::Flux2KleinKv => "flux2_klein_kv",
@@ -561,115 +606,12 @@ impl ModelAdapter {
 
     /// Infers the best audio adapter for a Hugging Face audio (or multi-modal audio-video) repo ID.
     pub fn infer_for_audio_model(model_id: &str) -> ModelAdapter {
-        let lower = model_id.to_ascii_lowercase();
-        if lower.starts_with("mock/") {
-            ModelAdapter::Mock
-        } else if lower.contains("minimax-h3")
-            || lower.contains("minimax_h3")
-            || lower.contains("minimaxh3")
-            || (lower.contains("minimax") && lower.contains("h3"))
-        {
-            ModelAdapter::MiniMaxH3
-        } else if lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2") {
-            ModelAdapter::LtxVideo
-        } else if lower.contains("mmaudio") {
-            ModelAdapter::MmAudio
-        } else if lower.contains("foley") {
-            ModelAdapter::HunyuanFoley
-        } else if lower.contains("tangoflux") {
-            ModelAdapter::TangoFlux
-        } else if lower.contains("stable-audio") || lower.contains("stable_audio") {
-            ModelAdapter::StableAudio
-        } else if lower.contains("musicgen") {
-            ModelAdapter::MusicGen
-        } else if lower.contains("bark") {
-            ModelAdapter::Bark
-        } else {
-            ModelAdapter::AudioLdm2
-        }
+        crate::models::infer_audio_adapter(model_id)
     }
 
     /// Infers the best adapter for a Hugging Face repo ID within a work item kind.
     pub fn infer_for_model(kind: WorkItemKind, model_id: &str) -> ModelAdapter {
-        let lower = model_id.to_ascii_lowercase();
-        match kind {
-            WorkItemKind::VideoConcat => ModelAdapter::VideoConcat,
-            WorkItemKind::VideoGenerate => {
-                if lower.starts_with("mock/") {
-                    ModelAdapter::Mock
-                } else if lower.contains("minimax-h3")
-                    || lower.contains("minimax_h3")
-                    || lower.contains("minimaxh3")
-                    || (lower.contains("minimax") && lower.contains("h3"))
-                {
-                    ModelAdapter::MiniMaxH3
-                } else if lower.contains("ltx") {
-                    ModelAdapter::LtxVideo
-                } else if lower.contains("hunyuan") {
-                    ModelAdapter::HunyuanVideo
-                } else if lower.contains("cogvideo") {
-                    ModelAdapter::CogVideoX
-                } else {
-                    ModelAdapter::Wan22
-                }
-            }
-            WorkItemKind::ImageGenerate => {
-                if lower.starts_with("mock/") {
-                    ModelAdapter::Mock
-                } else if lower.contains("ideogram") {
-                    ModelAdapter::Ideogram46
-                } else if lower.contains("qwen") && lower.contains("edit") {
-                    ModelAdapter::QwenImageEdit
-                } else if lower.contains("qwen") {
-                    ModelAdapter::QwenImage
-                } else if lower.contains("z-image")
-                    || lower.contains("z_image")
-                    || lower.contains("zimage")
-                {
-                    ModelAdapter::ZImage
-                } else if lower.contains("hidream") {
-                    ModelAdapter::HiDreamI1
-                } else if lower.contains("stable-diffusion-3")
-                    || lower.contains("sd3.5")
-                    || lower.contains("sd35")
-                    || lower.contains("sd3-")
-                {
-                    ModelAdapter::Sd35
-                } else if lower.contains("sdxl")
-                    || lower.contains("realvisxl")
-                    || lower.contains("juggernaut-xl")
-                    || lower.contains("juggernautxl")
-                    || lower.contains("animagine-xl")
-                    || lower.contains("pony")
-                    || lower.contains("xl-base")
-                    || lower.contains("xl-turbo")
-                    || lower.contains("xl_v")
-                {
-                    ModelAdapter::Sdxl
-                } else if lower.contains("stable-diffusion-v1")
-                    || lower.contains("sd-v1")
-                    || lower.contains("sd1.5")
-                    || lower.contains("sd15")
-                    || lower.contains("dreamshaper")
-                    || lower.contains("realistic_vision")
-                {
-                    ModelAdapter::Sd15
-                } else if lower.contains("flux.2")
-                    || lower.contains("flux2")
-                    || lower.contains("flux-2")
-                {
-                    if lower.contains("klein") {
-                        ModelAdapter::Flux2KleinKv
-                    } else {
-                        ModelAdapter::Flux2Dev
-                    }
-                } else if lower.contains("flux") {
-                    ModelAdapter::Flux1
-                } else {
-                    ModelAdapter::Flux2KleinKv
-                }
-            }
-        }
+        crate::models::infer_adapter_for_kind(kind, model_id)
     }
 
     pub fn capabilities(self, model_id: &str) -> ModelCapabilities {
@@ -680,14 +622,11 @@ impl ModelAdapter {
         let is_kontext = lower.contains("kontext");
         let is_qwen21 = lower.contains("2.1") || lower.contains("2_1");
         let is_hidream_distilled = lower.contains("dev") || lower.contains("fast");
-        let is_musicgen_melody = lower.contains("melody");
         match self {
             ModelAdapter::Flux2KleinKv => ModelCapabilities {
                 uses_prompt: true,
                 uses_seed_steps_size: true,
                 uses_steps: true,
-                uses_guidance_scale: true,
-                uses_gguf_file: is_gguf,
                 uses_max_reference_dim: true,
                 ..ModelCapabilities::base()
             },
@@ -697,8 +636,8 @@ impl ModelAdapter {
                 uses_steps: true,
                 uses_guidance_scale: true,
                 uses_num_images: true,
-                uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
+                uses_max_reference_dim: true,
                 ..ModelCapabilities::base()
             },
             ModelAdapter::Flux1 => ModelCapabilities {
@@ -729,7 +668,6 @@ impl ModelAdapter {
                 uses_negative_prompt: true,
                 uses_seed_steps_size: true,
                 uses_steps: true,
-                uses_guidance_scale: true,
                 uses_true_cfg_scale: true,
                 uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
@@ -741,10 +679,9 @@ impl ModelAdapter {
                 uses_negative_prompt: !is_qwen21,
                 uses_seed_steps_size: true,
                 uses_steps: true,
-                uses_guidance_scale: is_qwen21,
                 uses_true_cfg_scale: !is_qwen21,
                 uses_num_images: true,
-                uses_gguf_file: is_gguf,
+                uses_gguf_file: is_gguf && !is_qwen21,
                 uses_lora_weights: true,
                 uses_max_reference_dim: is_qwen21,
                 ..ModelCapabilities::base()
@@ -757,7 +694,6 @@ impl ModelAdapter {
                 uses_guidance_scale: !is_turbo,
                 uses_strength: true,
                 uses_num_images: true,
-                uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 uses_max_reference_dim: true,
                 ..ModelCapabilities::base()
@@ -796,7 +732,6 @@ impl ModelAdapter {
                 uses_steps: true,
                 uses_guidance_scale: !is_hidream_distilled,
                 uses_num_images: true,
-                uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 ..ModelCapabilities::base()
             },
@@ -811,7 +746,6 @@ impl ModelAdapter {
                 uses_scheduler: true,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
-                uses_gguf_file: is_gguf,
                 ..ModelCapabilities::base()
             },
             ModelAdapter::MiniMaxH3 => ModelCapabilities {
@@ -836,25 +770,26 @@ impl ModelAdapter {
                     uses_guidance_scale: true,
                     uses_video_timing: true,
                     uses_drop_first_frame: true,
-                    uses_gguf_file: is_gguf,
                     uses_lora_weights: true,
                     is_audio_model: is_ltx2,
                     is_video_conditioned_audio: is_ltx2,
                     ..ModelCapabilities::base()
                 }
             }
-            ModelAdapter::HunyuanVideo => ModelCapabilities {
-                uses_prompt: true,
-                uses_negative_prompt: true,
-                uses_seed_steps_size: true,
-                uses_steps: true,
-                uses_guidance_scale: true,
-                uses_video_timing: true,
-                uses_drop_first_frame: true,
-                uses_gguf_file: is_gguf,
-                uses_lora_weights: true,
-                ..ModelCapabilities::base()
-            },
+            ModelAdapter::HunyuanVideo => {
+                let is_15 = lower.contains("1.5") || lower.contains("1_5");
+                ModelCapabilities {
+                    uses_prompt: true,
+                    uses_negative_prompt: is_15,
+                    uses_seed_steps_size: true,
+                    uses_steps: true,
+                    uses_guidance_scale: !is_15,
+                    uses_video_timing: true,
+                    uses_drop_first_frame: true,
+                    uses_lora_weights: true,
+                    ..ModelCapabilities::base()
+                }
+            }
             ModelAdapter::CogVideoX => ModelCapabilities {
                 uses_prompt: true,
                 uses_negative_prompt: true,
@@ -863,7 +798,6 @@ impl ModelAdapter {
                 uses_guidance_scale: true,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
-                uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 ..ModelCapabilities::base()
             },
@@ -873,7 +807,6 @@ impl ModelAdapter {
                 uses_steps: true,
                 uses_guidance_scale: true,
                 is_audio_model: true,
-                uses_audio_strength: true,
                 ..ModelCapabilities::base()
             },
             ModelAdapter::AudioLdm2 => ModelCapabilities {
@@ -890,7 +823,6 @@ impl ModelAdapter {
                 is_audio_model: true,
                 uses_audio_temperature: true,
                 uses_audio_top_k: true,
-                uses_audio_strength: is_musicgen_melody,
                 ..ModelCapabilities::base()
             },
             ModelAdapter::MmAudio | ModelAdapter::HunyuanFoley => ModelCapabilities {
@@ -1064,9 +996,14 @@ impl Default for VideoAudioConfig {
 }
 
 impl VideoAudioConfig {
+    /// Returns the active audio adapter, preserving a valid persisted adapter (including
+    /// `detected_adapter` for custom-named fine-tunes) and only re-inferring from `model_id`
+    /// if the persisted adapter is not audio-capable.
     pub fn effective_adapter(&self) -> ModelAdapter {
-        if self.adapter == ModelAdapter::Mock {
-            ModelAdapter::Mock
+        if self.adapter == ModelAdapter::Mock
+            || self.adapter.capabilities(&self.model_id).is_audio_model
+        {
+            self.adapter
         } else {
             ModelAdapter::infer_for_audio_model(&self.model_id)
         }
@@ -1213,14 +1150,26 @@ impl VideoAudioConfig {
         self.expanded_source_hash.as_deref() != Some(fp.as_str())
     }
 
-    /// Updates `model_id`, infers `adapter`, and resets step/guidance defaults to match the model.
+    /// Updates `model_id`, resolves `adapter`, and resets step/guidance defaults to match the model
+    /// (including intra-adapter variant switches such as `stable-audio-open-1.0` <-> `-small`).
+    #[cfg(test)]
     pub fn select_model(&mut self, model_id: String) {
-        let next_adapter = ModelAdapter::infer_for_audio_model(&model_id);
-        let adapter_changed = next_adapter != self.adapter;
+        self.select_model_with_adapter(model_id, None);
+    }
+
+    pub fn select_model_with_adapter(
+        &mut self,
+        model_id: String,
+        detected_adapter: Option<ModelAdapter>,
+    ) {
+        let next_adapter = detected_adapter
+            .filter(|a| *a == ModelAdapter::Mock || a.capabilities(&model_id).is_audio_model)
+            .unwrap_or_else(|| ModelAdapter::infer_for_audio_model(&model_id));
+        let model_changed = self.model_id != model_id || self.adapter != next_adapter;
         let lower = model_id.to_ascii_lowercase();
         self.model_id = model_id;
         self.adapter = next_adapter;
-        if adapter_changed {
+        if model_changed {
             match next_adapter {
                 ModelAdapter::StableAudio => {
                     self.tuning.steps = if lower.contains("small") { 8 } else { 100 };
@@ -1257,10 +1206,10 @@ impl VideoAudioConfig {
                 }
                 _ => {}
             }
+            self.expanded_prompt = None;
+            self.expanded_negative_prompt = None;
+            self.expanded_source_hash = None;
         }
-        self.expanded_prompt = None;
-        self.expanded_negative_prompt = None;
-        self.expanded_source_hash = None;
     }
 
     pub fn matches_prior_run(&self, prior: &VideoAudioConfig) -> bool {
@@ -1399,6 +1348,79 @@ impl Default for WorkItem {
 }
 
 impl WorkItem {
+    /// Updates `model_id` and `adapter` cleanly, resetting model-specific tuning parameters
+    /// (steps, spatial/temporal grid alignment, CFG/flow-shift overrides, GGUF file, Ideogram
+    /// JSON prompt format, and cached prompt expansions) so switching models never leaves
+    /// invalid or cross-model parameters behind.
+    pub fn select_model(&mut self, model_id: String, detected_adapter: Option<ModelAdapter>) {
+        let next_adapter = detected_adapter
+            .filter(|a| a.is_valid_for_kind(self.kind))
+            .unwrap_or_else(|| ModelAdapter::infer_for_model(self.kind, &model_id));
+        let model_changed = self.model_id != model_id || self.adapter != next_adapter;
+        let adapter_changed = self.adapter != next_adapter;
+        let lower = model_id.to_ascii_lowercase();
+        self.model_id = model_id;
+        self.adapter = next_adapter;
+        if !model_changed {
+            return;
+        }
+
+        // Reset steps to variant/adapter default whenever the model changes.
+        let (_, _, default_steps) = crate::workspace::steps_range(next_adapter);
+        self.tuning.steps = match next_adapter {
+            ModelAdapter::Flux1 if lower.contains("schnell") => 4,
+            ModelAdapter::ZImage if lower.contains("turbo") => 8,
+            ModelAdapter::ZImage => 28,
+            ModelAdapter::Sd35 if lower.contains("turbo") => 4,
+            ModelAdapter::Sdxl if lower.contains("turbo") => 4,
+            ModelAdapter::HiDreamI1 if lower.contains("fast") => 16,
+            ModelAdapter::HiDreamI1 if lower.contains("dev") => 28,
+            ModelAdapter::HiDreamI1 => 50,
+            ModelAdapter::Ideogram46 => 12,
+            _ => default_steps,
+        };
+
+        // Snap spatial dimensions to the new model's pixel grid (32px vs 16px).
+        if self.kind != WorkItemKind::VideoConcat {
+            self.tuning.width =
+                crate::models::snap_dimension_to_grid(next_adapter, self.tuning.width);
+            self.tuning.height =
+                crate::models::snap_dimension_to_grid(next_adapter, self.tuning.height);
+        }
+
+        // Snap video temporal timing to the new video model's frame grid & FPS presets.
+        if self.kind == WorkItemKind::VideoGenerate {
+            let timing = crate::workspace::video_timing_spec(next_adapter);
+            if adapter_changed {
+                self.tuning.num_frames = Some(timing.default_frames);
+                self.tuning.fps = Some(timing.default_fps);
+            } else {
+                if let Some(f) = self.tuning.num_frames {
+                    self.tuning.num_frames =
+                        Some(crate::models::snap_video_frames(next_adapter, f));
+                }
+                if let Some(fps) = self.tuning.fps
+                    && !timing.fps_presets.contains(&fps)
+                {
+                    self.tuning.fps = Some(timing.default_fps);
+                }
+            }
+        }
+
+        // Clear model-specific overrides so the new pipeline uses its native defaults.
+        self.tuning.guidance_scale = None;
+        self.tuning.guidance_scale_2 = None;
+        self.tuning.true_cfg_scale = None;
+        self.tuning.flow_shift = None;
+        self.tuning.gguf_file = None;
+        if next_adapter != ModelAdapter::Ideogram46 {
+            self.prompt_format = PromptFormat::Plain;
+        }
+        self.expanded_prompt = None;
+        self.expanded_negative_prompt = None;
+        self.expanded_source_hash = None;
+    }
+
     pub fn new_image(id: impl Into<String>, name: impl Into<String>) -> Self {
         let id = id.into();
         let name = name.into();
@@ -1418,13 +1440,13 @@ impl WorkItem {
             prompt_format: PromptFormat::Plain,
             prompt_file: None,
             expand_prompt: false,
-            expand_negative_prompt: false,
+            expand_negative_prompt: true,
             inputs: Vec::new(),
             input_descriptions: Vec::new(),
             input_description_hashes: Vec::new(),
             tuning: ModelTuning {
                 seed: 42,
-                steps: 8,
+                steps: 4,
                 width: 1024,
                 height: 1024,
                 ..ModelTuning::default()
@@ -1509,6 +1531,49 @@ impl WorkItem {
             queued: true,
         }
     }
+    /// Swaps two attached inputs along with their parallel Vision I2T descriptions and hashes.
+    pub fn swap_inputs(&mut self, a: usize, b: usize) {
+        if a == b || a >= self.inputs.len() || b >= self.inputs.len() {
+            return;
+        }
+        let max_idx = a.max(b);
+        if self.input_descriptions.len() <= max_idx {
+            self.input_descriptions.resize(max_idx + 1, String::new());
+        }
+        if self.input_description_hashes.len() <= max_idx {
+            self.input_description_hashes
+                .resize(max_idx + 1, String::new());
+        }
+        self.inputs.swap(a, b);
+        self.input_descriptions.swap(a, b);
+        self.input_description_hashes.swap(a, b);
+        self.expanded_prompt = None;
+        self.expanded_negative_prompt = None;
+        self.expanded_source_hash = None;
+    }
+
+    /// Updates an attached input's role (`FirstFrame`, `LastFrame`, `Reference`, etc.) and clears
+    /// stale cached prompt expansions.
+    pub fn set_input_role(&mut self, idx: usize, new_role: InputRole) {
+        if let Some(inp) = self.inputs.get_mut(idx) {
+            match inp {
+                WorkInput::AssetFile { role, .. }
+                | WorkInput::WorkItemOutput { role, .. }
+                | WorkInput::OutputRef { role, .. } => {
+                    if *role != new_role {
+                        *role = new_role;
+                        if idx < self.input_description_hashes.len() {
+                            self.input_description_hashes[idx].clear();
+                        }
+                        self.expanded_prompt = None;
+                        self.expanded_negative_prompt = None;
+                        self.expanded_source_hash = None;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn input_description(&self, idx: usize) -> &str {
         self.input_descriptions
             .get(idx)
@@ -1620,13 +1685,31 @@ impl WorkItem {
             *h ^= 0xff;
             *h = h.wrapping_mul(0x0100_0000_01b3);
         };
-        let effective_adapter = if self.adapter == ModelAdapter::Mock {
-            ModelAdapter::Mock
+        let effective_adapter = if self.adapter.is_valid_for_kind(self.kind) {
+            self.adapter
         } else {
             ModelAdapter::infer_for_model(self.kind, &self.model_id)
         };
         mix(&mut h, self.composite_prompt().as_bytes());
         mix(&mut h, self.negative_prompt.as_bytes());
+        mix(&mut h, self.description.trim().as_bytes());
+        if let Some(pf) = &self.prompt_file {
+            mix(&mut h, pf.as_bytes());
+        }
+        mix(
+            &mut h,
+            match self.prompt_format {
+                PromptFormat::Plain => b"plain",
+                PromptFormat::IdeogramJson => b"ideogram_json",
+            },
+        );
+        mix(&mut h, &self.tuning.width.to_le_bytes());
+        mix(&mut h, &self.tuning.height.to_le_bytes());
+        mix(&mut h, &self.tuning.num_frames.unwrap_or(0).to_le_bytes());
+        mix(&mut h, &self.tuning.fps.unwrap_or(0).to_le_bytes());
+        if let Some(g) = self.tuning.guidance_scale {
+            mix(&mut h, &g.to_bits().to_le_bytes());
+        }
         for inp in &self.inputs {
             match inp {
                 WorkInput::AssetFile { path, role } => {
@@ -1744,7 +1827,7 @@ impl WorkItem {
     }
 }
 
-fn sanitize_name_for_output(name: &str, fallback_id: &str) -> String {
+pub fn sanitize_name_for_output(name: &str, fallback_id: &str) -> String {
     let mut out = String::new();
     let mut prev_sep = false;
     for ch in name.trim().chars() {
@@ -2144,48 +2227,52 @@ impl Project {
         item.name = unique_name;
         item.output_path = unique_path;
 
-        // Resolve upstream WorkItemOutput inputs to the concrete files/outputs from when it ran.
-        let mut resolved_inputs = Vec::with_capacity(item.inputs.len());
-        for inp in item.inputs {
-            match inp {
-                WorkInput::WorkItemOutput { work_item_id, role } => {
-                    if let Some(up_rec) = self
-                        .output_history
-                        .iter()
-                        .find(|r| r.work_item_id == work_item_id)
-                    {
-                        resolved_inputs.push(WorkInput::OutputRef {
-                            output_id: up_rec.id.clone(),
-                            role,
-                        });
-                    } else if let Some(up_snap) = record
-                        .upstream_snapshots
-                        .iter()
-                        .find(|u| u.id == work_item_id)
-                    {
+        // Resolve upstream WorkItemOutput inputs (video/image and audio) to concrete files/outputs.
+        let resolve_inputs_for_single = |inputs: Vec<WorkInput>| -> Vec<WorkInput> {
+            let mut out = Vec::with_capacity(inputs.len());
+            for inp in inputs {
+                match inp {
+                    WorkInput::WorkItemOutput { work_item_id, role } => {
                         if let Some(up_rec) = self
                             .output_history
                             .iter()
-                            .find(|r| r.path == up_snap.output_path)
+                            .find(|r| r.work_item_id == work_item_id)
                         {
-                            resolved_inputs.push(WorkInput::OutputRef {
+                            out.push(WorkInput::OutputRef {
                                 output_id: up_rec.id.clone(),
                                 role,
                             });
-                        } else {
-                            resolved_inputs.push(WorkInput::AssetFile {
-                                path: up_snap.output_path.clone(),
-                                role,
-                            });
+                        } else if let Some(up_snap) = record
+                            .upstream_snapshots
+                            .iter()
+                            .find(|u| u.id == work_item_id)
+                        {
+                            if let Some(up_rec) = self
+                                .output_history
+                                .iter()
+                                .find(|r| r.path == up_snap.output_path)
+                            {
+                                out.push(WorkInput::OutputRef {
+                                    output_id: up_rec.id.clone(),
+                                    role,
+                                });
+                            } else {
+                                out.push(WorkInput::AssetFile {
+                                    path: up_snap.output_path.clone(),
+                                    role,
+                                });
+                            }
+                        } else if self.work_items.iter().any(|w| w.id == work_item_id) {
+                            out.push(WorkInput::WorkItemOutput { work_item_id, role });
                         }
-                    } else if self.work_items.iter().any(|w| w.id == work_item_id) {
-                        resolved_inputs.push(WorkInput::WorkItemOutput { work_item_id, role });
                     }
+                    other => out.push(other),
                 }
-                other => resolved_inputs.push(other),
             }
-        }
-        item.inputs = resolved_inputs;
+            out
+        };
+        item.inputs = resolve_inputs_for_single(item.inputs);
+        item.audio.inputs = resolve_inputs_for_single(item.audio.inputs);
 
         self.work_items.push(item);
         Ok(final_id)
@@ -2264,27 +2351,6 @@ impl Project {
         for mut item in snapshots {
             let old_id = item.id.clone();
             let final_id = self.next_work_item_id("wi");
-            if self
-                .work_items
-                .iter()
-                .any(|w| w.name.eq_ignore_ascii_case(&item.name))
-            {
-                item.name = format!("{} (restored)", item.name);
-            }
-
-            id_remap.insert(old_id, final_id.clone());
-            item.id = final_id.clone();
-
-            // Remap upstream WorkItemOutput references to the newly restored UUIDs.
-            for inp in &mut item.inputs {
-                if let WorkInput::WorkItemOutput { work_item_id, .. } = inp
-                    && let Some(mapped) = id_remap.get(work_item_id.as_str())
-                {
-                    *work_item_id = mapped.clone();
-                }
-            }
-
-            // Assign a clean human-readable output path derived from the restored item name.
             let ext = Path::new(&item.output_path)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -2292,9 +2358,56 @@ impl Project {
                     "png"
                 } else {
                     "mp4"
-                });
-            let slug = sanitize_name_for_output(&item.name, &final_id);
-            item.output_path = format!("{}/{slug}.{ext}", self.output_dir);
+                })
+                .to_owned();
+            let base_name = if self
+                .work_items
+                .iter()
+                .any(|w| w.name.eq_ignore_ascii_case(&item.name))
+            {
+                format!("{} (restored)", item.name)
+            } else {
+                item.name.clone()
+            };
+            let (unique_name, unique_path) = if self
+                .work_items
+                .iter()
+                .any(|w| w.name.eq_ignore_ascii_case(&base_name))
+            {
+                self.next_unique_work_item_name_and_path(None, &base_name, &ext)
+            } else {
+                let slug = sanitize_name_for_output(&base_name, &final_id);
+                let desired = format!("{}/{slug}.{ext}", self.output_dir);
+                let path = if self
+                    .output_history
+                    .iter()
+                    .any(|r| r.path.eq_ignore_ascii_case(&desired))
+                    || self
+                        .work_items
+                        .iter()
+                        .any(|w| w.output_path.eq_ignore_ascii_case(&desired))
+                {
+                    let (_, p) = self.next_unique_work_item_name_and_path(None, &base_name, &ext);
+                    p
+                } else {
+                    desired
+                };
+                (base_name, path)
+            };
+
+            id_remap.insert(old_id, final_id.clone());
+            item.id = final_id.clone();
+            item.name = unique_name;
+            item.output_path = unique_path;
+
+            // Remap upstream WorkItemOutput references (primary & audio) to newly restored UUIDs.
+            for inp in item.inputs.iter_mut().chain(item.audio.inputs.iter_mut()) {
+                if let WorkInput::WorkItemOutput { work_item_id, .. } = inp
+                    && let Some(mapped) = id_remap.get(work_item_id.as_str())
+                {
+                    *work_item_id = mapped.clone();
+                }
+            }
 
             self.work_items.push(item);
             restored_ids.push(final_id);
@@ -2377,7 +2490,7 @@ impl Project {
             if wi.output_path == old_rel_path {
                 wi.output_path = new_rel.clone();
             }
-            for inp in &mut wi.inputs {
+            for inp in wi.inputs.iter_mut().chain(wi.audio.inputs.iter_mut()) {
                 if let WorkInput::AssetFile { path, .. } = inp
                     && path == old_rel_path
                 {
@@ -2398,6 +2511,9 @@ impl Project {
         validate_relative_path("prompts_dir", &self.prompts_dir)?;
         for img in &self.reference_images {
             validate_relative_path("reference_images", img)?;
+        }
+        for rec in &self.output_history {
+            validate_relative_path("output_history.path", &rec.path)?;
         }
         let mut seen_ids = HashSet::new();
         for item in &self.work_items {

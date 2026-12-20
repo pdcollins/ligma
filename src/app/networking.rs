@@ -39,6 +39,7 @@ impl State {
     }
 
     pub(crate) fn open_kb_article(&mut self, article_id: &str) {
+        self.kb_search = rune::TextEdit::new("");
         self.kb_article_id = article_id.to_owned();
         self.active_menu = Some(MenuTab::Help);
         if self.drawer_width < 380.0 {
@@ -392,6 +393,8 @@ impl State {
                 .hf_cache_dir
                 .as_deref()
                 .map(|p| hub::resolve_hf_home(Some(p)));
+            snap.auth_token =
+                Some(self.config.server.auth_token.trim().to_owned()).filter(|s| !s.is_empty());
         }
     }
 
@@ -408,6 +411,10 @@ impl State {
 
     pub(crate) fn start_lan_server(&mut self) {
         self.stop_lan_server();
+        if self.config.server.auth_token.trim().is_empty() {
+            self.config.server.auth_token = config::generate_lan_auth_token();
+            self.spawn_save_config();
+        }
         self.sync_node_snapshot();
         let port = self.config.server.port;
         let disc_port = self.config.server.discovery_port;
@@ -530,6 +537,14 @@ impl State {
         });
     }
 
+    pub(crate) fn regenerate_lan_auth_token(&mut self) {
+        self.config.server.auth_token = config::generate_lan_auth_token();
+        self.sync_node_snapshot();
+        self.sync_settings_edits();
+        self.spawn_save_config();
+        self.status_text = "Generated a new LAN server access token".to_owned();
+    }
+
     pub(crate) fn spawn_probe_remembered_server(&mut self, srv: RememberedServer) {
         self.remote_server_states
             .insert(srv.id.clone(), RemoteServerState::Connecting);
@@ -538,11 +553,12 @@ impl State {
         };
         let tx = self.event_tx.clone();
         let _ = rune::task::spawn("lan-probe-server", move || {
-            let res = network::fetch_server_info(&srv.host, srv.port);
+            let res = network::fetch_server_info(&srv.host, srv.port, srv.auth_token.as_deref());
             let _ = tx.send(AppEvent::RemoteServerProbed {
                 remembered_id: Some(srv.id),
                 host: srv.host,
                 port: srv.port,
+                auth_token: srv.auth_token,
                 save_remembered: true,
                 result: res,
             });
@@ -566,17 +582,20 @@ impl State {
                 return;
             }
         };
+        let manual_token =
+            Some(self.client_manual_token_edit.text.trim().to_owned()).filter(|s| !s.is_empty());
         self.status_text = format!("Connecting to {host}:{port}...");
         let Some(waker) = self.waker.clone() else {
             return;
         };
         let tx = self.event_tx.clone();
         let _ = rune::task::spawn("lan-connect-manual", move || {
-            let res = network::fetch_server_info(&host, port);
+            let res = network::fetch_server_info(&host, port, manual_token.as_deref());
             let _ = tx.send(AppEvent::RemoteServerProbed {
                 remembered_id: None,
                 host,
                 port,
+                auth_token: manual_token,
                 save_remembered: true,
                 result: res,
             });
@@ -585,6 +604,15 @@ impl State {
     }
 
     pub(crate) fn connect_discovered_server(&mut self, discovered: DiscoveredServer) {
+        let existing_token = self
+            .config
+            .remembered_servers
+            .iter()
+            .find(|r| r.id == discovered.beacon.server_id)
+            .and_then(|r| r.auth_token.clone())
+            .or_else(|| {
+                Some(self.client_manual_token_edit.text.trim().to_owned()).filter(|s| !s.is_empty())
+            });
         if let Some(info) = discovered.info {
             let remembered = RememberedServer {
                 id: info.server_id.clone(),
@@ -592,6 +620,7 @@ impl State {
                 host: discovered.host,
                 port: info.port,
                 last_gpu_summary: info.hardware.summary(),
+                auth_token: existing_token,
             };
             self.config.upsert_remembered_server(remembered.clone());
             self.remote_server_states.insert(
@@ -610,11 +639,12 @@ impl State {
             };
             let tx = self.event_tx.clone();
             let _ = rune::task::spawn("lan-connect-discovered", move || {
-                let res = network::fetch_server_info(&host, port);
+                let res = network::fetch_server_info(&host, port, existing_token.as_deref());
                 let _ = tx.send(AppEvent::RemoteServerProbed {
                     remembered_id: None,
                     host,
                     port,
+                    auth_token: existing_token,
                     save_remembered: true,
                     result: res,
                 });

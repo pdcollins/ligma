@@ -1,0 +1,1153 @@
+//! Model-specific runtime prompt contracts, distilled guides, output sanitization,
+//! and response parsers for local LLM prompt expansion.
+
+use serde::Deserialize;
+use std::path::Path;
+
+use crate::project::{InputRole, ModelAdapter, PromptFormat, WorkInput, WorkItem};
+
+use super::ExpandedPromptResult;
+use super::ideogram_json::{
+    ideogram_edit_response_format, ideogram_t2i_response_format,
+    prompt_and_negative_response_format, validate_and_format_edit, validate_and_format_t2i,
+};
+
+#[cfg(test)]
+pub const GUIDE_GENERAL: &str = include_str!("../../docs/context/prompt-engineering.md");
+#[cfg(test)]
+pub const GUIDE_IDEOGRAM_JSON: &str = include_str!("../../docs/context/ideogram-4.6-json.md");
+#[cfg(test)]
+pub const GUIDE_WAN22: &str = include_str!("../../docs/context/wan22-prompting.md");
+
+const UNIVERSAL_TUNING_RULES: &str = "\
+Adaptive Tuning Rules:\n\
+- If the user's prompt is a short stub (<15 words), expand it into concrete visual/sonic specifics (materials, lighting, composition, motion) tailored to the target model.\n\
+- If the user's prompt is already detailed (>=40 words or structured clauses), act as a conservative prompt tuner: preserve 100% of their subjects, actions, camera specs, colors, and constraints while optimizing phrasing for the model's encoder and removing tag-soup spam (`8k`, `masterpiece`, `best quality`, `unreal engine`) or negative phrasing (`no blur`, `without ...`) inside positive prompts.\n\
+- Always preserve any exact double-quoted text literals (signage, titles, logos, spoken dialogue) verbatim.\n\
+- Never output markdown fences, headings, labels (`Prompt:`, `Expanded Prompt:`), or conversational preamble.";
+
+const RUNTIME_IDEOGRAM_T2I_RULES: &str = "\
+Ideogram 4.6 T2I JSON Schema (keep total compact JSON <= 4,500 chars):\n\
+Exact top-level key order:\n\
+1. \"high_level_description\" (required string): 1–2 sentence full-scene summary.\n\
+2. \"style_description\" (optional object): pick EITHER \"photo\" OR \"art_style\" (never both).\n\
+   - Photo key order: \"aesthetics\", \"lighting\", \"photo\", \"medium\", \"color_palette\"\n\
+   - Non-photo key order: \"aesthetics\", \"lighting\", \"medium\", \"art_style\", \"color_palette\"\n\
+   - \"color_palette\": up to 16 uppercase #RRGGBB hex strings.\n\
+3. \"compositional_deconstruction\" (required object):\n\
+   - \"background\" (required string): environment/setting only.\n\
+   - \"elements\" (required array, most important first):\n\
+     - Object: {\"type\": \"obj\", \"bbox\": [y_min, x_min, y_max, x_max], \"desc\": \"...\", \"color_palette\": [...]}\n\
+     - Text: {\"type\": \"text\", \"bbox\": [y_min, x_min, y_max, x_max], \"text\": \"EXACT VERBATIM TEXT\", \"desc\": \"...\", \"color_palette\": [...]}\n\
+   - \"bbox\" (optional) uses 0..1000 normalized grid with y BEFORE x ([0,0] = top-left; y_min < y_max, x_min < x_max). Element \"color_palette\" accepts up to 5 #RRGGBB hexes.\n\
+Do not invent unrequested text overlays.";
+
+const RUNTIME_IDEOGRAM_EDIT_RULES: &str = "\
+Ideogram 4.6 Image-Editing JSON Schema (`instruction_caption`, <= 4,500 chars):\n\
+CRITICAL: NEVER include `bbox` or numeric coordinates in edit JSON. Refer to inputs strictly as \"image 1\", \"image 2\", etc.\n\
+Exact top-level key order:\n\
+1. \"high_level_instruction\" (string): one focused sentence relative to \"image 1\" (and \"image 2\", ...).\n\
+2. \"content_change_instructions\" (array of {\"type\": \"object_modify\", \"desc\": \"...\"}).\n\
+3. \"content_that_stay_the_same\" (array of {\"type\": \"object_reference:object_same\", \"desc\": \"...\"}).\n\
+4. \"style_change_instructions\" (array; [] if style stays identical).\n\
+5. \"style_that_stay_the_same\" (array of {\"type\": \"style_reference\", \"desc\": \"...\"}).";
+
+const RUNTIME_WAN22_RULES: &str = "\
+Wan 2.2 Prompting Rules (UMT5-XXL, 50–85 words, 2–4 concise sentences):\n\
+1. Subject & Visual Anchors (front-loaded — early tokens carry highest weight): name subjects and 2–3 distinct visible wardrobe/appearance details.\n\
+2. Action & Pacing: qualify motion speed clearly (slowly, gently, steadily, naturally) with concrete physical/ocular micro-mechanics rather than broad labels.\n\
+3. Camera & Framing: match the user's requested camera behavior explicitly (use locked-off static tripod phrasing ONLY when a static/fixed shot is requested or implied; if the user requests camera motion such as tracking, panning, dolly, or drone flight, describe one smooth continuous trajectory).\n\
+4. Lighting & Live-Action Realism: concrete light direction, natural textures, authentic fabric/skin detail; zero CGI/SD buzzwords (`8k`, `masterpiece`, `hyperrealistic`).\n\
+- For I2V: anchor key start-frame traits so clothing/identity do not morph.\n\
+- For FLF2V (First Frame + Last Frame): describe a smooth, physically grounded transition evolving from First Frame to Last Frame.\n\
+- For Multi-Clip Continuity (when Prior Clip Prompt is provided): keep subject/wardrobe/lighting/camera phrasing lexically consistent and advance only the next bridged action beat.\n\
+- When CFG <= 1.0 (distilled/Lightning), state key motion/preservation boundaries positively inside the prompt because negative_prompt is bypassed.";
+
+const RUNTIME_AUDIO_RULES: &str = "\
+Audio Prompting Rules:\n\
+- Translate visual scene actions into audible sound sources (foreground Foley/events + ambient room tone/weather + acoustic character like close-miked, dry, warm, reverberant).\n\
+- Strip all purely visual photography/camera jargon (`50mm lens`, `bokeh`, `4k`, `photorealistic`, `locked-off camera`).\n\
+- Never contradict user intent (do not add music to natural Foley, or vocals to instrumental music).";
+
+/// Returns whether Classifier-Free Guidance is actively evaluating `negative_prompt` at runtime.
+pub fn effective_supports_negative(item: &WorkItem) -> bool {
+    let caps = item.adapter.capabilities(&item.model_id);
+    if !caps.uses_negative_prompt {
+        return false;
+    }
+    match item.adapter {
+        ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => {
+            item.tuning.true_cfg_scale.unwrap_or(4.0) > 1.0
+        }
+        _ => item.tuning.guidance_scale.unwrap_or(3.5) > 1.0,
+    }
+}
+
+/// Returns the optional `response_format` JSON Schema to enforce structured LLM output.
+pub fn expansion_response_format(item: &WorkItem) -> Option<serde_json::Value> {
+    if item.adapter == ModelAdapter::Ideogram46 && item.prompt_format == PromptFormat::IdeogramJson
+    {
+        return if item.inputs.is_empty() {
+            Some(ideogram_t2i_response_format())
+        } else {
+            Some(ideogram_edit_response_format())
+        };
+    }
+    if effective_supports_negative(item) && item.expand_negative_prompt {
+        return Some(prompt_and_negative_response_format());
+    }
+    None
+}
+
+/// Returns the optional `response_format` JSON Schema for audio prompt expansion.
+pub fn audio_expansion_response_format(item: &WorkItem) -> Option<serde_json::Value> {
+    let audio = &item.audio;
+    let adapter = audio.effective_adapter();
+    let supports_neg = adapter.capabilities(&audio.model_id).uses_negative_prompt
+        && audio.tuning.guidance_scale.unwrap_or(3.5) > 1.0;
+    if supports_neg && audio.expand_negative_prompt {
+        Some(prompt_and_negative_response_format())
+    } else {
+        None
+    }
+}
+
+fn aspect_orientation_label(width: u32, height: u32) -> &'static str {
+    if height > width.saturating_mul(11) / 10 {
+        "vertical portrait — compose framing vertically; never describe wide horizontal/panoramic framing"
+    } else if width > height.saturating_mul(11) / 10 {
+        "horizontal landscape"
+    } else {
+        "square 1:1"
+    }
+}
+
+fn input_is_audio_path(inp: &WorkInput) -> bool {
+    if inp.role() == InputRole::AudioReference {
+        return true;
+    }
+    let path = match inp {
+        WorkInput::AssetFile { path, .. } => path.as_str(),
+        _ => return false,
+    };
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".wav")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".flac")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".aac")
+}
+
+fn input_is_video_path(inp: &WorkInput) -> bool {
+    if inp.role() == InputRole::VideoClip {
+        return true;
+    }
+    let path = match inp {
+        WorkInput::AssetFile { path, .. } => path.as_str(),
+        _ => return false,
+    };
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mkv")
+}
+
+/// Computes the exact model-native reference label for each attached input.
+pub fn reference_tag_for_input(
+    adapter: ModelAdapter,
+    model_id: &str,
+    inputs: &[WorkInput],
+    idx: usize,
+) -> String {
+    let role = inputs
+        .get(idx)
+        .map(|i| i.role())
+        .unwrap_or(InputRole::Reference);
+    let lower = model_id.to_ascii_lowercase();
+    match role {
+        InputRole::FirstFrame => return "First Frame".to_owned(),
+        InputRole::LastFrame => return "Last Frame".to_owned(),
+        _ => {}
+    }
+    match adapter {
+        ModelAdapter::QwenImageEdit => format!("Picture {}", idx + 1),
+        ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => {
+            format!("<image{}>", idx + 1)
+        }
+        ModelAdapter::Ideogram46 => format!("image {}", idx + 1),
+        ModelAdapter::MiniMaxH3 => {
+            let mut img_n = 0usize;
+            let mut vid_n = 0usize;
+            let mut aud_n = 0usize;
+            for (i, inp) in inputs.iter().enumerate() {
+                if matches!(inp.role(), InputRole::FirstFrame | InputRole::LastFrame) {
+                    continue;
+                }
+                if input_is_audio_path(inp) {
+                    aud_n += 1;
+                    if i == idx {
+                        return format!("<Audio {aud_n}>");
+                    }
+                } else if input_is_video_path(inp) {
+                    vid_n += 1;
+                    if i == idx {
+                        return format!("<Video {vid_n}>");
+                    }
+                } else {
+                    img_n += 1;
+                    if i == idx {
+                        return format!("<Picture {img_n}>");
+                    }
+                }
+            }
+            format!("<Picture {}>", idx + 1)
+        }
+        _ => format!("Reference {}", idx + 1),
+    }
+}
+
+fn format_attached_inputs_section(item: &WorkItem) -> String {
+    if item.inputs.is_empty() {
+        return "None (text-only generation)".to_owned();
+    }
+    let mut lines = Vec::with_capacity(item.inputs.len());
+    for (idx, inp) in item.inputs.iter().enumerate() {
+        let tag = reference_tag_for_input(item.adapter, &item.model_id, &item.inputs, idx);
+        let src = match inp {
+            WorkInput::AssetFile { path, role } => format!("asset `{path}` ({})", role.label()),
+            WorkInput::WorkItemOutput { work_item_id, role } => {
+                format!("upstream `{work_item_id}` ({})", role.label())
+            }
+            WorkInput::OutputRef { output_id, role } => {
+                format!("prior output `{output_id}` ({})", role.label())
+            }
+        };
+        let desc = item.input_description(idx).trim();
+        if desc.is_empty() {
+            lines.push(format!("- {tag} [{src}]"));
+        } else {
+            lines.push(format!("- {tag} [{src}]: {desc}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn resolve_base_user_prompt(item: &WorkItem, project_root: Option<&Path>) -> String {
+    if let Some(root) = project_root
+        && let Some(pf) = item
+            .prompt_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Ok(text) = std::fs::read_to_string(root.join(pf))
+        && !text.trim().is_empty()
+    {
+        return text.trim().to_owned();
+    }
+    item.prompt.trim().to_owned()
+}
+
+fn wrap_output_format(base_contract: &str, expand_neg: bool) -> String {
+    if expand_neg {
+        format!(
+            "{base_contract}\n\
+             Also craft a focused negative prompt targeting concrete artifacts to avoid.\n\
+             Output ONLY a valid JSON object with exactly two string fields: \
+             {{\"prompt\": \"...\", \"negative_prompt\": \"...\"}} (no markdown fences or commentary)."
+        )
+    } else {
+        format!(
+            "{base_contract}\n\
+             Output ONLY the final expanded prompt text, with no markdown fences, labels, or preamble."
+        )
+    }
+}
+
+/// Builds the `(system_prompt, user_message)` pair sent to `llama-server` for a work item.
+#[cfg(test)]
+pub fn build_expansion_messages(item: &WorkItem) -> (String, String) {
+    build_expansion_messages_with_context(item, None, None)
+}
+
+/// Builds the `(system_prompt, user_message)` pair with optional `project_root` (for `prompt_file`)
+/// and `upstream_prompt` (for multi-clip video continuity).
+pub fn build_expansion_messages_with_context(
+    item: &WorkItem,
+    project_root: Option<&Path>,
+    upstream_prompt: Option<&str>,
+) -> (String, String) {
+    let supports_neg = effective_supports_negative(item);
+    let expand_neg = supports_neg && item.expand_negative_prompt;
+    let lower_model = item.model_id.to_ascii_lowercase();
+    let has_inputs = !item.inputs.is_empty();
+    let has_first = item
+        .inputs
+        .iter()
+        .any(|i| matches!(i.role(), InputRole::FirstFrame | InputRole::Reference));
+    let has_last = item.inputs.iter().any(|i| i.role() == InputRole::LastFrame);
+
+    let (guide_block, output_contract): (&str, String) = match item.adapter {
+        ModelAdapter::Flux2KleinKv => {
+            let task = if has_inputs {
+                "Target model: FLUX.2-klein (4–8 step multi-reference image generation & editing, CFG-free).\n\
+                 Write 1–3 crisp sentences of natural prose weaving subjects/attributes from the attached references naturally \
+                 (do NOT emit literal 'Reference 1:' headers). Specify action, materials, lighting, and camera framing."
+            } else {
+                "Target model: FLUX.2-klein (4–8 step text-to-image, CFG-free).\n\
+                 Write 1–3 crisp sentences of natural prose describing subject, action, setting, materials, lighting, and camera framing. \
+                 Preserve any double-quoted signage text verbatim."
+            };
+            ("", wrap_output_format(task, false))
+        }
+        ModelAdapter::Flux2Dev => {
+            let task = if has_inputs {
+                "Target model: FLUX.2-dev (32B rectified-flow image generation & multi-ref editing with Mistral 3 encoder, CFG-free).\n\
+                 Write 2–4 sentences of vivid, literal natural prose combining the attached references cleanly while specifying \
+                 composition, materials, lighting, optics, and exact quoted text if requested."
+            } else {
+                "Target model: FLUX.2-dev (32B rectified-flow image generation with Mistral 3 encoder, CFG-free).\n\
+                 Write 2–4 sentences of vivid, literal natural prose describing subject, composition, materials, lighting, \
+                 camera optics, and any exact quoted literal text."
+            };
+            ("", wrap_output_format(task, false))
+        }
+        ModelAdapter::Flux1 => {
+            let is_kontext = lower_model.contains("kontext");
+            let is_schnell = lower_model.contains("schnell");
+            let task = if is_kontext && has_inputs {
+                "Target model: FLUX.1-Kontext-dev (surgical single-reference image editing, CFG-free).\n\
+                 Use Attached Input Analysis only to identify target elements accurately — do NOT dump a static caption. \
+                 Write a direct, explicit edit instruction specifying exactly what changes and what must stay identical \
+                 (identity, pose, camera framing, lighting, background)."
+            } else if is_schnell {
+                "Target model: FLUX.1-schnell (4-step T2I/Img2Img; CLIP-L 77-tok pooled + T5 256-tok max).\n\
+                 Front-load core subject and medium in the opening clause and keep total length concise (<= 120 words, 1–3 sentences)."
+            } else if has_inputs {
+                "Target model: FLUX.1-dev Img2Img (strength-guided transformation; CLIP-L + T5-XXL).\n\
+                 Describe the desired transformed target image in vivid natural prose (1–3 sentences), front-loading subject & medium."
+            } else {
+                "Target model: FLUX.1-dev (rectified-flow T2I; CLIP-L 77-tok pooled + T5-XXL 512-tok).\n\
+                 Front-load core subject and style in sentence 1, then expand setting, materials, lighting, and lens in 1–3 vivid sentences."
+            };
+            ("", wrap_output_format(task, false))
+        }
+        ModelAdapter::Ideogram46 => match item.prompt_format {
+            PromptFormat::IdeogramJson => {
+                if has_inputs {
+                    (
+                        RUNTIME_IDEOGRAM_EDIT_RULES,
+                        "Target model: Ideogram 4.6 in strict Image-Editing JSON mode (`instruction_caption`).\n\
+                         Convert the user's edit request into a valid 5-key `instruction_caption` JSON object referencing \"image 1\" (and \"image 2\", ...).\n\
+                         NEVER include `bbox` or numeric coordinates. Output ONLY a single valid JSON object with no markdown fences or extra text."
+                            .to_owned(),
+                    )
+                } else {
+                    (
+                        RUNTIME_IDEOGRAM_T2I_RULES,
+                        "Target model: Ideogram 4.6 in strict T2I JSON layout mode.\n\
+                         Convert and enrich the user prompt into a valid Ideogram 4.6 T2I JSON object following exact top-level and nested key order, \
+                         valid 0..1000 `[y_min, x_min, y_max, x_max]` bboxes, valid #RRGGBB hexes, and total compact length <= 4,500 chars.\n\
+                         Output ONLY a single valid JSON object with no markdown fences or extra text."
+                            .to_owned(),
+                    )
+                }
+            }
+            PromptFormat::Plain => {
+                let task = if has_inputs {
+                    "Target model: Ideogram 4.6 (natural-language image editing; 12-step CFG-free).\n\
+                     Refer strictly to inputs as \"image 1\", \"image 2\", etc. State one focused edit clearly and explicitly \
+                     preserve untouched identity, pose, lighting, and background."
+                } else {
+                    "Target model: Ideogram 4.6 (natural-language T2I; 12-step CFG-free).\n\
+                     Write clean composition prose with exact double-quoted text for any requested signage/typography, concrete lighting, and materials."
+                };
+                ("", wrap_output_format(task, false))
+            }
+        },
+        ModelAdapter::QwenImageEdit => {
+            let task = "Target model: Qwen-Image-Edit-2511 (instruction-driven multi-reference editing with True CFG).\n\
+                 Anchor attached images strictly as `Picture 1`, `Picture 2`, etc. (matching QwenImageEditPlusPipeline's native tokens). \
+                 Use Attached Input Analysis only to disambiguate objects — do NOT output a static caption prefix. \
+                 Lead with the imperative edit action (Change / Replace / Remove / Add), give concrete material/spatial details, \
+                 and finish with an explicit preservation clause (face, pose, lighting, unchanged background).";
+            ("", wrap_output_format(task, expand_neg))
+        }
+        ModelAdapter::QwenImage => {
+            let is_21 = lower_model.contains("2.1") || lower_model.contains("2_1");
+            let task = if is_21 && has_inputs {
+                "Target model: Qwen-Image-2.1 (unified multi-reference image editing, up to 10 refs).\n\
+                 Anchor references using Qwen-Image-2.1's native `<image1>`, `<image2>`, ... tags. \
+                 Write a clear imperative edit + explicit preservation prompt with concrete materials, lighting, and exact quoted typography."
+            } else if is_21 {
+                "Target model: Qwen-Image-2.1 (7B unified T2I & bilingual typography).\n\
+                 Write vivid, literal natural prose covering subject, composition, materials, lighting, and exact double-quoted text when requested."
+            } else {
+                "Target model: Qwen-Image / Qwen-Image-2512 (T2I with True CFG Scale & negative prompt).\n\
+                 Write detailed, literal natural prose covering subject, layout, lighting, textures, and exact double-quoted typography when requested."
+            };
+            ("", wrap_output_format(task, expand_neg))
+        }
+        ModelAdapter::ZImage => {
+            let is_turbo = lower_model.contains("turbo");
+            let task = if is_turbo {
+                if has_inputs {
+                    "Target model: Z-Image-Turbo (8-step CFG-free photorealistic Img2Img).\n\
+                     Describe the target transformed image in 1–3 concrete natural sentences (subject, materials, lighting, framing, exact quoted text)."
+                } else {
+                    "Target model: Z-Image-Turbo (8-step CFG-free photorealistic 6B DiT).\n\
+                     Write concrete, vivid natural prose (1–3 sentences) covering subject, materials, lighting, camera framing, and exact quoted typography."
+                }
+            } else {
+                "Target model: Z-Image Base (6B single-stream DiT with CFG & negative prompt).\n\
+                 Write crisp natural prose (2–3 sentences) with vivid textures, lighting, camera optics, and exact double-quoted typography when requested."
+            };
+            ("", wrap_output_format(task, expand_neg))
+        }
+        ModelAdapter::Sdxl => {
+            let task = "Target model: Stable Diffusion XL (SDXL; dual CLIP 77-token HARD truncation limit).\n\
+                 STRICT LENGTH BUDGET: 30–50 words total (<= 70 tokens including commas). \
+                 Front-load main subject, medium/style, framing, lighting, and key textures concisely. Never exceed 50 words.";
+            ("", wrap_output_format(task, expand_neg))
+        }
+        ModelAdapter::Sd15 => {
+            let task = "Target model: Stable Diffusion 1.5 (CLIP ViT-L/14 77-token HARD truncation limit).\n\
+                 STRICT LENGTH BUDGET: 25–45 words total (<= 65 tokens including commas). \
+                 Front-load main subject, medium/style, framing, and lighting compactly. Never exceed 45 words.";
+            ("", wrap_output_format(task, expand_neg))
+        }
+        ModelAdapter::Sd35 => {
+            let is_turbo = lower_model.contains("turbo");
+            let task = if is_turbo {
+                "Target model: Stable Diffusion 3.5 Large-Turbo (4-step MMDiT-X, CLIP 77-tok + T5 256-tok, CFG-free).\n\
+                 Front-load core subject and style in sentence 1 (<= 45 words for dual CLIP) and keep total prompt 50–120 words."
+            } else {
+                "Target model: Stable Diffusion 3.5 (MMDiT-X with dual CLIP 77-tok + T5-XXL 256-tok + CFG).\n\
+                 Front-load core subject, action, and art medium in sentence 1 (<= 45 words for dual CLIP), \
+                 then detail composition, textures, lighting, and exact quoted text within 50–140 words total."
+            };
+            ("", wrap_output_format(task, expand_neg))
+        }
+        ModelAdapter::HiDreamI1 => {
+            let is_distilled = lower_model.contains("dev") || lower_model.contains("fast");
+            let task = if is_distilled {
+                "Target model: HiDream-I1 (Dev / Fast distilled 17B DiT, CFG-free; 256-token encoder cap).\n\
+                 Front-load subject and medium in sentence 1 (<= 45 words for dual CLIP) and keep total prompt 50–140 words with concrete visual/material/lighting detail."
+            } else {
+                "Target model: HiDream-I1-Full (17B sparse DiT with Llama-3.1 + T5 + dual CLIP; 256-token cap).\n\
+                 Front-load subject and medium in sentence 1 (<= 45 words for dual CLIP) and write rich, precise natural prose (50–140 words)."
+            };
+            ("", wrap_output_format(task, expand_neg))
+        }
+        ModelAdapter::Wan22 => {
+            let mode_note = if has_first && has_last {
+                "Mode: First-Last-Frame Video Bridge (FLF2V) — describe a smooth, continuous physical trajectory starting from First Frame and arriving naturally at Last Frame."
+            } else if has_first {
+                "Mode: Image-to-Video (I2V) — anchor 2–3 key visible traits from First Frame in Layer 1 and direct exact natural motion."
+            } else {
+                "Mode: Text-to-Video (T2V) — establish subject, environment, motion, lighting, and camera behavior vividly."
+            };
+            let task = format!(
+                "Target model: Wan 2.2 Video (UMT5-XXL, 50–85 words).\n{mode_note}\n\
+                 Follow the 4-layer formula in order: (1) Subject + anchors, (2) Action & pacing, (3) Camera behavior & framing (respect requested camera movement OR static tripod), (4) Lighting & live-action realism."
+            );
+            (RUNTIME_WAN22_RULES, wrap_output_format(&task, expand_neg))
+        }
+        ModelAdapter::MiniMaxH3 => {
+            let frames = item.tuning.num_frames.unwrap_or(124);
+            let dur_s = frames as f32 / 24.0;
+            let mode_note = if has_first && has_last {
+                "Mode: `fl2va` (First Frame -> Last Frame video+audio bridge)."
+            } else if has_inputs {
+                "Mode: `ref2va` (omni-reference video+audio) — reference attached inputs using their exact `<Picture i>`, `<Video k>`, `<Audio j>` tags shown below."
+            } else {
+                "Mode: `t2va` (text-to-video+audio)."
+            };
+            let task = format!(
+                "Target model: MiniMaxAI/MiniMax-H3 (omni-modal synchronized video + 32 kHz stereo audio, ~{dur_s:.1}s @ 24 fps, guidance-distilled / no negative prompt).\n\
+                 {mode_note}\n\
+                 Write one cohesive present-tense paragraph (60–140 words) covering camera framing/movement, continuous physical action paced for ~{dur_s:.1}s, \
+                 lighting/setting, and natural synchronized stereo audio cues (Foley, ambience, music, or brief quoted spoken dialogue)."
+            );
+            ("", wrap_output_format(&task, false))
+        }
+        ModelAdapter::LtxVideo => {
+            let is_ltx2 = lower_model.contains("ltx-2")
+                || lower_model.contains("ltx2")
+                || lower_model.contains("ltx_2");
+            let i2v_note = if has_inputs {
+                "For I2V: anchor briefly to First Frame and focus primarily on chronological motion evolving FROM the starting frame."
+            } else {
+                "For T2V: establish shot framing, chronological subject motion, setting, and lighting."
+            };
+            let task = if is_ltx2 {
+                format!(
+                    "Target model: Lightricks LTX-2 / LTX-2.3 / LTX-2.5 (synchronized video + stereo audio; 1024-token Gemma encoder).\n\
+                     {i2v_note}\n\
+                     Write one flowing present-tense cinematographer paragraph (60–150 words) covering camera movement, continuous chronological action, \
+                     lighting/textures, and realistic diegetic audio cues."
+                )
+            } else {
+                format!(
+                    "Target model: Lightricks LTX-Video 2B (video-only T2V/I2V; STRICT 128-token T5 encoder cap!).\n\
+                     {i2v_note}\n\
+                     STRICT LENGTH BUDGET: 45–80 words in one concise present-tense visual paragraph with simple, physically grounded motion and clear camera behavior. \
+                     Include ZERO audio or sound cues (this model has no audio decoder)."
+                )
+            };
+            ("", wrap_output_format(&task, expand_neg))
+        }
+        ModelAdapter::HunyuanVideo => {
+            let is_15 = lower_model.contains("1.5") || lower_model.contains("1_5");
+            let i2v_note = if has_inputs {
+                "For I2V: preserve the starting frame's subject/lighting and specify natural continuation motion and camera behavior."
+            } else {
+                "For T2V: structure as Subject -> Natural Motion Physics -> Atmospheric Setting -> Camera & Lighting."
+            };
+            let task = if is_15 {
+                format!(
+                    "Target model: Tencent HunyuanVideo-1.5 (cinematic video synthesis).\n\
+                     {i2v_note}\n\
+                     Write structured cinematic prose (50–120 words) with concrete motion speed, physical textures, and lighting."
+                )
+            } else {
+                format!(
+                    "Target model: Tencent HunyuanVideo v1 (256-token Llama + 77-token CLIP encoder; no negative prompt).\n\
+                     {i2v_note}\n\
+                     Front-load subject and medium in sentence 1 and write structured cinematic prose (50–110 words)."
+                )
+            };
+            ("", wrap_output_format(&task, expand_neg))
+        }
+        ModelAdapter::CogVideoX => {
+            let i2v_note = if has_inputs {
+                "For I2V: focus on coherent single-shot motion continuing naturally from First Frame."
+            } else {
+                "For T2V: describe one cohesive single-shot scene without jump cuts."
+            };
+            let task = format!(
+                "Target model: CogVideoX / CogVideoX1.5 (226-token T5-XXL encoder).\n\
+                 {i2v_note}\n\
+                 Write a detailed single-shot narrative paragraph (40–100 words) with clear subject, coherent motion trajectory, setting, lighting, and camera behavior."
+            );
+            ("", wrap_output_format(&task, expand_neg))
+        }
+        ModelAdapter::StableAudio
+        | ModelAdapter::AudioLdm2
+        | ModelAdapter::MusicGen
+        | ModelAdapter::MmAudio
+        | ModelAdapter::HunyuanFoley
+        | ModelAdapter::TangoFlux
+        | ModelAdapter::Bark => {
+            let contract = audio_adapter_contract(item.adapter, &item.model_id, expand_neg, 5.0);
+            (RUNTIME_AUDIO_RULES, contract)
+        }
+        ModelAdapter::VideoConcat | ModelAdapter::Mock => (
+            "",
+            wrap_output_format(
+                "Refine and clarify the user's prompt concisely while preserving all original intent.",
+                false,
+            ),
+        ),
+    };
+
+    let mut system = format!(
+        "You are ligma's local prompt refinement assistant. Review, refine, and expand the user's \
+         prompt for the exact target model while faithfully preserving their intent, subjects, and constraints.\n\n\
+         {UNIVERSAL_TUNING_RULES}\n\n\
+         === TARGET MODEL CONTRACT ===\n\
+         {output_contract}"
+    );
+    if !guide_block.is_empty() {
+        system.push_str("\n\n=== MODEL REFERENCE RULES ===\n");
+        system.push_str(guide_block);
+    }
+
+    let base_prompt = resolve_base_user_prompt(item, project_root);
+    let orientation = aspect_orientation_label(item.tuning.width, item.tuning.height);
+    let inputs_section = format_attached_inputs_section(item);
+
+    let mut user = format!(
+        "Target model ID: {}\nResolution: {}x{} ({orientation})",
+        item.model_id, item.tuning.width, item.tuning.height
+    );
+    if item.kind == crate::project::WorkItemKind::VideoGenerate {
+        let fps = item.tuning.fps.unwrap_or(24).max(1);
+        let frames = item.tuning.num_frames.unwrap_or(121);
+        let dur_s = frames as f32 / fps as f32;
+        user.push_str(&format!(
+            "\nVideo Timing: {frames} frames @ {fps} fps (~{dur_s:.1}s)"
+        ));
+    }
+    if has_inputs && let Some(strength) = item.tuning.strength {
+        user.push_str(&format!("\nImg2Img Strength: {strength:.2}"));
+    }
+    if let Some(cfg) = item.tuning.guidance_scale {
+        user.push_str(&format!("\nGuidance Scale (CFG): {cfg:.1}"));
+    }
+    user.push_str(&format!(
+        "\n\nAttached Input Analysis:\n{inputs_section}\n\nUser Prompt / Instruction:\n{}",
+        if base_prompt.is_empty() {
+            item.composite_prompt()
+        } else {
+            base_prompt
+        }
+    ));
+    if let Some(prev) = upstream_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        user.push_str("\n\nPrior Clip Prompt (maintain lexical continuity for subject, wardrobe, lighting, and camera):\n");
+        user.push_str(prev);
+    }
+    if supports_neg && !item.negative_prompt.trim().is_empty() {
+        user.push_str("\n\nExisting User Negative Prompt:\n");
+        user.push_str(item.negative_prompt.trim());
+    }
+    if !item.description.trim().is_empty() {
+        user.push_str("\n\nWork item notes:\n");
+        user.push_str(item.description.trim());
+    }
+
+    (system, user)
+}
+
+fn audio_adapter_contract(
+    adapter: ModelAdapter,
+    model_id: &str,
+    expand_neg: bool,
+    target_duration_s: f32,
+) -> String {
+    let lower = model_id.to_ascii_lowercase();
+    match adapter {
+        ModelAdapter::MiniMaxH3 => wrap_output_format(
+            "Target model: MiniMaxAI/MiniMax-H3 (`ref2va` video-conditioned 32 kHz stereo audio extraction; guidance-distilled).\n\
+             The rendered video is supplied as `<Video 1>` (and any attached audio references as `<Audio 1>`, ...). \
+             Write a concise audiovisual soundscape description synchronized to `<Video 1>`'s motion: foreground Foley, \
+             environmental ambience, acoustic space, and any requested music or brief quoted dialogue.",
+            false,
+        ),
+        ModelAdapter::LtxVideo => wrap_output_format(
+            "Target model: Lightricks LTX-2.x (24 kHz stereo audio track extraction).\n\
+             Write one concise present-tense scene + diegetic sound description (Foley, ambience, optional brief dialogue) matching the video.",
+            expand_neg,
+        ),
+        ModelAdapter::MmAudio => wrap_output_format(
+            "Target model: MMAudio (Video-to-Audio Foley; OpenCLIP 77-token hard limit).\n\
+             STRICT LENGTH BUDGET: 10–30 words. Describe ONLY the audible physical actions, surface contacts, \
+             and ambient room tone matching the on-screen video (zero visual camera jargon).",
+            expand_neg,
+        ),
+        ModelAdapter::HunyuanFoley => wrap_output_format(
+            "Target model: HunyuanVideo-Foley (48 kHz Video-to-Audio Foley).\n\
+             Craft a crisp 15–35 word acoustic description of on-screen physical actions, surface impacts, \
+             and ambient room tone (zero visual camera jargon).",
+            expand_neg,
+        ),
+        ModelAdapter::StableAudio => {
+            let max_note = if lower.contains("small") {
+                "max 11s"
+            } else {
+                "max 47s"
+            };
+            wrap_output_format(
+                &format!(
+                    "Target model: Stability AI Stable Audio Open (44.1 kHz stereo SFX, ambience, or music; {max_note}).\n\
+                     Describe foreground sound sources, acoustic space/stereo width, texture, and tempo/BPM/instruments if musical (15–50 words, zero visual jargon)."
+                ),
+                expand_neg,
+            )
+        }
+        ModelAdapter::AudioLdm2 => {
+            if lower.contains("musicldm") || lower.contains("music") {
+                wrap_output_format(
+                    "Target model: MusicLDM / AudioLDM 2 Music.\n\
+                     Write 1–2 concrete sentences describing genre, lead/supporting instruments, tempo/mood, and acoustic mix (zero visual camera words).",
+                    expand_neg,
+                )
+            } else {
+                wrap_output_format(
+                    "Target model: AudioLDM 2 (holistic SFX, Foley & ambience).\n\
+                     Write 1–2 concrete sentences (15–45 words) naming the exact sound emitters and acoustic environment (zero visual camera words).",
+                    expand_neg,
+                )
+            }
+        }
+        ModelAdapter::MusicGen => {
+            let melody_note = if lower.contains("melody") {
+                " An optional melody audio reference may guide melodic contour; focus on style, instrumentation, arrangement, and production."
+            } else {
+                ""
+            };
+            wrap_output_format(
+                &format!(
+                    "Target model: Meta MusicGen (32 kHz instrumental soundtrack & music composition; no negative prompt).\n\
+                     Specify genre, lead & supporting instruments, tempo/BPM, harmonic mood, and production texture tailored to the scene (15–45 words, zero visual camera terms).{melody_note}"
+                ),
+                false,
+            )
+        }
+        ModelAdapter::TangoFlux => wrap_output_format(
+            "Target model: TangoFlux (44.1 kHz stereo rectified-flow SFX & ambience; no negative prompt).\n\
+             Write a direct, event-driven English description (15–45 words) of foreground sounds and ambient bed matching the scene.",
+            false,
+        ),
+        ModelAdapter::Bark => {
+            let max_words = ((target_duration_s * 2.2).round() as u32).clamp(6, 30);
+            format!(
+                "Target model: Suno Bark (24 kHz expressive speech, narration & vocal cues; audio hard-trims to ~{target_duration_s:.1}s).\n\
+                 STRICT LENGTH BUDGET: <= {max_words} spoken words total so speech completes naturally before {target_duration_s:.1}s.\n\
+                 Allowed inline non-speech cues ONLY: [laughs], [laughter], [sighs], [gasps], [clears throat], [music], [MAN], [WOMAN], ..., ♪.\n\
+                 NEVER invent arbitrary stage directions like [calmly], [whispering], or [wind] (Bark reads unknown bracket text aloud!).\n\
+                 Output ONLY the exact speakable dialogue/narration text with no quotes around the whole line, metadata, or commentary."
+            )
+        }
+        _ => wrap_output_format(
+            "Refine and clarify the audio prompt for the target scene while stripping visual-only jargon.",
+            false,
+        ),
+    }
+}
+
+/// Builds the `(system_prompt, user_message)` pair for expanding a video work item's embedded
+/// Audio prompt, injecting target duration, adapter-specific rules, and parent video visual context.
+pub fn build_audio_expansion_messages(item: &WorkItem) -> (String, String) {
+    let audio = &item.audio;
+    let adapter = audio.effective_adapter();
+    let supports_neg = adapter.capabilities(&audio.model_id).uses_negative_prompt
+        && audio.tuning.guidance_scale.unwrap_or(3.5) > 1.0;
+    let expand_neg = supports_neg && audio.expand_negative_prompt;
+
+    let fps = item.tuning.fps.unwrap_or(24).max(1) as f32;
+    let frames = item.tuning.num_frames.unwrap_or(121) as f32;
+    let inferred_dur = (frames / fps).max(0.5);
+    let target_dur = audio
+        .tuning
+        .duration_override_s
+        .filter(|&d| d > 0.2)
+        .unwrap_or(inferred_dur);
+
+    let audio_refs_desc = if audio.inputs.is_empty() {
+        "None".to_owned()
+    } else {
+        audio
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(idx, inp)| {
+                let src = match inp {
+                    WorkInput::AssetFile { path, role } => {
+                        format!("asset `{path}` ({})", role.label())
+                    }
+                    WorkInput::WorkItemOutput { work_item_id, role } => {
+                        format!("upstream `{work_item_id}` ({})", role.label())
+                    }
+                    WorkInput::OutputRef { output_id, role } => {
+                        format!("prior output `{output_id}` ({})", role.label())
+                    }
+                };
+                let desc = audio.input_description(idx).trim();
+                if desc.is_empty() {
+                    format!("<Audio {}> [{src}]", idx + 1)
+                } else {
+                    format!("<Audio {}> [{src}]: {desc}", idx + 1)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let output_contract = audio_adapter_contract(adapter, &audio.model_id, expand_neg, target_dur);
+    let system = format!(
+        "You are an expert audio, music, speech & Foley prompt engineer inside the `ligma` desktop media app.\n\
+         Refine and expand the user's audio prompt for the specific audio model below while \
+         strictly preserving user intent and aligning naturally with the parent video's visual scene.\n\n\
+         {RUNTIME_AUDIO_RULES}\n\n\
+         === TARGET AUDIO MODEL CONTRACT ===\n\
+         {output_contract}"
+    );
+
+    let video_ctx = item
+        .expanded_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| item.composite_prompt());
+    let base_audio_prompt = audio.composite_prompt();
+
+    let lower_audio_model = audio.model_id.to_ascii_lowercase();
+    let blank_fallback = match adapter {
+        ModelAdapter::MusicGen => {
+            "(Compose an instrumental musical score matching the mood, pacing, and atmosphere of the parent video above.)".to_owned()
+        }
+        ModelAdapter::AudioLdm2
+            if lower_audio_model.contains("musicldm") || lower_audio_model.contains("music") =>
+        {
+            "(Compose a musical cue matching the mood and pacing of the parent video above.)"
+                .to_owned()
+        }
+        ModelAdapter::Bark => format!(
+            "(Write brief, natural spoken narration or dialogue fitting comfortably within ~{target_dur:.1}s that matches the parent video above.)"
+        ),
+        _ => {
+            "(Generate natural, scene-matched foreground Foley and ambient audio for the parent video above.)".to_owned()
+        }
+    };
+
+    let mut user = format!(
+        "Work Item: {}\nAudio Model ID: {}\nAudio Adapter: {}\nTarget Audio Duration: ~{target_dur:.1}s\nMix Mode: {}\nAudio References:\n{}",
+        item.name,
+        audio.model_id,
+        adapter.label(),
+        audio.tuning.mix_mode.label(),
+        audio_refs_desc,
+    );
+    if let Some(vp) = audio
+        .tuning
+        .voice_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user.push_str(&format!("\nVoice Preset: {vp}"));
+    }
+    user.push_str(&format!(
+        "\n\nParent Video Visual Context:\n{}\n\nUser Audio Prompt:\n{}",
+        if video_ctx.is_empty() {
+            "(none)"
+        } else {
+            &video_ctx
+        },
+        if base_audio_prompt.is_empty() {
+            &blank_fallback
+        } else {
+            &base_audio_prompt
+        },
+    ));
+    if supports_neg && !audio.negative_prompt.trim().is_empty() {
+        user.push_str(&format!(
+            "\n\nExisting User Audio Negative Prompt:\n{}",
+            audio.negative_prompt.trim()
+        ));
+    }
+
+    (system, user)
+}
+
+fn strip_reasoning_tag_pair(text: &mut String, open_tag: &str, close_tag: &str) {
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(start) = lower.find(open_tag) else {
+            break;
+        };
+        if let Some(rel_end) = lower[start..].find(close_tag) {
+            let end = start + rel_end + close_tag.len();
+            text.replace_range(start..end, "");
+        } else {
+            // Unclosed reasoning block — ALWAYS truncate from `start` (including `start == 0`)
+            // so unfinished Chain-of-Thought monologue can never leak as a diffusion prompt!
+            text.truncate(start);
+            break;
+        }
+    }
+    // Handle orphaned closing tags when the model template prefilled the opening tag.
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(end_idx) = lower.find(close_tag) else {
+            break;
+        };
+        text.replace_range(0..end_idx + close_tag.len(), "");
+    }
+}
+
+/// Strips `<think>...</think>` & `<thought>...</thought>` reasoning blocks (including unclosed
+/// or orphaned closing tags), markdown code fences (even after a 1-line preamble), common LLM
+/// label prefixes, and redundant outer quote wrappers.
+pub fn clean_llm_output(raw: &str) -> String {
+    let mut text = raw.trim().to_owned();
+    strip_reasoning_tag_pair(&mut text, "<think>", "</think>");
+    strip_reasoning_tag_pair(&mut text, "<thought>", "</thought>");
+
+    let mut trimmed = text.trim();
+    // Extract inner fenced code block if the whole body or post-preamble body is fenced.
+    if let Some(fence_start) = trimmed.find("```") {
+        let prefix = trimmed[..fence_start].trim();
+        let prefix_is_preamble = prefix.is_empty()
+            || (!prefix.contains('\n') && prefix.len() <= 96 && !prefix.starts_with('{'));
+        if prefix_is_preamble {
+            let after_open = &trimmed[fence_start + 3..];
+            let body = match after_open.find('\n') {
+                Some(nl) => &after_open[nl + 1..],
+                None => after_open,
+            };
+            if let Some(close_idx) = body.rfind("```") {
+                trimmed = body[..close_idx].trim();
+            }
+        }
+    }
+
+    // Strip common conversational label prefixes on plain-text outputs.
+    for prefix in [
+        "expanded prompt:",
+        "positive prompt:",
+        "audio prompt:",
+        "refined prompt:",
+        "final prompt:",
+        "prompt:",
+    ] {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with(prefix) {
+            trimmed = trimmed[prefix.len()..].trim();
+            break;
+        }
+    }
+
+    // Unwrap matching outer double-quotes ONLY when no internal unescaped double-quote exists
+    // (preserving prompts that begin or end with quoted signage literals like `"OPEN" neon sign`).
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && !trimmed[1..trimmed.len() - 1].contains('"')
+    {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+
+    trimmed.to_owned()
+}
+
+/// Finds the first balanced `{ ... }` JSON object substring inside `text`,
+/// respecting JSON string literals and backslash escapes.
+pub fn extract_first_json_object(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escape = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return Some(&text[start..=j]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_prompt_and_negative_json_or_prose(cleaned: &str) -> Result<ExpandedPromptResult, String> {
+    let json_candidate = extract_first_json_object(cleaned).unwrap_or(cleaned);
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_candidate)
+        && let Some(obj) = val.as_object()
+        && let Some(p) = obj.get("prompt").and_then(|v| v.as_str())
+        && !p.trim().is_empty()
+    {
+        let neg = obj
+            .get("negative_prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Ok(ExpandedPromptResult {
+            prompt: p.trim().to_owned(),
+            negative_prompt: neg,
+        });
+    }
+    // Reject malformed JSON containing `"negative_prompt"` instead of silently feeding raw broken
+    // JSON (including negative terms!) as the positive diffusion prompt.
+    if cleaned.starts_with('{') && cleaned.contains("\"negative_prompt\"") {
+        return Err(format!(
+            "local LLM returned malformed JSON for prompt + negative_prompt:\n{cleaned}"
+        ));
+    }
+    Ok(ExpandedPromptResult {
+        prompt: cleaned.to_owned(),
+        negative_prompt: None,
+    })
+}
+
+/// Parses and validates the cleaned LLM response for an audio prompt expansion.
+pub fn parse_audio_expansion_response(
+    item: &WorkItem,
+    raw_content: &str,
+) -> Result<ExpandedPromptResult, String> {
+    let cleaned = clean_llm_output(raw_content);
+    if cleaned.is_empty() {
+        return Err("local LLM returned an empty audio prompt expansion".to_owned());
+    }
+    let audio = &item.audio;
+    let adapter = audio.effective_adapter();
+    let supports_neg = adapter.capabilities(&audio.model_id).uses_negative_prompt
+        && audio.tuning.guidance_scale.unwrap_or(3.5) > 1.0;
+    if audio.expand_negative_prompt && supports_neg {
+        return parse_prompt_and_negative_json_or_prose(&cleaned);
+    }
+    Ok(ExpandedPromptResult {
+        prompt: cleaned,
+        negative_prompt: None,
+    })
+}
+
+/// Parses and validates the cleaned LLM response for a work item.
+pub fn parse_expansion_response(
+    item: &WorkItem,
+    raw_content: &str,
+) -> Result<ExpandedPromptResult, String> {
+    let cleaned = clean_llm_output(raw_content);
+    if cleaned.is_empty() {
+        return Err("local LLM returned an empty prompt expansion".to_owned());
+    }
+
+    match item.adapter {
+        ModelAdapter::Ideogram46 if item.prompt_format == PromptFormat::IdeogramJson => {
+            let json_candidate = extract_first_json_object(&cleaned).unwrap_or(&cleaned);
+            let formatted = if item.inputs.is_empty() {
+                validate_and_format_t2i(json_candidate)?
+            } else {
+                validate_and_format_edit(json_candidate)?
+            };
+            Ok(ExpandedPromptResult {
+                prompt: formatted,
+                negative_prompt: None,
+            })
+        }
+        _ if item.expand_negative_prompt && effective_supports_negative(item) => {
+            parse_prompt_and_negative_json_or_prose(&cleaned)
+        }
+        _ => Ok(ExpandedPromptResult {
+            prompt: cleaned,
+            negative_prompt: None,
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ChatResponse {
+    pub(crate) choices: Vec<ChatChoice>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ChatChoice {
+    pub(crate) message: ChatChoiceMessage,
+    #[serde(default)]
+    pub(crate) finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ChatChoiceMessage {
+    #[serde(default)]
+    pub(crate) content: Option<String>,
+    #[serde(default)]
+    pub(crate) reasoning_content: Option<String>,
+}
+
+/// Parses an OpenAI-compatible `/v1/chat/completions` JSON response from `llama-server`,
+/// handling thinking models that emit `reasoning_content` alongside or instead of `content`.
+pub fn parse_chat_completion_body(
+    item: &WorkItem,
+    resp_text: &str,
+) -> Result<ExpandedPromptResult, String> {
+    let parsed: ChatResponse = serde_json::from_str(resp_text)
+        .map_err(|e| format!("Failed parsing llama-server JSON response: {e}"))?;
+
+    let Some(choice) = parsed.choices.into_iter().next() else {
+        return Err("llama-server returned no completion choices".to_owned());
+    };
+
+    let finish_reason = choice.finish_reason.as_deref().unwrap_or("");
+    let content = choice.message.content.unwrap_or_default();
+    let reasoning = choice.message.reasoning_content.unwrap_or_default();
+
+    if !clean_llm_output(&content).is_empty() {
+        return parse_expansion_response(item, &content);
+    }
+
+    if !reasoning.trim().is_empty() {
+        if let Some(json_obj) = extract_first_json_object(&reasoning)
+            && let Ok(res) = parse_expansion_response(item, json_obj)
+        {
+            return Ok(res);
+        }
+        if finish_reason == "length" {
+            return Err(
+                "local LLM exhausted max_tokens during reasoning before producing a final prompt. \
+                 Increase Local LLM Max Tokens (e.g. 2048–4096) or Context Size in System Config."
+                    .to_owned(),
+            );
+        }
+    }
+
+    if finish_reason == "length" {
+        Err(
+            "local LLM hit max_tokens limit during reasoning before producing a final prompt. \
+             Increase Local LLM Max Tokens or Context Size in System Config."
+                .to_owned(),
+        )
+    } else {
+        Err("local LLM returned an empty prompt expansion".to_owned())
+    }
+}
+
+pub(crate) fn parse_audio_chat_completion_body(
+    item: &WorkItem,
+    resp_text: &str,
+) -> Result<ExpandedPromptResult, String> {
+    let parsed: ChatResponse = serde_json::from_str(resp_text)
+        .map_err(|e| format!("Invalid llama-server JSON response: {e}"))?;
+    let choice = parsed
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| "llama-server returned no completion choices".to_owned())?;
+    let finish_reason = choice.finish_reason.as_deref().unwrap_or("");
+    let content = choice.message.content.unwrap_or_default();
+    let reasoning = choice.message.reasoning_content.unwrap_or_default();
+
+    if !clean_llm_output(&content).is_empty() {
+        return parse_audio_expansion_response(item, &content);
+    }
+    if !reasoning.trim().is_empty() {
+        if let Some(json_obj) = extract_first_json_object(&reasoning)
+            && let Ok(res) = parse_audio_expansion_response(item, json_obj)
+        {
+            return Ok(res);
+        }
+        if finish_reason == "length" {
+            return Err(
+                "local LLM exhausted max_tokens during reasoning before producing a final audio prompt."
+                    .to_owned(),
+            );
+        }
+    }
+    if finish_reason == "length" {
+        Err(
+            "local LLM hit max_tokens limit during reasoning before producing a final audio prompt."
+                .to_owned(),
+        )
+    } else {
+        Err("local LLM returned an empty audio prompt expansion".to_owned())
+    }
+}

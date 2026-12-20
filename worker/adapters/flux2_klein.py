@@ -12,9 +12,11 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_image,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_prompt_text,
+    save_generated_images,
 )
 
 
@@ -59,11 +61,11 @@ def run_item(
     ref_paths = inputs_by_role(project_root, resolved_inputs, "reference")
     references = [load_reference_image(p, max_dim=max_dim, align=16) for p in ref_paths]
 
-    steps = int(tuning.get("steps", 4))
-    width = int(tuning.get("width", 1024))
-    height = int(tuning.get("height", 1024))
-    seed = int(tuning.get("seed", 42))
-    num_images = int(tuning.get("num_images_per_prompt", 1))
+    steps = opt_int(tuning, "steps", 4)
+    width = opt_int(tuning, "width", 1024)
+    height = opt_int(tuning, "height", 1024)
+    seed = opt_int(tuning, "seed", 42)
+    num_images = max(1, opt_int(tuning, "num_images_per_prompt", 1))
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
         if is_cancelled():
@@ -85,14 +87,6 @@ def run_item(
             callback_on_step_end_tensor_inputs=["latents"],
         )
 
-    img = result.images[0].convert("RGB")
-    resize_out = tuning.get("resize_output")
-    if isinstance(resize_out, list) and len(resize_out) == 2:
-        rw, rh = int(resize_out[0]), int(resize_out[1])
-        if img.size != (rw, rh):
-            img = img.resize((rw, rh), Image.Resampling.LANCZOS)
-
     out_path = project_root / str(item["output_path"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path)
-    return out_path
+    saved = save_generated_images(list(result.images), out_path, tuning)
+    return saved if len(saved) > 1 else saved[0]

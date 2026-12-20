@@ -1,6 +1,6 @@
 # Ideogram-4.6-dev Local Inference (`diffusers` + PyTorch)
 
-Status: **planned** reference for `ideogram-ai/Ideogram-4.6-dev` using `diffusers.Ideogram46Pipeline`. For structured JSON prompt schemas and NL→JSON conversion, see [ideogram-4.6-json.md](ideogram-4.6-json.md).
+Inference reference for `ideogram-ai/Ideogram-4.6-dev` using `diffusers.Ideogram46Pipeline` (`worker/adapters/ideogram46.py`, 32 px spatial grid). For structured JSON prompt schemas and NL→JSON conversion, see [ideogram-4.6-json.md](ideogram-4.6-json.md).
 
 ## Architecture & Behavior
 

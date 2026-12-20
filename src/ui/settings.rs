@@ -134,23 +134,30 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                                     col()
                                         .shrink()
                                         .gap(2.0)
-                                        .child(text("Dark theme").font(type_::LABEL).color(t.text))
+                                        .child(text("Appearance").font(type_::LABEL).color(t.text))
                                         .child(
-                                            text(if s.config.dark_mode { "Dark" } else { "Light" })
-                                                .font(type_::MONO_CAPTION)
-                                                .color(t.text_secondary),
+                                            text(if s.config.dark_mode {
+                                                "Dark mode"
+                                            } else {
+                                                "Light mode"
+                                            })
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.text_secondary),
                                         ),
                                 )
                                 .child(toggle_switch(
                                     "theme-switch",
                                     "theme-knob",
-                                    "Dark theme",
+                                    "Dark mode",
                                     s.config.dark_mode,
                                     t,
                                     accent,
                                     |s: &mut State| {
                                         s.config.dark_mode = !s.config.dark_mode;
-                                        s.sync_settings_edits();
+                                        s.settings_json_edit = rune::TextEdit::new(
+                                            serde_json::to_string_pretty(&s.config)
+                                                .unwrap_or_default(),
+                                        );
                                         s.status_text = if s.config.dark_mode {
                                             "Theme: Dark".to_owned()
                                         } else {
@@ -175,7 +182,9 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         accent,
                         |s: &mut State| {
                             s.config.enable_tooltips = !s.config.enable_tooltips;
-                            s.sync_settings_edits();
+                            s.settings_json_edit = rune::TextEdit::new(
+                                serde_json::to_string_pretty(&s.config).unwrap_or_default(),
+                            );
                             s.status_text = if s.config.enable_tooltips {
                                 "Tooltips enabled".to_owned()
                             } else {
@@ -196,7 +205,9 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         accent,
                         |s: &mut State| {
                             s.config.autosave_enabled = !s.config.autosave_enabled;
-                            s.sync_settings_edits();
+                            s.settings_json_edit = rune::TextEdit::new(
+                                serde_json::to_string_pretty(&s.config).unwrap_or_default(),
+                            );
                             if s.config.autosave_enabled && s.project_dirty {
                                 s.schedule_autosave();
                             }
@@ -232,7 +243,9 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         accent,
                         |s: &mut State| {
                             s.config.confirm_delete_asset = !s.config.confirm_delete_asset;
-                            s.sync_settings_edits();
+                            s.settings_json_edit = rune::TextEdit::new(
+                                serde_json::to_string_pretty(&s.config).unwrap_or_default(),
+                            );
                             s.spawn_save_config();
                         },
                     ))
@@ -248,7 +261,9 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         accent,
                         |s: &mut State| {
                             s.config.confirm_delete_output = !s.config.confirm_delete_output;
-                            s.sync_settings_edits();
+                            s.settings_json_edit = rune::TextEdit::new(
+                                serde_json::to_string_pretty(&s.config).unwrap_or_default(),
+                            );
                             s.spawn_save_config();
                         },
                     ))
@@ -369,43 +384,43 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                         tips,
                         "Apply autosave interval and HF cache directory changes to config.json",
                     )),
-            );
+            )
+            .child(settings_networking_section(s, t, accent));
     }
 
-    root.child(settings_networking_section(s, t, accent))
-        .child(
-            col()
-                .key("settings-config-info")
-                .w_full()
-                .padding(10.0)
-                .gap(6.0)
-                .radius(radius::MD)
-                .fill(t.bg)
-                .border(1.0, t.card_border)
-                .child(text("Config file").font(type_::LABEL).color(t.text))
-                .child(
-                    text(cfg_path_str)
-                        .key("settings-config-path")
-                        .w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .truncate(),
-                )
-                .child(hairline(t.separator))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(text("Projects").font(type_::LABEL).color(t.text))
-                        .child(
-                            text(linked_count)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
-                        ),
-                ),
-        )
-        .child(settings_hardware_and_deps_section(s, t, accent))
+    root.child(
+        col()
+            .key("settings-config-info")
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(text("Config file").font(type_::LABEL).color(t.text))
+            .child(
+                text(cfg_path_str)
+                    .key("settings-config-path")
+                    .w_full()
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(hairline(t.separator))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(text("Projects").font(type_::LABEL).color(t.text))
+                    .child(
+                        text(linked_count)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    ),
+            ),
+    )
+    .child(settings_hardware_and_deps_section(s, t, accent))
 }
 
 fn restore_behavior_pill(
@@ -441,7 +456,9 @@ fn restore_behavior_pill(
             .hover_fill(if active { accent } else { t.hover })
             .on_press(move |s: &mut State| {
                 s.config.restore_behavior = behavior;
-                s.sync_settings_edits();
+                s.settings_json_edit = rune::TextEdit::new(
+                    serde_json::to_string_pretty(&s.config).unwrap_or_default(),
+                );
                 s.status_text = format!("Restore default: {}", behavior.label());
                 s.spawn_save_config();
             })
@@ -538,6 +555,46 @@ fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
                     .grow(1.0),
                 ),
         );
+
+    if !s.config.server.auth_token.trim().is_empty() {
+        let tok_preview = s.config.server.auth_token.clone();
+        server_card = server_card.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text("LAN Access Token (Bearer)")
+                                .font(type_::LABEL)
+                                .color(t.text),
+                        )
+                        .child(tip(
+                            secondary_button(
+                                "server-regen-token-btn",
+                                "Regenerate",
+                                t,
+                                accent,
+                                |s: &mut State| s.regenerate_lan_auth_token(),
+                            ),
+                            tips,
+                            "Generate a new random bearer token (connected LAN clients will need the updated token)",
+                        )),
+                )
+                .child(
+                    text(tok_preview)
+                        .key("server-auth-token-text")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .selectable(true)
+                        .wrap(),
+                ),
+        );
+    }
 
     if let Some(err) = &s.lan_server_error {
         server_card = server_card.child(
@@ -681,7 +738,19 @@ fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
                     tips,
                     "Connect to the entered server address and save it to remembered servers",
                 )),
-        );
+        )
+        .child(tip(
+            field_input(
+                "lan-manual-token",
+                &s.client_manual_token_edit,
+                "Server Access Token (paste from server Settings)",
+                t,
+            )
+            .w_full()
+            .on_edit(|s: &mut State| &mut s.client_manual_token_edit),
+            tips,
+            "Bearer token shown on the remote server under Settings -> Client / Server Networking",
+        ));
 
     // Discovered servers from the last LAN scan.
     if !s.discovered_servers.is_empty() {

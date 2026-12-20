@@ -1,6 +1,6 @@
 # Wan 2.2 Video Local Inference (`diffusers` + PyTorch)
 
-Status: **planned** reference for local video generation using **Wan 2.2** (`WanImageToVideoPipeline` / `WanPipeline`) and PyTorch. For prompt structure, negative prompts, and multi-clip continuity, see [wan22-prompting.md](wan22-prompting.md).
+Inference reference for local video generation using **Wan 2.2** (`WanPipeline` for pure T2V; `WanImageToVideoPipeline` for I2V/FLF2V; `worker/adapters/wan22.py`). For prompt structure, negative prompts, and multi-clip continuity, see [wan22-prompting.md](wan22-prompting.md).
 
 ## Checkpoints & Capabilities
 

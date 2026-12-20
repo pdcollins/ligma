@@ -202,15 +202,16 @@ pub fn classify_hub_model(
             }
         }
     }
+
+    // 2. Known supported image / video / audio model family by repo ID (covers GGUF diffusion,
+    //    V2A Foley repos, ModularPipeline repos like MiniMax-H3, custom pipeline subclasses,
+    //    and Transformers audio like MusicGen/Bark).
+    if let Some((cat, adapter)) = cache::detect_supported_repo_id(repo_id) {
+        return (cat, true, adapter.supported_categories(repo_id));
+    }
     if saw_diffusers_pipeline_tag {
         // Explicit Diffusers pipeline class tag that doesn't match any supported adapter.
         return (base_cat, false, vec![base_cat]);
-    }
-
-    // 2. Known supported image / video / audio model family by repo ID (covers GGUF diffusion,
-    //    V2A Foley repos, ModularPipeline repos like MiniMax-H3, Transformers audio like MusicGen/Bark).
-    if let Some((cat, adapter)) = cache::detect_supported_repo_id(repo_id) {
-        return (cat, true, adapter.supported_categories(repo_id));
     }
 
     // 3. Local GGUF LLMs / Vision LLMs runnable via `llama-server`.
@@ -541,6 +542,8 @@ where
 {
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(120)))
         .http_status_as_error(false)
         .build()
         .new_agent();
@@ -578,7 +581,7 @@ where
         .map(|arr| {
             arr.iter()
                 .filter_map(|entry| entry.get("rfilename").and_then(|v| v.as_str()))
-                .filter(|name| !name.contains("..") && !name.starts_with('/'))
+                .filter(|name| crate::bundle::validate_bundle_rel_path(name).is_ok())
                 .map(str::to_owned)
                 .collect()
         })
@@ -602,11 +605,18 @@ where
             Some(base_frac),
         );
 
-        let target = snap_dir.join(filename);
+        let safe_rel = crate::bundle::validate_bundle_rel_path(filename)
+            .map_err(|e| HubError::Network(e.to_string()))?;
+        let target = snap_dir.join(&safe_rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file_url = format!("https://huggingface.co/{repo_id}/resolve/{sha}/{filename}");
+        let encoded_file = filename
+            .split('/')
+            .map(encode_query_component)
+            .collect::<Vec<_>>()
+            .join("/");
+        let file_url = format!("https://huggingface.co/{repo_id}/resolve/{sha}/{encoded_file}");
         let mut freq = agent.get(&file_url).header("User-Agent", "ligma/0.1");
         if let Some(tok) = token {
             freq = freq.header("Authorization", &format!("Bearer {tok}"));
@@ -629,7 +639,12 @@ where
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&n| n > 0);
 
-        let tmp = target.with_extension("part");
+        let mut part_name = target
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("download"));
+        part_name.push(".part");
+        let tmp = target.with_file_name(part_name);
         let mut out = fs::File::create(&tmp)?;
         let mut reader = fresp.body_mut().as_reader();
         let mut buf = [0u8; 64 * 1024];
@@ -667,6 +682,14 @@ where
         }
         out.flush()?;
         drop(out);
+        if let Some(expected_len) = content_len
+            && written != expected_len
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(HubError::Network(format!(
+                "Truncated download for {filename}: received {written}/{expected_len} bytes"
+            )));
+        }
         fs::rename(&tmp, &target)?;
     }
 

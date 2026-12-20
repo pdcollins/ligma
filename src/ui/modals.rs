@@ -1354,7 +1354,7 @@ pub(crate) fn preflight_warning_modal(
             "Open Settings and automatically create .venv with PyTorch, Diffusers, and FFmpeg",
         ));
     }
-    if !pf.auto_adjust_preview.is_empty() {
+    if !pf.auto_adjust_preview.is_empty() && !pf.has_unadjustable_critical {
         let adjust_tip = format!(
             "Automatically apply recommended fixes and start the queue:\n• {}",
             pf.auto_adjust_preview.join("\n• ")
@@ -1734,7 +1734,7 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                         .color(t.text),
                 )
                 .child(
-                    text("Local Image Generation and Media Application — a native Rust GPU-rendered studio for FLUX.2-klein, Ideogram 4.6, Qwen-Image-Edit, and Wan 2.2.")
+                    text("Local Image Generation and Media Application — a native Rust GPU-rendered studio for local image, video, and audio generation (FLUX.2, Ideogram 4.6, Qwen-Image, Z-Image, SDXL/3.5, Wan 2.2, MiniMax-H3, LTX-2, MMAudio, MusicGen), Vision I2T & local LLM prompt expansion, and LAN offloading.")
                         .font(type_::BODY)
                         .color(t.text_secondary)
                         .wrap(),

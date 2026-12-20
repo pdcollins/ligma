@@ -24,7 +24,7 @@ impl State {
 
     pub(crate) fn toggle_vision_llm_enabled(&mut self) {
         let first_llm_id = self
-            .hf_cached_models
+            .effective_cached_models()
             .iter()
             .find(|m| m.category == crate::hf::cache::ModelCategory::LocalInference)
             .map(|m| m.repo_id.clone());
@@ -90,10 +90,16 @@ impl State {
                 ..
             } => handle
                 .project
-                .work_items
-                .iter()
-                .find(|w| &w.id == up_id)
-                .map(|w| w.output_path.clone()),
+                .latest_output_for_work_item(up_id)
+                .map(|r| r.path.clone())
+                .or_else(|| {
+                    handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| &w.id == up_id)
+                        .map(|w| w.output_path.clone())
+                }),
         };
         let Some(rel) = rel_path else {
             self.status_text = "Selected reference has no image file yet.".to_owned();
@@ -104,7 +110,7 @@ impl State {
             self.status_text = format!("Reference file not found on disk: {rel}");
             return;
         }
-        let adapter = if wi.adapter == crate::project::ModelAdapter::Mock {
+        let adapter = if wi.adapter.is_valid_for_kind(wi.kind) {
             wi.adapter
         } else {
             crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id)
@@ -120,7 +126,7 @@ impl State {
                     .remembered_servers
                     .iter()
                     .find(|s| s.id == id)
-                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+                    .map(|s| (s.host.clone(), s.port, s.name.clone(), s.auth_token.clone()))
             });
         let Some(waker) = self.waker.clone() else {
             return;
@@ -129,7 +135,7 @@ impl State {
         let cancel = Arc::new(AtomicBool::new(false));
         let target_label = remote_target
             .as_ref()
-            .map(|(_, _, n)| format!(" on {n}"))
+            .map(|(_, _, n, _)| format!(" on {n}"))
             .unwrap_or_default();
         self.on_demand_gpu_task = Some(format!(
             "Generating reference #{} description{target_label}...",
@@ -140,6 +146,7 @@ impl State {
             "Analyzing reference #{} with Vision LLM{target_label}...",
             input_idx + 1
         );
+        let project_root = handle.root.clone();
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("vision-describe-ref", move || {
@@ -151,10 +158,11 @@ impl State {
                     &vision_cfg.model_id,
                 )
             });
-            let result = if let Some((host, port, _)) = remote_target {
+            let result = if let Some((host, port, _, token)) = remote_target {
                 network::remote_describe_reference(
                     &host,
                     port,
+                    token.as_deref(),
                     &vision_cfg,
                     &abs_path,
                     adapter,
@@ -177,6 +185,7 @@ impl State {
                 )
             };
             let _ = tx.send(AppEvent::OnDemandReferenceDescribed {
+                project_root,
                 work_item_id,
                 input_idx,
                 source_hash,
@@ -212,7 +221,7 @@ impl State {
         else {
             return;
         };
-        if wi.adapter != crate::project::ModelAdapter::Mock {
+        if !wi.adapter.is_valid_for_kind(wi.kind) {
             wi.adapter = crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id);
         }
         let remote_target = handle
@@ -225,7 +234,7 @@ impl State {
                     .remembered_servers
                     .iter()
                     .find(|s| s.id == id)
-                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+                    .map(|s| (s.host.clone(), s.port, s.name.clone(), s.auth_token.clone()))
             });
         let Some(waker) = self.waker.clone() else {
             return;
@@ -234,7 +243,7 @@ impl State {
         let cancel = Arc::new(AtomicBool::new(false));
         let target_label = remote_target
             .as_ref()
-            .map(|(_, _, n)| format!(" on {n}"))
+            .map(|(_, _, n, _)| format!(" on {n}"))
             .unwrap_or_default();
         self.on_demand_gpu_task =
             Some(format!("Expanding prompt for {}{target_label}...", wi.name));
@@ -243,11 +252,13 @@ impl State {
             "Expanding prompt for {} with Local LLM{target_label}...",
             wi.name
         );
+        let project_root = handle.root.clone();
+        let source_hash = wi.expansion_fingerprint(&llm_cfg.model_id);
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("llm-expand-single", move || {
-            let result = if let Some((host, port, _)) = remote_target {
-                network::remote_expand_prompt(&host, port, &llm_cfg, &wi)
+            let result = if let Some((host, port, _, token)) = remote_target {
+                network::remote_expand_prompt(&host, port, token.as_deref(), &llm_cfg, &wi)
             } else {
                 let store = rune::credentials::Credentials::system();
                 let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
@@ -261,7 +272,9 @@ impl State {
                 )
             };
             let _ = tx.send(AppEvent::OnDemandPromptExpanded {
+                project_root,
                 work_item_id,
+                source_hash,
                 result,
             });
             waker();
@@ -294,10 +307,7 @@ impl State {
         else {
             return;
         };
-        if wi.audio.adapter != crate::project::ModelAdapter::Mock {
-            wi.audio.adapter =
-                crate::project::ModelAdapter::infer_for_audio_model(&wi.audio.model_id);
-        }
+        wi.audio.adapter = wi.audio.effective_adapter();
         let remote_target = handle
             .project
             .system
@@ -308,7 +318,7 @@ impl State {
                     .remembered_servers
                     .iter()
                     .find(|s| s.id == id)
-                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+                    .map(|s| (s.host.clone(), s.port, s.name.clone(), s.auth_token.clone()))
             });
         let Some(waker) = self.waker.clone() else {
             return;
@@ -317,7 +327,7 @@ impl State {
         let cancel = Arc::new(AtomicBool::new(false));
         let target_label = remote_target
             .as_ref()
-            .map(|(_, _, n)| format!(" on {n}"))
+            .map(|(_, _, n, _)| format!(" on {n}"))
             .unwrap_or_default();
         self.on_demand_gpu_task = Some(format!(
             "Expanding audio prompt for {}{target_label}...",
@@ -328,11 +338,15 @@ impl State {
             "Expanding audio prompt for {} with Local LLM{target_label}...",
             wi.name
         );
+        let project_root = handle.root.clone();
+        let source_hash = wi
+            .audio
+            .expansion_fingerprint(&wi.composite_prompt(), &llm_cfg.model_id);
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("llm-expand-single-audio", move || {
-            let result = if let Some((host, port, _)) = remote_target {
-                network::remote_expand_audio_prompt(&host, port, &llm_cfg, &wi)
+            let result = if let Some((host, port, _, token)) = remote_target {
+                network::remote_expand_audio_prompt(&host, port, token.as_deref(), &llm_cfg, &wi)
             } else {
                 let store = rune::credentials::Credentials::system();
                 let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
@@ -346,7 +360,9 @@ impl State {
                 )
             };
             let _ = tx.send(AppEvent::OnDemandAudioPromptExpanded {
+                project_root,
                 work_item_id,
+                source_hash,
                 result,
             });
             waker();
@@ -375,15 +391,50 @@ impl State {
         self.spawn_run_work_items(queued_ids);
     }
 
+    pub(crate) fn spawn_retry_failed_work_items(&mut self) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is currently running — wait for it to finish or cancel it first."
+                    .to_owned();
+            return;
+        }
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let failed_ids: Vec<String> = handle
+            .project
+            .work_items
+            .iter()
+            .filter(|w| {
+                matches!(
+                    self.work_item_states.get(&w.id),
+                    Some(WorkItemRunState::Failed { .. })
+                )
+            })
+            .map(|w| w.id.clone())
+            .collect();
+        if failed_ids.is_empty() {
+            self.status_text = "No failed work items to retry".to_owned();
+            return;
+        }
+        self.spawn_run_work_items(failed_ids);
+    }
+
     pub(crate) fn spawn_run_single_work_item(&mut self, work_item_id: String) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Another GPU task is currently running — wait for it to finish or cancel it first."
+                    .to_owned();
+            return;
+        }
         self.flush_active_editor_into_project();
         self.context_menu = None;
         self.spawn_run_work_items(vec![work_item_id]);
     }
 
     pub(crate) fn spawn_run_work_items(&mut self, target_ids: Vec<String>) {
-        if self.queue_running {
-            self.status_text = "Queue is already running".to_owned();
+        if self.is_gpu_busy() {
+            self.status_text = "Another GPU task is already running".to_owned();
             return;
         }
         let Some(handle) = self.active_project.as_ref() else {
@@ -422,6 +473,7 @@ impl State {
             matches!(
                 s.item.adapter,
                 ModelAdapter::Wan22
+                    | ModelAdapter::MiniMaxH3
                     | ModelAdapter::LtxVideo
                     | ModelAdapter::HunyuanVideo
                     | ModelAdapter::CogVideoX
@@ -433,6 +485,33 @@ impl State {
                 && s.item.audio.enabled
                 && s.item.audio.effective_adapter() != ModelAdapter::Mock
         });
+        let needs_mmaudio = steps.iter().any(|s| {
+            s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                && s.item.audio.enabled
+                && s.item.audio.effective_adapter() == ModelAdapter::MmAudio
+        });
+        let needs_wan_ftfy = steps.iter().any(|s| s.item.adapter == ModelAdapter::Wan22);
+        let needs_bnb = has_real_gpu_work
+            && handle.project.system.quantization == crate::project::QuantizationMode::BnbNf4;
+        let needs_gguf_pkg = steps.iter().any(|s| {
+            !matches!(
+                s.item.adapter,
+                ModelAdapter::Mock | ModelAdapter::VideoConcat
+            ) && (s.item.model_id.to_ascii_lowercase().contains("gguf")
+                || handle.project.system.quantization == crate::project::QuantizationMode::Gguf)
+        });
+        let needs_llama_server = (handle.project.system.local_llm.enabled
+            && steps.iter().any(|s| {
+                s.item.expand_prompt
+                    || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                        && s.item.audio.enabled
+                        && s.item.audio.expand_prompt)
+            }))
+            || (handle.project.system.vision_llm.enabled
+                && steps.iter().any(|s| {
+                    !s.resolved_inputs.is_empty()
+                        && s.item.kind != crate::project::WorkItemKind::VideoConcat
+                }));
 
         let targeting_remote = handle.project.system.execution_server_id.is_some();
         let remote_connected = self.connected_remote_info().is_some();
@@ -506,9 +585,105 @@ impl State {
                     suggestion: if targeting_remote {
                         "Install soundfile, scipy, and torchsde on the remote server machine.".to_owned()
                     } else {
-                        "Audio generation models require soundfile & scipy (and torchsde for Stable Audio). Click 'Install Deps' to install them.".to_owned()
+                        "Audio generation models require soundfile & scipy (and torchsde for Stable Audio). Click 'Install Missing Deps' to install them.".to_owned()
                     },
                 });
+            }
+            if eff_deps.checked && needs_mmaudio && !eff_deps.is_installed("mmaudio") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("MMAudio package is not installed on {target_noun}"),
+                    suggestion: if targeting_remote {
+                        "Install MMAudio on the remote server (Settings -> Runtime Dependencies).".to_owned()
+                    } else {
+                        "Click 'Install Missing Deps' below (or Settings -> Runtime Dependencies) to install `mmaudio`.".to_owned()
+                    },
+                });
+            }
+            if eff_deps.checked && needs_bnb && !eff_deps.is_installed("bitsandbytes") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("bitsandbytes (4-bit NF4) is not installed on {target_noun}"),
+                    suggestion: "Install bitsandbytes in Settings -> Runtime Dependencies, or switch Quantization to None in System Config.".to_owned(),
+                });
+            }
+            if eff_deps.checked && needs_gguf_pkg && !eff_deps.is_installed("gguf") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("Python `gguf` loader package is not installed on {target_noun}"),
+                    suggestion: "Install `gguf` in Settings -> Runtime Dependencies to load GGUF diffusion checkpoints.".to_owned(),
+                });
+            }
+            if eff_deps.checked && needs_wan_ftfy && !eff_deps.is_installed("ftfy") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Dependencies".to_owned(),
+                    title: format!("`ftfy` text cleaner (required by Wan 2.2) is not installed on {target_noun}"),
+                    suggestion: "Install `ftfy` via Settings -> Runtime Dependencies before running Wan 2.2.".to_owned(),
+                });
+            }
+            if eff_deps.checked && needs_llama_server && !eff_deps.is_installed("llama_server") {
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "Local LLM".to_owned(),
+                    title: format!("`llama-server` was not detected on PATH on {target_noun}"),
+                    suggestion: "Install llama.cpp (`llama-server`) or configure its path in System Config, or disable Local LLM / Vision LLM.".to_owned(),
+                });
+            }
+            // Warn if local Vision LLM is active with a cached GGUF repo that is missing `*mmproj*.gguf`.
+            if !targeting_remote
+                && handle.project.system.vision_llm.enabled
+                && !handle.project.system.vision_llm.model_id.trim().is_empty()
+                && steps.iter().any(|s| {
+                    !s.resolved_inputs.is_empty()
+                        && s.item.kind != crate::project::WorkItemKind::VideoConcat
+                })
+            {
+                let hub_dir = hf::cache::resolve_hf_hub_dir(self.config.hf_cache_dir.as_deref());
+                let vision_id = handle.project.system.vision_llm.model_id.trim();
+                let is_cached = self.hf_cached_models.iter().any(|m| m.repo_id == vision_id);
+                if is_cached
+                    && handle
+                        .project
+                        .system
+                        .vision_llm
+                        .mmproj_file
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                    && crate::prompt_expand::vision::resolve_cached_mmproj_path(
+                        &hub_dir, vision_id, None,
+                    )
+                    .is_none()
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope: "Vision LLM".to_owned(),
+                        title: format!("Cached Vision LLM `{vision_id}` is missing an `mmproj` projector GGUF"),
+                        suggestion: "Download a multimodal Vision-Language GGUF repo that includes `*mmproj*.gguf`, or disable Vision LLM in System Config.".to_owned(),
+                    });
+                }
+            }
+            // Warn if any queued model is marked incomplete in the HF cache.
+            let eff_models = self.effective_cached_models();
+            for step in &steps {
+                if let Some(m) = eff_models
+                    .iter()
+                    .find(|m| m.repo_id == step.item.model_id && m.incomplete)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: step.item.name.clone(),
+                        title: format!("Cached model `{}` has incomplete download shards", m.repo_id),
+                        suggestion: "Re-download or resume the model in the Hugging Face drawer before running to avoid missing-weight errors.".to_owned(),
+                    });
+                }
             }
 
             if let Some(hw) = self.effective_hardware() {
@@ -521,20 +696,52 @@ impl State {
         }
 
         if !warnings.is_empty() {
-            let auto_adjust_preview = self
+            let eff_hw = self.effective_hardware().cloned();
+            let (auto_adjust_preview, post_adjust_critical) = self
                 .active_project
                 .as_ref()
-                .zip(self.hardware.as_ref())
+                .zip(eff_hw.as_ref())
                 .map(|(h, hw)| {
                     let mut preview_proj = h.project.clone();
-                    hardware::auto_adjust_project_for_preflight(hw, &mut preview_proj, &target_ids)
+                    let changes = hardware::auto_adjust_project_for_preflight(
+                        hw,
+                        &mut preview_proj,
+                        &target_ids,
+                    );
+                    let remaining_crit = if changes.is_empty() {
+                        warnings
+                            .iter()
+                            .any(|w| w.severity == WarningSeverity::Critical)
+                    } else {
+                        let sim_steps = queue::plan_execution_with_history(
+                            &preview_proj.work_items,
+                            &preview_proj.output_history,
+                            &target_ids,
+                            true,
+                        )
+                        .unwrap_or_default();
+                        hardware::evaluate_queue_compatibility(hw, &preview_proj.system, &sim_steps)
+                            .iter()
+                            .any(|w| w.severity == WarningSeverity::Critical)
+                    };
+                    (changes, remaining_crit)
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    (
+                        Vec::new(),
+                        warnings
+                            .iter()
+                            .any(|w| w.severity == WarningSeverity::Critical),
+                    )
+                });
+            let has_unadjustable_critical =
+                missing_deps || (targeting_remote && !remote_connected) || post_adjust_critical;
             self.preflight_modal = Some(PreflightPromptState {
                 target_ids,
                 warnings,
                 missing_deps,
                 auto_adjust_preview,
+                has_unadjustable_critical,
             });
             self.status_text = "Review hardware & dependency warnings before running".to_owned();
             return;
@@ -548,7 +755,8 @@ impl State {
             return;
         };
         let target_ids = pf.target_ids;
-        if let (Some(hw), Some(handle)) = (self.hardware.clone(), self.active_project.as_mut()) {
+        let eff_hw = self.effective_hardware().cloned();
+        if let (Some(hw), Some(handle)) = (eff_hw, self.active_project.as_mut()) {
             let changes =
                 hardware::auto_adjust_project_for_preflight(&hw, &mut handle.project, &target_ids);
             if !changes.is_empty() {
@@ -693,12 +901,14 @@ impl State {
                 return;
             };
             let tx = self.event_tx.clone();
+            let event_root = handle.root.clone();
             let _ = rune::task::spawn("remote-queue-runner", move || {
                 network::run_remote_queue_blocking(
                     &network::RemoteQueueRequest {
                         server_id: &srv.id,
                         host: &srv.host,
                         port: srv.port,
+                        auth_token: srv.auth_token.as_deref(),
                         server_display_name: &srv_name,
                         project_root: &handle.root,
                         project_name: &handle.project.name,
@@ -707,7 +917,10 @@ impl State {
                     },
                     &cancel,
                     |ev| {
-                        let _ = tx.send(AppEvent::QueueEvent(ev));
+                        let _ = tx.send(AppEvent::QueueEvent {
+                            project_root: event_root.clone(),
+                            event: ev,
+                        });
                         waker();
                     },
                 );
@@ -727,13 +940,17 @@ impl State {
             return;
         };
         let tx = self.event_tx.clone();
+        let event_root = handle.root.clone();
         let (job_id, cancel) = self.job_coordinator.enqueue_local(
             handle.root,
             handle.project.name,
             handle.project.system,
             steps,
             move |ev| {
-                let _ = tx.send(AppEvent::QueueEvent(ev));
+                let _ = tx.send(AppEvent::QueueEvent {
+                    project_root: event_root.clone(),
+                    event: ev,
+                });
                 waker();
             },
         );
@@ -762,6 +979,9 @@ impl State {
             pending.host = srv.host.clone();
             pending.port = srv.port;
             pending.server_name = srv.display_name();
+            if pending.auth_token.is_none() {
+                pending.auth_token = srv.auth_token.clone();
+            }
         }
         let Some(waker) = self.waker.clone() else {
             return;
@@ -802,9 +1022,13 @@ impl State {
             pending.job_id, pending.server_name
         );
         let tx = self.event_tx.clone();
+        let event_root = handle.root.clone();
         let _ = rune::task::spawn("remote-queue-reattach", move || {
             network::attach_remote_job_blocking(pending, &handle.root, &cancel, |ev| {
-                let _ = tx.send(AppEvent::QueueEvent(ev));
+                let _ = tx.send(AppEvent::QueueEvent {
+                    project_root: event_root.clone(),
+                    event: ev,
+                });
                 waker();
             });
         });
@@ -862,7 +1086,19 @@ impl State {
             .as_ref()
             .is_some_and(|h| h.root.as_path() == path)
         {
+            self.clear_media_preview();
             self.active_project = None;
+            self.project_files = crate::workspace::ProjectFilesSnapshot::default();
+            self.project_dirty = false;
+            self.preview = crate::workspace::PreviewContent::Empty;
+            self.expanded_items.clear();
+            self.expanded_audio_sections.clear();
+            self.work_item_states.clear();
+            self.work_item_reports.clear();
+            self.tree_selection = TreeSelection::None;
+            self.renaming_work_item_id = None;
+            self.context_menu = None;
+            self.open_dropdown = None;
         }
         self.status_text = format!("Unlinked project: {}", path.display());
         self.spawn_save_config();

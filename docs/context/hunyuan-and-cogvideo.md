@@ -43,8 +43,8 @@ export_to_video(cframes, "cogvideox.mp4", fps=8)
 
 ## 3. VRAM, Offload & Quantization
 
-- **HunyuanVideo-1.5 (~8.3B):** Full BF16 ~24–28 GB; **12–16 GB GPUs** work well with `SequentialCpu` / `GroupLeaf` offload + VAE tiling/slicing (or 4-bit NF4 on transformer).
-- **HunyuanVideo v1 (13B):** Full BF16 ~32–40 GB; **12–16 GB GPUs** require `SequentialCpu` / `GroupLeaf` offload or 4-bit NF4 + VAE tiling/slicing.
+- **HunyuanVideo-1.5 (~8.3B):** Full BF16 ~24–28 GB; **12–16 GB GPUs** work well with `SequentialCpu` / `GroupLeaf` offload + VAE tiling/slicing (supports negative prompts natively; no `guidance_scale` slider or NF4).
+- **HunyuanVideo v1 (13B):** Full BF16 ~32–40 GB; **12–16 GB GPUs** require `SequentialCpu` / `GroupLeaf` offload or 4-bit NF4 + VAE tiling/slicing (uses `guidance_scale`, no negative prompt).
 - **CogVideoX-2b:** ~8–12 GB with `ModelCpu`; **CogVideoX-5b / 1.5-5B:** ~18–24 GB full BF16, fits cleanly in **12–16 GB** with `SequentialCpu` + `vae.enable_tiling()` + `vae.enable_slicing()`.
 - **Dtype:** `bfloat16` recommended (CogVideoX-2b also supports `float16`; 5B/1.5/Hunyuan strongly prefer `bfloat16`).
 

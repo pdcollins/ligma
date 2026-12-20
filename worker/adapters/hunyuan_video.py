@@ -11,7 +11,10 @@ from ..common import (
     apply_vae_memory_opts,
     configure_torch_runtime,
     inputs_by_role,
+    load_image_or_video_frame,
     maybe_load_lora,
+    opt_float,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_prompt_text,
@@ -105,12 +108,12 @@ def run_item(
     prompt = resolve_prompt_text(project_root, item)
     neg = str(item.get("negative_prompt", "")).strip()
 
-    width = int(tuning.get("width", 848))
-    height = int(tuning.get("height", 480))
-    num_frames = int(tuning.get("num_frames", 61))
-    steps = int(tuning.get("steps", 30))
-    fps = int(tuning.get("fps", 24))
-    seed = int(tuning.get("seed", 42))
+    width = opt_int(tuning, "width", 848)
+    height = opt_int(tuning, "height", 480)
+    num_frames = opt_int(tuning, "num_frames", 61)
+    steps = opt_int(tuning, "steps", 30)
+    fps = opt_int(tuning, "fps", 24)
+    seed = opt_int(tuning, "seed", 42)
 
     first_paths = inputs_by_role(project_root, resolved_inputs, "first_frame")
     if not first_paths:
@@ -145,8 +148,9 @@ def run_item(
 
     active_pipe = pipe
     if first_paths:
-        with Image.open(first_paths[0]) as im:
-            call_kwargs["image"] = im.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+        call_kwargs["image"] = load_image_or_video_frame(
+            first_paths[0], size=(width, height), which="last"
+        )
         if is_15:
             from diffusers import HunyuanVideo15ImageToVideoPipeline
 

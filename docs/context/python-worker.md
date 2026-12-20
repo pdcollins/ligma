@@ -1,70 +1,46 @@
-# Python Worker Outline (PyTorch / diffusers)
+# Python Worker Architecture & JSONL Protocol (`worker/`)
 
-Status: **planned** (no Python code exists in the repo yet).
+Shipped architecture for `ligma`'s isolated PyTorch / `diffusers` / `transformers` worker (`worker/main.py`), supervised by Rust (`src/worker.rs`).
 
-## Environment setup (per OS)
+## Virtual Environment & Cross-Platform Resolution
 
-Always use a repo-local virtualenv `.venv/` (gitignored).
+- **Repo checkout (`./worker/main.py` exists):** `.venv/bin/python` (macOS/Linux) or `.venv\Scripts\python.exe` (Windows).
+- **Packaged builds:** falls back automatically to OS app-data `.venv` (`~/Library/Application Support/ligma/.venv`, `$XDG_DATA_HOME/ligma/.venv`, `%LOCALAPPDATA%\ligma\.venv`).
+- **One-click installer (`src/deps.rs`):** Detects CUDA (Linux & Windows `cu126`), ROCm (Linux), or MPS (Apple Silicon) and installs/updates `torch`, `torchaudio`, `diffusers` (git `main`), `transformers`, `accelerate`, `peft`, `pillow`, `gguf`, `opencv-python`, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `bitsandbytes`, `soundfile`, `scipy`, `torchsde`, and optional `--no-deps` `mmaudio`.
 
-### macOS (Apple Silicon)
+## Stdout Isolation & Orphan Protection
 
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip torch diffusers transformers accelerate
-# Verify Metal Performance Shaders (MPS):
-python -c "import torch; print(torch.backends.mps.is_available())"
-```
+- `init_protocol_stdout()` (`worker/common.py`) duplicates OS fd `1` at startup for exclusive JSONL emission and redirects fd `1` / `sys.stdout` → `sys.stderr`, so stray third-party `print()` or `tqdm` logs never corrupt JSONL framing.
+- `emit_event(...)` is guarded by a `threading.Lock`.
+- `_install_parent_death_watchdog()` monitors parent PID / `PR_SET_PDEATHSIG` and terminates the worker cleanly if the Rust UI exits unexpectedly. `worker/supervise.py` wraps `llama-server` similarly.
 
-### Arch Linux
+## JSONL Stdio Protocol
 
-```sh
-python3 -m venv .venv
-source .venv/bin/activate
-# Install PyTorch wheel matching GPU (CUDA for NVIDIA, ROCm for AMD):
-# NVIDIA CUDA example:
-pip install --upgrade pip torch diffusers transformers accelerate
-# Verify GPU:
-python -c "import torch; print(torch.cuda.is_available())"
-```
+Rust spawns `python -u worker/main.py` (`PYTHONUNBUFFERED=1`) and writes newline-delimited JSON commands to `stdin`:
 
-## Device selection helper
+| Command | Payload | Worker Behavior |
+| --- | --- | --- |
+| `run_item` | `{cmd, project_root, system, item, resolved_inputs, audio_resolved_inputs}` | Loads/reuses pipeline via `PipelineManager`, runs primary adapter, saves output(s), then (if Video + `audio.enabled`) releases video pipeline, probes rendered MP4, runs audio adapter, and muxes WAV+MP4 via FFmpeg. |
+| `cancel` | `{cmd: "cancel"}` | Sets cooperative cancellation flag checked inside step callbacks. |
+| `unload` | `{cmd: "unload"}` | Releases active pipeline, runs `gc.collect()` + `torch.cuda.empty_cache()` / `torch.mps.empty_cache()`. |
+| `shutdown` | `{cmd: "shutdown"}` | Unloads VRAM and exits cleanly. |
 
-```python
-import torch
+Events emitted on protocol fd `1`:
+- `{"event": "ready", "torch": "...", "diffusers": "...", "device": "..."}`
+- `{"event": "status", "work_item_id": "...", "message": "..."}`
+- `{"event": "progress", "work_item_id": "...", "step": 3, "total": 28, "message": "..."}`
+- `{"event": "done", "work_item_id": "...", "output_path": "...", "extra_output_paths": [...], "size_bytes": 12345, "elapsed_ms": 4200}`
+- `{"event": "cancelled", "work_item_id": "..."}`
+- `{"event": "error", "work_item_id": "...", "stage": "...", "summary": "...", "details": "<traceback>"}`
 
-def pick_device() -> str:
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
-```
+## `PipelineManager` & Adapter Contract (`worker/adapters/`)
 
-## Planned Rust <-> Python IPC (JSONL over stdio)
+Every adapter registered in `worker/adapters/__init__.py` (`ADAPTERS[ModelAdapter::id()]`) exposes:
+- `load_pipeline(model_id, system, emit_status, cancel_check)` -> pipeline
+- `run_item(pipe, project_root, system, item, resolved_inputs, emit_status, emit_progress, cancel_check)` -> `output_path` or `(output_path, extra_output_paths)`
+- Optional `run_audio(pipe, project_root, system, item, video_path, video_meta, audio_inputs, emit_status, emit_progress, cancel_check)` -> `(wav_path, sample_rate)`
 
-Simple, zero-dependency, cross-platform on macOS and Arch Linux.
-
-- Rust spawns `.venv/bin/python -u worker/main.py` on a background thread (`rune::task::serve`).
-- One JSON object per line on `stdin` (commands) and `stdout` (events); logs go to `stderr`.
-- Wake the Rune UI thread with `Waker::wake()` after pushing events into a channel/queue.
-
-Draft commands (Rust -> Python):
-```json
-{"id": 1, "op": "generate", "mode": "image", "model": "flux", "prompt": "...", "expand": false, "width": 1024, "height": 1024, "steps": 4, "seed": 42}
-{"id": 1, "op": "cancel"}
-{"id": 2, "op": "shutdown"}
-```
-
-Draft events (Python -> Rust):
-```json
-{"id": 1, "event": "progress", "step": 2, "total": 4, "message": "Denoising"}
-{"id": 1, "event": "done", "path": "outputs/0001.png", "elapsed_ms": 3420}
-{"id": 1, "event": "error", "message": "CUDA out of memory"}
-```
-
-## Operational rules
-
-- Never load both FLUX and WAN weights simultaneously; unload and call `torch.cuda.empty_cache()` / `torch.mps.empty_cache()` when switching modes.
-- Keep `HF_HOME` / model caches outside git (never commit weights or `outputs/`).
-- Treat user prompts as untrusted text (no `eval`, no shell interpolation).
+Key invariants:
+- `PipelineManager._system_signature()` keys on `(adapter, model_id, device, dtype, offload_mode, group_offload_non_blocking, group_offload_use_stream, quantization, bnb_skip_modules, vae_tiling, vae_slicing, gguf_file, lora_weights)`.
+- Before loading `audio_pipe` (or on exception), `worker/main.py` clears local `pipe = None` and traceback frames before `manager.unload()` so 14B–62 GB video pipelines actually free VRAM.
+- Shared helpers in `worker/common.py`: `opt_float`, `opt_int`, `load_rgb_image`, `load_image_or_video_frame`, `save_generated_images`, `resolve_gguf_source`, `resolve_prompt_text`, `trim_audio_leading_frame`, `probe_video_metadata` (`ffprobe` → PyAV → `ffmpeg -i`), and `mux_video_and_audio`.

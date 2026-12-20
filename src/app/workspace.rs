@@ -30,12 +30,21 @@ impl State {
         if !self.config.autosave_enabled || self.active_project.is_none() {
             return;
         }
+        self.autosave_gen = self.autosave_gen.wrapping_add(1);
+        let delay = Duration::from_secs(self.config.autosave_interval_secs.clamp(5, 3600));
+        self.autosave_deadline = Some(std::time::Instant::now() + delay);
+        // Coalesce timers so keystrokes never spawn more than one sleeping autosave task.
+        if !self.autosave_timer_active {
+            self.spawn_autosave_timer(delay);
+        }
+    }
+
+    pub(crate) fn spawn_autosave_timer(&mut self, delay: Duration) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
-        self.autosave_gen = self.autosave_gen.wrapping_add(1);
+        self.autosave_timer_active = true;
         let epoch = self.autosave_gen;
-        let delay = Duration::from_secs(self.config.autosave_interval_secs.clamp(5, 3600));
         let tx = self.event_tx.clone();
         let _ = rune::task::spawn("project-autosave-timer", move || {
             std::thread::sleep(delay);
@@ -91,12 +100,15 @@ impl State {
             .first()
             .map(|w| TreeSelection::WorkItemPrompt(w.id.clone()))
             .unwrap_or(TreeSelection::SystemConfig);
+        self.clear_media_preview();
         self.expanded_items.clear();
+        self.expanded_audio_sections.clear();
         if let Some(first) = handle.project.work_items.first() {
             self.expanded_items.insert(first.id.clone());
         }
         self.work_item_states.clear();
         self.work_item_reports.clear();
+        self.project_files = ProjectFilesSnapshot::default();
         self.renaming_work_item_id = None;
         self.context_menu = None;
         self.open_dropdown = None;
@@ -883,6 +895,10 @@ impl State {
             self.config.confirm_delete_output = false;
             self.spawn_save_config();
         }
+        // Release any open media handle first so Windows does not fail with ERROR_SHARING_VIOLATION.
+        if self.media_player_path.as_deref() == Some(rel_path.as_str()) {
+            self.clear_media_preview();
+        }
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
@@ -939,6 +955,9 @@ impl State {
             self.config.confirm_delete_asset = false;
             self.spawn_save_config();
         }
+        if self.media_player_path.as_deref() == Some(rel_path.as_str()) {
+            self.clear_media_preview();
+        }
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
@@ -949,16 +968,38 @@ impl State {
             self.status_text = format!("Failed to delete asset {rel_path}: {err}");
             return;
         }
-        // Remove stale AssetFile references to the deleted copy.
+        // Remove stale AssetFile references via `remove_input` in reverse index order so
+        // `input_descriptions` & `input_description_hashes` stay aligned across primary & audio.
         for wi in &mut handle.project.work_items {
-            wi.inputs.retain(
-                |inp| !matches!(inp, WorkInput::AssetFile { path, .. } if path == &rel_path),
-            );
+            for idx in (0..wi.inputs.len()).rev() {
+                if matches!(&wi.inputs[idx], WorkInput::AssetFile { path, .. } if path == &rel_path)
+                {
+                    wi.remove_input(idx);
+                }
+            }
+            for idx in (0..wi.audio.inputs.len()).rev() {
+                if matches!(&wi.audio.inputs[idx], WorkInput::AssetFile { path, .. } if path == &rel_path)
+                {
+                    wi.audio.remove_input(idx);
+                }
+            }
         }
         self.preview_image_lru.retain(|e| e.abs_path != abs);
         if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
             self.tree_selection = TreeSelection::SystemConfig;
             self.preview = PreviewContent::Empty;
+        }
+        match &self.preview {
+            PreviewContent::Image { rel_path: p, .. }
+            | PreviewContent::Video { rel_path: p, .. }
+            | PreviewContent::Audio { rel_path: p, .. }
+            | PreviewContent::Missing(p)
+                if *p == rel_path =>
+            {
+                self.clear_media_preview();
+                self.preview = PreviewContent::Empty;
+            }
+            _ => {}
         }
         self.status_text = format!("Deleted project asset copy: {rel_path}");
         self.sync_json_editor_from_selection();
@@ -1056,6 +1097,10 @@ impl State {
         let requested = self.rename_output_edit.text.trim().to_owned();
         if requested.is_empty() {
             return;
+        }
+        // Release active media player handle before renaming on disk (required on Windows).
+        if self.media_player_path.as_deref() == Some(old_rel.as_str()) {
+            self.clear_media_preview();
         }
         let Some(handle) = self.active_project.as_mut() else {
             return;
@@ -1168,28 +1213,39 @@ impl State {
     pub(crate) fn execute_delete_project(&mut self, path: PathBuf) {
         self.delete_project_confirm = None;
         let is_active = self.active_project.as_ref().is_some_and(|h| h.root == path);
-        if path.exists()
-            && let Err(err) = std::fs::remove_dir_all(&path)
-        {
-            self.notice_modal = Some((
-                "Delete Project Failed".to_owned(),
-                format!("Could not delete `{}`: {err}", path.display()),
-            ));
-            self.status_text = format!("Delete project failed: {err}");
-            return;
-        }
         if is_active {
-            self.active_project = None;
-            self.project_files = ProjectFilesSnapshot::default();
-            self.tree_selection = TreeSelection::None;
-            self.preview = PreviewContent::Empty;
-            self.work_item_states.clear();
-            self.work_item_reports.clear();
-            self.project_dirty = false;
+            self.clear_media_preview();
         }
-        self.config.unlink_project(&path);
-        self.spawn_save_config();
-        self.status_text = format!("Deleted and unlinked project at {}", path.display());
+        let Some(waker) = self.waker.clone() else {
+            let res = if path.exists() {
+                std::fs::remove_dir_all(&path)
+                    .map(|()| format!("Deleted and unlinked project at {}", path.display()))
+                    .map_err(|err| format!("Could not delete `{}`: {err}", path.display()))
+            } else {
+                Ok(format!(
+                    "Deleted and unlinked project at {}",
+                    path.display()
+                ))
+            };
+            self.apply_event(AppEvent::ProjectDeleted { path, result: res });
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.status_text = format!("Deleting project at {}...", path.display());
+        let _ = rune::task::spawn("delete-project", move || {
+            let res = if path.exists() {
+                std::fs::remove_dir_all(&path)
+                    .map(|()| format!("Deleted and unlinked project at {}", path.display()))
+                    .map_err(|err| format!("Could not delete `{}`: {err}", path.display()))
+            } else {
+                Ok(format!(
+                    "Deleted and unlinked project at {}",
+                    path.display()
+                ))
+            };
+            let _ = tx.send(AppEvent::ProjectDeleted { path, result: res });
+            waker();
+        });
     }
 
     pub(crate) fn export_bundle_then_delete_project(
@@ -1202,40 +1258,61 @@ impl State {
         let default_name = format!("{}.ligma-bundle", slugify_folder_name(&name));
         let opts = FileDialogOptions {
             title: format!("Export backup bundle before deleting \"{name}\""),
-            directory: std::env::var_os("HOME").map(PathBuf::from),
+            directory: crate::config::user_home_dir(),
             file_name: Some(default_name),
             filters: vec![("ligma Bundle".to_owned(), vec!["ligma-bundle".to_owned()])],
             ..FileDialogOptions::default()
         };
         tx.save_file::<State>(opts, move |s, result, _tx| match result {
-            Ok(Some(dest)) => match project::Project::load(&path) {
-                Ok(handle) => {
-                    match bundle::pack_project_bundle(&handle.root, &handle.project, &dest, true) {
-                        Ok(summary) => {
-                            s.execute_delete_project(path.clone());
-                            s.status_text = format!(
-                                "Exported backup bundle ({} files) to {} and deleted project",
-                                summary.file_count,
+            Ok(Some(dest)) => {
+                let is_active = s.active_project.as_ref().is_some_and(|h| h.root == path);
+                if is_active {
+                    s.clear_media_preview();
+                }
+                let p = path.clone();
+                let run_backup_delete = move || -> Result<String, String> {
+                    let handle = project::Project::load(&p).map_err(|e| {
+                        format!("Could not load project for backup ({e}); project was NOT deleted.")
+                    })?;
+                    let summary =
+                        bundle::pack_project_bundle(&handle.root, &handle.project, &dest, true)
+                            .map_err(|e| {
+                                format!("Backup export failed ({e}); project was NOT deleted.")
+                            })?;
+                    if p.exists() {
+                        std::fs::remove_dir_all(&p).map_err(|e| {
+                            format!(
+                                "Backup saved to {}, but failed to delete project: {e}",
                                 dest.display()
-                            );
-                        }
-                        Err(err) => {
-                            s.notice_modal = Some((
-                                "Bundle Export Failed".to_owned(),
-                                format!("Backup export failed ({err}); project was NOT deleted."),
-                            ));
-                        }
+                            )
+                        })?;
                     }
-                }
-                Err(err) => {
-                    s.notice_modal = Some((
-                        "Bundle Export Failed".to_owned(),
-                        format!(
-                            "Could not load project for backup ({err}); project was NOT deleted."
-                        ),
-                    ));
-                }
-            },
+                    Ok(format!(
+                        "Exported backup bundle ({} files) to {} and deleted project",
+                        summary.file_count,
+                        dest.display()
+                    ))
+                };
+                let p_ev = path.clone();
+                let Some(waker) = s.waker.clone() else {
+                    let res = run_backup_delete();
+                    s.apply_event(AppEvent::ProjectDeleted {
+                        path: p_ev,
+                        result: res,
+                    });
+                    return;
+                };
+                let ev_tx = s.event_tx.clone();
+                s.status_text = "Exporting backup bundle and deleting project...".to_owned();
+                let _ = rune::task::spawn("export-and-delete-project", move || {
+                    let res = run_backup_delete();
+                    let _ = ev_tx.send(AppEvent::ProjectDeleted {
+                        path: p_ev,
+                        result: res,
+                    });
+                    waker();
+                });
+            }
             Ok(None) => {
                 s.status_text = "Backup export cancelled — project was NOT deleted".to_owned();
             }
@@ -1261,7 +1338,7 @@ impl State {
 
     pub(crate) fn toggle_local_llm_enabled(&mut self) {
         let first_llm_id = self
-            .hf_cached_models
+            .effective_cached_models()
             .iter()
             .find(|m| m.category == crate::hf::cache::ModelCategory::LocalInference)
             .map(|m| m.repo_id.clone());
@@ -1274,8 +1351,7 @@ impl State {
             && handle.project.system.local_llm.model_id.is_empty()
             && let Some(first_llm) = first_llm_id
         {
-            handle.project.system.local_llm.model_id = first_llm.clone();
-            self.simple_sys.llm_model_id = TextEdit::new(&first_llm);
+            handle.project.system.local_llm.model_id = first_llm;
         }
         // Flag previously completed/skipped prompt-using items to re-run since prompt
         // expansion state changed (#5).
@@ -1449,13 +1525,28 @@ impl State {
             return;
         };
         let new_id = handle.project.next_work_item_id("wi");
-        let mut copy = src;
-        copy.name = format!("{} (copy)", copy.name);
-        copy.output_path = if copy.output_path.ends_with(".mp4") {
-            format!("outputs/{new_id}.mp4")
+        let base_name = src.name.trim().to_owned();
+        let mut copy_name = format!("{base_name} (copy)");
+        let mut suffix = 2u32;
+        while handle
+            .project
+            .work_items
+            .iter()
+            .any(|w| w.name == copy_name)
+        {
+            copy_name = format!("{base_name} (copy {suffix})");
+            suffix += 1;
+        }
+        let out_dir = handle.project.output_dir.trim_end_matches('/');
+        let ext = if src.output_path.ends_with(".mp4") {
+            "mp4"
         } else {
-            format!("outputs/{new_id}.png")
+            "png"
         };
+        let slug = project::sanitize_name_for_output(&copy_name, &new_id);
+        let mut copy = src;
+        copy.name = copy_name;
+        copy.output_path = format!("{out_dir}/{slug}.{ext}");
         copy.id = new_id.clone();
         handle.project.work_items.insert(idx + 1, copy);
         self.expanded_items.insert(new_id.clone());
@@ -1525,12 +1616,22 @@ impl State {
             .work_items
             .retain(|w| !remove_set.contains(w.id.as_str()));
         for item in &mut handle.project.work_items {
-            item.inputs.retain(|inp| {
-                !matches!(inp, WorkInput::WorkItemOutput { work_item_id, .. } if remove_set.contains(work_item_id.as_str()))
-            });
+            for idx in (0..item.inputs.len()).rev() {
+                if matches!(&item.inputs[idx], WorkInput::WorkItemOutput { work_item_id, .. } if remove_set.contains(work_item_id.as_str()))
+                {
+                    item.remove_input(idx);
+                }
+            }
+            for idx in (0..item.audio.inputs.len()).rev() {
+                if matches!(&item.audio.inputs[idx], WorkInput::WorkItemOutput { work_item_id, .. } if remove_set.contains(work_item_id.as_str()))
+                {
+                    item.audio.remove_input(idx);
+                }
+            }
         }
         for id in ids {
             self.expanded_items.remove(id);
+            self.expanded_audio_sections.remove(id);
             self.work_item_states.remove(id);
             self.work_item_reports.remove(id);
             if self.renaming_work_item_id.as_deref() == Some(id.as_str()) {
@@ -1604,9 +1705,10 @@ impl State {
             .iter_mut()
             .find(|w| w.id == selected_id)
         {
+            let role = workspace::default_chain_role(item);
             let input = WorkInput::AssetFile {
                 path: asset_rel.clone(),
-                role: InputRole::Reference,
+                role,
             };
             if !item.inputs.contains(&input) {
                 item.inputs.push(input);
@@ -1637,6 +1739,10 @@ impl State {
             TreeSelection::WorkItemPrompt(_)
                 | TreeSelection::WorkItemNegative(_)
                 | TreeSelection::WorkItemInput { .. }
+                | TreeSelection::WorkItemAudioPrompt(_)
+                | TreeSelection::WorkItemAudioNegative(_)
+                | TreeSelection::WorkItemAudioInput { .. }
+                | TreeSelection::WorkItemAudioConfig(_)
                 | TreeSelection::SystemConfig
                 | TreeSelection::WorkItemConfig(_)
         ) {
@@ -1702,7 +1808,9 @@ impl State {
         };
         match &self.tree_selection {
             TreeSelection::WorkItemExpandedPrompt(_)
-            | TreeSelection::WorkItemExpandedNegativePrompt(_) => {
+            | TreeSelection::WorkItemExpandedNegativePrompt(_)
+            | TreeSelection::WorkItemAudioExpandedPrompt(_)
+            | TreeSelection::WorkItemAudioExpandedNegativePrompt(_) => {
                 // Revert any accidental edits to read-only expanded prompts while preserving selection/copy (#6).
                 if let Some(expected) =
                     workspace::serialize_selection_for_editor(&handle.project, &self.tree_selection)
@@ -1715,7 +1823,10 @@ impl State {
             }
             TreeSelection::WorkItemPrompt(_)
             | TreeSelection::WorkItemNegative(_)
-            | TreeSelection::WorkItemInput { .. } => {
+            | TreeSelection::WorkItemInput { .. }
+            | TreeSelection::WorkItemAudioPrompt(_)
+            | TreeSelection::WorkItemAudioNegative(_)
+            | TreeSelection::WorkItemAudioInput { .. } => {
                 let sel = self.tree_selection.clone();
                 let current = workspace::serialize_selection_for_editor(&handle.project, &sel);
                 if current.as_deref() != Some(self.editor_text.text.as_str())
@@ -1727,6 +1838,13 @@ impl State {
                     .is_ok()
                 {
                     self.mark_project_dirty();
+                    return true;
+                }
+                false
+            }
+            TreeSelection::PromptFile(_) => {
+                if self.editor_text.text != self.prompt_file_loaded_text && !self.project_dirty {
+                    self.project_dirty = true;
                     return true;
                 }
                 false

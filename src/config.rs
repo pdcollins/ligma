@@ -41,6 +41,10 @@ pub struct ServerConfig {
     #[serde(default = "default_discovery_port")]
     pub discovery_port: u16,
     pub server_name: String,
+    /// Shared secret bearer token required on all LAN HTTP `/api/v1/*` requests.
+    /// Auto-generated on first server start if empty.
+    #[serde(default)]
+    pub auth_token: String,
 }
 
 impl Default for ServerConfig {
@@ -50,6 +54,7 @@ impl Default for ServerConfig {
             port: DEFAULT_SERVER_PORT,
             discovery_port: DEFAULT_DISCOVERY_PORT,
             server_name: String::new(),
+            auth_token: String::new(),
         }
     }
 }
@@ -64,6 +69,8 @@ pub struct RememberedServer {
     #[serde(default = "default_server_port")]
     pub port: u16,
     pub last_gpu_summary: String,
+    #[serde(default)]
+    pub auth_token: Option<String>,
 }
 
 impl Default for RememberedServer {
@@ -74,8 +81,43 @@ impl Default for RememberedServer {
             host: String::new(),
             port: DEFAULT_SERVER_PORT,
             last_gpu_summary: String::new(),
+            auth_token: None,
         }
     }
+}
+
+/// Generates a 256-bit random hex pairing token for LAN server bearer authentication.
+pub fn generate_lan_auth_token() -> String {
+    let a = crate::project::new_uuid_v4().replace('-', "");
+    let b = crate::project::new_uuid_v4().replace('-', "");
+    format!("{a}{b}")
+}
+
+/// Constant-time byte slice equality check for comparing authentication tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Cross-platform user home directory (`HOME` on Unix/macOS, `USERPROFILE` on Windows).
+pub fn user_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        && !profile.is_empty()
+    {
+        return Some(PathBuf::from(profile));
+    }
+    None
 }
 
 impl RememberedServer {

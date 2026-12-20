@@ -22,6 +22,7 @@ use crate::queue::PlannedStep;
 pub const BUNDLE_MAGIC: &[u8; 16] = b"LIGMA_BUNDLE_V1\n";
 pub const BUNDLE_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety ceiling for manifest JSON
+const MAX_BUNDLE_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB cumulative file extraction cap
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +76,7 @@ pub enum BundleError {
         got: BundleKind,
     },
     ManifestTooLarge(u64),
+    PayloadTooLarge(u64),
     MissingPayload(&'static str),
     UnsafePath(String),
     ChecksumMismatch {
@@ -96,6 +98,9 @@ impl fmt::Display for BundleError {
                 write!(f, "expected {expected:?} bundle, got {got:?}")
             }
             BundleError::ManifestTooLarge(n) => write!(f, "bundle manifest too large ({n} bytes)"),
+            BundleError::PayloadTooLarge(n) => {
+                write!(f, "bundle extracted payload exceeds limit ({n} bytes)")
+            }
             BundleError::MissingPayload(field) => {
                 write!(f, "bundle manifest missing required `{field}` payload")
             }
@@ -240,8 +245,17 @@ fn read_bundle_manifest_and_extract<R: Read>(
         return Err(BundleError::ManifestTooLarge(manifest_len));
     }
 
-    let mut manifest_bytes = vec![0u8; manifest_len as usize];
-    reader.read_exact(&mut manifest_bytes)?;
+    let mut manifest_bytes = Vec::with_capacity((manifest_len as usize).min(65_536));
+    reader
+        .by_ref()
+        .take(manifest_len)
+        .read_to_end(&mut manifest_bytes)?;
+    if manifest_bytes.len() as u64 != manifest_len {
+        return Err(BundleError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated bundle manifest",
+        )));
+    }
     let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes)?;
 
     if manifest.version != BUNDLE_VERSION {
@@ -252,6 +266,16 @@ fn read_bundle_manifest_and_extract<R: Read>(
             expected: expected_kind,
             got: manifest.kind,
         });
+    }
+
+    // Validate cumulative size and every relative path before writing any files to disk.
+    let mut total_declared: u64 = 0;
+    for entry in &manifest.files {
+        validate_bundle_rel_path(&entry.rel_path)?;
+        total_declared = total_declared.saturating_add(entry.size_bytes);
+        if total_declared > MAX_BUNDLE_EXTRACTED_BYTES {
+            return Err(BundleError::PayloadTooLarge(total_declared));
+        }
     }
 
     fs::create_dir_all(dest_dir)?;
@@ -342,8 +366,26 @@ pub fn pack_project_bundle(
     {
         fs::create_dir_all(parent)?;
     }
-    let file = File::create(output_path)?;
-    write_bundle(BufWriter::new(file), &manifest, &sources)
+    let file_name = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.ligma-bundle");
+    let tmp_path = output_path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let summary = {
+        let file = File::create(&tmp_path)?;
+        match write_bundle(BufWriter::new(file), &manifest, &sources) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    };
+    if let Err(err) = fs::rename(&tmp_path, output_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(BundleError::Io(err));
+    }
+    Ok(summary)
 }
 
 /// Unpacks a portable `.ligma-bundle` project archive into `dest_dir` and saves a validated
@@ -355,9 +397,16 @@ pub fn unpack_project_bundle(
     let file = File::open(bundle_path)?;
     let manifest =
         read_bundle_manifest_and_extract(BufReader::new(file), dest_dir, BundleKind::Project)?;
-    let project = manifest
+    let mut project = manifest
         .project
         .ok_or(BundleError::MissingPayload("project"))?;
+
+    // Sanitize untrusted external binary overrides before saving or executing.
+    project.system.sanitize_untrusted_binaries();
+    // Validate relative directories and paths BEFORE creating any subdirectories on disk.
+    project
+        .validate()
+        .map_err(|e| BundleError::Project(e.to_string()))?;
 
     fs::create_dir_all(dest_dir.join(&project.output_dir))?;
     fs::create_dir_all(dest_dir.join(&project.assets_dir))?;
@@ -464,7 +513,32 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
     dest_dir: &Path,
 ) -> Result<JobBundleSpec, BundleError> {
     let manifest = read_bundle_manifest_and_extract(reader, dest_dir, BundleKind::Job)?;
-    let job = manifest.job.ok_or(BundleError::MissingPayload("job"))?;
+    let mut job = manifest.job.ok_or(BundleError::MissingPayload("job"))?;
+
+    // Validate every path inside `job.steps` so untrusted LAN clients cannot read or write
+    // files outside `dest_dir` via `Path::join` with absolute or `..` segments.
+    for step in &job.steps {
+        validate_bundle_rel_path(&step.item.output_path)?;
+        if let Some(pf) = &step.item.prompt_file
+            && !pf.trim().is_empty()
+        {
+            validate_bundle_rel_path(pf)?;
+        }
+        if let Some(existing) = &step.skip_unchanged_output
+            && !existing.trim().is_empty()
+        {
+            validate_bundle_rel_path(existing)?;
+        }
+        for inp in step
+            .resolved_inputs
+            .iter()
+            .chain(step.audio_resolved_inputs.iter())
+        {
+            validate_bundle_rel_path(&inp.path)?;
+        }
+    }
+    job.system.sanitize_untrusted_binaries();
+
     fs::create_dir_all(dest_dir.join("outputs"))?;
     Ok(job)
 }

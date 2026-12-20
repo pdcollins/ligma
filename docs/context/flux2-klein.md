@@ -1,6 +1,6 @@
 # FLUX.2-klein-9b-kv Local Inference (`diffusers` + PyTorch)
 
-Status: **planned** reference for local image generation and multi-reference editing using `black-forest-labs/FLUX.2-klein-9b-kv` and `diffusers.Flux2KleinKVPipeline`.
+Inference reference for local image generation and multi-reference editing using `black-forest-labs/FLUX.2-klein-9b-kv` / `FLUX.2-klein-4B` and `diffusers.Flux2KleinKVPipeline` (`worker/adapters/flux2_klein.py`).
 
 ## Architecture & Behavior
 

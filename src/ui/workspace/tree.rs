@@ -1,0 +1,2392 @@
+//! Project file tree, work items tree, drag-and-drop, and inline context actions.
+
+use std::path::{Path, PathBuf};
+
+use rune::tok::{self, Theme, motion, radius, type_};
+use rune::{
+    Color, Cursor, El, PayloadHoverPhase, PointerPress, ScrollSpec, Tx, col, el, row, text,
+    text_input,
+};
+
+use crate::hf::cache;
+use crate::project::{self, ModelAdapter, WorkInput, WorkItem, WorkItemKind};
+use crate::queue::WorkItemRunState;
+use crate::ui::widgets::{compact_button, tip, tree_row, tree_row_owned};
+use crate::workspace::TreeSelection;
+use crate::{ContextMenuState, ContextMenuTarget, LigmaDragItem, RenameOutputSource, State};
+
+pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let mut tree = col()
+        .key("workspace-tree")
+        .grow(s.workspace_editor_split_frac)
+        .w_full()
+        .min_h(110.0)
+        .scroll(ScrollSpec::default())
+        .padding(12.0)
+        .gap(8.0);
+
+    let Some(handle) = &s.active_project else {
+        return tree.child(
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(6.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(text("No project open").font(type_::LABEL).color(t.text))
+                .child(
+                    text("Open or create a project from the Projects menu to manage work items, prompts, and System Config.")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+        );
+    };
+
+    let sys_selected = s.tree_selection == TreeSelection::SystemConfig;
+    let sys_card = col()
+        .key("section-system-config")
+        .w_full()
+        .padding(8.0)
+        .gap(4.0)
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.45))
+        .border(1.0, t.card_border)
+        .child(tip(
+            tree_row(
+                "tree-system-config",
+                "System Config",
+                Some("project.json"),
+                sys_selected,
+                0.0,
+                t,
+                accent,
+                |s: &mut State| s.select_tree_node(TreeSelection::SystemConfig),
+            ),
+            tips,
+            "Project-level hardware, Python runtime, VRAM offload, and Local LLM (llama-server) settings",
+        ));
+    tree = tree.child(sys_card);
+
+    let work_items_bytes = s.project_files.total_work_items_bytes();
+    let wi_chevron = if s.work_items_collapsed { "▸" } else { "▾" };
+    let wi_header = row()
+        .w_full()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .gap(6.0)
+        .child(
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(tip(
+                    el().key("toggle-work-items-section")
+                        .role("button")
+                        .label("Toggle Work Items section")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover_fill(t.hover)
+                        .on_press(|s: &mut State| s.work_items_collapsed = !s.work_items_collapsed)
+                        .child(
+                            text(format!(
+                                "{wi_chevron} WORK ITEMS ({})",
+                                handle.project.work_items.len()
+                            ))
+                            .font(type_::SECTION)
+                            .color(t.text_secondary),
+                        ),
+                    tips,
+                    "Expand or collapse the Work Items section",
+                ))
+                .child(if work_items_bytes > 0 {
+                    text(cache::format_bytes(work_items_bytes))
+                        .key("tree-work-items-size")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                } else {
+                    el()
+                }),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(tip(
+                    compact_button("wi-add-image", "+ Image", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("img"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Image",
+                                    "png",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Image 1".to_owned(), "outputs/image-1.png".to_owned())
+                            });
+                        let mut item = WorkItem::new_image(id, label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                    }),
+                    tips,
+                    "Add a new image generation or editing work item (FLUX.2, FLUX.1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1)",
+                ))
+                .child(tip(
+                    compact_button("wi-add-video", "+ Video", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("vid"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Video",
+                                    "mp4",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Video 1".to_owned(), "outputs/video-1.mp4".to_owned())
+                            });
+                        let mut item = WorkItem::new_video(id, label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                    }),
+                    tips,
+                    "Add a new video generation work item (Wan 2.2/2.1, MiniMax-H3, LTX-2/LTX-Video, HunyuanVideo, CogVideoX)",
+                ))
+                .child(tip(
+                    compact_button("wi-add-concat", "+ Concat", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("cat"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Concat",
+                                    "mp4",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Concat 1".to_owned(), "outputs/concat-1.mp4".to_owned())
+                            });
+                        let mut item = WorkItem::new_concat(id, label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                    }),
+                    tips,
+                    "Add an ffmpeg lossless video concatenation step to join prior video clips",
+                )),
+        );
+
+    let llm_on = handle.project.system.local_llm.enabled
+        && !handle.project.system.local_llm.model_id.trim().is_empty();
+
+    let mut wi_section = col()
+        .key("section-work-items")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.45))
+        .border(1.0, t.card_border)
+        .child(wi_header);
+
+    if !s.work_items_collapsed {
+        if handle.project.work_items.is_empty() {
+            wi_section = wi_section.child(
+                text("Use + Image, + Video, or + Concat above to add a work item.")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        } else {
+            let danger = tok::accent(2, s.config.dark_mode);
+            let ok_color = tok::accent(4, s.config.dark_mode);
+
+            for (idx, item) in handle.project.work_items.iter().enumerate() {
+                let expanded = s.expanded_items.contains(&item.id);
+                let is_renaming = s.renaming_work_item_id.as_deref() == Some(item.id.as_str());
+                let run_state = s.work_item_states.get(&item.id);
+                let has_report = s.work_item_reports.contains_key(&item.id);
+                let status_tag = run_state
+                    .map(WorkItemRunState::short_label)
+                    .unwrap_or_default();
+                let status_color = match run_state {
+                    Some(WorkItemRunState::Completed) => ok_color,
+                    Some(WorkItemRunState::Failed { .. }) => danger,
+                    Some(WorkItemRunState::Running { .. }) => accent,
+                    _ => t.text_secondary,
+                };
+
+                let item_id_toggle = item.id.clone();
+                let item_id_select = item.id.clone();
+                let item_id_rename = item.id.clone();
+                let item_id_ctx = item.id.clone();
+                let item_id_report = item.id.clone();
+                let item_id_drop_in = item.id.clone();
+                let item_id_drop_os = item.id.clone();
+                let drop_key = format!("wi-drop-{}", item.id);
+                let drop_key_p = drop_key.clone();
+                let drop_key_f = drop_key.clone();
+                let is_drop_hovered = s.drag_hover_target.as_deref() == Some(drop_key.as_str());
+                let caps = item.adapter.capabilities(&item.model_id);
+
+                let mut header_row = row()
+                    .key(format!("tree-wi-{idx}"))
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(6.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(radius::SM)
+                    .fill(if is_drop_hovered {
+                        accent.alpha(0.22)
+                    } else if s.tree_selection.work_item_id() == Some(item.id.as_str()) {
+                        t.hover
+                    } else {
+                        t.card
+                    })
+                    .border(
+                        1.0,
+                        if is_drop_hovered {
+                            accent
+                        } else {
+                            t.card_border
+                        },
+                    )
+                    .drag_payload(LigmaDragItem::WorkItem {
+                        work_item_id: item.id.clone(),
+                    })
+                    .drag_preview_label(format!("Chain: {}", item.name))
+                    .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
+                        if hover.phase() == PayloadHoverPhase::Leave {
+                            if s.drag_hover_target.as_deref() == Some(drop_key_p.as_str()) {
+                                s.drag_hover_target = None;
+                            }
+                        } else {
+                            s.drag_hover_target = Some(drop_key_p.clone());
+                        }
+                    })
+                    .on_payload_drop_as(
+                        move |s: &mut State, dragged: &LigmaDragItem, _pt, _tx: &mut Tx| {
+                            s.attach_dropped_item_to_work_item(&item_id_drop_in, dragged);
+                        },
+                    )
+                    .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+                        if hovered {
+                            s.drag_hover_target = Some(drop_key_f.clone());
+                        } else if s.drag_hover_target.as_deref() == Some(drop_key_f.as_str()) {
+                            s.drag_hover_target = None;
+                        }
+                    })
+                    .on_drop_files(move |s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
+                        s.drag_hover_target = None;
+                        if !files.is_empty() {
+                            s.spawn_import_reference_files(item_id_drop_os.clone(), files.to_vec());
+                        }
+                    })
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::WorkItem {
+                                work_item_id: item_id_ctx.clone(),
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
+                    });
+
+                let name_widget = if is_renaming {
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            text_input(&s.rename_edit, type_::LABEL)
+                                .key(format!("tree-wi-rename-input-{idx}"))
+                                .label("Rename work item")
+                                .autofocus()
+                                .grow(1.0)
+                                .min_w(40.0)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.bg)
+                                .border(1.0, accent)
+                                .color(t.text)
+                                .on_edit(|s: &mut State| &mut s.rename_edit)
+                                .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                    s.commit_rename_work_item()
+                                }),
+                        )
+                        .child(tip(
+                            el().key(format!("tree-wi-rename-ok-{idx}"))
+                                .role("button")
+                                .label("Save name")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(accent)
+                                .on_press(|s: &mut State| s.commit_rename_work_item())
+                                .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                            tips,
+                            "Confirm new name (Enter)",
+                        ))
+                        .child(tip(
+                            el().key(format!("tree-wi-rename-cancel-{idx}"))
+                                .role("button")
+                                .label("Cancel rename")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .on_press(|s: &mut State| s.cancel_rename_work_item())
+                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                            tips,
+                            "Cancel rename (Esc)",
+                        ))
+                } else {
+                    let default_sel = if caps.uses_prompt {
+                        TreeSelection::WorkItemPrompt(item_id_select.clone())
+                    } else {
+                        TreeSelection::WorkItemConfig(item_id_select.clone())
+                    };
+                    tip(
+                        el().key(format!("tree-wi-select-{idx}"))
+                            .role("button")
+                            .label(format!("Select {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_press(move |s: &mut State| {
+                                s.expanded_items.insert(item_id_select.clone());
+                                s.select_tree_node(default_sel.clone());
+                            })
+                            .on_double_press(move |s: &mut State| {
+                                s.begin_rename_work_item(item_id_rename.clone());
+                            })
+                            .child(
+                                text(item.name.clone())
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            ),
+                        tips,
+                        "Click to select · Double-click to rename · Right-click for actions",
+                    )
+                };
+
+                let left_part = row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(tip(
+                        el().key(format!("tree-wi-expand-{idx}"))
+                            .role("button")
+                            .label(format!("Toggle {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .size(18.0, 18.0)
+                            .radius(radius::SM)
+                            .center()
+                            .hover_fill(t.control_track)
+                            .on_press(move |s: &mut State| {
+                                if !s.expanded_items.remove(&item_id_toggle) {
+                                    s.expanded_items.insert(item_id_toggle.clone());
+                                }
+                            })
+                            .child(
+                                text(if expanded { "v" } else { ">" })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                        tips,
+                        "Expand or collapse work item details",
+                    ))
+                    .child(
+                        el().px(5.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .child(
+                                text(item.kind.badge())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                    )
+                    .child(name_widget);
+
+                let mut actions = row().items_center().gap(4.0);
+                if !status_tag.is_empty() {
+                    if has_report {
+                        actions = actions.child(tip(
+                        el().key(format!("wi-failed-badge-{idx}"))
+                            .role("button")
+                            .label(format!("View error report for {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(danger.alpha(0.18))
+                            .hover_fill(danger.alpha(0.32))
+                            .on_press(move |s: &mut State| {
+                                s.show_work_item_report(&item_id_report);
+                            })
+                            .child(text(status_tag).font(type_::MONO_CAPTION).color(danger)),
+                        tips,
+                        "Failed — click to open the full error report & logs in the Preview panel",
+                    ));
+                    } else {
+                        actions = actions.child(
+                            text(status_tag)
+                                .font(type_::MONO_CAPTION)
+                                .color(status_color),
+                        );
+                    }
+                }
+
+                actions = actions.child(tip(
+                    el().key(format!("wi-toggle-queue-{idx}"))
+                        .role("button")
+                        .label(format!("Toggle queue for {}", item.name))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if item.queued { accent } else { t.control_track })
+                        .hover_fill(if item.queued {
+                            accent.mix(Color::WHITE, 0.14)
+                        } else {
+                            t.hover
+                        })
+                        .on_press(move |s: &mut State| s.toggle_work_item_queued(idx))
+                        .child(text("Q").font(type_::MONO_CAPTION).color(if item.queued {
+                            t.knob
+                        } else {
+                            t.text_secondary
+                        })),
+                    tips,
+                    if item.queued {
+                        "Queued for batch run — click to exclude"
+                    } else {
+                        "Not queued — click to include in batch run"
+                    },
+                ));
+
+                if idx > 0 {
+                    actions = actions.child(tip(
+                        el().key(format!("wi-chain-prev-{idx}"))
+                            .role("button")
+                            .label(format!("Chain previous output into {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .hover_fill(t.hover)
+                            .on_press(move |s: &mut State| s.chain_previous_work_item(idx))
+                            .child(
+                                text("+In")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                        tips,
+                        "Chain the previous work item's output as an input to this work item",
+                    ));
+                }
+
+                actions = actions
+                    .child(tip(
+                        el().key(format!("wi-dup-{idx}"))
+                            .role("button")
+                            .label(format!("Duplicate {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .hover_fill(t.hover)
+                            .on_press(move |s: &mut State| s.duplicate_work_item(idx))
+                            .child(
+                                text("Dup")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                        tips,
+                        "Duplicate this work item with a new output path",
+                    ))
+                    .child(tip(
+                        el().key(format!("wi-del-{idx}"))
+                            .role("button")
+                            .label(format!("Delete {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .size(20.0, 20.0)
+                            .radius(4.0)
+                            .center()
+                            .hover_fill(danger.alpha(0.25))
+                            .press_fill(danger.alpha(0.45))
+                            .on_press(move |s: &mut State| s.delete_work_item(idx))
+                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        tips,
+                        "Delete this work item from the project",
+                    ));
+
+                header_row = header_row.child(left_part).child(actions);
+                wi_section = wi_section.child(header_row);
+
+                if expanded {
+                    let id_p = item.id.clone();
+                    let id_exp = item.id.clone();
+                    let id_n = item.id.clone();
+                    let id_c = item.id.clone();
+                    let id_browse = item.id.clone();
+                    let latest_rec = handle.project.latest_output_for_work_item(&item.id);
+                    let out_rel = latest_rec
+                        .map(|r| r.path.clone())
+                        .unwrap_or_else(|| item.output_path.clone());
+                    let out_rec_id = latest_rec.map(|r| r.id.clone());
+                    let out_rel_ctx = out_rel.clone();
+                    let out_size_meta = s
+                        .project_files
+                        .work_item_bytes
+                        .get(&item.id)
+                        .copied()
+                        .or_else(|| s.project_files.file_sizes.get(&out_rel).copied())
+                        .filter(|&b| b > 0)
+                        .map(cache::format_bytes);
+                    let inputs_meta =
+                        format!("{} in · {}", item.inputs.len(), item.adapter.label());
+
+                    if caps.uses_prompt {
+                        let id_exp_neg = item.id.clone();
+                        // 1. User-authored Prompt first (#26)
+                        wi_section = wi_section.child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-prompt"),
+                            "Prompt".to_owned(),
+                            None,
+                            s.tree_selection == TreeSelection::WorkItemPrompt(item.id.clone()),
+                            18.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::WorkItemPrompt(id_p.clone()));
+                            },
+                        ),
+                        tips,
+                        "Primary prompt describing what to generate or edit (always preserved verbatim)",
+                    ));
+
+                        // 2. User-authored Negative Prompt (when model supports negative prompts) (#5)
+                        if caps.uses_negative_prompt {
+                            wi_section = wi_section.child(tip(
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-neg"),
+                                    "Negative Prompt".to_owned(),
+                                    None,
+                                    s.tree_selection
+                                        == TreeSelection::WorkItemNegative(item.id.clone()),
+                                    18.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(TreeSelection::WorkItemNegative(
+                                            id_n.clone(),
+                                        ));
+                                    },
+                                ),
+                                tips,
+                                "Negative prompt: artifacts, styles, or motion to discourage during generation (used by SDXL, SD 3.5, SD 1.5, Z-Image base, Qwen-Image/Edit, HiDream-I1-Full, Wan 2.2, LTX, HunyuanVideo, and CogVideoX)",
+                            ));
+                        }
+
+                        // 2b. Per-work-item Expand & Autotune toggle directly beneath Prompt / Negative Prompt (#1, #5)
+                        let id_exp_toggle = item.id.clone();
+                        let adapter_label = item.adapter.label();
+                        let toggle_on = llm_on && item.expand_prompt;
+                        let can_toggle = llm_on || item.expand_prompt;
+                        let exp_toggle_tip = if llm_on {
+                            format!(
+                                "Expand & autotune this work item's prompt (including reference descriptions) specifically for {adapter_label} using Local LLM before generation."
+                            )
+                        } else if item.expand_prompt {
+                            "Local LLM is currently disabled (expansion will be skipped at run time). Click to turn off Prompt Expansion on this item.".to_owned()
+                        } else {
+                            "Prompt Expansion unavailable: Enable Local LLM and select a GGUF model in System Config first.".to_owned()
+                        };
+                        let mut exp_switch = el()
+                            .key(format!("tree-wi-{idx}-expand-toggle"))
+                            .role("switch")
+                            .checked(toggle_on)
+                            .label(format!("Expand prompt for {}", item.name))
+                            .focusable(can_toggle)
+                            .cursor(if can_toggle {
+                                Cursor::Pointer
+                            } else {
+                                Cursor::Default
+                            })
+                            .size(30.0, 16.0)
+                            .radius(8.0)
+                            .fill(if toggle_on { accent } else { t.control_off })
+                            .motion(motion::SNAPPY)
+                            .child(
+                                el().key(format!("tree-wi-{idx}-expand-toggle-knob"))
+                                    .size(12.0, 12.0)
+                                    .radius(6.0)
+                                    .fill(t.knob)
+                                    .absolute(if toggle_on { 16.0 } else { 2.0 }, 2.0),
+                            );
+                        if can_toggle {
+                            exp_switch = exp_switch.on_press(move |s: &mut State| {
+                                s.mutate_work_item_autosave(&id_exp_toggle, |wi| {
+                                    wi.expand_prompt = !wi.expand_prompt;
+                                });
+                            });
+                        }
+                        wi_section = wi_section.child(tip(
+                            row()
+                                .w_full()
+                                .pl(26.0)
+                                .pr(8.0)
+                                .py(3.0)
+                                .justify_between()
+                                .items_center()
+                                .gap(6.0)
+                                .opacity(if llm_on { 1.0 } else { 0.48 })
+                                .aria_disabled(!can_toggle)
+                                .child(
+                                    text(format!("Prompt Expansion ({adapter_label})"))
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .font(type_::MONO_CAPTION)
+                                        .color(if toggle_on { t.text } else { t.text_secondary })
+                                        .truncate(),
+                                )
+                                .child(exp_switch),
+                            tips,
+                            exp_toggle_tip,
+                        ));
+
+                        // 3. Expanded Prompt (always shown; disabled/greyed when Local LLM is off or expansion disabled) (#26)
+                        let exp_active = llm_on && item.expand_prompt;
+                        let exp_meta = if item.expanded_prompt.is_some() {
+                            Some("LLM".to_owned())
+                        } else if exp_active {
+                            Some("pending".to_owned())
+                        } else {
+                            Some("disabled".to_owned())
+                        };
+                        let exp_tip = if !llm_on {
+                            "Expanded Prompt (disabled): Enable Local LLM above or in System Config to autotune prompts for this model."
+                        } else if !item.expand_prompt {
+                            "Expanded Prompt (disabled): Enable 'Prompt Expansion' in this work item's Tuning panel to generate an expanded prompt."
+                        } else {
+                            "Prompt autotuned by the local LLM for this model at run time; saved separately so your original prompt is never overwritten."
+                        };
+                        let exp_row = if exp_active || item.expanded_prompt.is_some() {
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-expanded"),
+                                "Expanded Prompt".to_owned(),
+                                exp_meta,
+                                s.tree_selection
+                                    == TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
+                                18.0,
+                                t,
+                                accent,
+                                move |s: &mut State| {
+                                    s.select_tree_node(TreeSelection::WorkItemExpandedPrompt(
+                                        id_exp.clone(),
+                                    ));
+                                },
+                            )
+                        } else {
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-expanded"),
+                                "Expanded Prompt".to_owned(),
+                                exp_meta,
+                                false,
+                                18.0,
+                                t,
+                                t.text_secondary,
+                                |_| {},
+                            )
+                            .opacity(0.48)
+                            .aria_disabled(true)
+                        };
+                        wi_section = wi_section.child(tip(exp_row, tips, exp_tip));
+
+                        // 4. Expanded Negative Prompt (always shown; disabled if model lacks negative prompt support or Local LLM/expansion off) (#26)
+                        let exp_neg_active = caps.uses_negative_prompt
+                            && llm_on
+                            && item.expand_prompt
+                            && item.expand_negative_prompt;
+                        let exp_neg_meta = if !caps.uses_negative_prompt {
+                            Some("n/a".to_owned())
+                        } else if item.expanded_negative_prompt.is_some() {
+                            Some("LLM".to_owned())
+                        } else if exp_neg_active {
+                            Some("pending".to_owned())
+                        } else {
+                            Some("disabled".to_owned())
+                        };
+                        let exp_neg_tip = if !caps.uses_negative_prompt {
+                            "Expanded Negative Prompt (not supported): The selected model does not use negative prompts."
+                        } else if !llm_on {
+                            "Expanded Negative Prompt (disabled): Enable Local LLM to auto-generate negative prompts."
+                        } else if !item.expand_prompt || !item.expand_negative_prompt {
+                            "Expanded Negative Prompt (disabled): Enable 'Prompt Expansion' and 'Auto-generate Negative Prompt' in Tuning."
+                        } else {
+                            "Negative prompt auto-generated by the local LLM tailored to your positive prompt."
+                        };
+                        let exp_neg_row = if exp_neg_active
+                            || (caps.uses_negative_prompt
+                                && item.expanded_negative_prompt.is_some())
+                        {
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-expanded-neg"),
+                                "Expanded Negative Prompt".to_owned(),
+                                exp_neg_meta,
+                                s.tree_selection
+                                    == TreeSelection::WorkItemExpandedNegativePrompt(
+                                        item.id.clone(),
+                                    ),
+                                18.0,
+                                t,
+                                accent,
+                                move |s: &mut State| {
+                                    s.select_tree_node(
+                                        TreeSelection::WorkItemExpandedNegativePrompt(
+                                            id_exp_neg.clone(),
+                                        ),
+                                    );
+                                },
+                            )
+                        } else {
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-expanded-neg"),
+                                "Expanded Negative Prompt".to_owned(),
+                                exp_neg_meta,
+                                false,
+                                18.0,
+                                t,
+                                t.text_secondary,
+                                |_| {},
+                            )
+                            .opacity(0.45)
+                            .aria_disabled(true)
+                        };
+                        wi_section = wi_section.child(tip(exp_neg_row, tips, exp_neg_tip));
+                    }
+
+                    wi_section = wi_section.child(tip(
+                    tree_row_owned(
+                        format!("tree-wi-{idx}-config"),
+                        "Tuning".to_owned(),
+                        Some(inputs_meta),
+                        s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
+                        18.0,
+                        t,
+                        accent,
+                        move |s: &mut State| {
+                            s.select_tree_node(TreeSelection::WorkItemConfig(id_c.clone()));
+                        },
+                    ),
+                    tips,
+                    "Model selection, chained inputs, resolution, seed, steps, and model-specific tuning parameters",
+                ));
+
+                    // Reference images / inputs directly inside the work item dropdown (also a drop target).
+                    let ref_drop_key = format!("wi-refs-drop-{}", item.id);
+                    let ref_drop_key_p = ref_drop_key.clone();
+                    let ref_drop_key_f = ref_drop_key.clone();
+                    let ref_drop_id_p = item.id.clone();
+                    let ref_drop_id_f = item.id.clone();
+                    let ref_drop_hovered =
+                        s.drag_hover_target.as_deref() == Some(ref_drop_key.as_str());
+
+                    wi_section = wi_section.child(
+                    row()
+                        .key(format!("tree-wi-{idx}-refs-header"))
+                        .w_full()
+                        .pl(26.0)
+                        .pr(8.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .fill(if ref_drop_hovered {
+                            accent.alpha(0.18)
+                        } else {
+                            t.bg.alpha(0.0)
+                        })
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
+                            if hover.phase() == PayloadHoverPhase::Leave {
+                                if s.drag_hover_target.as_deref() == Some(ref_drop_key_p.as_str()) {
+                                    s.drag_hover_target = None;
+                                }
+                            } else {
+                                s.drag_hover_target = Some(ref_drop_key_p.clone());
+                            }
+                        })
+                        .on_payload_drop_as(
+                            move |s: &mut State, dragged: &LigmaDragItem, _pt, _tx: &mut Tx| {
+                                s.attach_dropped_item_to_work_item(&ref_drop_id_p, dragged);
+                            },
+                        )
+                        .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+                            if hovered {
+                                s.drag_hover_target = Some(ref_drop_key_f.clone());
+                            } else if s.drag_hover_target.as_deref() == Some(ref_drop_key_f.as_str()) {
+                                s.drag_hover_target = None;
+                            }
+                        })
+                        .on_drop_files(move |s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
+                            s.drag_hover_target = None;
+                            if !files.is_empty() {
+                                s.spawn_import_reference_files(ref_drop_id_f.clone(), files.to_vec());
+                            }
+                        })
+                        .child(
+                            text(format!("References ({})", item.inputs.len()))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        )
+                        .child(tip(
+                            el().key(format!("tree-wi-{idx}-add-ref"))
+                                .role("button")
+                                .label(format!("Add reference file to {}", item.name))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(t.hover)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    s.open_reference_file_picker(id_browse.clone(), tx);
+                                })
+                                .child(
+                                    text("+ Browse...")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(accent),
+                                ),
+                            tips,
+                            "Browse your computer for reference image(s) — copies them into the project's assets/ folder, or drag previews/assets right here",
+                        )),
+                );
+
+                    for (inp_idx, inp) in item.inputs.iter().enumerate() {
+                        let (ref_label, ref_meta, ref_rel_path, ref_tip) = match inp {
+                            WorkInput::AssetFile { path, role } => {
+                                let fname = Path::new(path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(path);
+                                let sz = s
+                                    .project_files
+                                    .file_sizes
+                                    .get(path)
+                                    .map(|&b| {
+                                        format!("{} · {}", role.label(), cache::format_bytes(b))
+                                    })
+                                    .unwrap_or_else(|| role.label().to_owned());
+                                (
+                                    fname.to_owned(),
+                                    Some(sz),
+                                    Some(path.clone()),
+                                    "Click to preview reference image · Right-click to show in file browser or remove",
+                                )
+                            }
+                            WorkInput::OutputRef { output_id, role } => {
+                                let rec = handle.project.output_record_by_id(output_id);
+                                let rel = rec.map(|r| r.path.clone());
+                                let fname = rel
+                                    .as_deref()
+                                    .and_then(|p| Path::new(p).file_name())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("missing output")
+                                    .to_owned();
+                                let sz = rel
+                                    .as_deref()
+                                    .and_then(|p| s.project_files.file_sizes.get(p).copied())
+                                    .map(|b| {
+                                        format!("{} · {}", role.label(), cache::format_bytes(b))
+                                    })
+                                    .unwrap_or_else(|| format!("{} · output", role.label()));
+                                (
+                                    fname,
+                                    Some(sz),
+                                    rel,
+                                    "Linked historical output (stays connected even if renamed) · Click to preview · Right-click to reveal or remove",
+                                )
+                            }
+                            WorkInput::WorkItemOutput {
+                                work_item_id: up_id,
+                                role,
+                            } => {
+                                let up_name = handle
+                                    .project
+                                    .work_items
+                                    .iter()
+                                    .find(|w| w.id == *up_id)
+                                    .map(|w| w.name.clone())
+                                    .unwrap_or_else(|| up_id.clone());
+                                let up_path = handle
+                                    .project
+                                    .latest_output_for_work_item(up_id)
+                                    .map(|r| r.path.clone())
+                                    .or_else(|| {
+                                        handle
+                                            .project
+                                            .work_items
+                                            .iter()
+                                            .find(|w| w.id == *up_id)
+                                            .map(|w| w.output_path.clone())
+                                    });
+                                let exists = up_path
+                                    .as_ref()
+                                    .is_some_and(|p| s.project_files.file_sizes.contains_key(p));
+                                let meta = if exists {
+                                    format!("{} · ready", role.label())
+                                } else {
+                                    format!("{} · pending", role.label())
+                                };
+                                (
+                                    format!("From: {up_name}"),
+                                    Some(meta),
+                                    if exists { up_path } else { None },
+                                    "Chained upstream output — previews once generated (pending upstream outputs are allowed before running)",
+                                )
+                            }
+                        };
+
+                        let id_sel_ref = item.id.clone();
+                        let id_ctx_ref = item.id.clone();
+                        let id_rm_ref = item.id.clone();
+                        let has_desc = !item.input_description(inp_idx).trim().is_empty();
+                        let ref_meta_display = match (ref_meta, has_desc) {
+                            (Some(m), true) => Some(format!("{m} · desc")),
+                            (Some(m), false) => Some(m),
+                            (None, true) => Some("desc".to_owned()),
+                            (None, false) => None,
+                        };
+                        let selected_ref = s.tree_selection
+                            == TreeSelection::WorkItemInput {
+                                work_item_id: item.id.clone(),
+                                input_idx: inp_idx,
+                            };
+                        wi_section = wi_section.child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(4.0)
+                                .child(
+                                    tip(
+                                        tree_row_owned(
+                                            format!("tree-wi-{idx}-ref-{inp_idx}"),
+                                            ref_label,
+                                            ref_meta_display,
+                                            selected_ref,
+                                            28.0,
+                                            t,
+                                            accent,
+                                            move |s: &mut State| {
+                                                s.select_tree_node(TreeSelection::WorkItemInput {
+                                                    work_item_id: id_sel_ref.clone(),
+                                                    input_idx: inp_idx,
+                                                });
+                                            },
+                                        )
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .on_secondary_press(
+                                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                                s.open_dropdown = None;
+                                                s.context_menu = Some(ContextMenuState {
+                                                    target: ContextMenuTarget::ReferenceInput {
+                                                        work_item_id: id_ctx_ref.clone(),
+                                                        input_idx: inp_idx,
+                                                        rel_path: ref_rel_path.clone(),
+                                                        is_audio: false,
+                                                    },
+                                                    x: pos.x,
+                                                    y: pos.y,
+                                                });
+                                            },
+                                        ),
+                                        tips,
+                                        ref_tip,
+                                    )
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                                )
+                                .child(tip(
+                                    el().key(format!("tree-wi-{idx}-ref-del-{inp_idx}"))
+                                        .role("button")
+                                        .label(format!("Remove reference {}", inp_idx + 1))
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .px(5.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(t.control_track)
+                                        .hover_fill(danger.alpha(0.24))
+                                        .on_press(move |s: &mut State| {
+                                            s.mutate_work_item_autosave(&id_rm_ref, |wi| {
+                                                wi.remove_input(inp_idx);
+                                            });
+                                        })
+                                        .child(
+                                            text("x")
+                                                .font(type_::MONO_CAPTION)
+                                                .color(t.text_secondary),
+                                        ),
+                                    tips,
+                                    "Remove this reference input from the work item",
+                                )),
+                        );
+                    }
+
+                    // Collapsible Audio sub-section on Video work items (below References, above Output).
+                    if item.kind == WorkItemKind::VideoGenerate {
+                        let audio_expanded = s.expanded_audio_sections.contains(&item.id);
+                        let audio_eff_adapter = item.audio.effective_adapter();
+                        let audio_caps = item.audio.capabilities();
+                        let audio_on = item.audio.enabled;
+                        let audio_chevron = if audio_expanded { "▾" } else { "▸" };
+                        let audio_meta_text = if audio_on {
+                            format!("on · {}", audio_eff_adapter.label())
+                        } else if item.has_builtin_video_audio() {
+                            if item.adapter == ModelAdapter::MiniMaxH3 {
+                                "built-in (MiniMax-H3)".to_owned()
+                            } else {
+                                "built-in (LTX-2)".to_owned()
+                            }
+                        } else {
+                            "off".to_owned()
+                        };
+                        let id_aud_toggle_exp = item.id.clone();
+                        let id_aud_enable = item.id.clone();
+                        let id_aud_enable_exp = item.id.clone();
+
+                        let audio_switch = tip(
+                            el().key(format!("tree-wi-{idx}-audio-enable"))
+                                .role("switch")
+                                .checked(audio_on)
+                                .label(format!("Enable audio generation for {}", item.name))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(30.0, 16.0)
+                                .radius(8.0)
+                                .fill(if audio_on { accent } else { t.control_off })
+                                .motion(motion::SNAPPY)
+                                .on_press(move |s: &mut State| {
+                                    let mut now_on = false;
+                                    s.mutate_work_item_autosave(&id_aud_enable, |wi| {
+                                        wi.audio.enabled = !wi.audio.enabled;
+                                        now_on = wi.audio.enabled;
+                                    });
+                                    if now_on {
+                                        s.expanded_audio_sections.insert(id_aud_enable_exp.clone());
+                                    }
+                                })
+                                .child(
+                                    el().key(format!("tree-wi-{idx}-audio-enable-knob"))
+                                        .size(12.0, 12.0)
+                                        .radius(6.0)
+                                        .fill(t.knob)
+                                        .absolute(if audio_on { 16.0 } else { 2.0 }, 2.0),
+                                ),
+                            tips,
+                            if audio_on {
+                                "Audio generation enabled — runs after video renders and merges into the final MP4"
+                            } else if item.has_builtin_video_audio() {
+                                "Using LTX-2 built-in synchronized audio — toggle on to replace or mix with a dedicated audio model"
+                            } else {
+                                "Enable post-video audio generation (Foley, SFX, ambience, music, or speech) and merge into final MP4"
+                            },
+                        );
+
+                        wi_section = wi_section.child(
+                            row()
+                                .key(format!("tree-wi-{idx}-audio-header"))
+                                .w_full()
+                                .pl(18.0)
+                                .pr(8.0)
+                                .py(4.0)
+                                .radius(radius::SM)
+                                .items_center()
+                                .justify_between()
+                                .gap(6.0)
+                                .fill(if audio_expanded {
+                                    t.card.alpha(0.75)
+                                } else {
+                                    t.bg.alpha(0.0)
+                                })
+                                .hover_fill(t.hover)
+                                .child(
+                                    tip(
+                                        el().key(format!("tree-wi-{idx}-audio-expand"))
+                                            .role("button")
+                                            .label(format!("Toggle Audio section for {}", item.name))
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .on_press(move |s: &mut State| {
+                                                if !s
+                                                    .expanded_audio_sections
+                                                    .remove(&id_aud_toggle_exp)
+                                                {
+                                                    s.expanded_audio_sections
+                                                        .insert(id_aud_toggle_exp.clone());
+                                                }
+                                            })
+                                            .child(
+                                                row()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .gap(6.0)
+                                                    .child(
+                                                        text(format!("{audio_chevron} Audio"))
+                                                            .font(type_::LABEL)
+                                                            .color(if audio_on {
+                                                                t.text
+                                                            } else {
+                                                                t.text_secondary
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        text(audio_meta_text)
+                                                            .shrink()
+                                                            .font(type_::MONO_CAPTION)
+                                                            .color(if audio_on {
+                                                                accent
+                                                            } else {
+                                                                t.text_secondary
+                                                            })
+                                                            .truncate(),
+                                                    ),
+                                            ),
+                                        tips,
+                                        "Expand or collapse Audio prompt, tuning, and references for this video",
+                                    )
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                                )
+                                .child(audio_switch),
+                        );
+
+                        if audio_expanded {
+                            let id_ap = item.id.clone();
+                            let id_an = item.id.clone();
+                            let id_a_exp = item.id.clone();
+                            let id_a_exp_neg = item.id.clone();
+                            let id_a_cfg = item.id.clone();
+                            let id_a_exp_toggle = item.id.clone();
+                            let id_a_browse = item.id.clone();
+
+                            // 1. Audio Prompt
+                            wi_section = wi_section.child(tip(
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-audio-prompt"),
+                                    "Prompt".to_owned(),
+                                    None,
+                                    s.tree_selection
+                                        == TreeSelection::WorkItemAudioPrompt(item.id.clone()),
+                                    32.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(TreeSelection::WorkItemAudioPrompt(
+                                            id_ap.clone(),
+                                        ));
+                                    },
+                                ),
+                                tips,
+                                "Audio prompt describing Foley, ambient soundscape, music, or narration (leave blank to infer from parent video prompt)",
+                            ));
+
+                            // 2. Audio Negative Prompt
+                            if audio_caps.uses_negative_prompt {
+                                wi_section = wi_section.child(tip(
+                                    tree_row_owned(
+                                        format!("tree-wi-{idx}-audio-neg"),
+                                        "Negative Prompt".to_owned(),
+                                        None,
+                                        s.tree_selection
+                                            == TreeSelection::WorkItemAudioNegative(
+                                                item.id.clone(),
+                                            ),
+                                        32.0,
+                                        t,
+                                        accent,
+                                        move |s: &mut State| {
+                                            s.select_tree_node(
+                                                TreeSelection::WorkItemAudioNegative(
+                                                    id_an.clone(),
+                                                ),
+                                            );
+                                        },
+                                    ),
+                                    tips,
+                                    "Audio negative prompt: acoustic artifacts, speech, or music to avoid during synthesis",
+                                ));
+                            }
+
+                            // 2b. Audio Prompt Expansion toggle
+                            let a_adapter_label = audio_eff_adapter.label();
+                            let a_toggle_on = llm_on && item.audio.expand_prompt;
+                            let a_can_toggle = llm_on || item.audio.expand_prompt;
+                            let a_exp_tip = if llm_on {
+                                format!(
+                                    "Expand & autotune this video's audio prompt for {a_adapter_label} using Local LLM (with parent video visual context)."
+                                )
+                            } else if item.audio.expand_prompt {
+                                "Local LLM is disabled (audio prompt expansion will be skipped). Click to turn off Audio Prompt Expansion.".to_owned()
+                            } else {
+                                "Prompt Expansion unavailable: Enable Local LLM and select a GGUF model in System Config first.".to_owned()
+                            };
+                            let mut a_exp_switch = el()
+                                .key(format!("tree-wi-{idx}-audio-expand-toggle"))
+                                .role("switch")
+                                .checked(a_toggle_on)
+                                .label(format!("Expand audio prompt for {}", item.name))
+                                .focusable(a_can_toggle)
+                                .cursor(if a_can_toggle {
+                                    Cursor::Pointer
+                                } else {
+                                    Cursor::Default
+                                })
+                                .size(30.0, 16.0)
+                                .radius(8.0)
+                                .fill(if a_toggle_on { accent } else { t.control_off })
+                                .motion(motion::SNAPPY)
+                                .child(
+                                    el().key(format!("tree-wi-{idx}-audio-expand-toggle-knob"))
+                                        .size(12.0, 12.0)
+                                        .radius(6.0)
+                                        .fill(t.knob)
+                                        .absolute(if a_toggle_on { 16.0 } else { 2.0 }, 2.0),
+                                );
+                            if a_can_toggle {
+                                a_exp_switch = a_exp_switch.on_press(move |s: &mut State| {
+                                    s.mutate_work_item_autosave(&id_a_exp_toggle, |wi| {
+                                        wi.audio.expand_prompt = !wi.audio.expand_prompt;
+                                    });
+                                });
+                            }
+                            wi_section = wi_section.child(tip(
+                                row()
+                                    .w_full()
+                                    .pl(40.0)
+                                    .pr(8.0)
+                                    .py(3.0)
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .opacity(if llm_on { 1.0 } else { 0.48 })
+                                    .aria_disabled(!a_can_toggle)
+                                    .child(
+                                        text(format!("Prompt Expansion ({a_adapter_label})"))
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .font(type_::MONO_CAPTION)
+                                            .color(if a_toggle_on {
+                                                t.text
+                                            } else {
+                                                t.text_secondary
+                                            })
+                                            .truncate(),
+                                    )
+                                    .child(a_exp_switch),
+                                tips,
+                                a_exp_tip,
+                            ));
+
+                            // 3. Audio Expanded Prompt
+                            let a_exp_active = llm_on && item.audio.expand_prompt;
+                            let a_exp_meta = if item.audio.expanded_prompt.is_some() {
+                                Some("LLM".to_owned())
+                            } else if a_exp_active {
+                                Some("pending".to_owned())
+                            } else {
+                                Some("disabled".to_owned())
+                            };
+                            let a_exp_row = if a_exp_active || item.audio.expanded_prompt.is_some()
+                            {
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-audio-expanded"),
+                                    "Expanded Prompt".to_owned(),
+                                    a_exp_meta,
+                                    s.tree_selection
+                                        == TreeSelection::WorkItemAudioExpandedPrompt(
+                                            item.id.clone(),
+                                        ),
+                                    32.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(
+                                            TreeSelection::WorkItemAudioExpandedPrompt(
+                                                id_a_exp.clone(),
+                                            ),
+                                        );
+                                    },
+                                )
+                            } else {
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-audio-expanded"),
+                                    "Expanded Prompt".to_owned(),
+                                    a_exp_meta,
+                                    false,
+                                    32.0,
+                                    t,
+                                    t.text_secondary,
+                                    |_| {},
+                                )
+                                .opacity(0.48)
+                                .aria_disabled(true)
+                            };
+                            wi_section = wi_section.child(tip(
+                                a_exp_row,
+                                tips,
+                                "Audio prompt autotuned by the local LLM using the packaged audio guide and parent video context",
+                            ));
+
+                            // 4. Audio Expanded Negative Prompt
+                            let a_exp_neg_active = audio_caps.uses_negative_prompt
+                                && llm_on
+                                && item.audio.expand_prompt
+                                && item.audio.expand_negative_prompt;
+                            let a_exp_neg_meta = if !audio_caps.uses_negative_prompt {
+                                Some("n/a".to_owned())
+                            } else if item.audio.expanded_negative_prompt.is_some() {
+                                Some("LLM".to_owned())
+                            } else if a_exp_neg_active {
+                                Some("pending".to_owned())
+                            } else {
+                                Some("disabled".to_owned())
+                            };
+                            let a_exp_neg_row = if a_exp_neg_active
+                                || (audio_caps.uses_negative_prompt
+                                    && item.audio.expanded_negative_prompt.is_some())
+                            {
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-audio-expanded-neg"),
+                                    "Expanded Negative Prompt".to_owned(),
+                                    a_exp_neg_meta,
+                                    s.tree_selection
+                                        == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                            item.id.clone(),
+                                        ),
+                                    32.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(
+                                            TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                                id_a_exp_neg.clone(),
+                                            ),
+                                        );
+                                    },
+                                )
+                            } else {
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-audio-expanded-neg"),
+                                    "Expanded Negative Prompt".to_owned(),
+                                    a_exp_neg_meta,
+                                    false,
+                                    32.0,
+                                    t,
+                                    t.text_secondary,
+                                    |_| {},
+                                )
+                                .opacity(0.45)
+                                .aria_disabled(true)
+                            };
+                            wi_section = wi_section.child(tip(
+                                a_exp_neg_row,
+                                tips,
+                                "Audio negative prompt auto-generated by the local LLM for the selected audio model",
+                            ));
+
+                            // 5. Audio Tuning
+                            let audio_inputs_meta = format!(
+                                "{} in · {}",
+                                item.audio.inputs.len(),
+                                audio_eff_adapter.label()
+                            );
+                            wi_section = wi_section.child(tip(
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-audio-config"),
+                                    "Tuning".to_owned(),
+                                    Some(audio_inputs_meta),
+                                    s.tree_selection
+                                        == TreeSelection::WorkItemAudioConfig(item.id.clone()),
+                                    32.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(TreeSelection::WorkItemAudioConfig(
+                                            id_a_cfg.clone(),
+                                        ));
+                                    },
+                                ),
+                                tips,
+                                "Audio model selection, seed, steps, guidance, mix mode, and model-specific audio parameters (video duration & fps are inferred automatically)",
+                            ));
+
+                            // 6. Audio References header & dropzone
+                            let a_ref_drop_key = format!("wi-audio-refs-drop-{}", item.id);
+                            let a_ref_drop_key_p = a_ref_drop_key.clone();
+                            let a_ref_drop_key_f = a_ref_drop_key.clone();
+                            let a_ref_drop_id_p = item.id.clone();
+                            let a_ref_drop_id_f = item.id.clone();
+                            let a_ref_drop_hovered =
+                                s.drag_hover_target.as_deref() == Some(a_ref_drop_key.as_str());
+
+                            wi_section = wi_section.child(
+                                row()
+                                    .key(format!("tree-wi-{idx}-audio-refs-header"))
+                                    .w_full()
+                                    .pl(40.0)
+                                    .pr(8.0)
+                                    .py(3.0)
+                                    .radius(4.0)
+                                    .fill(if a_ref_drop_hovered {
+                                        accent.alpha(0.18)
+                                    } else {
+                                        t.bg.alpha(0.0)
+                                    })
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
+                                        if hover.phase() == PayloadHoverPhase::Leave {
+                                            if s.drag_hover_target.as_deref()
+                                                == Some(a_ref_drop_key_p.as_str())
+                                            {
+                                                s.drag_hover_target = None;
+                                            }
+                                        } else {
+                                            s.drag_hover_target = Some(a_ref_drop_key_p.clone());
+                                        }
+                                    })
+                                    .on_payload_drop_as(
+                                        move |s: &mut State,
+                                              dragged: &LigmaDragItem,
+                                              _pt,
+                                              _tx: &mut Tx| {
+                                            s.attach_dropped_item_to_work_item_audio(
+                                                &a_ref_drop_id_p,
+                                                dragged,
+                                            );
+                                        },
+                                    )
+                                    .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
+                                        if hovered {
+                                            s.drag_hover_target = Some(a_ref_drop_key_f.clone());
+                                        } else if s.drag_hover_target.as_deref()
+                                            == Some(a_ref_drop_key_f.as_str())
+                                        {
+                                            s.drag_hover_target = None;
+                                        }
+                                    })
+                                    .on_drop_files(
+                                        move |s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
+                                            s.drag_hover_target = None;
+                                            if !files.is_empty() {
+                                                s.spawn_import_audio_reference_files(
+                                                    a_ref_drop_id_f.clone(),
+                                                    files.to_vec(),
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .child(
+                                        text(format!("References ({})", item.audio.inputs.len()))
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.text_secondary),
+                                    )
+                                    .child(tip(
+                                        el().key(format!("tree-wi-{idx}-audio-add-ref"))
+                                            .role("button")
+                                            .label(format!(
+                                                "Add audio reference file to {}",
+                                                item.name
+                                            ))
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .px(6.0)
+                                            .py(2.0)
+                                            .radius(4.0)
+                                            .fill(t.control_track)
+                                            .hover_fill(t.hover)
+                                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                                s.open_audio_reference_file_picker(
+                                                    id_a_browse.clone(),
+                                                    tx,
+                                                );
+                                            })
+                                            .child(
+                                                text("+ Browse...")
+                                                    .font(type_::MONO_CAPTION)
+                                                    .color(accent),
+                                            ),
+                                        tips,
+                                        "Browse for audio reference files (.wav, .mp3, .flac, .ogg, .m4a) for melody/style conditioning or drop files here",
+                                    )),
+                            );
+
+                            for (a_idx, inp) in item.audio.inputs.iter().enumerate() {
+                                let (a_label, a_meta, a_rel_path) = match inp {
+                                    WorkInput::AssetFile { path, role } => {
+                                        let fname = Path::new(path)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(path);
+                                        let sz = s
+                                            .project_files
+                                            .file_sizes
+                                            .get(path)
+                                            .map(|&b| {
+                                                format!(
+                                                    "{} · {}",
+                                                    role.label(),
+                                                    cache::format_bytes(b)
+                                                )
+                                            })
+                                            .unwrap_or_else(|| role.label().to_owned());
+                                        (fname.to_owned(), Some(sz), Some(path.clone()))
+                                    }
+                                    WorkInput::OutputRef { output_id, role } => {
+                                        let rec = handle.project.output_record_by_id(output_id);
+                                        let rel = rec.map(|r| r.path.clone());
+                                        let fname = rel
+                                            .as_deref()
+                                            .and_then(|p| Path::new(p).file_name())
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("missing output")
+                                            .to_owned();
+                                        (fname, Some(format!("{} · output", role.label())), rel)
+                                    }
+                                    WorkInput::WorkItemOutput {
+                                        work_item_id: up_id,
+                                        role,
+                                    } => {
+                                        let up_name = handle
+                                            .project
+                                            .work_items
+                                            .iter()
+                                            .find(|w| w.id == *up_id)
+                                            .map(|w| w.name.clone())
+                                            .unwrap_or_else(|| up_id.clone());
+                                        (
+                                            format!("From: {up_name}"),
+                                            Some(role.label().to_owned()),
+                                            None,
+                                        )
+                                    }
+                                };
+                                let id_sel_aref = item.id.clone();
+                                let id_ctx_aref = item.id.clone();
+                                let id_rm_aref = item.id.clone();
+                                let has_desc =
+                                    !item.audio.input_description(a_idx).trim().is_empty();
+                                let a_meta_disp = match (a_meta, has_desc) {
+                                    (Some(m), true) => Some(format!("{m} · desc")),
+                                    (Some(m), false) => Some(m),
+                                    (None, true) => Some("desc".to_owned()),
+                                    (None, false) => None,
+                                };
+                                let sel_aref = s.tree_selection
+                                    == TreeSelection::WorkItemAudioInput {
+                                        work_item_id: item.id.clone(),
+                                        input_idx: a_idx,
+                                    };
+                                wi_section = wi_section.child(
+                                    row()
+                                        .w_full()
+                                        .items_center()
+                                        .gap(4.0)
+                                        .child(
+                                            tip(
+                                                tree_row_owned(
+                                                    format!("tree-wi-{idx}-audio-ref-{a_idx}"),
+                                                    a_label,
+                                                    a_meta_disp,
+                                                    sel_aref,
+                                                    42.0,
+                                                    t,
+                                                    accent,
+                                                    move |s: &mut State| {
+                                                        s.select_tree_node(
+                                                            TreeSelection::WorkItemAudioInput {
+                                                                work_item_id: id_sel_aref.clone(),
+                                                                input_idx: a_idx,
+                                                            },
+                                                        );
+                                                    },
+                                                )
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .on_secondary_press(
+                                                    move |s: &mut State,
+                                                          pos: PointerPress,
+                                                          _tx: &mut Tx| {
+                                                        s.open_dropdown = None;
+                                                        s.context_menu = Some(ContextMenuState {
+                                                            target:
+                                                                ContextMenuTarget::ReferenceInput {
+                                                                    work_item_id: id_ctx_aref
+                                                                        .clone(),
+                                                                    input_idx: a_idx,
+                                                                    rel_path: a_rel_path.clone(),
+                                                                    is_audio: true,
+                                                                },
+                                                            x: pos.x,
+                                                            y: pos.y,
+                                                        });
+                                                    },
+                                                ),
+                                                tips,
+                                                "Click to preview/describe audio reference · Right-click to reveal or remove",
+                                            )
+                                            .grow(1.0)
+                                            .min_w(0.0),
+                                        )
+                                        .child(tip(
+                                            el().key(format!(
+                                                "tree-wi-{idx}-audio-ref-del-{a_idx}"
+                                            ))
+                                            .role("button")
+                                            .label(format!("Remove audio reference {}", a_idx + 1))
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .px(5.0)
+                                            .py(2.0)
+                                            .radius(4.0)
+                                            .fill(t.control_track)
+                                            .hover_fill(danger.alpha(0.24))
+                                            .on_press(move |s: &mut State| {
+                                                s.mutate_work_item_autosave(&id_rm_aref, |wi| {
+                                                    wi.audio.remove_input(a_idx);
+                                                });
+                                            })
+                                            .child(
+                                                text("x")
+                                                    .font(type_::MONO_CAPTION)
+                                                    .color(t.text_secondary),
+                                            ),
+                                            tips,
+                                            "Remove this audio reference",
+                                        )),
+                                );
+                            }
+                        }
+                    }
+
+                    let out_drag_name = Path::new(&out_rel)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&out_rel)
+                        .to_owned();
+                    let out_exists = s.project_files.file_sizes.contains_key(&out_rel)
+                        || handle.root.join(&out_rel).is_file()
+                        || out_rec_id.is_some();
+                    let is_renaming_wi_out = out_exists
+                        && s.renaming_output_rel_path.as_deref() == Some(out_rel.as_str())
+                        && s.renaming_output_source
+                            == Some(RenameOutputSource::WorkItemRow(item.id.clone()));
+                    if !out_exists {
+                        wi_section = wi_section.child(tip(
+                            tree_row_owned(
+                                format!("tree-wi-{idx}-output"),
+                                "Output: n/a".to_owned(),
+                                Some("not generated".to_owned()),
+                                false,
+                                18.0,
+                                t,
+                                t.text_secondary,
+                                |_| {},
+                            )
+                            .opacity(0.46)
+                            .aria_disabled(true),
+                            tips,
+                            "No output file exists yet (or it was deleted). Run the queue to generate this output.",
+                        ));
+                    } else if is_renaming_wi_out {
+                        wi_section = wi_section.child(
+                            row()
+                                .key(format!("tree-wi-{idx}-output-rename"))
+                                .w_full()
+                                .items_center()
+                                .gap(4.0)
+                                .pl(18.0)
+                                .pr(4.0)
+                                .py(3.0)
+                                .radius(radius::SM)
+                                .fill(t.card)
+                                .border(1.0, accent)
+                                .child(
+                                    text_input(&s.rename_output_edit, type_::MONO_CAPTION)
+                                        .key(format!("tree-wi-{idx}-output-rename-input"))
+                                        .label("Rename output file")
+                                        .autofocus()
+                                        .grow(1.0)
+                                        .min_w(60.0)
+                                        .px(6.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(t.bg)
+                                        .border(1.0, t.card_border)
+                                        .color(t.text)
+                                        .on_edit(|s: &mut State| &mut s.rename_output_edit)
+                                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                            s.commit_rename_output()
+                                        }),
+                                )
+                                .child(tip(
+                                    el().key(format!("tree-wi-{idx}-output-rename-ok"))
+                                        .role("button")
+                                        .label("Save output filename")
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .px(5.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(accent)
+                                        .on_press(|s: &mut State| s.commit_rename_output())
+                                        .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                                    tips,
+                                    "Confirm output filename (Enter)",
+                                ))
+                                .child(tip(
+                                    el().key(format!("tree-wi-{idx}-output-rename-cancel"))
+                                        .role("button")
+                                        .label("Cancel rename")
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .px(5.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(t.control_track)
+                                        .on_press(|s: &mut State| s.cancel_rename_output())
+                                        .child(
+                                            text("x")
+                                                .font(type_::MONO_CAPTION)
+                                                .color(t.text_secondary),
+                                        ),
+                                    tips,
+                                    "Cancel rename (Esc)",
+                                )),
+                        );
+                    } else {
+                        let out_rel_dbl = out_rel.clone();
+                        let wi_id_dbl = item.id.clone();
+                        wi_section = wi_section.child(tip(
+                        tree_row_owned(
+                            format!("tree-wi-{idx}-output"),
+                            format!("Output: {out_rel}"),
+                            out_size_meta,
+                            s.tree_selection == TreeSelection::OutputFile(out_rel.clone()),
+                            18.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
+                            },
+                        )
+                        .on_double_press(move |s: &mut State| {
+                            s.begin_rename_output_from(
+                                out_rel_dbl.clone(),
+                                RenameOutputSource::WorkItemRow(wi_id_dbl.clone()),
+                            );
+                        })
+                        .drag_payload(LigmaDragItem::Output {
+                            output_id: out_rec_id.clone(),
+                            rel_path: out_rel_ctx.clone(),
+                        })
+                        .drag_preview_label(format!("Output: {out_drag_name}"))
+                        .on_secondary_press(
+                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                s.open_dropdown = None;
+                                s.context_menu = Some(ContextMenuState {
+                                    target: ContextMenuTarget::Output {
+                                        rel_path: out_rel_ctx.clone(),
+                                        output_record_id: out_rec_id.clone(),
+                                        from_preview: false,
+                                    },
+                                    x: pos.x,
+                                    y: pos.y,
+                                });
+                            },
+                        ),
+                        tips,
+                        "Click to preview · Double-click to rename · Drag onto any work item to use as input · Right-click to rename, show in file browser, export, or restore",
+                    ));
+                    }
+                }
+            }
+        }
+    }
+    tree = tree.child(wi_section);
+
+    if !s.project_files.prompts.is_empty() {
+        tree = tree.child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text(format!("PROMPTS ({})", s.project_files.prompts.len()))
+                        .font(type_::SECTION)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text(cache::format_bytes(s.project_files.prompts_bytes))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        );
+        for (idx, rel) in s.project_files.prompts.iter().enumerate() {
+            let rel_clone = rel.clone();
+            tree = tree.child(tip(
+                tree_row_owned(
+                    format!("tree-prompt-file-{idx}"),
+                    rel.clone(),
+                    None,
+                    s.tree_selection == TreeSelection::PromptFile(rel.clone()),
+                    8.0,
+                    t,
+                    accent,
+                    move |s: &mut State| {
+                        s.select_tree_node(TreeSelection::PromptFile(rel_clone.clone()))
+                    },
+                ),
+                tips,
+                "Open and edit this prompt file from the project's prompts/ folder",
+            ));
+        }
+    }
+
+    let assets_drop_hovered = s.drag_hover_target.as_deref() == Some("assets-section");
+    let assets_chevron = if s.assets_collapsed { "▸" } else { "▾" };
+    let mut assets_section = col()
+        .key("section-assets")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(if assets_drop_hovered {
+            accent.alpha(0.14)
+        } else {
+            t.card.alpha(0.45)
+        })
+        .border(
+            1.0,
+            if assets_drop_hovered {
+                accent
+            } else {
+                t.card_border
+            },
+        )
+        .on_drop_hover(|s: &mut State, hovered: bool, _tx: &mut Tx| {
+            if hovered {
+                s.drag_hover_target = Some("assets-section".to_owned());
+            } else if s.drag_hover_target.as_deref() == Some("assets-section") {
+                s.drag_hover_target = None;
+            }
+        })
+        .on_drop_files(|s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
+            s.drag_hover_target = None;
+            if !files.is_empty() {
+                s.spawn_import_assets_to_project(files.to_vec());
+            }
+        })
+        .child(
+            row()
+                .key("tree-assets-header")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .child(tip(
+                    el().key("toggle-assets-section")
+                        .role("button")
+                        .label("Toggle Assets section")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover_fill(t.hover)
+                        .on_press(|s: &mut State| s.assets_collapsed = !s.assets_collapsed)
+                        .child(
+                            text(format!(
+                                "{assets_chevron} ASSETS ({})",
+                                s.project_files.assets.len()
+                            ))
+                            .font(type_::SECTION)
+                            .color(t.text_secondary),
+                        ),
+                    tips,
+                    "External reference images/videos copied into this project's assets/ folder. Click to expand or collapse.",
+                ))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(if s.project_files.assets_bytes > 0 {
+                            text(cache::format_bytes(s.project_files.assets_bytes))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary)
+                        } else {
+                            el()
+                        })
+                        .child(tip(
+                            el().key("assets-add-btn")
+                                .role("button")
+                                .label("Add reference asset")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(t.hover)
+                                .on_press(|s: &mut State, tx: &mut Tx| {
+                                    s.assets_collapsed = false;
+                                    s.open_add_asset_file_dialog(tx);
+                                })
+                                .child(
+                                    text("+ Add Reference")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(accent),
+                                ),
+                            tips,
+                            "Select an external image or video file to copy into this project's assets/ folder for previewing and dragging into work items",
+                        )),
+                ),
+        );
+    if !s.assets_collapsed {
+        let asset_danger = tok::accent(2, s.config.dark_mode);
+        if s.project_files.assets.is_empty() {
+            assets_section = assets_section.child(
+                text("External reference images/videos copied into assets/ live here. Click + Add Reference or drop files to import.")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        } else {
+            for (idx, rel) in s.project_files.assets.iter().enumerate() {
+                let rel_prev = rel.clone();
+                let rel_drag = rel.clone();
+                let rel_ctx = rel.clone();
+                let rel_del = rel.clone();
+                let fname = Path::new(rel)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(rel)
+                    .to_owned();
+                let meta = s
+                    .project_files
+                    .file_sizes
+                    .get(rel)
+                    .map(|&b| cache::format_bytes(b));
+                assets_section = assets_section.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(4.0)
+                        .child(
+                            tip(
+                                tree_row_owned(
+                                    format!("tree-asset-{idx}"),
+                                    fname.clone(),
+                                    meta,
+                                    s.tree_selection == TreeSelection::OutputFile(rel.clone()),
+                                    8.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(TreeSelection::OutputFile(
+                                            rel_prev.clone(),
+                                        ));
+                                    },
+                                )
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .drag_payload(LigmaDragItem::Asset { rel_path: rel_drag })
+                                .drag_preview_label(format!("Asset: {fname}"))
+                                .on_secondary_press(
+                                    move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                        s.open_dropdown = None;
+                                        s.context_menu = Some(ContextMenuState {
+                                            target: ContextMenuTarget::Asset {
+                                                rel_path: rel_ctx.clone(),
+                                            },
+                                            x: pos.x,
+                                            y: pos.y,
+                                        });
+                                    },
+                                ),
+                                tips,
+                                "Click to preview · Drag onto any work item to use as reference · Right-click to attach, export, or delete copy",
+                            )
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .child(tip(
+                            el().key(format!("tree-asset-del-{idx}"))
+                                .role("button")
+                                .label(format!("Delete asset copy {fname}"))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(asset_danger.alpha(0.24))
+                                .on_press(move |s: &mut State| {
+                                    s.request_delete_asset(rel_del.clone());
+                                })
+                                .child(
+                                    text("x")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                ),
+                            tips,
+                            "Remove this imported asset copy from the project and delete it from assets/ (does not delete your original source file)",
+                        )),
+                );
+            }
+        }
+    }
+    tree = tree.child(assets_section);
+
+    // Build combined retained outputs list: recorded OutputRecords (newest first) + any other files in outputs/.
+    let mut output_entries: Vec<(String, String, Option<String>, Option<u64>)> = Vec::new();
+    let mut seen_out_paths = std::collections::BTreeSet::new();
+    for rec in &handle.project.output_history {
+        if seen_out_paths.insert(rec.path.clone()) {
+            let sz = s
+                .project_files
+                .file_sizes
+                .get(&rec.path)
+                .copied()
+                .or(Some(rec.size_bytes));
+            let fname = Path::new(&rec.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&rec.path);
+            let label = format!("{} — {fname}", rec.work_item_name);
+            output_entries.push((rec.path.clone(), label, Some(rec.id.clone()), sz));
+        }
+    }
+    for rel in &s.project_files.outputs {
+        if seen_out_paths.insert(rel.clone()) {
+            let sz = s.project_files.file_sizes.get(rel).copied();
+            output_entries.push((rel.clone(), rel.clone(), None, sz));
+        }
+    }
+
+    let danger = tok::accent(2, s.config.dark_mode);
+    let outputs_chevron = if s.outputs_collapsed { "▸" } else { "▾" };
+    let mut outputs_header = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(6.0)
+        .child(tip(
+            el().key("toggle-outputs-section")
+                .role("button")
+                .label("Toggle Outputs section")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(4.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(t.hover)
+                .on_press(|s: &mut State| s.outputs_collapsed = !s.outputs_collapsed)
+                .child(
+                    text(format!(
+                        "{outputs_chevron} OUTPUTS ({})",
+                        output_entries.len()
+                    ))
+                    .font(type_::SECTION)
+                    .color(t.text_secondary),
+                ),
+            tips,
+            "Expand or collapse the retained Outputs history section",
+        ));
+    let mut outputs_right = row().items_center().gap(6.0);
+    if s.project_files.outputs_bytes > 0 {
+        outputs_right = outputs_right.child(
+            text(cache::format_bytes(s.project_files.outputs_bytes))
+                .key("tree-outputs-size")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    }
+    if !output_entries.is_empty() {
+        outputs_right = outputs_right.child(tip(
+            el().key("outputs-clear-btn")
+                .role("button")
+                .label("Clear all outputs")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(danger.alpha(0.16))
+                .hover_fill(danger.alpha(0.30))
+                .on_press(|s: &mut State| {
+                    s.clear_outputs_modal_open = true;
+                })
+                .child(text("Clear").font(type_::MONO_CAPTION).color(danger)),
+            tips,
+            "Delete all generated output files and clear output history (asks for confirmation first)",
+        ));
+    }
+    outputs_header = outputs_header.child(outputs_right);
+
+    let mut outputs_section = col()
+        .key("section-outputs")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.45))
+        .border(1.0, t.card_border)
+        .child(outputs_header);
+
+    if !s.outputs_collapsed {
+        if output_entries.is_empty() {
+            outputs_section = outputs_section.child(
+                text("Prior outputs are retained automatically here along with their work item snapshots.")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        } else {
+            for (idx, (rel, label, rec_id, sz)) in output_entries.into_iter().enumerate() {
+                let is_renaming_out = s.renaming_output_rel_path.as_deref() == Some(rel.as_str())
+                    && s.renaming_output_source == Some(RenameOutputSource::OutputsList);
+                if is_renaming_out {
+                    outputs_section = outputs_section.child(
+                        row()
+                            .key(format!("tree-output-rename-{idx}"))
+                            .w_full()
+                            .items_center()
+                            .gap(4.0)
+                            .pl(12.0)
+                            .pr(4.0)
+                            .py(3.0)
+                            .radius(radius::SM)
+                            .fill(t.card)
+                            .border(1.0, accent)
+                            .child(
+                                text_input(&s.rename_output_edit, type_::MONO_CAPTION)
+                                    .key(format!("tree-output-rename-input-{idx}"))
+                                    .label("Rename output file")
+                                    .autofocus()
+                                    .grow(1.0)
+                                    .min_w(60.0)
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(t.bg)
+                                    .border(1.0, t.card_border)
+                                    .color(t.text)
+                                    .on_edit(|s: &mut State| &mut s.rename_output_edit)
+                                    .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                        s.commit_rename_output()
+                                    }),
+                            )
+                            .child(
+                                el().key(format!("tree-output-rename-ok-{idx}"))
+                                    .role("button")
+                                    .label("Save output filename")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(5.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(accent)
+                                    .on_press(|s: &mut State| s.commit_rename_output())
+                                    .child(text("OK").font(type_::MONO_CAPTION).color(t.knob)),
+                            )
+                            .child(
+                                el().key(format!("tree-output-rename-cancel-{idx}"))
+                                    .role("button")
+                                    .label("Cancel rename")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(5.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(t.control_track)
+                                    .on_press(|s: &mut State| s.cancel_rename_output())
+                                    .child(
+                                        text("x").font(type_::MONO_CAPTION).color(t.text_secondary),
+                                    ),
+                            ),
+                    );
+                    continue;
+                }
+                let rel_sel = rel.clone();
+                let rel_ctx = rel.clone();
+                let rel_dbl = rel.clone();
+                let rec_ctx = rec_id.clone();
+                let fname = Path::new(&rel)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&rel)
+                    .to_owned();
+                let meta = match (rec_id.is_some(), sz) {
+                    (true, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
+                    (false, Some(b)) if b > 0 => Some(cache::format_bytes(b)),
+                    _ => None,
+                };
+                let tip_str = if rec_id.is_some() {
+                    "Click to preview · Double-click to rename · Drag onto any work item as input · Right-click to export or restore work item(s)"
+                } else {
+                    "Click to preview · Double-click to rename · Drag onto any work item as input · Right-click to export"
+                };
+                let rel_del = rel.clone();
+                let rec_del = rec_id.clone();
+                let rec_restore = rec_id.clone();
+                let mut out_row = row().w_full().items_center().gap(4.0).child(
+                    tip(
+                        tree_row_owned(
+                            format!("tree-output-{idx}"),
+                            label,
+                            meta,
+                            s.tree_selection == TreeSelection::OutputFile(rel),
+                            8.0,
+                            t,
+                            accent,
+                            move |s: &mut State| {
+                                s.select_tree_node(TreeSelection::OutputFile(rel_sel.clone()))
+                            },
+                        )
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_double_press(move |s: &mut State| {
+                            s.begin_rename_output_from(
+                                rel_dbl.clone(),
+                                RenameOutputSource::OutputsList,
+                            );
+                        })
+                        .drag_payload(LigmaDragItem::Output {
+                            output_id: rec_id,
+                            rel_path: rel_ctx.clone(),
+                        })
+                        .drag_preview_label(format!("Output: {fname}"))
+                        .on_secondary_press(
+                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                s.open_dropdown = None;
+                                s.context_menu = Some(ContextMenuState {
+                                    target: ContextMenuTarget::Output {
+                                        rel_path: rel_ctx.clone(),
+                                        output_record_id: rec_ctx.clone(),
+                                        from_preview: false,
+                                    },
+                                    x: pos.x,
+                                    y: pos.y,
+                                });
+                            },
+                        ),
+                        tips,
+                        tip_str,
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                );
+                if let Some(rec_id_restore) = rec_restore {
+                    out_row = out_row.child(tip(
+                        el().key(format!("tree-output-restore-{idx}"))
+                            .role("button")
+                            .label(format!("Restore work item from {fname}"))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .hover_fill(accent.alpha(0.22))
+                            .on_press(move |s: &mut State| {
+                                s.restore_work_item_from_output(rec_id_restore.clone());
+                            })
+                            .child(text("Restore").font(type_::MONO_CAPTION).color(accent)),
+                        tips,
+                        "Restore the work item (or full upstream chain) snapshot that generated this output",
+                    ));
+                }
+                out_row = out_row.child(tip(
+                    el().key(format!("tree-output-del-{idx}"))
+                        .role("button")
+                        .label(format!("Delete output {fname}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(5.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(t.control_track)
+                        .hover_fill(danger.alpha(0.24))
+                        .on_press(move |s: &mut State| {
+                            s.request_delete_output(rel_del.clone(), rec_del.clone());
+                        })
+                        .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                    tips,
+                    "Permanently delete this generated output from disk and Outputs history",
+                ));
+                outputs_section = outputs_section.child(out_row);
+            }
+        }
+    }
+    tree = tree.child(outputs_section);
+
+    tree
+}

@@ -254,201 +254,12 @@ pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory
 /// Hub tag) or Transformers `architectures` / `model_type` (from `config.json`) to a supported
 /// `(ModelCategory, ModelAdapter)`.
 pub fn adapter_from_pipeline_class(class_name: &str) -> Option<(ModelCategory, ModelAdapter)> {
-    let trimmed = class_name.trim();
-    let stripped = trimmed
-        .strip_prefix("diffusers:")
-        .or_else(|| trimmed.strip_prefix("transformers:"))
-        .unwrap_or(trimmed);
-    let lower = stripped.to_ascii_lowercase();
-    match lower.as_str() {
-        // Image pipelines
-        "flux2kleinkvpipeline" | "flux2kleinpipeline" => {
-            Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2KleinKv))
-        }
-        "flux2pipeline" | "flux2img2imgpipeline" => {
-            Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2Dev))
-        }
-        "fluxpipeline"
-        | "fluximg2imgpipeline"
-        | "fluxkontextpipeline"
-        | "fluxfillpipeline"
-        | "fluxinpaintpipeline" => Some((ModelCategory::ImageGeneration, ModelAdapter::Flux1)),
-        "ideogram46pipeline" => Some((ModelCategory::ImageGeneration, ModelAdapter::Ideogram46)),
-        "qwenimageeditpluspipeline" | "qwenimageeditpipeline" => {
-            Some((ModelCategory::ImageGeneration, ModelAdapter::QwenImageEdit))
-        }
-        "qwenimage21pipeline" | "qwenimagepipeline" | "qwenimageimg2imgpipeline" => {
-            Some((ModelCategory::ImageGeneration, ModelAdapter::QwenImage))
-        }
-        "zimagepipeline" | "zimageimg2imgpipeline" => {
-            Some((ModelCategory::ImageGeneration, ModelAdapter::ZImage))
-        }
-        "hidreamimagepipeline" => Some((ModelCategory::ImageGeneration, ModelAdapter::HiDreamI1)),
-        "stablediffusion3pipeline"
-        | "stablediffusion3img2imgpipeline"
-        | "stablediffusion3inpaintpipeline" => {
-            Some((ModelCategory::ImageGeneration, ModelAdapter::Sd35))
-        }
-        "stablediffusionxlpipeline"
-        | "stablediffusionxlimg2imgpipeline"
-        | "stablediffusionxlinpaintpipeline" => {
-            Some((ModelCategory::ImageGeneration, ModelAdapter::Sdxl))
-        }
-        "stablediffusionpipeline"
-        | "stablediffusionimg2imgpipeline"
-        | "stablediffusioninpaintpipeline" => {
-            Some((ModelCategory::ImageGeneration, ModelAdapter::Sd15))
-        }
-        // Video pipelines
-        "wanimagetovideopipeline" | "wanpipeline" | "wanvacepipeline" => {
-            Some((ModelCategory::VideoGeneration, ModelAdapter::Wan22))
-        }
-        "minimaxh3modularpipeline" | "minimaxh3blocks" => {
-            Some((ModelCategory::VideoGeneration, ModelAdapter::MiniMaxH3))
-        }
-        "ltx2pipeline"
-        | "ltx2imagetovideopipeline"
-        | "ltxpipeline"
-        | "ltximagetovideopipeline"
-        | "ltxconditionpipeline" => Some((ModelCategory::VideoGeneration, ModelAdapter::LtxVideo)),
-        "hunyuanvideo15pipeline"
-        | "hunyuanvideo15imagetovideopipeline"
-        | "hunyuanvideopipeline"
-        | "hunyuanvideoimagetovideopipeline" => {
-            Some((ModelCategory::VideoGeneration, ModelAdapter::HunyuanVideo))
-        }
-        "cogvideoxpipeline" | "cogvideoximagetovideopipeline" | "cogvideoxvideotovideopipeline" => {
-            Some((ModelCategory::VideoGeneration, ModelAdapter::CogVideoX))
-        }
-        // Audio pipelines & transformers audio models
-        "stableaudiopipeline" => Some((ModelCategory::AudioGeneration, ModelAdapter::StableAudio)),
-        "audioldm2pipeline" | "audioldmpipeline" | "musicldmpipeline" => {
-            Some((ModelCategory::AudioGeneration, ModelAdapter::AudioLdm2))
-        }
-        "musicgenforconditionalgeneration"
-        | "musicgenmelodyforconditionalgeneration"
-        | "musicgen"
-        | "musicgen_melody" => Some((ModelCategory::AudioGeneration, ModelAdapter::MusicGen)),
-        "barkmodel" | "bark" => Some((ModelCategory::AudioGeneration, ModelAdapter::Bark)),
-        _ => None,
-    }
+    crate::models::adapter_from_pipeline_class(class_name)
 }
 
-/// Strictly matches a repo ID against ligma's supported image, video, and audio model families
-/// (no blind fallback). Used for HF Hub search filtering and for cached models that do not
-/// ship a standard `model_index.json` (such as GGUF diffusion quants or V2A Foley repos).
+/// Strictly matches a repo ID against ligma's supported image, video, and audio model families.
 pub fn detect_supported_repo_id(repo_id: &str) -> Option<(ModelCategory, ModelAdapter)> {
-    let lower = repo_id.to_ascii_lowercase();
-    // Audio (checked before video so `HunyuanVideo-Foley` routes to Audio).
-    if lower.contains("mmaudio") {
-        return Some((ModelCategory::AudioGeneration, ModelAdapter::MmAudio));
-    }
-    if lower.contains("foley") {
-        return Some((ModelCategory::AudioGeneration, ModelAdapter::HunyuanFoley));
-    }
-    if lower.contains("tangoflux") {
-        return Some((ModelCategory::AudioGeneration, ModelAdapter::TangoFlux));
-    }
-    if lower.contains("stable-audio") || lower.contains("stable_audio") {
-        return Some((ModelCategory::AudioGeneration, ModelAdapter::StableAudio));
-    }
-    if lower.contains("audioldm") || lower.contains("musicldm") {
-        return Some((ModelCategory::AudioGeneration, ModelAdapter::AudioLdm2));
-    }
-    if lower.contains("musicgen") {
-        return Some((ModelCategory::AudioGeneration, ModelAdapter::MusicGen));
-    }
-    if lower.contains("suno/bark") || lower.contains("/bark-") || lower.ends_with("/bark") {
-        return Some((ModelCategory::AudioGeneration, ModelAdapter::Bark));
-    }
-
-    // Video
-    if lower.contains("minimax-h3")
-        || lower.contains("minimax_h3")
-        || lower.contains("minimaxh3")
-        || (lower.contains("minimax") && lower.contains("h3"))
-    {
-        return Some((ModelCategory::VideoGeneration, ModelAdapter::MiniMaxH3));
-    }
-    if lower.contains("wan2") || lower.contains("wan-ai/wan") {
-        return Some((ModelCategory::VideoGeneration, ModelAdapter::Wan22));
-    }
-    if lower.contains("ltx-2")
-        || lower.contains("ltx2")
-        || lower.contains("ltx-video")
-        || lower.contains("ltx_video")
-    {
-        return Some((ModelCategory::VideoGeneration, ModelAdapter::LtxVideo));
-    }
-    if lower.contains("hunyuanvideo") || lower.contains("hunyuan-video") {
-        return Some((ModelCategory::VideoGeneration, ModelAdapter::HunyuanVideo));
-    }
-    if lower.contains("cogvideo") {
-        return Some((ModelCategory::VideoGeneration, ModelAdapter::CogVideoX));
-    }
-
-    // Image
-    if lower.contains("ideogram-4.6")
-        || lower.contains("ideogram_4.6")
-        || lower.contains("ideogram")
-    {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::Ideogram46));
-    }
-    if lower.contains("qwen-image-edit") || lower.contains("qwen_image_edit") {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::QwenImageEdit));
-    }
-    if lower.contains("qwen-image") || lower.contains("qwen_image") {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::QwenImage));
-    }
-    if lower.contains("z-image") || lower.contains("z_image") || lower.contains("zimage") {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::ZImage));
-    }
-    if lower.contains("hidream") {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::HiDreamI1));
-    }
-    if lower.contains("flux.2") || lower.contains("flux2") || lower.contains("flux-2") {
-        if lower.contains("klein") {
-            return Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2KleinKv));
-        }
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2Dev));
-    }
-    if lower.contains("flux.1")
-        || lower.contains("flux1")
-        || lower.contains("flux-1")
-        || lower.contains("kontext")
-        || lower.contains("/flux-")
-    {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::Flux1));
-    }
-    if lower.contains("stable-diffusion-3")
-        || lower.contains("sd3.5")
-        || lower.contains("sd35")
-        || lower.contains("sd3-")
-    {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::Sd35));
-    }
-    if lower.contains("sdxl")
-        || lower.contains("realvisxl")
-        || lower.contains("juggernaut-xl")
-        || lower.contains("juggernautxl")
-        || lower.contains("animagine-xl")
-        || lower.contains("pony-diffusion")
-        || lower.contains("xl-base")
-        || lower.contains("xl-turbo")
-    {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::Sdxl));
-    }
-    if lower.contains("stable-diffusion-v1")
-        || lower.contains("sd-v1")
-        || lower.contains("sd1.5")
-        || lower.contains("sd15")
-        || lower.contains("dreamshaper")
-        || lower.contains("realistic_vision")
-    {
-        return Some((ModelCategory::ImageGeneration, ModelAdapter::Sd15));
-    }
-
-    None
+    crate::models::detect_supported_repo_id(repo_id)
 }
 
 #[derive(Default)]
@@ -470,7 +281,12 @@ fn resolve_cached_model_support(
         if let Some((cat, adapter)) = adapter_from_pipeline_class(cls) {
             return (override_cat.unwrap_or(cat), true, Some(adapter));
         }
-        // Known Diffusers repo whose pipeline class has no adapter in ligma.
+        // Fall through to strict repo-ID detection for custom subclasses / `ModularPipeline`
+        // (e.g., `MiniMax-H3`, community wrappers) while still rejecting unsupported architectures
+        // like AuraFlow or Kandinsky.
+        if let Some((cat, adapter)) = detect_supported_repo_id(repo_id) {
+            return (override_cat.unwrap_or(cat), true, Some(adapter));
+        }
         let fallback_cat = override_cat.unwrap_or_else(|| classify_model(repo_id, snapshot_files));
         return (fallback_cat, false, None);
     }
@@ -798,18 +614,20 @@ fn is_selectable_gguf_entry(rel_path: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    if file_name.starts_with("mmproj") {
+    if file_name.contains("mmproj") {
         return false;
     }
     // For multi-shard GGUF files (`*-00001-of-00002.gguf`), only expose shard 00001
     // because llama-server automatically loads subsequent shards from the same folder.
+    // Slice raw UTF-8 bytes so multi-byte filenames before `-of-` can never panic.
+    let bytes = file_name.as_bytes();
     if let Some(idx) = file_name.find("-of-")
         && idx >= 6
     {
-        let shard_prefix = &file_name[idx - 6..idx];
-        if shard_prefix.starts_with('-')
-            && shard_prefix[1..].bytes().all(|b| b.is_ascii_digit())
-            && shard_prefix != "-00001"
+        let shard_prefix = &bytes[idx - 6..idx];
+        if shard_prefix[0] == b'-'
+            && shard_prefix[1..].iter().all(u8::is_ascii_digit)
+            && shard_prefix != b"-00001"
         {
             return false;
         }

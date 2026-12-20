@@ -77,8 +77,8 @@ pub fn default_hf_home() -> PathBuf {
     {
         return PathBuf::from(hf_home);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".cache").join("huggingface");
+    if let Some(home) = crate::config::user_home_dir() {
+        return home.join(".cache").join("huggingface");
     }
     PathBuf::from(".cache").join("huggingface")
 }

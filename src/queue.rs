@@ -67,6 +67,10 @@ pub enum QueueError {
         referenced_by: String,
         missing_id: String,
     },
+    MissingOutputRecord {
+        referenced_by: String,
+        missing_output_id: String,
+    },
     CycleDetected(Vec<String>),
 }
 
@@ -80,6 +84,13 @@ impl fmt::Display for QueueError {
             } => write!(
                 f,
                 "work item `{referenced_by}` references missing upstream work item `{missing_id}`"
+            ),
+            QueueError::MissingOutputRecord {
+                referenced_by,
+                missing_output_id,
+            } => write!(
+                f,
+                "work item `{referenced_by}` references deleted output `{missing_output_id}` — remove or replace that input before running"
             ),
             QueueError::CycleDetected(ids) => {
                 write!(
@@ -241,44 +252,50 @@ pub fn plan_execution_with_history(
         return Err(QueueError::CycleDetected(stuck));
     }
 
-    let resolve_list = |inputs: &[WorkInput]| -> Vec<ResolvedInput> {
-        let mut out = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            match input {
-                WorkInput::AssetFile { path, role } => out.push(ResolvedInput {
-                    path: path.clone(),
-                    role: *role,
-                    from_work_item: None,
-                }),
-                WorkInput::WorkItemOutput { work_item_id, role } => {
-                    if let Some((_, upstream)) = by_id.get(work_item_id.as_str()) {
-                        out.push(ResolvedInput {
-                            path: upstream.output_path.clone(),
-                            role: *role,
-                            from_work_item: Some(work_item_id.clone()),
-                        });
+    let resolve_list =
+        |owner_id: &str, inputs: &[WorkInput]| -> Result<Vec<ResolvedInput>, QueueError> {
+            let mut out = Vec::with_capacity(inputs.len());
+            for input in inputs {
+                match input {
+                    WorkInput::AssetFile { path, role } => out.push(ResolvedInput {
+                        path: path.clone(),
+                        role: *role,
+                        from_work_item: None,
+                    }),
+                    WorkInput::WorkItemOutput { work_item_id, role } => {
+                        if let Some((_, upstream)) = by_id.get(work_item_id.as_str()) {
+                            out.push(ResolvedInput {
+                                path: upstream.output_path.clone(),
+                                role: *role,
+                                from_work_item: Some(work_item_id.clone()),
+                            });
+                        }
                     }
-                }
-                WorkInput::OutputRef { output_id, role } => {
-                    if let Some(rec) = output_history.iter().find(|r| r.id == *output_id) {
-                        out.push(ResolvedInput {
-                            path: rec.path.clone(),
-                            role: *role,
-                            from_work_item: None,
-                        });
+                    WorkInput::OutputRef { output_id, role } => {
+                        if let Some(rec) = output_history.iter().find(|r| r.id == *output_id) {
+                            out.push(ResolvedInput {
+                                path: rec.path.clone(),
+                                role: *role,
+                                from_work_item: None,
+                            });
+                        } else {
+                            return Err(QueueError::MissingOutputRecord {
+                                referenced_by: owner_id.to_owned(),
+                                missing_output_id: output_id.clone(),
+                            });
+                        }
                     }
                 }
             }
-        }
-        out
-    };
+            Ok(out)
+        };
 
     let mut steps = Vec::with_capacity(ordered_ids.len());
     for id in ordered_ids {
         let (_, item) = by_id[id];
-        let resolved_inputs = resolve_list(&item.inputs);
+        let resolved_inputs = resolve_list(&item.id, &item.inputs)?;
         let audio_resolved_inputs = if item.audio.enabled {
-            resolve_list(&item.audio.inputs)
+            resolve_list(&item.id, &item.audio.inputs)?
         } else {
             Vec::new()
         };
@@ -346,11 +363,27 @@ pub fn annotate_unchanged_steps(
                         .as_ref()
                         .map(|s| s.local_llm.model_id.as_str())
                         .unwrap_or("");
+                    let prior_vision_enabled = r
+                        .system_snapshot
+                        .as_ref()
+                        .map(|s| s.vision_llm.enabled)
+                        .unwrap_or(false);
+                    let prior_vision_model = r
+                        .system_snapshot
+                        .as_ref()
+                        .map(|s| s.vision_llm.model_id.as_str())
+                        .unwrap_or("");
+                    let has_inputs = !step.item.inputs.is_empty();
                     let llm_unchanged = !uses_prompt
                         || (prior_llm_enabled == system.local_llm.enabled
                             && (!system.local_llm.enabled
                                 || prior_llm_model == system.local_llm.model_id.as_str()));
+                    let vision_unchanged = !has_inputs
+                        || (prior_vision_enabled == system.vision_llm.enabled
+                            && (!system.vision_llm.enabled
+                                || prior_vision_model == system.vision_llm.model_id.as_str()));
                     llm_unchanged
+                        && vision_unchanged
                         && r.work_item_snapshot.matches_prior_run(&step.item)
                         && project_root.join(&r.path).is_file()
                 })

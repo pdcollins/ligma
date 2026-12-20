@@ -10,11 +10,15 @@ from ..common import (
     apply_offload,
     apply_vae_memory_opts,
     configure_torch_runtime,
+    inputs_by_role,
+    load_reference_image,
     maybe_load_lora,
-    maybe_resize_output,
+    opt_float,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_prompt_text,
+    save_generated_images,
 )
 
 
@@ -71,13 +75,16 @@ def run_item(
 
     tuning = item.get("tuning", {})
     prompt = resolve_prompt_text(project_root, item)
+    max_dim = int(tuning.get("max_reference_dim") or system.get("max_reference_dim", 1024))
+    ref_paths = inputs_by_role(project_root, resolved_inputs, "reference")
+    references = [load_reference_image(p, max_dim=max_dim, align=16) for p in ref_paths]
 
-    steps = int(tuning.get("steps", 28))
-    guidance = float(4.0 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
-    width = int(tuning.get("width", 1024))
-    height = int(tuning.get("height", 1024))
-    seed = int(tuning.get("seed", 42))
-    num_images = int(tuning.get("num_images_per_prompt", 1))
+    steps = opt_int(tuning, "steps", 28)
+    guidance = opt_float(tuning, "guidance_scale", 4.0)
+    width = opt_int(tuning, "width", 1024)
+    height = opt_int(tuning, "height", 1024)
+    seed = opt_int(tuning, "seed", 42)
+    num_images = max(1, opt_int(tuning, "num_images_per_prompt", 1))
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
         if is_cancelled():
@@ -86,21 +93,23 @@ def run_item(
         return cb_kwargs
 
     gen = torch.Generator("cpu").manual_seed(seed)
-    with torch.inference_mode():
-        result = pipe(
-            prompt=prompt,
-            height=height,
-            width=width,
-            num_inference_steps=steps,
-            guidance_scale=guidance,
-            num_images_per_prompt=num_images,
-            generator=gen,
-            callback_on_step_end=step_cb,
-            callback_on_step_end_tensor_inputs=["latents"],
-        )
+    call_kwargs: dict[str, Any] = {
+        "prompt": prompt,
+        "height": height,
+        "width": width,
+        "num_inference_steps": steps,
+        "guidance_scale": guidance,
+        "num_images_per_prompt": num_images,
+        "generator": gen,
+        "callback_on_step_end": step_cb,
+        "callback_on_step_end_tensor_inputs": ["latents"],
+    }
+    if references:
+        call_kwargs["image"] = references[0] if len(references) == 1 else references
 
-    img = maybe_resize_output(result.images[0].convert("RGB"), tuning)
+    with torch.inference_mode():
+        result = pipe(**call_kwargs)
+
     out_path = project_root / str(item["output_path"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path)
-    return out_path
+    saved = save_generated_images(list(result.images), out_path, tuning)
+    return saved if len(saved) > 1 else saved[0]

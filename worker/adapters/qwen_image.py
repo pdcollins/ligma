@@ -13,10 +13,13 @@ from ..common import (
     inputs_by_role,
     load_reference_image,
     maybe_load_lora,
-    maybe_resize_output,
+    opt_float,
+    opt_int,
     pick_device,
     pick_dtype,
+    resolve_gguf_source,
     resolve_prompt_text,
+    save_generated_images,
 )
 
 
@@ -41,8 +44,9 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         except Exception:
             pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
     else:
-        gguf_file = tuning.get("gguf_file")
-        if gguf_file:
+        default_base = "Qwen/Qwen-Image-2512" if "2512" in model_id.lower() else "Qwen/Qwen-Image"
+        gguf_path, base_repo = resolve_gguf_source(model_id, tuning.get("gguf_file"), default_base)
+        if gguf_path:
             from diffusers import (
                 GGUFQuantizationConfig,
                 QwenImagePipeline,
@@ -50,14 +54,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             )
 
             transformer = QwenImageTransformer2DModel.from_single_file(
-                str(gguf_file),
+                gguf_path,
                 quantization_config=GGUFQuantizationConfig(compute_dtype=dtype),
                 torch_dtype=dtype,
-                config=model_id,
+                config=base_repo,
                 subfolder="transformer",
             )
             pipe = QwenImagePipeline.from_pretrained(
-                model_id, transformer=transformer, torch_dtype=dtype
+                base_repo, transformer=transformer, torch_dtype=dtype
             )
         else:
             try:
@@ -93,11 +97,11 @@ def run_item(
     max_dim = int(tuning.get("max_reference_dim") or system.get("max_reference_dim", 1024))
     ref_paths = inputs_by_role(project_root, resolved_inputs, "reference")
 
-    steps = int(tuning.get("steps", 40))
-    width = int(tuning.get("width", 1024))
-    height = int(tuning.get("height", 1024))
-    seed = int(tuning.get("seed", 42))
-    num_images = int(tuning.get("num_images_per_prompt", 1))
+    steps = opt_int(tuning, "steps", 40)
+    width = opt_int(tuning, "width", 1024)
+    height = opt_int(tuning, "height", 1024)
+    seed = opt_int(tuning, "seed", 42)
+    num_images = max(1, opt_int(tuning, "num_images_per_prompt", 1))
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
         if is_cancelled():
@@ -121,17 +125,13 @@ def run_item(
         if ref_paths:
             refs = [load_reference_image(p, max_dim=max_dim, align=16) for p in ref_paths]
             call_kwargs["image"] = refs[0] if len(refs) == 1 else refs
-        if tuning.get("guidance_scale") is not None:
-            call_kwargs["guidance_scale"] = float(tuning["guidance_scale"])
     else:
         call_kwargs["negative_prompt"] = neg
-        call_kwargs["true_cfg_scale"] = float(tuning.get("true_cfg_scale") or 4.0)
+        call_kwargs["true_cfg_scale"] = opt_float(tuning, "true_cfg_scale", 4.0)
 
     with torch.inference_mode():
         result = pipe(**call_kwargs)
 
-    img = maybe_resize_output(result.images[0].convert("RGB"), tuning)
     out_path = project_root / str(item["output_path"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path)
-    return out_path
+    saved = save_generated_images(list(result.images), out_path, tuning)
+    return saved if len(saved) > 1 else saved[0]

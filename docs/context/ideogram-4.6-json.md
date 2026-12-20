@@ -10,7 +10,7 @@ Exact JSON schemas, validation constraints, and NL→JSON system prompt for `ide
 | Reusable layout across a batch (posters/cards) | **T2I JSON** | Keep `bbox` + `style_description` fixed while swapping `desc`/`text` |
 | Simple single-change image edit | **Plain text** (or `instruction_caption` JSON) | Plain EN/ZH works well; use `instruction_caption` JSON if edits drift |
 
-> **Serialization rule:** Pass `prompt=json.dumps(payload, ensure_ascii=False)` directly with **no Markdown code fences** and total length **≤ 10,000 chars**. Missing required keys causes the model to fall back to plain-text parsing.
+> **Serialization rule:** Pass compact JSON (`json.dumps(payload, ensure_ascii=False, separators=(",", ":"))`) directly with **no Markdown code fences**, exact canonical key ordering, and total compact length **≤ 4,500 chars** (so `Ideogram46Pipeline`'s hard 2,048-token Qwen3-VL budget never raises `ValueError`). Missing required keys causes the model to fall back to plain-text parsing.
 
 ## 1. Text-to-Image JSON Schema
 

@@ -11,7 +11,11 @@ from ..common import (
     apply_vae_memory_opts,
     configure_torch_runtime,
     inputs_by_role,
+    load_image_or_video_frame,
     maybe_load_lora,
+    mux_video_and_audio,
+    opt_float,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_audio_negative_prompt,
@@ -20,12 +24,13 @@ from ..common import (
     save_wav,
     target_audio_duration,
     to_uint8_pil,
+    trim_audio_leading_frame,
 )
 
 
 def _is_ltx2(model_id: str) -> bool:
     lower = model_id.lower()
-    return "ltx-2" in lower or "ltx2" in lower
+    return "ltx-2" in lower or "ltx2" in lower or "ltx_2" in lower
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
@@ -79,13 +84,13 @@ def run_item(
         "blurry, distorted, low quality, worst quality, deformed, shaky"
     )
 
-    width = int(tuning.get("width", 768))
-    height = int(tuning.get("height", 512))
-    num_frames = int(tuning.get("num_frames", 121))
-    steps = int(tuning.get("steps", 30))
-    fps = int(tuning.get("fps", 24))
-    seed = int(tuning.get("seed", 42))
-    guidance = float(3.0 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
+    width = opt_int(tuning, "width", 768)
+    height = opt_int(tuning, "height", 512)
+    num_frames = opt_int(tuning, "num_frames", 121)
+    steps = opt_int(tuning, "steps", 30)
+    fps = opt_int(tuning, "fps", 24)
+    seed = opt_int(tuning, "seed", 42)
+    guidance = opt_float(tuning, "guidance_scale", 3.0)
 
     first_paths = inputs_by_role(project_root, resolved_inputs, "first_frame")
     if not first_paths:
@@ -113,8 +118,9 @@ def run_item(
 
     active_pipe = pipe
     if first_paths:
-        with Image.open(first_paths[0]) as im:
-            call_kwargs["image"] = im.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+        call_kwargs["image"] = load_image_or_video_frame(
+            first_paths[0], size=(width, height), which="last"
+        )
         if is_ltx2:
             from diffusers import LTX2ImageToVideoPipeline
 
@@ -141,33 +147,66 @@ def run_item(
             video_arr, audio_arr = out[0], None
 
         drop_first = bool(tuning.get("drop_first_frame", False))
-        if audio_arr is not None and not drop_first:
-            try:
-                from diffusers.pipelines.ltx2.export_utils import encode_video
-
-                sample_rate = getattr(
-                    getattr(active_pipe, "vocoder", None), "config", None
-                )
-                sr = int(getattr(sample_rate, "output_sampling_rate", 24000))
-                audio_tensor = (
-                    audio_arr[0].float().cpu()
-                    if hasattr(audio_arr[0], "float")
-                    else audio_arr[0]
-                )
-                encode_video(
-                    video_arr[0],
-                    fps=float(fps),
-                    audio=audio_tensor,
-                    audio_sample_rate=sr,
-                    output_path=str(out_path),
-                )
-                return out_path
-            except Exception:
-                pass
-
         frames = [to_uint8_pil(f) for f in video_arr[0]]
         if drop_first and len(frames) > 1:
             frames = frames[1:]
+
+        if audio_arr is not None:
+            import numpy as np
+
+            sample_rate = getattr(getattr(active_pipe, "vocoder", None), "config", None)
+            sr = int(getattr(sample_rate, "output_sampling_rate", 24000))
+            if not drop_first:
+                try:
+                    from diffusers.pipelines.ltx2.export_utils import encode_video
+
+                    audio_tensor = (
+                        audio_arr[0].float().cpu()
+                        if hasattr(audio_arr[0], "float")
+                        else audio_arr[0]
+                    )
+                    encode_video(
+                        video_arr[0],
+                        fps=float(fps),
+                        audio=audio_tensor,
+                        audio_sample_rate=sr,
+                        output_path=str(out_path),
+                    )
+                    return out_path
+                except Exception:
+                    pass
+
+            # Reliable FFmpeg mux fallback (and audio-trimmed path when `drop_first_frame=True`)
+            # so synchronized stereo audio is preserved instead of silently dropped.
+            tmp_vid = out_path.with_name(f".{out_path.stem}.ltx_vid.mp4")
+            tmp_wav = out_path.with_name(f".{out_path.stem}.ltx_aud.wav")
+            try:
+                export_to_video(frames, str(tmp_vid), fps=fps)
+                wav_arr = (
+                    audio_arr[0].detach().float().cpu().numpy()
+                    if hasattr(audio_arr[0], "detach")
+                    else np.asarray(audio_arr[0], dtype=np.float32)
+                )
+                if drop_first:
+                    wav_arr = trim_audio_leading_frame(wav_arr, sr, float(fps))
+                save_wav(tmp_wav, wav_arr, sr)
+                mux_video_and_audio(
+                    video_path=tmp_vid,
+                    audio_path=tmp_wav,
+                    out_path=out_path,
+                    mix_mode="replace",
+                    gain_db=0.0,
+                    video_has_audio=False,
+                )
+                return out_path
+            finally:
+                for p in (tmp_vid, tmp_wav):
+                    try:
+                        if p.exists():
+                            p.unlink()
+                    except OSError:
+                        pass
+
         export_to_video(frames, str(out_path), fps=fps)
         return out_path
 

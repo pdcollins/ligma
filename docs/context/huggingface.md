@@ -1,66 +1,31 @@
-# Hugging Face Hub & Auth (`huggingface_hub`)
+# Hugging Face Auth, Cache Scanning & Hub Downloads (`src/hf/`)
 
-Status: **planned** (not wired in code yet). Used to authenticate users and pull FLUX, WAN, and GGUF prompt-expansion models.
+Shipped pure-Rust Hugging Face subsystem (`src/hf/{auth.rs, cache.rs, hub.rs, suggested.rs}`) running all network/disk I/O off the Rune UI thread.
 
-## Install (Python worker `.venv`)
+## Authentication (`src/hf/auth.rs`)
 
-```sh
-pip install -U "huggingface_hub[cli]"
-```
+- **Keychain storage:** Uses `rune::credentials::Credentials::system()` under service `"ligma.huggingface"` / key `"token"`.
+- **Token resolution order:**
+  1. OS Keychain (`ligma.huggingface`)
+  2. `HF_TOKEN` environment variable
+  3. Cached token file (`$HF_HOME/token` or `~/.cache/huggingface/token` via cross-platform `user_home_dir()`)
+- **Verification:** `GET https://huggingface.co/api/whoami-v2` via `ureq` with `Authorization: Bearer <token>`.
+- **Browser-assisted login:** Opens Hugging Face token creation page in the user's browser; never embeds credentials in `config.json` or `project.json`.
 
-## CLI quick commands
+## Local Cache Scanning & Compatibility (`src/hf/cache.rs` + `src/models.rs`)
 
-```sh
-hf auth login                       # interactive login (saves to $HF_HOME/token)
-hf auth whoami                      # verify active user
-hf download <org>/<repo>            # pull model snapshot to cache
-hf download <org>/<repo> --token "$HF_TOKEN"
-```
+- **Hub root:** `resolve_hf_hub_dir(config.hf_cache_dir)` (`override/hub` → `$HF_HOME/hub` → `~/.cache/huggingface/hub`).
+- **Folder parsing:** Scans `models--<org>--<repo>` directories, resolves symlinked `blobs/` sizes accurately without double-counting, and collects selectable `.gguf` files (excluding `*mmproj*.gguf` projectors using UTF-8-safe byte checks).
+- **Adapter & category detection:**
+  1. Inspects `model_index.json` / `modular_model_index.json` `_class_name` → `models::adapter_from_pipeline_class()`.
+  2. Inspects `config.json` `architectures` / `model_type` (e.g., `MusicGen`, `Bark`).
+  3. Falls through to strict `models::detect_supported_repo_id()` (GGUF diffusion, V2A Foley, `ModularPipeline` like `MiniMax-H3`, custom subclasses).
+  4. Non-empty `.gguf` files → `ModelCategory::LocalInference` (`llama-server`).
+- **Multi-capability models:** `supported_categories` populates `[VideoGeneration, AudioGeneration]` for `MiniMax-H3` and `LTX-2.x` (`Vid+Aud` badge).
+- **Incomplete download detection:** Detects unresolved `.incomplete` blobs (ignoring superseded ones whose completed blob exists) and missing weight shards (`incomplete: true`), showing an `Incomplete · Resume` action and pruning stale `.incomplete` files on completion.
 
-## Desktop auth strategy (ligma)
+## Hub Search, Downloads & Suggested Models (`src/hf/hub.rs`, `src/hf/suggested.rs`)
 
-1. **v1 (simplest): User Access Token**
-   - User creates a fine-grained read token at `huggingface.co/settings/tokens` and pastes it into ligma.
-   - Store in OS keychain via Rune's `rune::credentials::Credentials::system()` (macOS Keychain / Linux Secret Service; auto-uses in-memory store in headless runs).
-   - **Never** call `Credentials` on the UI thread (blocks / may prompt); call inside `rune::task::spawn` or `Latest::request`.
-   - Pass token to the Python worker via `HF_TOKEN` env var or JSONL stdin — **never** as a CLI arg (avoids leaking in `ps`).
-2. **v2 (best UX): OAuth 2.0 + PKCE (Public App)**
-   - Register a public OAuth app (no client secret) with loopback redirect `http://127.0.0.1:<port>/callback`.
-   - Flow: generate `code_verifier` + S256 `code_challenge` -> open `https://huggingface.co/oauth/authorize` -> catch `code` on loopback server -> `POST https://huggingface.co/oauth/token` with `grant_type=authorization_code`, `client_id`, `code`, `redirect_uri`, `code_verifier`.
-   - Save `access_token` in `Credentials::system()`.
-
-## Python SDK snippets
-
-```python
-from huggingface_hub import HfApi, login, snapshot_download
-
-# Verify token without writing to disk:
-info = HfApi(token=token).whoami()
-
-# Pull full model repo (uses HF_TOKEN env var or cached login):
-local_dir = snapshot_download(
-    repo_id="black-forest-labs/FLUX.1-schnell",
-    ignore_patterns=["*.pt", "*.bin"],  # keep safetensors only when desired
-    # token=token,  # optional if HF_TOKEN env var is set
-)
-
-# Persist token only if user explicitly opts in:
-# login(token=token)
-```
-
-For single-file GGUF downloads:
-```python
-from huggingface_hub import hf_hub_download
-
-gguf_path = hf_hub_download(
-    repo_id="<org>/<model-GGUF>",
-    filename="<model>.Q4_K_M.gguf",
-)
-```
-
-## Notes & error handling
-
-- `HF_HOME` overrides cache dir (default `~/.cache/huggingface`).
-- Never commit tokens, `HF_HOME`, or downloaded weights to Git.
-- Handle gated/private repos (`401`/`403` / `GatedRepoError`) by prompting the user to sign in and accept the model license on huggingface.co.
-- Rust alternative (only if pulling GGUFs without Python later): `hf-hub` crate.
+- **Search (`GET /api/models`):** Debounced via `rune::Latest`, defaults to `Supported only` (`classify_hub_model()`), and supports category filters (`Image`, `Video`, `Audio`, `Text`).
+- **Downloads:** Prefers `hf download` CLI (streaming `tqdm` progress and honoring cooperative cancellation), with a pure-Rust `ureq` HTTP fallback featuring read timeouts, URL path-segment encoding, `validate_bundle_rel_path`, `.part` temp files, and `written == expected_len` verification.
+- **Suggested Models (`src/hf/suggested.rs`):** Curated ungated starter models across `Unsupported`, `LowVram`, `MidVram`, `HighVram`, and `Workstation` tiers covering Image, Video (`LTX-Video`, `Wan2.2-TI2V-5B-Diffusers`, `CogVideoX-2b`), Audio (`AudioLDM 2`, `MusicGen`, `MMAudio`, `TangoFlux`), Text LLM (`Qwen3-*-GGUF`), and Vision I2T (`Qwen2.5-VL-7B-Instruct-GGUF`).

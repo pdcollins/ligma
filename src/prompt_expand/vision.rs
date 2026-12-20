@@ -1,0 +1,621 @@
+//! Vision LLM (Image-to-Text via `llama-server --mmproj`) reference captioning,
+//! recursive multimodal projector discovery, and Phase 0 batch execution.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crate::hf::cache::resolve_cached_gguf_path;
+use crate::project::{ModelAdapter, VisionLlmConfig, WorkItem};
+use crate::queue::PlannedStep;
+
+use super::guides::{ChatResponse, clean_llm_output};
+use super::server::{ManagedServer, pick_free_loopback_port, spawn_llama_server, wait_for_health};
+use super::{ExpansionFailure, VisionDescribeEvent};
+
+fn collect_mmproj_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_mmproj_recursive(&p, depth + 1, out);
+        } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("mmproj") && lower.ends_with(".gguf") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+/// Locates a multimodal projector (`*mmproj*.gguf`) for a Vision GGUF model, recursively
+/// scanning Hugging Face cache snapshots and nested subdirectories.
+pub fn resolve_cached_mmproj_path(
+    hf_hub_dir: &Path,
+    model_id: &str,
+    explicit: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if direct.is_file() {
+        if let Some(parent) = direct.parent() {
+            search_dirs.push(parent.to_path_buf());
+        }
+    } else if direct.is_dir() {
+        search_dirs.push(direct.to_path_buf());
+    } else {
+        let folder = format!("models--{}", trimmed.replace('/', "--"));
+        let snapshots = hf_hub_dir.join(folder).join("snapshots");
+        if let Ok(entries) = std::fs::read_dir(&snapshots) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    search_dirs.push(entry.path());
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in search_dirs {
+        collect_mmproj_recursive(&dir, 0, &mut candidates);
+    }
+    candidates.sort_by_key(|p| {
+        let lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower.contains("bf16") {
+            0
+        } else if lower.contains("f16") {
+            1
+        } else if lower.contains("q8") {
+            2
+        } else {
+            3
+        }
+    });
+    candidates.into_iter().next()
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return Err("invalid base64 character".to_owned()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn image_file_to_data_uri(path: &Path) -> Result<String, ExpansionFailure> {
+    let bytes = std::fs::read(path).map_err(|e| ExpansionFailure {
+        summary: format!("Failed to read reference image `{}`: {e}", path.display()),
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    };
+    Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+}
+
+fn vision_anchor_label(adapter: ModelAdapter, ref_idx: usize, role_label: &str) -> String {
+    let role_lower = role_label.to_ascii_lowercase();
+    if role_lower.contains("first") {
+        return "First Frame".to_owned();
+    }
+    if role_lower.contains("last") {
+        return "Last Frame".to_owned();
+    }
+    match adapter {
+        ModelAdapter::QwenImageEdit => format!("Picture {}", ref_idx + 1),
+        ModelAdapter::Ideogram46 => format!("image {}", ref_idx + 1),
+        ModelAdapter::MiniMaxH3 => format!("<Picture {}>", ref_idx + 1),
+        _ => format!("Reference {}", ref_idx + 1),
+    }
+}
+
+/// Builds distilled, target-model-specific & role-aware system + user instructions for the
+/// Vision I2T model so generated reference descriptions integrate cleanly downstream.
+pub fn build_vision_describe_messages(
+    adapter: ModelAdapter,
+    ref_idx: usize,
+    role_label: &str,
+) -> (String, String) {
+    let anchor = vision_anchor_label(adapter, ref_idx, role_label);
+    let model_guidance = match adapter {
+        ModelAdapter::Flux2KleinKv => {
+            "Target model: FLUX.2-klein (natural-language photographic/artistic prose & multi-reference editing). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
+        }
+        ModelAdapter::Flux2Dev | ModelAdapter::Flux1 => {
+            "Target model: FLUX.1 / FLUX.1-Kontext / FLUX.2-dev (natural-language photographic/artistic prose & surgical editing). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
+        }
+        ModelAdapter::Ideogram46 => {
+            "Target model: Ideogram 4.6 (high-precision layout, styling, and typography). Describe exact subject identity, color palette, surface materials, spatial framing, and transcribe any visible text or logos verbatim in quotes. Keep to 1–3 clear sentences."
+        }
+        ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => {
+            "Target model: Qwen-Image / Qwen-Image-Edit (instruction-driven editing & unified synthesis). Clearly identify the primary subject(s), distinct clothing/colors/attributes, background elements, visible text, and spatial layout so downstream instructions can anchor unambiguously. Keep to 1–3 concise sentences."
+        }
+        ModelAdapter::ZImage | ModelAdapter::Sd35 | ModelAdapter::HiDreamI1 => {
+            "Target model: modern DiT image synthesis (Z-Image / SD 3.5 / HiDream-I1). Describe the main subject, materials, color palette, lighting direction, framing, and any visible text in crisp, literal natural prose (1–3 sentences)."
+        }
+        ModelAdapter::Sdxl | ModelAdapter::Sd15 => {
+            "Target model: Stable Diffusion (SDXL / SD 1.5, strict CLIP 77-token budget). Front-load subject, medium/style, clothing/colors, and lighting in 1 ultra-compact descriptive sentence (<= 25 words) without tag-soup buzzwords."
+        }
+        ModelAdapter::Wan22 => {
+            "Target model: Wan 2.2 video synthesis (4-layer scene/subject/lighting/camera formula). Describe the subject, attire/appearance, environment, lighting mood, and camera framing/angle concisely so downstream I2V/FLF2V motion can animate naturally from this keyframe. Keep to 1–3 focused sentences."
+        }
+        ModelAdapter::HunyuanVideo | ModelAdapter::CogVideoX => {
+            "Target model: cinematic video synthesis (HunyuanVideo / CogVideoX). Describe the subject, attire/appearance, environment, lighting mood, and initial camera framing concisely so downstream motion continues naturally from this frame. Keep to 1–2 focused sentences."
+        }
+        ModelAdapter::MiniMaxH3 => {
+            "Target model: MiniMaxAI/MiniMax-H3 (omni-modal video + 32 kHz stereo audio). Describe the subject identity, clothing/materials, setting, lighting, and implied acoustic cues in concrete present-tense prose so downstream `fl2va` / `ref2va` generation maintains strict visual & sonic continuity. Keep to 1–3 concise sentences."
+        }
+        ModelAdapter::LtxVideo => {
+            "Target model: Lightricks LTX-2 / LTX-Video. Describe the subject, visible materials, setting, lighting, and camera framing concisely (1–2 sentences) in present-tense visual prose so downstream motion builds naturally from this starting frame."
+        }
+        ModelAdapter::Bark => {
+            "Target model: Suno Bark (expressive speech & narration). Briefly describe the visible speaker/character, mood, and setting in 1–2 sentences to guide spoken narration tone."
+        }
+        ModelAdapter::StableAudio
+        | ModelAdapter::AudioLdm2
+        | ModelAdapter::MusicGen
+        | ModelAdapter::MmAudio
+        | ModelAdapter::HunyuanFoley
+        | ModelAdapter::TangoFlux => {
+            "Target model: video-aligned audio generation. Describe the visual scene's implied acoustic environment, materials, surfaces, weather, and visible sound-producing actions in 1–2 concise sentences so downstream audio synthesis matches the scene."
+        }
+        ModelAdapter::VideoConcat | ModelAdapter::Mock => {
+            "Describe the main subject, appearance, colors, lighting, and setting in 1–3 clear, concrete sentences."
+        }
+    };
+
+    let system = format!(
+        "You are a precision visual reference captioner for a local AI image/video studio.\n\
+         Your job is to inspect a {role_label} image and write a compact visual description used as context for the downstream prompt.\n\
+         {model_guidance}\n\
+         Rules:\n\
+         - Output ONLY the plain description text (no headings, no bullet lists, no markdown fences, no preamble like 'This image shows').\n\
+         - Prefix cleanly with `{anchor}: ` followed immediately by concrete visible details.\n\
+         - Be faithful strictly to what is visible in the image; do not invent unseen details."
+    );
+    let user = format!(
+        "Analyze this {role_label} image (Reference #{}, label `{anchor}`) and generate the optimal visual description.",
+        ref_idx + 1
+    );
+    (system, user)
+}
+
+fn ensure_mmproj_for_local_vision(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    mmproj: Option<&Path>,
+) -> Result<(), ExpansionFailure> {
+    if mmproj.is_some() {
+        return Ok(());
+    }
+    let llm_cfg = cfg.as_local_llm_config();
+    if resolve_cached_gguf_path(hf_hub_dir, &llm_cfg.model_id, llm_cfg.gguf_file.as_deref())
+        .is_some()
+    {
+        return Err(ExpansionFailure {
+            summary: format!(
+                "No multimodal projector (*mmproj*.gguf) found for Vision model `{}`",
+                cfg.model_id
+            ),
+            details: "Vision Image-to-Text requires a vision-capable GGUF repo containing a matching `*mmproj*.gguf` projector (e.g., Qwen2.5-VL or Qwen3-VL GGUF), or an explicit `mmproj_file` path in System Config.".to_owned(),
+            exit_code: None,
+        });
+    }
+    Ok(())
+}
+
+fn request_vision_description(
+    port: u16,
+    cfg: &VisionLlmConfig,
+    image_path: &Path,
+    adapter: ModelAdapter,
+    ref_idx: usize,
+    role_label: &str,
+    server: &ManagedServer,
+) -> Result<String, ExpansionFailure> {
+    let data_uri = image_file_to_data_uri(image_path)?;
+    let (system_msg, user_msg) = build_vision_describe_messages(adapter, ref_idx, role_label);
+    let body = serde_json::json!({
+        "model": if cfg.model_id.trim().is_empty() { "local-vision-llm" } else { cfg.model_id.trim() },
+        "temperature": cfg.temperature,
+        "top_p": 0.9,
+        "min_p": 0.05,
+        "repeat_penalty": 1.05,
+        "max_tokens": cfg.max_tokens.max(64),
+        "chat_template_kwargs": { "enable_thinking": false },
+        "messages": [
+            { "role": "system", "content": system_msg },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": user_msg },
+                    { "type": "image_url", "image_url": { "url": data_uri } }
+                ]
+            }
+        ]
+    });
+
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(cfg.request_timeout_secs.max(30))))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let req_json = serde_json::to_string(&body).map_err(|e| ExpansionFailure {
+        summary: format!("Failed serializing Vision LLM request: {e}"),
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let mut resp = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .send(req_json)
+        .map_err(|e| ExpansionFailure {
+            summary: format!("Vision LLM request failed: {e}"),
+            details: format!(
+                "URL: {url}\nImage: {}\nError: {e}\n\nllama-server stderr:\n{}",
+                image_path.display(),
+                server.stderr_tail()
+            ),
+            exit_code: None,
+        })?;
+
+    let status = resp.status().as_u16();
+    let resp_text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| ExpansionFailure {
+            summary: format!("Failed reading Vision llama-server response: {e}"),
+            details: server.stderr_tail(),
+            exit_code: None,
+        })?;
+    if !(200..300).contains(&status) {
+        return Err(ExpansionFailure {
+            summary: format!("Vision llama-server returned HTTP {status}"),
+            details: format!(
+                "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+                server.stderr_tail()
+            ),
+            exit_code: None,
+        });
+    }
+    let parsed: ChatResponse = serde_json::from_str(&resp_text).map_err(|e| ExpansionFailure {
+        summary: format!("Invalid JSON response from Vision llama-server: {e}"),
+        details: server.stderr_tail(),
+        exit_code: None,
+    })?;
+
+    let Some(choice) = parsed.choices.into_iter().next() else {
+        return Err(ExpansionFailure {
+            summary: "Vision llama-server returned no completion choices".to_owned(),
+            details: server.stderr_tail(),
+            exit_code: None,
+        });
+    };
+    let finish_reason = choice.finish_reason.as_deref().unwrap_or("");
+    let raw_content = choice.message.content.as_deref().unwrap_or("").trim();
+    let cleaned = clean_llm_output(raw_content);
+
+    if cleaned.trim().is_empty() {
+        let summary = if finish_reason == "length" {
+            "Vision LLM exhausted max_tokens during reasoning before producing a description. Increase Vision LLM Max Tokens (e.g. 1024) in System Config.".to_owned()
+        } else {
+            "Vision LLM returned an empty description".to_owned()
+        };
+        return Err(ExpansionFailure {
+            summary,
+            details: format!(
+                "Make sure your selected model is a vision-capable GGUF with a matching mmproj file.\n\nllama-server stderr:\n{}",
+                server.stderr_tail()
+            ),
+            exit_code: None,
+        });
+    }
+    Ok(cleaned.trim().to_owned())
+}
+
+/// Runs Vision I2T `llama-server` on a single reference image on-demand and shuts it down
+/// immediately to free 100% of VRAM. Always run off the UI thread.
+#[allow(clippy::too_many_arguments)]
+pub fn describe_single_reference_image(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    image_path: &Path,
+    adapter: ModelAdapter,
+    ref_idx: usize,
+    role_label: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Vision LLM (Image-to-Text) is not enabled or no model is selected".to_owned(),
+            details: "Open System Config -> Vision LLM (Image-to-Text), enable it, and select a vision-capable GGUF model.".to_owned(),
+            exit_code: None,
+        });
+    }
+    let mmproj = resolve_cached_mmproj_path(hf_hub_dir, &cfg.model_id, cfg.mmproj_file.as_deref());
+    ensure_mmproj_for_local_vision(cfg, hf_hub_dir, mmproj.as_deref())?;
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let llm_cfg = cfg.as_local_llm_config();
+    let mut server = spawn_llama_server(&llm_cfg, hf_hub_dir, hf_token, port, mmproj.as_deref())?;
+    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        server.shutdown();
+        return Err(ExpansionFailure {
+            summary: "Reference image description cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let res =
+        request_vision_description(port, cfg, image_path, adapter, ref_idx, role_label, &server);
+    server.shutdown();
+    res
+}
+
+/// Phase 0 of queue execution: if Vision LLM is enabled with `auto_generate_on_queue`,
+/// boots Vision `llama-server` once, generates descriptions for any queued item's image
+/// references whose description is empty or changed, and shuts `llama-server` down before
+/// Phase 1 (prompt expansion) and Phase 2 (diffusion) begin.
+#[allow(clippy::too_many_arguments)]
+pub fn describe_batch_references<F>(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    project_root: &Path,
+    steps: &mut [PlannedStep],
+    cancel: &Arc<AtomicBool>,
+    mut on_event: F,
+) -> Vec<String>
+where
+    F: FnMut(VisionDescribeEvent),
+{
+    if !cfg.enabled || !cfg.auto_generate_on_queue {
+        return Vec::new();
+    }
+
+    let regenerating_ids: std::collections::HashSet<&str> = steps
+        .iter()
+        .filter(|s| s.skip_unchanged_output.is_none())
+        .map(|s| s.item.id.as_str())
+        .collect();
+
+    let mut targets: Vec<(usize, usize, PathBuf, String, String)> = Vec::new();
+    for (s_idx, step) in steps.iter().enumerate() {
+        if step.skip_unchanged_output.is_some() {
+            continue;
+        }
+        for (i_idx, inp) in step.item.inputs.iter().enumerate() {
+            // Do not read a stale upstream output file on disk when that upstream item is
+            // about to be regenerated in Phase 2 of this same batch.
+            if let crate::project::WorkInput::WorkItemOutput { work_item_id, .. } = inp
+                && regenerating_ids.contains(work_item_id.as_str())
+            {
+                continue;
+            }
+            let rel_path = step
+                .resolved_inputs
+                .get(i_idx)
+                .map(|r| r.path.as_str())
+                .or(match inp {
+                    crate::project::WorkInput::AssetFile { path, .. } => Some(path.as_str()),
+                    _ => None,
+                });
+            let Some(rel) = rel_path else {
+                continue;
+            };
+            let lower = rel.to_ascii_lowercase();
+            let is_image = lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp");
+            if !is_image {
+                continue;
+            }
+            let abs = project_root.join(rel);
+            let Ok(bytes) = std::fs::read(&abs) else {
+                continue;
+            };
+            let role_label = inp.role().label().to_owned();
+            let source_hash = WorkItem::reference_description_fingerprint(
+                &bytes,
+                &role_label,
+                step.item.adapter,
+                &cfg.model_id,
+            );
+            if !step.item.needs_reference_description(i_idx, &source_hash) {
+                continue;
+            }
+            targets.push((s_idx, i_idx, abs, role_label, source_hash));
+        }
+    }
+
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let mut failed_ids = Vec::new();
+    let mmproj = resolve_cached_mmproj_path(hf_hub_dir, &cfg.model_id, cfg.mmproj_file.as_deref());
+    if let Err(failure) = ensure_mmproj_for_local_vision(cfg, hf_hub_dir, mmproj.as_deref()) {
+        for (s_idx, _, _, _, _) in targets {
+            let id = steps[s_idx].item.id.clone();
+            if !failed_ids.contains(&id) {
+                failed_ids.push(id.clone());
+                on_event(VisionDescribeEvent::Failed {
+                    work_item_id: id,
+                    failure: failure.clone(),
+                });
+            }
+        }
+        return failed_ids;
+    }
+
+    let port = match pick_free_loopback_port() {
+        Ok(p) => p,
+        Err(msg) => {
+            let failure = ExpansionFailure {
+                summary: msg,
+                details: String::new(),
+                exit_code: None,
+            };
+            for (s_idx, _, _, _, _) in targets {
+                let id = steps[s_idx].item.id.clone();
+                if !failed_ids.contains(&id) {
+                    failed_ids.push(id.clone());
+                    on_event(VisionDescribeEvent::Failed {
+                        work_item_id: id,
+                        failure: failure.clone(),
+                    });
+                }
+            }
+            return failed_ids;
+        }
+    };
+
+    let llm_cfg = cfg.as_local_llm_config();
+    let mut server =
+        match spawn_llama_server(&llm_cfg, hf_hub_dir, hf_token, port, mmproj.as_deref()) {
+            Ok(s) => s,
+            Err(failure) => {
+                for (s_idx, _, _, _, _) in targets {
+                    let id = steps[s_idx].item.id.clone();
+                    if !failed_ids.contains(&id) {
+                        failed_ids.push(id.clone());
+                        on_event(VisionDescribeEvent::Failed {
+                            work_item_id: id,
+                            failure: failure.clone(),
+                        });
+                    }
+                }
+                return failed_ids;
+            }
+        };
+
+    if let Err(failure) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
+        for (s_idx, _, _, _, _) in targets {
+            let id = steps[s_idx].item.id.clone();
+            if !failed_ids.contains(&id) {
+                failed_ids.push(id.clone());
+                on_event(VisionDescribeEvent::Failed {
+                    work_item_id: id,
+                    failure: failure.clone(),
+                });
+            }
+        }
+        return failed_ids;
+    }
+
+    for (s_idx, i_idx, abs_path, role_label, source_hash) in targets {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let item_id = steps[s_idx].item.id.clone();
+        let adapter = steps[s_idx].item.adapter;
+        on_event(VisionDescribeEvent::Status {
+            work_item_id: item_id.clone(),
+            message: format!("Describing reference #{} with Vision LLM...", i_idx + 1),
+        });
+        match request_vision_description(port, cfg, &abs_path, adapter, i_idx, &role_label, &server)
+        {
+            Ok(desc) => {
+                steps[s_idx].item.set_input_description_with_hash(
+                    i_idx,
+                    desc.clone(),
+                    source_hash.clone(),
+                );
+                on_event(VisionDescribeEvent::Described {
+                    work_item_id: item_id,
+                    input_idx: i_idx,
+                    description: desc,
+                    source_hash,
+                });
+            }
+            Err(failure) => {
+                if !failed_ids.contains(&item_id) {
+                    failed_ids.push(item_id.clone());
+                    on_event(VisionDescribeEvent::Failed {
+                        work_item_id: item_id,
+                        failure,
+                    });
+                }
+            }
+        }
+    }
+
+    server.shutdown();
+    failed_ids
+}

@@ -11,7 +11,10 @@ from ..common import (
     apply_vae_memory_opts,
     configure_torch_runtime,
     inputs_by_role,
+    load_image_or_video_frame,
     maybe_load_lora,
+    opt_float,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_prompt_text,
@@ -59,15 +62,15 @@ def run_item(
     prompt = resolve_prompt_text(project_root, item)
     neg = str(item.get("negative_prompt", "")).strip()
 
-    width = int(tuning.get("width", 720))
-    height = int(tuning.get("height", 480))
+    width = opt_int(tuning, "width", 720)
+    height = opt_int(tuning, "height", 480)
     default_frames = 81 if is_v15 else 49
     default_fps = 16 if is_v15 else 8
-    num_frames = int(tuning.get("num_frames", default_frames))
-    steps = int(tuning.get("steps", 50))
-    fps = int(tuning.get("fps", default_fps))
-    seed = int(tuning.get("seed", 42))
-    guidance = float(6.0 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
+    num_frames = opt_int(tuning, "num_frames", default_frames)
+    steps = opt_int(tuning, "steps", 50)
+    fps = opt_int(tuning, "fps", default_fps)
+    seed = opt_int(tuning, "seed", 42)
+    guidance = opt_float(tuning, "guidance_scale", 6.0)
 
     first_paths = inputs_by_role(project_root, resolved_inputs, "first_frame")
     if not first_paths:
@@ -98,8 +101,9 @@ def run_item(
     if first_paths:
         from diffusers import CogVideoXImageToVideoPipeline
 
-        with Image.open(first_paths[0]) as im:
-            call_kwargs["image"] = im.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+        call_kwargs["image"] = load_image_or_video_frame(
+            first_paths[0], size=(width, height), which="last"
+        )
         if not isinstance(pipe, CogVideoXImageToVideoPipeline):
             active_pipe = CogVideoXImageToVideoPipeline.from_pipe(pipe)
 

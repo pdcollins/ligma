@@ -47,3 +47,5 @@ outputs/
 .DS_Store
 Thumbs.db
 tmp/
+.ligma-remote-job.json
+*.ligma-bundle

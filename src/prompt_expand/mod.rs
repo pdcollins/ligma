@@ -1,0 +1,346 @@
+//! Local LLM prompt expansion & Vision I2T (`llama-server`) subsystem.
+//! Always run `expand_batch_prompts` and `describe_*` off the Rune UI thread.
+
+pub mod guides;
+pub mod ideogram_json;
+mod server;
+pub mod vision;
+
+pub use server::{
+    expand_batch_prompts, expand_single_audio_prompt, expand_single_work_item_prompt,
+};
+pub(crate) use vision::{decode_base64, encode_base64};
+pub use vision::{describe_batch_references, describe_single_reference_image};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpandedPromptResult {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpansionFailure {
+    pub summary: String,
+    pub details: String,
+    pub exit_code: Option<i32>,
+}
+
+/// Callback events produced during the Phase 1 local LLM prompt expansion pass.
+pub enum ExpansionEvent {
+    Status {
+        work_item_id: String,
+        message: String,
+    },
+    Expanded {
+        work_item_id: String,
+        result: ExpandedPromptResult,
+    },
+    AudioExpanded {
+        work_item_id: String,
+        result: ExpandedPromptResult,
+    },
+    Failed {
+        work_item_id: String,
+        failure: ExpansionFailure,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum VisionDescribeEvent {
+    Status {
+        work_item_id: String,
+        message: String,
+    },
+    Described {
+        work_item_id: String,
+        input_idx: usize,
+        description: String,
+        source_hash: String,
+    },
+    Failed {
+        work_item_id: String,
+        failure: ExpansionFailure,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::guides::{
+        GUIDE_GENERAL, GUIDE_IDEOGRAM_JSON, GUIDE_WAN22, build_audio_expansion_messages,
+        build_expansion_messages, clean_llm_output, parse_chat_completion_body,
+        parse_expansion_response, reference_tag_for_input,
+    };
+    use super::vision::{build_vision_describe_messages, encode_base64};
+    use crate::project::{InputRole, ModelAdapter, PromptFormat, WorkInput, WorkItem};
+
+    #[test]
+    fn embeds_prompt_guides_and_builds_model_specific_messages() {
+        assert!(!GUIDE_GENERAL.is_empty());
+        assert!(!GUIDE_IDEOGRAM_JSON.is_empty());
+        assert!(!GUIDE_WAN22.is_empty());
+
+        let flux = WorkItem::new_image("wi-flux", "Flux");
+        let (sys, user) = build_expansion_messages(&flux);
+        assert!(sys.contains("FLUX.2-klein"));
+        assert!(user.contains(&flux.prompt));
+
+        let mut ideo = WorkItem::new_image("wi-ideo", "Ideo");
+        ideo.adapter = ModelAdapter::Ideogram46;
+        ideo.prompt_format = PromptFormat::IdeogramJson;
+        let (sys_ideo, _) = build_expansion_messages(&ideo);
+        assert!(sys_ideo.contains("Ideogram 4.6"));
+        assert!(sys_ideo.contains("bbox"));
+
+        // With reference inputs attached, Ideogram JSON switches to `instruction_caption` (no bbox).
+        ideo.inputs.push(WorkInput::AssetFile {
+            path: "assets/p1.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        let (sys_ideo_edit, _) = build_expansion_messages(&ideo);
+        assert!(sys_ideo_edit.contains("instruction_caption"));
+        assert!(sys_ideo_edit.contains("NEVER include `bbox`"));
+
+        let wan = WorkItem::new_video("wi-wan", "Wan");
+        let (sys_wan, _) = build_expansion_messages(&wan);
+        assert!(sys_wan.contains("Wan 2.2"));
+    }
+
+    #[test]
+    fn model_identity_is_decoupled_from_expand_negative_prompt() {
+        let mut z_base = WorkItem::new_image("wi-z", "Z Base");
+        z_base.adapter = ModelAdapter::ZImage;
+        z_base.model_id = "Tongyi-MAI/Z-Image".to_owned();
+        z_base.expand_negative_prompt = false;
+        let (sys_z, _) = build_expansion_messages(&z_base);
+        assert!(sys_z.contains("Z-Image Base"));
+        assert!(!sys_z.contains("Z-Image-Turbo"));
+
+        let mut sd35 = WorkItem::new_image("wi-sd35", "SD 3.5");
+        sd35.adapter = ModelAdapter::Sd35;
+        sd35.model_id = "stabilityai/stable-diffusion-3.5-large".to_owned();
+        sd35.expand_negative_prompt = false;
+        let (sys_sd35, _) = build_expansion_messages(&sd35);
+        assert!(!sys_sd35.contains("Large-Turbo"));
+
+        let mut ltx2b = WorkItem::new_video("wi-ltx2b", "LTX 2B");
+        ltx2b.adapter = ModelAdapter::LtxVideo;
+        ltx2b.model_id = "Lightricks/LTX-Video".to_owned();
+        ltx2b.expand_negative_prompt = false;
+        let (sys_ltx2b, _) = build_expansion_messages(&ltx2b);
+        assert!(sys_ltx2b.contains("LTX-Video 2B"));
+        assert!(sys_ltx2b.contains("ZERO audio"));
+    }
+
+    #[test]
+    fn cleans_think_tags_unclosed_think_orphaned_close_and_fences() {
+        let raw = "<think>let me reason about lighting...</think>\n```json\n{\"prompt\": \"rainy alley\", \"negative_prompt\": \"blurry\"}\n```";
+        assert_eq!(
+            clean_llm_output(raw),
+            "{\"prompt\": \"rainy alley\", \"negative_prompt\": \"blurry\"}"
+        );
+
+        // Unclosed `<think>` at index 0 MUST return empty string (never leak CoT as prompt!).
+        assert_eq!(
+            clean_llm_output("<think>Still reasoning about lighting and camera..."),
+            ""
+        );
+        // Orphaned closing `</think>` strips leading prefilled reasoning.
+        assert_eq!(
+            clean_llm_output("Internal reasoning here\n</think>\nA crisp autumn portrait."),
+            "A crisp autumn portrait."
+        );
+        // Preserves quoted signage literals while stripping outer wrapper quotes on plain prose.
+        assert_eq!(
+            clean_llm_output("\"OPEN 24H\" neon sign glowing in rain"),
+            "\"OPEN 24H\" neon sign glowing in rain"
+        );
+        assert_eq!(
+            clean_llm_output("Expanded Prompt: \"A misty alpine lake at dawn.\""),
+            "A misty alpine lake at dawn."
+        );
+
+        let wan = WorkItem::new_video("wi-wan", "Wan");
+        let parsed = parse_expansion_response(&wan, raw).unwrap();
+        assert_eq!(parsed.prompt, "rainy alley");
+        assert_eq!(parsed.negative_prompt.as_deref(), Some("blurry"));
+    }
+
+    #[test]
+    fn validates_and_preserves_canonical_key_order_for_ideogram_json() {
+        let mut ideo = WorkItem::new_image("wi-ideo", "Ideo");
+        ideo.adapter = ModelAdapter::Ideogram46;
+        ideo.prompt_format = PromptFormat::IdeogramJson;
+
+        // Invalid or incomplete JSON is rejected.
+        assert!(parse_expansion_response(&ideo, "not valid json").is_err());
+        assert!(parse_expansion_response(&ideo, r#"{"scene": "neon diner"}"#).is_err());
+
+        // Scrambled input keys must be re-serialized in canonical Ideogram T2I order!
+        let scrambled = r##"{
+            "compositional_deconstruction": {
+                "elements": [{"desc": "Neon sign", "text": "OPEN", "bbox": [40, 60, 160, 940], "type": "text"}],
+                "background": "Rainy night diner exterior."
+            },
+            "style_description": {
+                "color_palette": ["#0e1116", "#ff3366"],
+                "medium": "photograph",
+                "photo": "50mm f/1.8",
+                "lighting": "neon reflections",
+                "aesthetics": "moody nocturnal"
+            },
+            "high_level_description": "A moody rainy diner at night with an OPEN neon sign."
+        }"##;
+        let ok = parse_expansion_response(&ideo, scrambled).unwrap();
+        let hi_pos = ok.prompt.find("\"high_level_description\"").unwrap();
+        let style_pos = ok.prompt.find("\"style_description\"").unwrap();
+        let comp_pos = ok.prompt.find("\"compositional_deconstruction\"").unwrap();
+        assert!(hi_pos < style_pos && style_pos < comp_pos);
+        // Photo style order: aesthetics -> lighting -> photo -> medium -> color_palette
+        let aes_pos = ok.prompt.find("\"aesthetics\"").unwrap();
+        let light_pos = ok.prompt.find("\"lighting\"").unwrap();
+        let photo_pos = ok.prompt.find("\"photo\"").unwrap();
+        let med_pos = ok.prompt.find("\"medium\"").unwrap();
+        let pal_pos = ok.prompt.find("\"color_palette\"").unwrap();
+        assert!(
+            aes_pos < light_pos
+                && light_pos < photo_pos
+                && photo_pos < med_pos
+                && med_pos < pal_pos
+        );
+
+        // Both photo and art_style is rejected.
+        let bad_style = r#"{
+            "high_level_description": "x",
+            "style_description": {"photo": "50mm", "art_style": "oil"},
+            "compositional_deconstruction": {"background": "sky", "elements": []}
+        }"#;
+        assert!(parse_expansion_response(&ideo, bad_style).is_err());
+
+        // Edit mode rejects `bbox` and preserves 5-key canonical order.
+        ideo.inputs.push(WorkInput::AssetFile {
+            path: "assets/p1.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        let edit_with_bbox = r#"{
+            "high_level_instruction": "Change coat to navy in image 1.",
+            "content_change_instructions": [{"type": "object_modify", "desc": "Navy coat", "bbox": [0, 0, 100, 100]}],
+            "content_that_stay_the_same": [],
+            "style_change_instructions": [],
+            "style_that_stay_the_same": []
+        }"#;
+        assert!(parse_expansion_response(&ideo, edit_with_bbox).is_err());
+
+        let valid_edit = r#"{
+            "style_that_stay_the_same": [{"type": "style_reference", "desc": "Lighting from image 1"}],
+            "high_level_instruction": "Change coat to navy in image 1.",
+            "content_change_instructions": [{"type": "object_modify", "desc": "Navy wool coat"}],
+            "content_that_stay_the_same": [{"type": "object_reference:object_same", "desc": "Face and background from image 1"}],
+            "style_change_instructions": []
+        }"#;
+        let ok_edit = parse_expansion_response(&ideo, valid_edit).unwrap();
+        let hli = ok_edit.prompt.find("\"high_level_instruction\"").unwrap();
+        let cci = ok_edit
+            .prompt
+            .find("\"content_change_instructions\"")
+            .unwrap();
+        assert!(hli < cci);
+    }
+
+    #[test]
+    fn extracts_wan22_json_from_prose_and_reasoning_content() {
+        let wan = WorkItem::new_video("wi-wan", "Wan");
+        let body = r#"{
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "content": "Sure! Here is your Wan 2.2 prompt:\n{\"prompt\": \"Gentle breeze moves hair, locked-off tripod.\", \"negative_prompt\": \"pan, zoom, jitter\"}\n"
+                }
+            }]
+        }"#;
+        let parsed = parse_chat_completion_body(&wan, body).unwrap();
+        assert_eq!(
+            parsed.prompt,
+            "Gentle breeze moves hair, locked-off tripod."
+        );
+        assert_eq!(parsed.negative_prompt.as_deref(), Some("pan, zoom, jitter"));
+
+        let truncated_body = r#"{
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "content": "<think>Still thinking about camera movement...",
+                    "reasoning_content": ""
+                }
+            }]
+        }"#;
+        let err = parse_chat_completion_body(&wan, truncated_body).unwrap_err();
+        assert!(err.contains("max_tokens"));
+    }
+
+    #[test]
+    fn reference_tags_audio_fallbacks_and_bark_duration_work() {
+        let mut qwen_edit = WorkItem::new_image("wi-qe", "Edit");
+        qwen_edit.adapter = ModelAdapter::QwenImageEdit;
+        qwen_edit.inputs.push(WorkInput::AssetFile {
+            path: "assets/a.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        assert_eq!(
+            reference_tag_for_input(qwen_edit.adapter, &qwen_edit.model_id, &qwen_edit.inputs, 0),
+            "Picture 1"
+        );
+
+        let mut qwen21 = WorkItem::new_image("wi-q21", "Q21");
+        qwen21.adapter = ModelAdapter::QwenImage;
+        qwen21.model_id = "Qwen/Qwen-Image-2.1".to_owned();
+        qwen21.inputs.push(WorkInput::AssetFile {
+            path: "assets/a.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        assert_eq!(
+            reference_tag_for_input(qwen21.adapter, &qwen21.model_id, &qwen21.inputs, 0),
+            "<image1>"
+        );
+
+        // Blank audio prompt on MusicGen asks for instrumental score (never ambient/Foley!).
+        let mut vid = WorkItem::new_video("vid-music", "Sunset Drive");
+        vid.prompt = "Sports car cruising along coastal highway at golden hour.".to_owned();
+        vid.audio.enabled = true;
+        vid.audio
+            .select_model("facebook/musicgen-stereo-medium".to_owned());
+        vid.audio.prompt.clear();
+        let (_, usr_mg) = build_audio_expansion_messages(&vid);
+        assert!(usr_mg.contains("instrumental musical score"));
+        assert!(!usr_mg.contains("ambient/Foley"));
+
+        // Blank audio prompt on Bark includes duration-fitted spoken word budget & tag allowlist.
+        vid.audio.select_model("suno/bark-small".to_owned());
+        let (sys_bark, usr_bark) = build_audio_expansion_messages(&vid);
+        assert!(sys_bark.contains("spoken words total"));
+        assert!(sys_bark.contains("[laughs]"));
+        assert!(usr_bark.contains("spoken narration or dialogue"));
+    }
+
+    #[test]
+    fn vision_describe_messages_base64_and_unchanged_expansion_skip_work() {
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(encode_base64(b"hi"), "aGk=");
+        let (sys_flux, usr_flux) =
+            build_vision_describe_messages(ModelAdapter::Flux2KleinKv, 0, "Reference");
+        assert!(sys_flux.contains("FLUX.2-klein"));
+        assert!(usr_flux.contains("Reference #1"));
+        let (sys_wan, _) = build_vision_describe_messages(ModelAdapter::Wan22, 1, "First Frame");
+        assert!(sys_wan.contains("Wan 2.2"));
+        assert!(sys_wan.contains("First Frame:"));
+
+        let mut wi = WorkItem::new_image("wi-skip", "Skip Test");
+        wi.expand_prompt = true;
+        assert!(wi.needs_prompt_expansion("llm-a"));
+        wi.expanded_prompt = Some("Expanded text".to_owned());
+        wi.expanded_source_hash = Some(wi.expansion_fingerprint("llm-a"));
+        assert!(!wi.needs_prompt_expansion("llm-a"));
+        // Changing prompt_format invalidates expansion hash.
+        wi.prompt_format = PromptFormat::IdeogramJson;
+        assert!(wi.needs_prompt_expansion("llm-a"));
+    }
+}

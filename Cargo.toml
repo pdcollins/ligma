@@ -2,13 +2,13 @@
 name = "ligma"
 version = "0.1.0"
 edition = "2024"
-description = "Local Image Generation and Media Application — native Rust GPU UI for local diffusion, video synthesis, and LAN offloading"
+description = "Local Image Generation and Media Application — native Rust GPU UI for local image, video, and audio diffusion, local LLM/Vision prompt tuning, and LAN offloading"
 license = "MIT"
 readme = "README.md"
 documentation = "https://github.com/pdcollins/ligma/tree/main/docs"
 repository = "https://github.com/pdcollins/ligma"
-keywords = ["diffusion", "image-generation", "video-generation", "rust", "gui"]
-categories = ["multimedia::images", "multimedia::video", "gui"]
+keywords = ["diffusion", "image-generation", "video-generation", "audio-generation", "gui"]
+categories = ["multimedia::images", "multimedia::video", "multimedia::audio", "gui"]
 exclude = ["docs/media/*", ".github/*"]
 
 [dependencies]

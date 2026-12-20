@@ -9,19 +9,54 @@ from __future__ import annotations
 import gc
 import json
 import os
+import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any
+
+_PROTO_LOCK = threading.Lock()
+_PROTO_OUT: Any = None
 
 
 class CancelledError(RuntimeError):
     """Raised cooperatively inside step callbacks when the user cancels a run."""
 
 
+def init_protocol_stdout() -> None:
+    """Duplicates fd 1 for exclusive JSONL protocol output and redirects stdout -> stderr
+    so third-party Python/C `print()` calls can never corrupt the Rust <-> Python JSONL stream."""
+    global _PROTO_OUT
+    if _PROTO_OUT is not None:
+        return
+    try:
+        dup_fd = os.dup(1)
+        _PROTO_OUT = os.fdopen(dup_fd, "w", encoding="utf-8", buffering=1)
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+    except OSError:
+        _PROTO_OUT = sys.stdout
+
+
 def emit_event(payload: dict[str, Any]) -> None:
-    """Write a single JSONL event line to stdout and flush immediately."""
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    """Write a single JSONL event line to the protocol stream and flush immediately."""
+    line = json.dumps(payload, ensure_ascii=False) + "\n"
+    with _PROTO_LOCK:
+        stream = _PROTO_OUT if _PROTO_OUT is not None else sys.stdout
+        stream.write(line)
+        stream.flush()
+
+
+def opt_float(d: dict[str, Any], key: str, default: float) -> float:
+    """Reads an optional float from `d`, falling back to `default` only when missing or `None`."""
+    val = d.get(key)
+    return float(default) if val is None else float(val)
+
+
+def opt_int(d: dict[str, Any], key: str, default: int) -> int:
+    """Reads an optional int from `d`, falling back to `default` only when missing or `None`."""
+    val = d.get(key)
+    return int(default) if val is None else int(val)
 
 
 def configure_cuda_env(system: dict[str, Any]) -> None:
@@ -109,14 +144,95 @@ def cleanup_gpu() -> None:
         pass
 
 
-def load_reference_image(path: Path, max_dim: int = 768, align: int = 16) -> Any:
-    """EXIF-transpose, convert to RGB, cap longest edge to `max_dim`, snap to `align` px."""
+_VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+
+
+def load_image_or_video_frame(
+    path: Path,
+    size: tuple[int, int] | None = None,
+    which: str = "last",
+) -> Any:
+    """Loads an image file directly, or extracts the last (or first) RGB frame if `path` is a video.
+    Enables seamless `Video 1 -> Video 2` chaining without PIL.UnidentifiedImageError."""
     from PIL import Image, ImageOps
 
-    with Image.open(path) as im:
-        im = ImageOps.exif_transpose(im)
-        img = im.convert("RGB")
-        img.load()
+    if path.suffix.lower() in _VIDEO_EXTENSIONS:
+        img = None
+        # 1. Try OpenCV (`opencv-python-headless`, installed in .venv)
+        try:
+            import cv2
+
+            cap = cv2.VideoCapture(str(path))
+            if cap.isOpened():
+                if which == "last":
+                    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    if total > 1:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total - 1))
+                ok, frame = cap.read()
+                if not ok and which == "last":
+                    # Fallback sequential read to last decodable frame
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    last_f = None
+                    while True:
+                        r_ok, f = cap.read()
+                        if not r_ok:
+                            break
+                        last_f = f
+                    if last_f is not None:
+                        ok, frame = True, last_f
+                cap.release()
+                if ok and frame is not None:
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    img = Image.fromarray(rgb).convert("RGB")
+        except Exception:
+            pass
+
+        # 2. Try PyAV (`av`)
+        if img is None:
+            try:
+                import av
+
+                with av.open(str(path)) as container:
+                    last_frame = None
+                    for frame in container.decode(video=0):
+                        last_frame = frame
+                        if which == "first":
+                            break
+                    if last_frame is not None:
+                        img = last_frame.to_image().convert("RGB")
+            except Exception:
+                pass
+
+        # 3. Try imageio
+        if img is None:
+            try:
+                import imageio.v3 as iio
+
+                frames = list(iio.imiter(str(path)))
+                if frames:
+                    chosen = frames[0] if which == "first" else frames[-1]
+                    img = Image.fromarray(chosen).convert("RGB")
+            except Exception:
+                pass
+
+        if img is None:
+            raise RuntimeError(f"Failed to extract {which} frame from video `{path}`")
+    else:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im)
+            img = im.convert("RGB")
+            img.load()
+
+    if size is not None and img.size != size:
+        img = img.resize(size, Image.Resampling.LANCZOS)
+    return img
+
+
+def load_reference_image(path: Path, max_dim: int = 768, align: int = 16) -> Any:
+    """EXIF-transpose (or extract last frame if video), convert to RGB, cap longest edge to `max_dim`, snap to `align` px."""
+    from PIL import Image
+
+    img = load_image_or_video_frame(path, size=None, which="last")
     w, h = img.size
     scale = min(max_dim / max(w, h), 1.0) if max_dim > 0 else 1.0
     new_w = max(align, (int(w * scale) // align) * align)
@@ -124,6 +240,95 @@ def load_reference_image(path: Path, max_dim: int = 768, align: int = 16) -> Any
     if (new_w, new_h) != (w, h):
         img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
     return img
+
+
+def save_generated_images(images: list[Any], out_path: Path, tuning: dict[str, Any]) -> list[Path]:
+    """Saves 1 or N generated images (honoring `resize_output`), writing extra batch images
+    to `<stem>_b2<ext>`, `<stem>_b3<ext>`, ... so `Num Images > 1` never discards results."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for idx, raw_img in enumerate(images):
+        img = maybe_resize_output(raw_img.convert("RGB"), tuning)
+        if idx == 0:
+            target = out_path
+        else:
+            target = out_path.with_name(f"{out_path.stem}_b{idx + 1}{out_path.suffix or '.png'}")
+        img.save(target)
+        saved.append(target)
+    return saved
+
+
+def resolve_gguf_source(
+    model_id: str,
+    gguf_file: str | None,
+    default_base_repo: str,
+) -> tuple[str | None, str]:
+    """Resolves `(local_gguf_path_or_none, base_diffusers_repo)` for GGUF-quantized models.
+    When `model_id` is a GGUF-only repo (e.g. `unsloth/Qwen-Image-Edit-2511-GGUF`), resolves
+    the concrete cached/downloaded `.gguf` file and maps `base_repo` to the base Diffusers repo."""
+    lower = model_id.lower()
+    is_gguf_repo = "gguf" in lower
+    base_repo = default_base_repo if is_gguf_repo else model_id
+
+    if not gguf_file and not is_gguf_repo:
+        return None, base_repo
+
+    # Direct local file path provided
+    if gguf_file:
+        direct = Path(str(gguf_file))
+        if direct.is_file():
+            return str(direct), base_repo
+
+    # Search HF hub cache snapshots for `model_id`
+    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    snap_root = hf_home / "hub" / f"models--{model_id.replace('/', '--')}" / "snapshots"
+    if snap_root.is_dir():
+        candidates: list[Path] = []
+        for snap in sorted(snap_root.iterdir()):
+            if not snap.is_dir():
+                continue
+            if gguf_file:
+                exact = snap / str(gguf_file)
+                if exact.is_file():
+                    return str(exact), base_repo
+            for p in snap.rglob("*.gguf"):
+                if "mmproj" not in p.name.lower() and p.is_file():
+                    candidates.append(p)
+        if gguf_file:
+            wanted = Path(str(gguf_file)).name.lower()
+            for c in candidates:
+                if c.name.lower() == wanted:
+                    return str(c), base_repo
+        if candidates:
+            candidates.sort(key=lambda p: (0 if "q4_k_m" in p.name.lower() else 1, p.name.lower()))
+            return str(candidates[0]), base_repo
+
+    if gguf_file:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = hf_hub_download(repo_id=model_id, filename=str(gguf_file))
+            return str(downloaded), base_repo
+        except Exception:
+            return str(gguf_file), base_repo
+
+    return None, base_repo
+
+
+def trim_audio_leading_frame(audio_arr: Any, sample_rate: int, fps: float) -> Any:
+    """Slices one video frame (`round(sample_rate / fps)` samples) off the start of a waveform
+    when `drop_first_frame=True`, preserving synchronized built-in audio on multi-clip continuations."""
+    if sample_rate <= 0 or fps <= 0:
+        return audio_arr
+    trim = max(1, int(round(float(sample_rate) / float(fps))))
+    if getattr(audio_arr, "ndim", 1) == 1:
+        return audio_arr[trim:] if audio_arr.shape[0] > trim else audio_arr
+    if getattr(audio_arr, "ndim", 1) == 2:
+        # Handle both (samples, channels) and (channels, samples)
+        if audio_arr.shape[0] <= 8 and audio_arr.shape[1] > audio_arr.shape[0]:
+            return audio_arr[:, trim:] if audio_arr.shape[1] > trim else audio_arr
+        return audio_arr[trim:, :] if audio_arr.shape[0] > trim else audio_arr
+    return audio_arr
 
 
 def to_uint8_pil(frame: Any) -> Any:
@@ -141,6 +346,10 @@ def to_uint8_pil(frame: Any) -> Any:
 
 
 def resolve_prompt_text(project_root: Path, item: dict[str, Any]) -> str:
+    # Honor expanded prompt FIRST so `prompt_file` never clobbers LLM expansion output.
+    if item.get("_using_expanded_prompt"):
+        return str(item.get("prompt", "")).strip()
+
     prompt_file = item.get("prompt_file")
     if prompt_file:
         p = project_root / prompt_file
@@ -151,7 +360,18 @@ def resolve_prompt_text(project_root: Path, item: dict[str, Any]) -> str:
     else:
         base = str(item.get("prompt", "")).strip()
 
-    if item.get("_using_expanded_prompt"):
+    # Never prepend prose `"Reference 1: ..."` ahead of structured Ideogram JSON, CLIP-77
+    # pipelines (`sd15`/`sdxl`), or pure surgical edit pipelines (`qwen_image_edit`, Kontext)
+    # when prompt expansion is off (it corrupts JSON or truncates user prompt tokens).
+    adapter = str(item.get("adapter", "")).lower()
+    model_lower = str(item.get("model_id", "")).lower()
+    prompt_format = str(item.get("prompt_format", "")).lower()
+    if (
+        prompt_format == "ideogram_json"
+        or (base.startswith("{") and base.endswith("}"))
+        or adapter in ("sd15", "sdxl", "qwen_image_edit")
+        or (adapter == "flux1" and "kontext" in model_lower)
+    ):
         return base
 
     descs = item.get("input_descriptions") or []
@@ -302,6 +522,69 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                         "duration_s": float(duration_s),
                         "fps": float(fps),
                         "frame_count": int(frame_count),
+                        "has_audio": bool(has_audio),
+                    }
+        except Exception:
+            pass
+
+    # Fallback 1: PyAV (`av`, bundled in .venv) — accurately detects audio streams & duration
+    # even when system `ffprobe` is not installed (e.g. Windows / macOS / minimal Linux).
+    if video_path.is_file() and not is_mock_stub:
+        try:
+            import av
+
+            with av.open(str(video_path)) as container:
+                has_audio = len(container.streams.audio) > 0
+                fps = fallback_fps
+                frame_count = fallback_frames
+                duration_s = None
+                if container.streams.video:
+                    vs = container.streams.video[0]
+                    if vs.average_rate:
+                        fps = float(vs.average_rate)
+                    if vs.frames and vs.frames > 0:
+                        frame_count = int(vs.frames)
+                    if vs.duration is not None and vs.time_base is not None:
+                        duration_s = float(vs.duration * vs.time_base)
+                if duration_s is None and container.duration is not None:
+                    duration_s = float(container.duration) / 1_000_000.0
+                if duration_s is not None and duration_s > 0.05:
+                    return {
+                        "duration_s": float(duration_s),
+                        "fps": float(fps),
+                        "frame_count": int(frame_count),
+                        "has_audio": bool(has_audio),
+                    }
+        except Exception:
+            pass
+
+        # Fallback 2: `ffmpeg -i` stderr probe (uses bundled `imageio-ffmpeg` binary).
+        try:
+            ffmpeg_bin = resolve_ffmpeg_bin()
+            proc = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-i", str(video_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            stderr = proc.stderr or ""
+            has_audio = "Audio:" in stderr
+            dur_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+            fps_match = re.search(r"(\d+(?:\.\d+)?)\s*fps", stderr)
+            if dur_match:
+                h, m, s = (
+                    int(dur_match.group(1)),
+                    int(dur_match.group(2)),
+                    float(dur_match.group(3)),
+                )
+                duration_s = h * 3600.0 + m * 60.0 + s
+                fps = float(fps_match.group(1)) if fps_match else fallback_fps
+                if duration_s > 0.05:
+                    return {
+                        "duration_s": float(duration_s),
+                        "fps": float(fps),
+                        "frame_count": max(1, int(round(duration_s * fps))),
                         "has_audio": bool(has_audio),
                     }
         except Exception:

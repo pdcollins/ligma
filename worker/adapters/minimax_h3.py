@@ -10,8 +10,10 @@ from ..common import (
     cleanup_gpu,
     configure_torch_runtime,
     inputs_by_role,
+    load_image_or_video_frame,
     maybe_load_lora,
     mux_video_and_audio,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_audio_prompt_text,
@@ -19,6 +21,7 @@ from ..common import (
     save_wav,
     target_audio_duration,
     to_uint8_pil,
+    trim_audio_leading_frame,
 )
 
 MINIMAX_H3_FPS = 24
@@ -176,11 +179,11 @@ def run_item(
 
     tuning = item.get("tuning", {})
     prompt = resolve_prompt_text(project_root, item)
-    width = _snap_32(int(tuning.get("width", 1024)), 1024)
-    height = _snap_32(int(tuning.get("height", 576)), 576)
-    num_frames = snap_minimax_frames(int(tuning.get("num_frames") or MINIMAX_H3_MIN_FRAMES))
-    steps = int(tuning.get("steps", 50))
-    seed = int(tuning.get("seed", 42))
+    width = _snap_32(opt_int(tuning, "width", 1024), 1024)
+    height = _snap_32(opt_int(tuning, "height", 576), 576)
+    num_frames = snap_minimax_frames(opt_int(tuning, "num_frames", MINIMAX_H3_MIN_FRAMES))
+    steps = opt_int(tuning, "steps", 50)
+    seed = opt_int(tuning, "seed", 42)
 
     first_paths = inputs_by_role(project_root, resolved_inputs, "first_frame")
     last_paths = inputs_by_role(project_root, resolved_inputs, "last_frame")
@@ -215,11 +218,9 @@ def run_item(
             call_kwargs["references"] = refs
     elif workflow == "fl2va":
         if first_paths:
-            with Image.open(first_paths[0]) as im:
-                call_kwargs["image"] = im.convert("RGB")
+            call_kwargs["image"] = load_image_or_video_frame(first_paths[0], which="last")
         if last_paths:
-            with Image.open(last_paths[0]) as im:
-                call_kwargs["last_image"] = im.convert("RGB")
+            call_kwargs["last_image"] = load_image_or_video_frame(last_paths[0], which="first")
 
     with torch.inference_mode():
         out = active_pipe(**call_kwargs)
@@ -244,12 +245,14 @@ def run_item(
     out_path = project_root / str(item["output_path"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if audio is not None and not drop_first:
+    if audio is not None:
         tmp_vid = out_path.with_name(f".{out_path.stem}.h3_vid.mp4")
         tmp_wav = out_path.with_name(f".{out_path.stem}.h3_aud.wav")
         try:
             export_to_video(frames, str(tmp_vid), fps=MINIMAX_H3_FPS)
             wav_arr = _extract_audio_waveform(audio, sr)
+            if drop_first:
+                wav_arr = trim_audio_leading_frame(wav_arr, sr, MINIMAX_H3_FPS)
             save_wav(tmp_wav, wav_arr, sr)
             mux_video_and_audio(
                 video_path=tmp_vid,

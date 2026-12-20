@@ -83,6 +83,10 @@ pub(crate) enum AppEvent {
     DepInstall(DepInstallEvent),
     ProjectOpened(Result<ProjectHandle, String>),
     ProjectCreated(Result<ProjectHandle, String>),
+    ProjectDeleted {
+        path: PathBuf,
+        result: Result<String, String>,
+    },
     ProjectSaved {
         autosave: bool,
         result: Result<String, String>,
@@ -107,22 +111,30 @@ pub(crate) enum AppEvent {
         abs_path: PathBuf,
         result: Result<Option<(u64, u128, PreviewMediaKind)>, String>,
     },
-    QueueEvent(QueueRunEvent),
+    QueueEvent {
+        project_root: PathBuf,
+        event: QueueRunEvent,
+    },
     OnDemandReferenceDescribed {
+        project_root: PathBuf,
         work_item_id: String,
         input_idx: usize,
         source_hash: Option<String>,
         result: Result<String, crate::prompt_expand::ExpansionFailure>,
     },
     OnDemandPromptExpanded {
+        project_root: PathBuf,
         work_item_id: String,
+        source_hash: String,
         result: Result<
             crate::prompt_expand::ExpandedPromptResult,
             crate::prompt_expand::ExpansionFailure,
         >,
     },
     OnDemandAudioPromptExpanded {
+        project_root: PathBuf,
         work_item_id: String,
+        source_hash: String,
         result: Result<
             crate::prompt_expand::ExpandedPromptResult,
             crate::prompt_expand::ExpansionFailure,
@@ -139,6 +151,7 @@ pub(crate) enum AppEvent {
         remembered_id: Option<String>,
         host: String,
         port: u16,
+        auth_token: Option<String>,
         save_remembered: bool,
         result: Result<ServerInfo, String>,
     },
@@ -160,17 +173,13 @@ pub(crate) struct PreflightPromptState {
     pub(crate) warnings: Vec<PreflightWarning>,
     pub(crate) missing_deps: bool,
     pub(crate) auto_adjust_preview: Vec<String>,
+    pub(crate) has_unadjustable_critical: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct SimpleSystemEdits {
     pub(crate) python_bin: TextEdit,
     pub(crate) llm_server_bin: TextEdit,
-    pub(crate) llm_model_id: TextEdit,
-    pub(crate) llm_ctx_size: TextEdit,
-    pub(crate) llm_gpu_layers: TextEdit,
-    pub(crate) llm_temperature: TextEdit,
-    pub(crate) llm_max_tokens: TextEdit,
 }
 
 impl SimpleSystemEdits {
@@ -178,11 +187,6 @@ impl SimpleSystemEdits {
         Self {
             python_bin: TextEdit::new(&sys.python_bin),
             llm_server_bin: TextEdit::new(&sys.local_llm.server_bin),
-            llm_model_id: TextEdit::new(&sys.local_llm.model_id),
-            llm_ctx_size: TextEdit::new(sys.local_llm.ctx_size.to_string()),
-            llm_gpu_layers: TextEdit::new(&sys.local_llm.gpu_layers),
-            llm_temperature: TextEdit::new(format!("{:.2}", sys.local_llm.temperature)),
-            llm_max_tokens: TextEdit::new(sys.local_llm.max_tokens.to_string()),
         }
     }
 
@@ -455,6 +459,9 @@ pub(crate) struct State {
     pub(crate) project_dirty: bool,
     pub(crate) autosave_gen: u64,
     pub(crate) autosave_in_flight: bool,
+    pub(crate) autosave_timer_active: bool,
+    pub(crate) autosave_deadline: Option<std::time::Instant>,
+    pub(crate) prompt_file_loaded_text: String,
     pub(crate) tree_selection: TreeSelection,
     pub(crate) expanded_items: ExpandedWorkItems,
     pub(crate) expanded_audio_sections: BTreeSet<String>,
@@ -501,6 +508,7 @@ pub(crate) struct State {
     pub(crate) settings_server_port_edit: TextEdit,
     pub(crate) settings_server_name_edit: TextEdit,
     pub(crate) client_manual_addr_edit: TextEdit,
+    pub(crate) client_manual_token_edit: TextEdit,
     pub(crate) lan_scanning: bool,
     pub(crate) discovered_servers: Vec<DiscoveredServer>,
     pub(crate) remote_server_states: BTreeMap<String, RemoteServerState>,
@@ -594,6 +602,9 @@ impl Default for State {
             project_dirty: false,
             autosave_gen: 0,
             autosave_in_flight: false,
+            autosave_timer_active: false,
+            autosave_deadline: None,
+            prompt_file_loaded_text: String::new(),
             tree_selection: TreeSelection::None,
             expanded_items: ExpandedWorkItems::new(),
             expanded_audio_sections: BTreeSet::new(),
@@ -640,6 +651,7 @@ impl Default for State {
             settings_server_port_edit: TextEdit::new(&server_port_str),
             settings_server_name_edit: TextEdit::new(&server_name_str),
             client_manual_addr_edit: TextEdit::default(),
+            client_manual_token_edit: TextEdit::default(),
             lan_scanning: false,
             discovered_servers: Vec::new(),
             remote_server_states: BTreeMap::new(),

@@ -7,7 +7,7 @@ use crate::hf::hub::{DownloadEvent, DownloadState};
 use crate::project::WorkInput;
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
-use crate::workspace::{self, PreviewContent, TreeSelection};
+use crate::workspace::{self, PreviewContent, ProjectFilesSnapshot, TreeSelection};
 use crate::{AppEvent, PreviewMediaKind, RemoteServerState, State};
 
 impl State {
@@ -153,6 +153,35 @@ impl State {
                 self.status_text = format!("Create project failed: {err}");
                 true
             }
+            AppEvent::ProjectDeleted { path, result } => {
+                match result {
+                    Ok(msg) => {
+                        let is_active =
+                            self.active_project.as_ref().is_some_and(|h| h.root == path);
+                        if is_active {
+                            self.clear_media_preview();
+                            self.active_project = None;
+                            self.project_files = ProjectFilesSnapshot::default();
+                            self.tree_selection = TreeSelection::None;
+                            self.preview = PreviewContent::Empty;
+                            self.work_item_states.clear();
+                            self.work_item_reports.clear();
+                            self.expanded_audio_sections.clear();
+                            self.renaming_output_rel_path = None;
+                            self.renaming_output_source = None;
+                            self.project_dirty = false;
+                        }
+                        self.config.unlink_project(&path);
+                        self.spawn_save_config();
+                        self.status_text = msg;
+                    }
+                    Err(err) => {
+                        self.notice_modal = Some(("Delete Project Failed".to_owned(), err.clone()));
+                        self.status_text = err;
+                    }
+                }
+                true
+            }
             AppEvent::ProjectSaved { autosave, result } => {
                 if autosave {
                     self.autosave_in_flight = false;
@@ -175,11 +204,21 @@ impl State {
                 true
             }
             AppEvent::AutosaveTick(epoch) => {
-                if epoch == self.autosave_gen
-                    && self.project_dirty
-                    && !self.autosave_in_flight
-                    && self.config.autosave_enabled
-                {
+                self.autosave_timer_active = false;
+                if !self.project_dirty || self.autosave_in_flight || !self.config.autosave_enabled {
+                    self.autosave_deadline = None;
+                    return false;
+                }
+                if let Some(deadline) = self.autosave_deadline {
+                    let now = std::time::Instant::now();
+                    if now < deadline {
+                        let remaining = deadline.saturating_duration_since(now);
+                        self.spawn_autosave_timer(remaining);
+                        return false;
+                    }
+                }
+                if epoch == self.autosave_gen || self.autosave_deadline.is_some() {
+                    self.autosave_deadline = None;
                     self.spawn_save_project_inner(true);
                     true
                 } else {
@@ -193,6 +232,7 @@ impl State {
             AppEvent::PromptFileLoaded { rel_path, result } => {
                 match result {
                     Ok(content) => {
+                        self.prompt_file_loaded_text = content.clone();
                         self.editor_text = TextEdit::new(&content);
                         self.editor_error = None;
                     }
@@ -203,6 +243,7 @@ impl State {
                 true
             }
             AppEvent::PromptFileSaved(Ok(rel)) => {
+                self.prompt_file_loaded_text = self.editor_text.text.clone();
                 self.status_text = format!("Saved {rel}");
                 true
             }
@@ -375,7 +416,14 @@ impl State {
                 }
                 true
             }
-            AppEvent::QueueEvent(ev) => {
+            AppEvent::QueueEvent {
+                project_root,
+                event: ev,
+            } => {
+                let is_active_project = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
                 // Mirror live progress/status into the client-side remote queue entry when
                 // executing on a remote LAN server (local jobs already update `coordinator_queue`).
                 if self.active_local_job_id.is_none()
@@ -386,6 +434,9 @@ impl State {
                         .find(|j| j.phase.is_active())
                 {
                     let lookup_name = |wi_id: &str| {
+                        if !is_active_project {
+                            return None;
+                        }
                         self.active_project
                             .as_ref()
                             .and_then(|h| h.project.work_items.iter().find(|w| w.id == wi_id))
@@ -433,11 +484,18 @@ impl State {
                             job.active_total = *total;
                         }
                         QueueRunEvent::ItemDone {
+                            work_item_id,
                             output_path,
                             skipped,
                             ..
                         } => {
-                            job.completed_items += 1;
+                            let already_counted = matches!(
+                                self.work_item_states.get(work_item_id),
+                                Some(WorkItemRunState::Completed | WorkItemRunState::Skipped)
+                            );
+                            if !already_counted {
+                                job.completed_items += 1;
+                            }
                             job.active_message = if *skipped {
                                 format!("Skipped {output_path}")
                             } else {
@@ -465,6 +523,28 @@ impl State {
                             job.active_message = "Cancelled".to_owned();
                         }
                     }
+                }
+                if !is_active_project {
+                    // Always clear global queue flags when a background queue completes or cancels,
+                    // without mutating whichever different project is currently active.
+                    match ev {
+                        QueueRunEvent::QueueFinished { completed, failed } => {
+                            self.queue_running = false;
+                            self.queue_cancel = None;
+                            self.active_local_job_id = None;
+                            self.status_text = format!(
+                                "Background queue finished: {completed} done, {failed} failed"
+                            );
+                        }
+                        QueueRunEvent::QueueCancelled => {
+                            self.queue_running = false;
+                            self.queue_cancel = None;
+                            self.active_local_job_id = None;
+                            self.status_text = "Background queue cancelled".to_owned();
+                        }
+                        _ => {}
+                    }
+                    return true;
                 }
                 match ev {
                     QueueRunEvent::ItemStarted { work_item_id } => {
@@ -544,9 +624,7 @@ impl State {
                                 .find(|w| w.id == work_item_id)
                             {
                                 item.expanded_prompt = Some(expanded_prompt);
-                                if let Some(neg) = expanded_negative_prompt {
-                                    item.expanded_negative_prompt = Some(neg);
-                                }
+                                item.expanded_negative_prompt = expanded_negative_prompt;
                                 item.expanded_source_hash =
                                     Some(item.expansion_fingerprint(&llm_model));
                                 if self.tree_selection
@@ -580,9 +658,7 @@ impl State {
                             {
                                 let video_ctx = item.composite_prompt();
                                 item.audio.expanded_prompt = Some(expanded_prompt);
-                                if let Some(neg) = expanded_negative_prompt {
-                                    item.audio.expanded_negative_prompt = Some(neg);
-                                }
+                                item.audio.expanded_negative_prompt = expanded_negative_prompt;
                                 item.audio.expanded_source_hash =
                                     Some(item.audio.expansion_fingerprint(&video_ctx, &llm_model));
                                 if self.tree_selection
@@ -705,6 +781,7 @@ impl State {
                 }
             }
             AppEvent::OnDemandReferenceDescribed {
+                project_root,
                 work_item_id,
                 input_idx,
                 source_hash,
@@ -712,6 +789,13 @@ impl State {
             } => {
                 self.on_demand_gpu_task = None;
                 self.on_demand_gpu_cancel = None;
+                let is_active_project = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active_project {
+                    return true;
+                }
                 match result {
                     Ok(desc) => {
                         if let Some(handle) = self.active_project.as_mut()
@@ -751,39 +835,43 @@ impl State {
                 true
             }
             AppEvent::OnDemandPromptExpanded {
+                project_root,
                 work_item_id,
+                source_hash,
                 result,
             } => {
                 self.on_demand_gpu_task = None;
                 self.on_demand_gpu_cancel = None;
+                let is_active_project = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active_project {
+                    return true;
+                }
                 match result {
                     Ok(exp) => {
-                        if let Some(handle) = self.active_project.as_mut() {
-                            let llm_model = handle.project.system.local_llm.model_id.clone();
-                            if let Some(item) = handle
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(item) = handle
                                 .project
                                 .work_items
                                 .iter_mut()
                                 .find(|w| w.id == work_item_id)
+                        {
+                            item.expanded_prompt = Some(exp.prompt);
+                            item.expanded_negative_prompt = exp.negative_prompt;
+                            item.expanded_source_hash = Some(source_hash);
+                            if self.tree_selection
+                                == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
+                                || self.tree_selection
+                                    == TreeSelection::WorkItemExpandedNegativePrompt(
+                                        work_item_id.clone(),
+                                    )
                             {
-                                item.expanded_prompt = Some(exp.prompt);
-                                if let Some(neg) = exp.negative_prompt {
-                                    item.expanded_negative_prompt = Some(neg);
-                                }
-                                item.expanded_source_hash =
-                                    Some(item.expansion_fingerprint(&llm_model));
-                                if self.tree_selection
-                                    == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
-                                    || self.tree_selection
-                                        == TreeSelection::WorkItemExpandedNegativePrompt(
-                                            work_item_id.clone(),
-                                        )
-                                {
-                                    self.sync_json_editor_from_selection();
-                                }
-                                self.mark_project_dirty();
-                                self.spawn_save_project_inner(true);
+                                self.sync_json_editor_from_selection();
                             }
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
                         }
                         self.status_text = format!("Expanded prompt ready for {work_item_id}");
                     }
@@ -798,42 +886,43 @@ impl State {
                 true
             }
             AppEvent::OnDemandAudioPromptExpanded {
+                project_root,
                 work_item_id,
+                source_hash,
                 result,
             } => {
                 self.on_demand_gpu_task = None;
                 self.on_demand_gpu_cancel = None;
+                let is_active_project = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active_project {
+                    return true;
+                }
                 match result {
                     Ok(exp) => {
-                        if let Some(handle) = self.active_project.as_mut() {
-                            let llm_model = handle.project.system.local_llm.model_id.clone();
-                            if let Some(item) = handle
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(item) = handle
                                 .project
                                 .work_items
                                 .iter_mut()
                                 .find(|w| w.id == work_item_id)
-                            {
-                                let video_ctx = item.composite_prompt();
-                                item.audio.expanded_prompt = Some(exp.prompt);
-                                if let Some(neg) = exp.negative_prompt {
-                                    item.audio.expanded_negative_prompt = Some(neg);
-                                }
-                                item.audio.expanded_source_hash =
-                                    Some(item.audio.expansion_fingerprint(&video_ctx, &llm_model));
-                                if self.tree_selection
-                                    == TreeSelection::WorkItemAudioExpandedPrompt(
+                        {
+                            item.audio.expanded_prompt = Some(exp.prompt);
+                            item.audio.expanded_negative_prompt = exp.negative_prompt;
+                            item.audio.expanded_source_hash = Some(source_hash);
+                            if self.tree_selection
+                                == TreeSelection::WorkItemAudioExpandedPrompt(work_item_id.clone())
+                                || self.tree_selection
+                                    == TreeSelection::WorkItemAudioExpandedNegativePrompt(
                                         work_item_id.clone(),
                                     )
-                                    || self.tree_selection
-                                        == TreeSelection::WorkItemAudioExpandedNegativePrompt(
-                                            work_item_id.clone(),
-                                        )
-                                {
-                                    self.sync_json_editor_from_selection();
-                                }
-                                self.mark_project_dirty();
-                                self.spawn_save_project_inner(true);
+                            {
+                                self.sync_json_editor_from_selection();
                             }
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
                         }
                         self.status_text =
                             format!("Expanded audio prompt ready for {work_item_id}");
@@ -960,17 +1049,26 @@ impl State {
                 remembered_id,
                 host,
                 port,
+                auth_token,
                 save_remembered,
                 result,
             } => match result {
                 Ok(info) => {
                     let srv_id = info.server_id.clone();
+                    let preserved_token = auth_token.or_else(|| {
+                        self.config
+                            .remembered_servers
+                            .iter()
+                            .find(|s| s.id == srv_id)
+                            .and_then(|s| s.auth_token.clone())
+                    });
                     let remembered = RememberedServer {
                         id: srv_id.clone(),
                         name: info.server_name.clone(),
                         host,
                         port: info.port,
                         last_gpu_summary: info.hardware.summary(),
+                        auth_token: preserved_token,
                     };
                     if save_remembered {
                         self.config.upsert_remembered_server(remembered.clone());
@@ -980,6 +1078,7 @@ impl State {
                     self.remote_server_states
                         .insert(srv_id, RemoteServerState::Connected(Box::new(info)));
                     self.client_manual_addr_edit = TextEdit::default();
+                    self.client_manual_token_edit = TextEdit::default();
                     self.status_text =
                         format!("Connected to LAN server: {}", remembered.display_name());
                     true

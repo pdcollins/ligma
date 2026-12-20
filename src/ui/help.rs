@@ -1,7 +1,7 @@
 //! In-app searchable Knowledge Base wiki drawer with Markdown rendering.
 
 use rune::tok::{Theme, radius, type_};
-use rune::{Color, Cursor, El, Span, col, el, hairline, rich, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, Span, TextEdit, col, el, hairline, rich, row, text};
 
 use crate::State;
 use crate::docs_kb;
@@ -259,38 +259,54 @@ pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         docs_kb::find_article(&s.kb_article_id)
     };
 
-    let search_box = tip(
-        field_input(
-            "kb-search-input",
-            &s.kb_search,
-            "Search wiki (models, bf16, torch, wan, offload)...",
-            t,
+    let mut search_row = row().w_full().items_center().gap(4.0).child(
+        tip(
+            field_input(
+                "kb-search-input",
+                &s.kb_search,
+                "Search wiki (models, bf16, torch, wan, offload)...",
+                t,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .on_edit(|s: &mut State| &mut s.kb_search),
+            tips,
+            "Filter Knowledge Base articles by keyword, model name, error message, or setting name",
         )
-        .on_edit(|s: &mut State| &mut s.kb_search),
-        tips,
-        "Filter Knowledge Base articles by keyword, model name, error message, or setting name",
+        .grow(1.0)
+        .min_w(0.0),
     );
+    if !s.kb_search.text.is_empty() {
+        search_row = search_row.child(tip(
+            el().key("kb-search-clear")
+                .role("button")
+                .label("Clear Knowledge Base search")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(24.0, 24.0)
+                .radius(4.0)
+                .center()
+                .fill(t.control_track)
+                .hover_fill(t.hover)
+                .on_press(|s: &mut State| {
+                    s.kb_search = TextEdit::new("");
+                })
+                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+            tips,
+            "Clear search filter",
+        ));
+    }
 
-    let mut toc = col()
-        .key("kb-toc")
+    let mut toc_list = col()
+        .key("kb-toc-list")
         .w_full()
-        .padding(8.0)
-        .gap(4.0)
-        .radius(radius::MD)
-        .fill(t.bg)
-        .border(1.0, t.card_border)
-        .child(
-            text(format!(
-                "CONTENTS ({}/{})",
-                matching.len(),
-                docs_kb::KB_ARTICLES.len()
-            ))
-            .font(type_::SECTION)
-            .color(t.text_secondary),
-        );
+        .max_h(190.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .gap(4.0);
 
     if matching.is_empty() {
-        toc = toc.child(
+        toc_list = toc_list.child(
             text("No matching articles. Try searching 'flux', 'wan', 'bfloat16', 'torch', or 'llama'.")
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
@@ -300,10 +316,11 @@ pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         for article in &matching {
             let is_cur = article.id == active_article.id;
             let art_id = article.id;
-            toc = toc.child(tip(
+            toc_list = toc_list.child(tip(
                 el().key(format!("kb-toc-{}", article.id))
                     .role("button")
                     .label(article.title)
+                    .a11y_selected(is_cur)
                     .focusable(true)
                     .cursor(Cursor::Pointer)
                     .w_full()
@@ -328,6 +345,7 @@ pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                             .child(
                                 text(article.title)
                                     .shrink()
+                                    .min_w(0.0)
                                     .font(type_::LABEL)
                                     .color(if is_cur { accent } else { t.text })
                                     .truncate(),
@@ -343,6 +361,25 @@ pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
             ));
         }
     }
+
+    let toc = col()
+        .key("kb-toc")
+        .w_full()
+        .padding(8.0)
+        .gap(4.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            text(format!(
+                "CONTENTS ({}/{})",
+                matching.len(),
+                docs_kb::KB_ARTICLES.len()
+            ))
+            .font(type_::SECTION)
+            .color(t.text_secondary),
+        )
+        .child(toc_list);
 
     let mut page = col()
         .key(format!("kb-article-{}", active_article.id))
@@ -419,7 +456,7 @@ pub(crate) fn help_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         .key("help-drawer")
         .w_full()
         .gap(10.0)
-        .child(search_box)
+        .child(search_row)
         .child(toc)
         .child(page)
 }

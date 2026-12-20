@@ -247,6 +247,157 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("amix=inputs=2", joined)
         self.assertIn("volume=-3.00dB", joined)
 
+    def test_opt_float_and_opt_int_preserve_zero_and_handle_none(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import opt_float, opt_int
+
+        d = {"zero_f": 0.0, "zero_i": 0, "none_v": None, "val_f": "4.5", "val_i": "12"}
+        self.assertEqual(opt_float(d, "zero_f", 3.5), 0.0)
+        self.assertEqual(opt_float(d, "none_v", 3.5), 3.5)
+        self.assertEqual(opt_float(d, "missing", 3.5), 3.5)
+        self.assertEqual(opt_float(d, "val_f", 3.5), 4.5)
+        self.assertEqual(opt_int(d, "zero_i", 28), 0)
+        self.assertEqual(opt_int(d, "none_v", 28), 28)
+        self.assertEqual(opt_int(d, "missing", 28), 28)
+        self.assertEqual(opt_int(d, "val_i", 28), 12)
+
+    def test_resolve_prompt_text_honors_expanded_before_file_and_guards_json(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import resolve_prompt_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pfile = root / "prompts" / "shot.txt"
+            pfile.parent.mkdir(parents=True, exist_ok=True)
+            pfile.write_text("file prompt text", encoding="utf-8")
+
+            # Expanded prompt takes precedence over prompt_file when _using_expanded_prompt=True.
+            item_exp = {
+                "adapter": "flux2_klein_kv",
+                "prompt": "expanded prompt text",
+                "prompt_file": "prompts/shot.txt",
+                "_using_expanded_prompt": True,
+                "input_descriptions": ["should not prepend"],
+            }
+            self.assertEqual(resolve_prompt_text(root, item_exp), "expanded prompt text")
+
+            # Raw Ideogram JSON prompt must NOT get prose Reference 1: prepended!
+            raw_json = '{"high_level_description":"neon diner"}'
+            item_ideo = {
+                "adapter": "ideogram46",
+                "prompt_format": "ideogram_json",
+                "prompt": raw_json,
+                "input_descriptions": ["A reference portrait"],
+            }
+            self.assertEqual(resolve_prompt_text(root, item_ideo), raw_json)
+
+            # CLIP-77 SDXL must NOT get raw Reference 1: prose prepended.
+            item_sdxl = {
+                "adapter": "sdxl",
+                "prompt": "studio portrait",
+                "input_descriptions": ["A reference portrait"],
+            }
+            self.assertEqual(resolve_prompt_text(root, item_sdxl), "studio portrait")
+
+    def test_trim_audio_leading_frame_preserves_stereo_alignment(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import trim_audio_leading_frame
+
+        class FakeArray:
+            def __init__(self, data: list, ndim: int) -> None:
+                self._data = data
+                self.ndim = ndim
+                self.shape = (len(data),) if ndim == 1 else (len(data), len(data[0]))
+
+            def __getitem__(self, key):
+                if self.ndim == 1:
+                    return FakeArray(self._data[key], 1)
+                r, c = key
+                rows = self._data[r]
+                return FakeArray([row[c] for row in rows], 2)
+
+        mono = FakeArray(list(range(1000)), 1)
+        trimmed = trim_audio_leading_frame(mono, sample_rate=240, fps=24.0)
+        self.assertEqual(trimmed.shape, (990,))
+        self.assertEqual(trimmed._data[0], 10)
+
+        stereo_cf = FakeArray([list(range(1000)), list(range(1000, 2000))], 2)
+        trimmed_st = trim_audio_leading_frame(stereo_cf, sample_rate=240, fps=24.0)
+        self.assertEqual(trimmed_st.shape, (2, 990))
+        self.assertEqual(trimmed_st._data[1][0], 1010)
+
+    def test_save_generated_images_writes_all_batch_variations(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import save_generated_images
+
+        class DummyImage:
+            def __init__(self, tag: bytes) -> None:
+                self.tag = tag
+
+            def convert(self, _mode: str) -> "DummyImage":
+                return self
+
+            def save(self, path: Path) -> None:
+                Path(path).write_bytes(self.tag)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "outputs" / "shot.png"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            paths = save_generated_images(
+                [DummyImage(b"IMG1"), DummyImage(b"IMG2"), DummyImage(b"IMG3")], out, {}
+            )
+            self.assertEqual([p.name for p in paths], ["shot.png", "shot_b2.png", "shot_b3.png"])
+            self.assertEqual(paths[0].read_bytes(), b"IMG1")
+            self.assertEqual(paths[1].read_bytes(), b"IMG2")
+            self.assertEqual(paths[2].read_bytes(), b"IMG3")
+
+    def test_pipeline_manager_releases_old_pipeline_weakref_on_unload(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import gc
+        import weakref
+        from worker.main import PipelineManager
+
+        class FakePipe:
+            pass
+
+        mgr = PipelineManager()
+        p = FakePipe()
+        ref = weakref.ref(p)
+        mgr._key = ("mock", "m1", "{}")
+        mgr._pipe = p
+        del p
+        self.assertIsNotNone(ref())
+        mgr.unload()
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_stdout_isolation_prevents_third_party_print_from_corrupting_jsonl(self) -> None:
+        # Verify worker/main.py redirects stray print() to stderr while JSONL stays valid on stdout.
+        code = (
+            "import sys; sys.path.insert(0, %r); "
+            "from worker.common import init_protocol_stdout, emit_event; "
+            "init_protocol_stdout(); "
+            "print('STRAY THIRD PARTY NOISE'); "
+            "emit_event({'event': 'ready', 'ok': True})"
+        ) % str(REPO_ROOT)
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0]), {"event": "ready", "ok": True})
+        self.assertIn("STRAY THIRD PARTY NOISE", proc.stderr)
+
+
 
 if __name__ == "__main__":
     unittest.main()

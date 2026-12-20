@@ -19,7 +19,7 @@
 </div>
 
 > [!NOTE]
-> **AI-Generated Codebase:** This application is entirely generated using a combination of **Gemini Neon**, **Claude Opus**, and **Qwen**.
+> **AI-Generated Codebase:** This application is entirely generated using a combination of **Gemini 4 Carbon**, **Gemini 4 Neon**, **Claude Opus 5.5**, and **Qwen 4 35B-A3B**.
 
 ---
 
@@ -31,7 +31,7 @@ Most local AI tools are browser-hosted wrappers that lose your prompt history, r
 - **Native MP4 Video & Audio Player + Interactive Zoom/Pan** — Play generated MP4 videos natively inside the Preview pane via Rune's hardware-accelerated media player (`AVFoundation` / `Media Foundation` / `GStreamer`) with Play/Pause, click-and-drag timeline scrubbing, persistent **Loop On/Off**, **Mute**, and **0%–100% Volume** controls, plus direct playback of standalone `.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a` assets and interactive `100%`–`600%` zoom & pan.
 - **Guided Simple & Advanced Editing Everywhere** — Model-aware Simple Tuning and Simple System Config autosave immediately on edit with iconized Aspect Ratio (`16:9`, `9:16`, `1:1`) & Size (`Small`/`Medium`/`Large`) presets for every supported model, Seed randomizer, snapped Steps/Guidance/Flow-Shift/True-CFG sliders with `Use Default` and Advanced-override detection, per-work-item `Max Ref Dim`, and hover tooltips throughout; flip to Advanced JSON at any time.
 - **Retained Output History, Live Resource Monitor & Flexible Restore** — Re-running a modified work item never overwrites prior outputs. Every output stores an immutable UUID provenance bundle so you can choose **Restore Entire Chain** or **Restore Single Work Item**, while the bottom-right **Working Queue** anchors a live **GPU / VRAM / RAM / CPU utilization monitor** and selectable, exportable Error Reports.
-- **LAN Client / Server Offloading** — Turn a GPU desktop into a local network execution server and work seamlessly from a laptop (even one with no GPU). Projects stream checksummed `.ligma-bundle` job payloads over LAN with reconnect resilience for long video renders, sync remote-generated prompts and reference descriptions back into your client project, reflect the **server's** hardware/dependencies/models in the client UI, and display a shared `[LOCAL]` + `[REMOTE]` Visual Working Queue.
+- **LAN Client / Server Offloading** — Turn a GPU desktop into an authenticated local network execution server (auto-generated 256-bit Bearer token) and work seamlessly from a laptop (even one with no GPU). Projects stream checksummed `.ligma-bundle` job payloads over LAN with reconnect resilience (`.ligma-remote-job.json`) for long video renders, sync remote-generated prompts and reference descriptions back into your client project, reflect the **server's** hardware/dependencies/models in the client UI, and display a shared `[LOCAL]` / `[FROM: <client>]` / `[SERVER: <host>]` Visual Working Queue.
 - **Local LLM Prompt Expansion & Vision Image-to-Text (I2T)** — Configure both a **Prompt Expansion LLM** and a **Vision I2T LLM** (`llama-server` with automatic `*mmproj*.gguf` detection) in System Config. Click **Generate** on any Reference image to produce a target-model-tailored description, click **Expand Now** to preview/review expanded prompts before queuing, or let the 3-phase pipeline run automatically (`Phase 0 Vision I2T` → `Phase 1 Prompt & Negative Prompt Expansion` → `Phase 2 Diffusion`) with content-hashed implicit skipping so unchanged sources never regenerate and strict single-task GPU mutual exclusion so VRAM is never shared.
 - **Interactive Welcome Tour, Guided HF Login & One-Click Dependencies** — First-time launch opens a 5-step **Welcome Tour** (relaunchable anytime from Settings) walking through hardware detection, one-click `.venv` dependency installation, browser-assisted **Hugging Face Sign In / Account Creation**, downloading a lightweight open starter model (`FLUX.2-klein-4B`), and scaffolding an **"Orange Cat by the Fireplace"** test project.
 
@@ -87,7 +87,7 @@ Most local AI tools are browser-hosted wrappers that lose your prompt history, r
 | **Z-Image & Z-Image-Turbo** (`Tongyi-MAI/Z-Image-Turbo`, `Z-Image`) | Fast 6B Photoreal T2I & Img2Img | Apache 2.0, 8-step turbo photorealism & bilingual typography, base CFG + negative prompts, img2img `strength`, LoRA |
 | **Qwen-Image & Qwen-Image-2.1** (`2.1`, `2512`, base) | Unified Image Gen, Typography & Multi-Ref Edit | `QwenImage21Pipeline` (7B T2I + up to 10-ref edit) & `QwenImagePipeline` (`true_cfg_scale`, negative prompts, GGUF) |
 | **Qwen-Image-Edit** (`Qwen-Image-Edit-2511-GGUF`) | Instruction Image Editing | GGUF transformer quantization (`Q4_K_M`–`Q8_0`), `true_cfg_scale`, negative prompts, LoRA |
-| **Ideogram 4.6** (`Ideogram-4.6-dev`) | Image Generation, Typography & Edit | Natural language & structured `0–1000` bbox JSON layout prompts, nested reference images, leaf-level group offload / 4-bit NF4, TurboTime LoRA |
+| **Ideogram 4.6** (`Ideogram-4.6-dev`) | Image Generation, Typography & Edit | Natural language, structured `0–1000` bbox T2I JSON & `instruction_caption` edit JSON (canonical key ordering + grammar enforcement), nested reference images, 32 px grid, leaf-level group offload / 4-bit NF4, TurboTime LoRA |
 | **HiDream-I1** (`Full`, `Dev`, `Fast`) | 17B Sparse DiT Image Generation | MIT-licensed `HiDreamImagePipeline`, 4-bit NF4, LoRA, negative prompts (`Full`) |
 | **Wan 2.2 / 2.1** (`TI2V-5B`, `I2V-A14B`) | Text/Image/First-Last-Frame Video | `4n+1` frames, FP32 `AutoencoderKLWan`, UniPC / FlowMatch schedulers, dual CFG (`A14B`), `drop_first_frame` continuation |
 | **MiniMax-H3** (`MiniMaxAI/MiniMax-H3`) | Omni-Modal Video + 32 kHz Stereo Audio | Diffusers `ModularPipeline` (`t2va` / `fl2va` / `ref2va` omni-references), `17n+5` frames @ 24 fps, 32 px grid, `ComponentsManager` CPU offload; selectable for both Video and post-video Audio extraction |
@@ -98,7 +98,7 @@ Most local AI tools are browser-hosted wrappers that lose your prompt history, r
 | **Stable Audio Open & TangoFlux** (`stable-audio-open-1.0`/`small`, `TangoFlux`) | Text-to-Audio SFX, Ambience & Music | High-fidelity 44.1 kHz stereo SFX/music with automatic duration inferred from rendered video, negative prompts (`Stable Audio`) |
 | **AudioLDM 2 & MusicLDM** (`audioldm2-large`, `audioldm2-music`, `musicldm`) | Low-VRAM Ungated Audio & Music | 4–8 GB VRAM friendly `diffusers` pipelines, negative prompts, video-inferred duration |
 | **MusicGen** (`small`/`medium`/`large`, `stereo-*`, `melody`) | Music & Melody-Conditioned Scoring | 32 kHz music generation via `transformers`, optional Audio Reference melody conditioning (`musicgen-melody`) |
-| **Bark** (`suno/bark-small`, `suno/bark`) | Expressive Speech & Vocals | 24 kHz voice synthesis with speaker presets (`v2/en_speaker_*`) and non-verbal cues (`[laughter]`, `[sighs]`) |
+| **Bark** (`suno/bark-small`, `suno/bark`) | Expressive Speech & Vocals | 24 kHz voice synthesis with speaker presets (`v2/en_speaker_*`) and non-verbal cues (`[laughs]`, `[sighs]`, `[gasps]`, `[clears throat]`) |
 | **FFmpeg Concat & Audio Mux** | Video Assembly & Soundtrack Merge | Lossless clip concatenation (`-c copy`) plus `Replace` / `Mix` video+audio MP4 muxing with gain control |
 | **Local GGUF LLMs** (`llama-server`) | Prompt Expansion (Phase 1) | Embedded per-model guides for all image, video & audio adapters (injecting video context for audio), negative prompt expansion, `<think>` stripping, implicit skip caching |
 | **Vision I2T GGUF LLMs** (`llama-server` + `*mmproj*`) | Reference Descriptions (Phase 0) | Automatic multimodal projector discovery, target-model-aware reference descriptions, content-hashed implicit skip caching |
@@ -135,8 +135,8 @@ cargo run --release
 
 #### 3. Install Python ML Dependencies (One Click)
 
-Open **Settings (gear icon) → Runtime Dependencies → Install Required Dependencies**.
-ligma creates an isolated `.venv/`, detects CUDA / ROCm / Apple Silicon MPS, and installs PyTorch, `diffusers`, `transformers`, `accelerate`, Pillow, `gguf`, OpenCV, `imageio-ffmpeg`, and `ftfy` automatically.
+Open **Settings (gear icon) → Runtime Dependencies → Install Required Dependencies** (or **Check** / **Update** anytime to keep packages current).
+ligma creates an isolated `.venv/` (repo-local when running from a checkout, or in your OS app-data folder for packaged builds), detects CUDA (Linux & Windows) / ROCm (Linux) / Apple Silicon MPS, and installs PyTorch, `torchaudio`, `diffusers`, `transformers`, `accelerate`, `peft`, Pillow, `gguf`, OpenCV, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `soundfile`, `scipy`, `torchsde`, `bitsandbytes`, and optional `--no-deps` `mmaudio` automatically.
 
 ---
 
@@ -144,11 +144,11 @@ ligma creates an isolated `.venv/`, detects CUDA / ROCm / Apple Silicon MPS, and
 
 Run heavy models on your GPU desktop while editing projects from a laptop:
 
-1. **On your GPU Desktop:** Open **Settings → Client / Server Networking**, toggle **Enable LAN Server** on (default TCP `47820`, UDP discovery `47821`), and click **Initialize LAN** to verify your LAN IP and firewall rules.
-2. **On your Laptop:** Open **Settings → Client / Server Networking**, click **Scan Local Network** (or enter `<desktop-ip>:47820`), and click **Save**.
-3. **In your Project's `System Config`:** Set **Execution Target → Run On** to your saved desktop server.
+1. **On your GPU Desktop:** Open **Settings → Client / Server Networking**, toggle **Enable LAN Server** on (default TCP `47820`, UDP discovery `47821`), copy the auto-generated **Access Token**, and click **Initialize LAN** to verify your LAN IP and firewall rules.
+2. **On your Laptop:** Open **Settings → Client / Server Networking**, click **Scan Local Network** (or enter `<desktop-ip>:47820`), paste the server's **Access Token**, and click **Connect**.
+3. **In your Project's `System Config`:** Set **Execution Target → Run On** to your connected desktop server.
 
-Title-bar hardware/dependency status, preflight checks, and installed model dropdowns automatically reflect the connected server. Queued batches stream `.ligma-bundle` payloads back and forth with automatic reconnection across network interruptions, sync generated reference descriptions and expanded prompts back into your local project, and show live `[LOCAL]` and `[REMOTE]` jobs in the desktop's **Working Queue**.
+Title-bar hardware/dependency status, preflight checks, `Auto-Adjust & Run`, and installed model dropdowns automatically reflect the connected server. Queued batches stream `.ligma-bundle` payloads back and forth with automatic reconnection across network interruptions, sync generated reference descriptions and expanded prompts back into your local project, and show live `[LOCAL]`, `[FROM: <client>]`, and `[SERVER: <host>]` jobs in the **Working Queue**.
 
 ---
 

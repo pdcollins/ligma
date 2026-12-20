@@ -30,6 +30,7 @@ from worker.common import (
     cleanup_gpu,
     configure_cuda_env,
     emit_event,
+    init_protocol_stdout,
     mux_video_and_audio,
     probe_video_metadata,
 )
@@ -53,6 +54,9 @@ class PipelineManager:
             "quantization": system.get("quantization"),
             "vae_tiling": system.get("vae_tiling"),
             "vae_slicing": system.get("vae_slicing"),
+            "group_offload_non_blocking": system.get("group_offload_non_blocking"),
+            "group_offload_use_stream": system.get("group_offload_use_stream"),
+            "bnb_skip_modules": system.get("bnb_skip_modules"),
             "gguf_file": tuning.get("gguf_file"),
             "lora_weights": tuning.get("lora_weights"),
             "scheduler": tuning.get("scheduler"),
@@ -139,9 +143,11 @@ def execute_run_item(
     resolved_inputs = list(cmd.get("resolved_inputs", []))
     audio_resolved_inputs = list(cmd.get("audio_resolved_inputs", []))
 
-    # Use expanded prompts when prompt expansion is enabled and present, without mutating
-    # the user's saved original prompts.
-    if item.get("expand_prompt"):
+    # Use expanded prompts ONLY when both `system.local_llm.enabled` and `item.expand_prompt`
+    # are active so disabling Local LLM never leaks stale expanded prompts into diffusion.
+    local_llm_cfg = system.get("local_llm") if isinstance(system.get("local_llm"), dict) else {}
+    local_llm_enabled = bool(local_llm_cfg.get("enabled", True))
+    if local_llm_enabled and item.get("expand_prompt"):
         expanded_pos = item.get("expanded_prompt")
         if isinstance(expanded_pos, str) and expanded_pos.strip():
             item["prompt"] = expanded_pos
@@ -150,6 +156,11 @@ def execute_run_item(
             expanded_neg = item.get("expanded_negative_prompt")
             if isinstance(expanded_neg, str) and expanded_neg.strip():
                 item["negative_prompt"] = expanded_neg
+    elif not local_llm_enabled:
+        item["expand_prompt"] = False
+        if isinstance(item.get("audio"), dict):
+            item["audio"] = dict(item["audio"])
+            item["audio"]["expand_prompt"] = False
 
     configure_cuda_env(system)
 
@@ -181,6 +192,9 @@ def execute_run_item(
 
     video_tmp_abs: Path | None = None
     audio_tmp_wav: Path | None = None
+    pipe: Any = None
+    audio_pipe: Any = None
+    extra_output_paths: list[str] = []
     t0 = time.monotonic()
     try:
         pipe = manager.acquire(adapter_name, model_id, system, tuning, job_id)
@@ -214,6 +228,9 @@ def execute_run_item(
                 is_cancelled=cancel_flag.is_set,
                 on_progress=on_progress,
             )
+            # Release local strong reference BEFORE acquiring the audio pipeline so
+            # `manager.unload()` actually frees 100% of video model VRAM!
+            pipe = None
 
             if cancel_flag.is_set():
                 raise CancelledError("cancelled before audio generation")
@@ -248,6 +265,7 @@ def execute_run_item(
                 on_progress=on_progress,
                 out_wav_path=audio_tmp_wav,
             )
+            audio_pipe = None
 
             if cancel_flag.is_set():
                 raise CancelledError("cancelled before audio/video merge")
@@ -280,7 +298,7 @@ def execute_run_item(
                     video_has_audio=bool(video_meta.get("has_audio", False)),
                 )
         else:
-            adapter.run_item(
+            run_result = adapter.run_item(
                 pipe=pipe,
                 project_root=project_root,
                 item=item,
@@ -289,35 +307,51 @@ def execute_run_item(
                 is_cancelled=cancel_flag.is_set,
                 on_progress=on_progress,
             )
+            if isinstance(run_result, list) and len(run_result) > 1:
+                for extra_p in run_result[1:]:
+                    try:
+                        rel_extra = str(Path(extra_p).relative_to(project_root)).replace("\\", "/")
+                        extra_output_paths.append(rel_extra)
+                    except ValueError:
+                        pass
 
+        pipe = None
+        audio_pipe = None
         if not system.get("reuse_pipeline_across_items", True):
             manager.unload()
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        emit_event(
-            {
-                "id": job_id,
-                "event": "done",
-                "output_path": output_rel,
-                "elapsed_ms": elapsed_ms,
-                "skipped": False,
-            }
-        )
+        done_payload: dict[str, Any] = {
+            "id": job_id,
+            "event": "done",
+            "output_path": output_rel,
+            "elapsed_ms": elapsed_ms,
+            "skipped": False,
+        }
+        if extra_output_paths:
+            done_payload["extra_output_paths"] = extra_output_paths
+        emit_event(done_payload)
     except CancelledError:
+        pipe = None
+        audio_pipe = None
         emit_event({"id": job_id, "event": "cancelled"})
     except Exception as exc:
         tb = traceback.format_exc()
         sys.stderr.write(tb + "\n")
         sys.stderr.flush()
-        # Free VRAM after failures (especially OOM) so subsequent independent items can proceed.
-        if "out of memory" in str(exc).lower() or "cuda" in str(exc).lower():
-            manager.unload()
-        else:
-            cleanup_gpu()
+        # Clear strong local references & traceback frames BEFORE unloading so GPU VRAM
+        # is genuinely released after OOM or mid-inference failure.
+        pipe = None
+        audio_pipe = None
+        try:
+            traceback.clear_frames(exc.__traceback__)
+        except Exception:
+            pass
+        manager.unload()
         msg = str(exc)
         if isinstance(exc, ModuleNotFoundError):
             msg = (
-                f"{msg} — Open Settings -> Dependencies and click "
+                f"{msg} — Open Settings -> Runtime Dependencies and click "
                 "'Install Required Dependencies' to set up .venv with PyTorch & diffusers."
             )
         emit_event({"id": job_id, "event": "error", "message": msg, "details": tb})
@@ -331,6 +365,7 @@ def execute_run_item(
 
 
 def main() -> int:
+    init_protocol_stdout()
     _install_parent_death_watchdog()
     manager = PipelineManager()
     cancel_flag = threading.Event()

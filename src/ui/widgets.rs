@@ -674,7 +674,7 @@ where
     FSet: Fn(&mut State, f32) + Clone + 'static,
     FDef: Fn(&mut State) + 'static,
 {
-    let track_w = 152.0f32;
+    let track_w = 104.0f32;
     let span = (max - min).max(0.0001);
     let clamped = value.clamp(min, max);
     let frac = ((clamped - min) / span).clamp(0.0, 1.0);
@@ -718,6 +718,9 @@ where
 
     let mut track = el()
         .key(format!("{key}-track"))
+        .role("slider")
+        .label(label)
+        .a11y_value(display_val.clone())
         .w(track_w)
         .h(20.0)
         .items_center()
@@ -809,13 +812,15 @@ where
     }
 
     let mut right_row = row()
+        .flex_wrap()
+        .min_w(0.0)
         .items_center()
         .gap(6.0)
         .child(dec_btn)
         .child(track)
         .child(inc_btn)
         .child(
-            el().min_w(58.0).child(
+            el().min_w(48.0).child(
                 text(display_val)
                     .key(format!("{key}-val"))
                     .font(type_::MONO_CAPTION)

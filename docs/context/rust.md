@@ -40,9 +40,9 @@ Concise rules for this repo, distilled from Rune's `docs/rust-best-practices.md`
 - Communicate with background workers via bounded channels + `rune::Waker` (or `rune::task::serve` / `rune::Latest`).
 - Cross-platform paths: use `std::path::{Path, PathBuf}`, never hardcode `/Users/...`, `/home/...`, or shell strings.
 
-## Cross-platform checks (macOS + Arch Linux)
+## Cross-platform checks (macOS + Linux + Windows)
 
-- Avoid OS-specific APIs unless gated with `#[cfg(target_os = "macos")]` / `#[cfg(target_os = "linux")]`.
+- Gate OS-specific APIs with `#[cfg(target_os = "macos")]` / `#[cfg(target_os = "linux")]` / `#[cfg(target_os = "windows")]` and ensure zero unused warnings on non-host targets.
 - Check compilation, warnings, and tests:
   ```sh
   cargo check --all-targets

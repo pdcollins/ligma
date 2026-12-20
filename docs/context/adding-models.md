@@ -1,95 +1,88 @@
 # Adding New Model Support (Complete Touch-Point Playbook)
 
-Load this file whenever asked to add support for a new image, video, audio, or local LLM model (or batch of models). Every layer below must be updated in lockstep so the UI, preflight validator, Hugging Face cache, prompt expander, Python worker, and public docs stay consistent.
+Load this file whenever asked to add support for a new image, video, audio, or local LLM model (or batch of models). Every layer below must be updated in lockstep so the unified registry, UI, preflight validator, Hugging Face cache, prompt expander, Python worker, and public docs stay consistent.
 
 ---
 
 ## 1. Distilled Context Docs (`docs/context/`) — Create First
 
-Before writing code, distill the model's official `diffusers`/inference API and prompting guide into short-context reference docs so both coding agents and the in-app Local LLM prompt expander can rely on verified facts:
+Before writing code, distill the model's official `diffusers`/inference API and prompting guide into short-context reference docs:
 
-1. **Inference spec (`docs/context/<model-slug>.md`)** (~80–160 lines, terse & factual):
+1. **Inference spec (`docs/context/<model-slug>.md`)** (~45–85 lines, terse & factual — never mark shipped docs as `planned`):
    - Exact Hugging Face repo ID(s), license/gating status, and minimum `diffusers` / `transformers` / Python package versions.
-   - Exact pipeline class (e.g. `Flux2KleinKVPipeline`, `Ideogram46Pipeline`, `WanImageToVideoPipeline`) and working minimal Python snippet.
-   - Supported dtypes (`bfloat16`/`float16`/`float32` VAE constraints), VRAM tiers, offload modes (`enable_model_cpu_offload`, `enable_group_offload`, `enable_sequential_cpu_offload`), and quantization (GGUF, `bitsandbytes` NF4).
-   - Required/forbidden kwargs (e.g., whether `guidance_scale`, `true_cfg_scale`, `negative_prompt`, `reference_images`, or frame-count alignment `4n+1` apply) and resolution/dimension alignment (multiple of 16 or 32 px).
-   - Common failure modes and troubleshooting tips.
-2. **Prompting guide (for Local LLM expansion):**
-   - Image models: add a section to [`docs/context/prompt-engineering.md`](prompt-engineering.md) (and if the model uses a structured JSON schema, add a dedicated `docs/context/<model-slug>-json.md`).
-   - Video / specialized models: add `docs/context/<model-slug>-prompting.md` (mirroring `wan22-prompting.md`).
-3. **Register in indexes:**
-   - Add entries to [`docs/context/README.md`](README.md) and [`AGENTS.md`](../../AGENTS.md).
+   - Exact pipeline class (e.g., `Flux2KleinKVPipeline`, `Ideogram46Pipeline`, `WanPipeline` / `WanImageToVideoPipeline`, `ModularPipeline`) and working minimal Python snippet.
+   - Supported dtypes (`bfloat16`/`float16`/`float32` VAE constraints), VRAM tiers, offload modes, and quantization (GGUF base-repo mapping, `bitsandbytes` NF4 scope).
+   - Required/forbidden kwargs (`guidance_scale`, `true_cfg_scale`, `negative_prompt`, `reference_images`, frame grid `4n+1`/`8n+1`/`17n+5`, spatial grid `16`/`32` px).
+2. **Prompting guide:**
+   - Image models: add a section to [`docs/context/prompt-engineering.md`](prompt-engineering.md) (plus a dedicated JSON schema doc if structured).
+   - Video / audio models: add to [`docs/context/video-prompting.md`](video-prompting.md), [`docs/context/wan22-prompting.md`](wan22-prompting.md), or [`docs/context/audio-prompting.md`](audio-prompting.md).
+3. **Register in indexes:** [`docs/context/README.md`](README.md) and [`AGENTS.md`](../../AGENTS.md).
 
 ---
 
 ## 2. Rust Core Registry, Capabilities & Presets
 
-1. **[`src/project.rs`](../../src/project.rs):**
-   - Add variant to `ModelAdapter` enum. **Serde wire-ID trap:** `#[serde(rename_all = "snake_case")]` splits on every capital letter (e.g., `MmAudio` → `mm_audio`, `AudioLdm2` → `audio_ldm2`, `MiniMaxH3` → `mini_max_h3`). Whenever `snake_case` differs from `ModelAdapter::id()`, add an explicit `#[serde(rename = "<id>")]` so serialized JSON matches Python's `ADAPTERS` key verbatim, and add the new variant to the serde wire-ID parity list in `project::tests::infer_for_model_routes_all_supported_families_cleanly`.
-   - Update `ModelAdapter::id()`, `ModelAdapter::label()`, `ModelAdapter::supported_categories(model_id)` (return multiple categories like `[VideoGeneration, AudioGeneration]` for omni/joint models so they appear in every applicable dropdown), `ModelAdapter::infer_for_model(kind, model_id)`, and `ModelAdapter::infer_for_audio_model(model_id)` if audio-capable (ensure case-insensitive substring matching doesn't collide with existing models).
-   - Update `ModelAdapter::capabilities(model_id)` (`uses_prompt`, `uses_negative_prompt`, `uses_guidance_scale`, `uses_true_cfg_scale`, `uses_flow_shift`, `uses_scheduler`, `uses_lora_weights`, `uses_prompt_format`, `uses_video_timing`, `is_audio_model`, `is_video_conditioned_audio`, etc.), plus `WorkItem::has_builtin_video_audio()` if the video model natively outputs synchronized audio.
-   - If the model supports negative prompt expansion via Local LLM, verify `WorkItem::needs_prompt_expansion()` / `VideoAudioConfig::needs_prompt_expansion()`.
-   - If the model introduces a new `PromptFormat` or tuning field, add it with `#[serde(default)]` for backwards compatibility with existing `project.json` files.
-2. **[`src/workspace.rs`](../../src/workspace.rs):**
-   - Add Aspect Ratio (`16:9`, `9:16`, `1:1`) × Size (`Small`, `Medium`, `Large`) pixel-aligned presets in `preset_dimensions_for_model()`.
-   - Add guidance slider bounds/default, step slider bounds/default, and `max_reference_dim` presets.
-   - Add the new adapter + pixel alignment (16 or 32) to `all_model_aspect_size_presets_are_valid_aligned_and_roundtrip` unit test.
-3. **[`src/hardware.rs`](../../src/hardware.rs):**
-   - Add VRAM / offload / quantization / dtype preflight rules in `evaluate_queue_compatibility()`.
-   - Add auto-remediation rules in `auto_adjust_system_for_queue()` (for the preflight modal's one-click fix).
-   - Add unit test coverage in `src/hardware.rs` tests.
-4. **[`src/hf/cache.rs`](../../src/hf/cache.rs):**
-   - Add pipeline class name(s) (from `model_index.json` / `modular_model_index.json` `_class_name` or `config.json` `architectures`/`model_type`) to `adapter_from_pipeline_class()` so HF Search `Supported only` filtering and local cache inspection recognize both official repos and custom-named fine-tunes.
-   - Add repo-name keywords to `detect_supported_repo_id()` and `classify_model()` (keep audio markers checked before video markers so V2A Foley models like `HunyuanVideo-Foley` classify as `AudioGeneration`).
-   - Add/update cache categorization & support unit tests if keyword ordering or manifest layout (`modular_model_index.json`) is subtle.
+1. **[`src/models.rs`](../../src/models.rs) (Unified Model Registry):**
+   - Add Diffusers/Transformers `_class_name` / `architectures` / `model_type` entries to `adapter_from_pipeline_class()`.
+   - Add strict repo-ID markers to `detect_supported_repo_id()` (check audio markers *before* video markers so V2A Foley models route to `AudioGeneration`).
+   - Update `spatial_grid_step()`, `snap_video_frames()`, and `model_option_tooltip()`.
+2. **[`src/project.rs`](../../src/project.rs):**
+   - Add variant to `ModelAdapter` enum. **Serde wire-ID rule:** whenever `#[serde(rename_all = "snake_case")]` differs from `ModelAdapter::id()`, add explicit `#[serde(rename = "<id>")]` so serialized JSON matches Python's `ADAPTERS` key verbatim, and add it to the wire-ID parity test.
+   - Update `ModelAdapter::is_valid_for_kind()`, `id()`, `label()`, `supported_categories(model_id)` (return `[VideoGeneration, AudioGeneration]` for joint audio-video models), and `capabilities(model_id)` (ensure every `uses_*` flag matches what Python actually honors — zero no-op sliders!).
+   - Update `WorkItem::select_model()` / `VideoAudioConfig::select_model_with_adapter()` variant step defaults and `WorkItem::has_builtin_video_audio()` if the video model natively outputs synchronized audio.
+3. **[`src/workspace.rs`](../../src/workspace.rs):**
+   - Add Aspect Ratio (`16:9`, `9:16`, `1:1`) × Size (`Small`, `Medium`, `Large`) pixel-aligned presets in `dimensions_for_preset()`.
+   - Update `steps_range()`, `guidance_range()`, `flow_shift_range()`, `video_timing_spec()`, `audio_steps_range()`, `audio_guidance_range()`, and `max_ref_dim_spec()`.
+   - Add the new adapter + pixel grid (16 or 32) to `all_model_aspect_size_presets_are_valid_aligned_and_roundtrip`.
+4. **[`src/hardware.rs`](../../src/hardware.rs):**
+   - Add required-input, VRAM, offload, quantization, dtype, and grid checks in `evaluate_queue_compatibility()`.
+   - Add auto-remediation rules in `auto_adjust_project_for_preflight()`.
+5. **[`src/hf/suggested.rs`](../../src/hf/suggested.rs) & [`src/hf/cache.rs`](../../src/hf/cache.rs):**
+   - If the model is ungated and starter-friendly, add it to the matching VRAM tier(s) in `src/hf/suggested.rs` (verifying `classify_model()` agrees).
 
 ---
 
-## 3. Local LLM Prompt Expansion & Vision I2T
+## 3. Local LLM Prompt Expansion & Vision I2T (`src/prompt_expand/`)
 
-1. **[`src/prompt_expand.rs`](../../src/prompt_expand.rs):**
-   - Embed any new dedicated prompting guide with `include_str!("../docs/context/<guide>.md")` (if not already inside `prompt-engineering.md`).
-   - Add match arm in `build_expansion_messages()` routing the new `ModelAdapter` to its guide, formatting rules, and negative-prompt rules.
-   - If the model requires structured output validation (like Ideogram JSON) or JSON `{prompt, negative_prompt}` parsing, add its match arm in `parse_chat_completion_body()`.
-   - Add match arm in `build_vision_describe_messages()` so Phase 0 Vision I2T tailors reference descriptions to the new model's prompting style.
-   - Add unit tests verifying message routing and response parsing.
+1. **[`src/prompt_expand/guides.rs`](../../src/prompt_expand/guides.rs):**
+   - Add the model's exact encoder word/token budget, reference token convention (`Picture 1`, `<image1>`, `image 1`, `<Picture i>`, etc.), negative-prompt eligibility (`effective_supports_negative`), and distilled runtime contract in `build_expansion_messages_with_context()` / `build_audio_expansion_messages()`.
+   - Decouple model identity from `expand_neg` (branch on `supports_neg` / `model_id`, never on `expand_neg`).
+   - Add structured response schema / validator in `src/prompt_expand/ideogram_json.rs` (or a new sibling module) if structured JSON is required.
+2. **[`src/prompt_expand/vision.rs`](../../src/prompt_expand/vision.rs):**
+   - Update `build_vision_describe_messages()` so Phase 0 Vision I2T tailors captions to the new model's prompting style.
+3. **[`src/prompt_expand/mod.rs`](../../src/prompt_expand/mod.rs):**
+   - Add unit tests verifying message routing, reference tags, and response parsing.
 
 ---
 
 ## 4. Python Worker Adapter & Dependencies
 
 1. **Create `worker/adapters/<adapter_id>.py`:**
-   - Implement `run_item(project_root, system, item, resolved_inputs, emit_status, emit_progress, cancel_check)` reusing helpers from `worker/common.py` (`load_pil_image`, `resize_to_multiple`, `apply_offload`, `resolve_device_and_dtype`, etc.).
-   - Emit step progress (`emit_progress(step, total, msg)`) via pipeline `callback_on_step_end` and honor `cancel_check()` between steps.
-   - Cache/reuse the loaded pipeline across consecutive items using the same `(adapter, model_id, device, dtype, offload, quant)` and free VRAM cleanly when switching models.
+   - Implement the two-function (or three-function for audio-capable models) contract used by `PipelineManager` in `worker/main.py`:
+     - `load_pipeline(model_id, system, emit_status, cancel_check)` -> returns loaded pipeline object.
+     - `run_item(pipe, project_root, system, item, resolved_inputs, emit_status, emit_progress, cancel_check)` -> returns `output_path` (or `(output_path, extra_output_paths)` when `Num Images > 1` saves multiple variations via `save_generated_images`).
+     - Optional `run_audio(pipe, project_root, system, item, video_path, video_meta, audio_inputs, emit_status, emit_progress, cancel_check)` -> returns `(wav_path, sample_rate)`.
+   - Reuse helpers from `worker/common.py`: `opt_float`, `opt_int`, `resolve_device_and_dtype`, `apply_offload_and_memory`, `load_rgb_image`, `load_image_or_video_frame`, `fit_reference_image`, `save_generated_images`, `resolve_gguf_source`, `resolve_prompt_text`, `trim_audio_leading_frame`, `write_wav_file`, `step_callback_factory`.
+   - Always use `opt_float` / `opt_int` for nullable `ModelTuning` fields (never `float(tuning.get(...))`).
 2. **Register in [`worker/adapters/__init__.py`](../../worker/adapters/__init__.py) & [`worker/tests/test_worker.py`](../../worker/tests/test_worker.py):**
-   - Import the module and map the exact `ModelAdapter::id()` (which must match `serde_json::to_string(&adapter)`) → module in `ADAPTERS`.
-   - Implement `run_audio(...)` as well as `run_item(...)` if the model supports audio generation or extraction, and add the adapter key to `expected` in `test_all_registered_adapters_expose_load_and_run_callables`.
-3. **Python / system dependencies (if new packages or minimum versions are needed):**
-   - Update [`src/deps.rs`](../../src/deps.rs) (`check_dependencies` probes + one-click installer package list).
-   - Update [`docs/dependencies.md`](../dependencies.md) in the same change.
-4. **Worker tests:**
-   - Ensure `python3 -m compileall -q worker` and `python3 -m unittest discover -s worker/tests -v` pass (add unit tests for pure-Python helpers/validation where applicable).
+   - Map exact `ModelAdapter::id()` → module in `ADAPTERS` and add it to `test_all_registered_adapters_expose_load_and_run_callables`.
+3. **Dependencies:** Update [`src/deps.rs`](../../src/deps.rs) (probes + installer) and [`docs/dependencies.md`](../dependencies.md) if new packages are required.
 
 ---
 
 ## 5. UI & In-App Knowledge Base
 
-1. **[`src/ui/workspace.rs`](../../src/ui/workspace.rs):**
-   - Add recommended/fallback model ID entries in the model selector dropdown (around `model_picker_options` / adapter hints).
-   - Wire any model-specific tuning controls (gated behind `caps.*` from `ModelAdapter::capabilities()`) in Simple Tuning mode with clear hover tooltips.
+1. **[`src/ui/workspace/tuning_form.rs`](../../src/ui/workspace/tuning_form.rs) / [`audio_form.rs`](../../src/ui/workspace/audio_form.rs):**
+   - Add curated repo ID(s) to the dropdown list and gate any new tuning controls behind `caps.*`.
 2. **[`src/docs_kb.rs`](../../src/docs_kb.rs):**
-   - Add a concise section for the new model under the **Supported Models Deep Dive** (`models`) article (and any new concepts under `Prompting` / `Hardware` if applicable).
+   - Update the **Supported Models Deep Dive** (`models`) article (and `audio` / `hardware` / `diffusion` if relevant).
 
 ---
 
 ## 6. Public Repo Polish & Verification
 
 Follow [`docs/context/repo-polish-checklist.md`](repo-polish-checklist.md):
-- Update [`docs/dependencies.md`](../dependencies.md) (Models & Weights table + any new packages/env vars).
-- Update [`README.md`](../../README.md) (Supported Models table + feature summary if major).
-- Update [`docs/architecture.md`](../architecture.md) if pipeline phases or worker capabilities changed.
-- Add an entry under `[Unreleased]` in [`CHANGELOG.md`](../../CHANGELOG.md).
+- Update [`docs/dependencies.md`](../dependencies.md), [`README.md`](../../README.md), [`docs/architecture.md`](../architecture.md), and [`CHANGELOG.md`](../../CHANGELOG.md).
 - Run the full verification suite:
   ```sh
   cargo fmt --check

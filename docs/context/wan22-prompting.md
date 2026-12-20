@@ -8,7 +8,7 @@ Wan 2.2 uses a UMT5-XXL text encoder trained on dense temporal video captions:
 - **Front-loaded weighting:** Early tokens carry the strongest weight; trailing details are frequently dropped. Always put subject anchors and core motion first.
 - **Prevent "MoE default filling":** Short (<20 words) or vague prompts trigger unsolicited dramatic zooms, abrupt turns, clothing morphs, or background shifts.
 - **Target length:** **35–90 words** (ideally **50–85 words**, 2–4 concise sentences).
-- **TI2V / I2V dual role:** The start frame sets visuals; the prompt must both **anchor** visible features/wardrobe against morphing and **direct** exact micro-motion, pacing, and camera lock.
+- **Pure T2V vs. I2V/FLF2V:** When no start frame is attached (`WanPipeline` pure T2V), establish subject, environment, lighting, and camera movement from scratch. When start/end frames are attached (`WanImageToVideoPipeline` I2V/FLF2V), **anchor** visible features/wardrobe against morphing and **direct** exact motion, pacing, and trajectory.
 
 ## 2. The 4-Layer Formula (Strict Order)
 
@@ -18,7 +18,7 @@ Wan 2.2 uses a UMT5-XXL text encoder trained on dense temporal video captions:
    - Use realistic ocular/facial micro-shifts (*"blinks naturally, a subtle warm smile slowly forming at the corners of her mouth"*) instead of broad labels (*"smiling happily"* → uncanny teeth morphing).
    - Ground body motion (*gentle breathing in the shoulders, slight head tilt, faint natural sway*).
    - State negative boundaries inside positive text (*"remains seated in the exact same position, making no sudden gestures"*) so they still hold when `CFG = 1.0`.
-3. **Camera Lock & Framing:** Use explicit redundant lock phrasing (`Locked-off static camera, fixed tripod shot, zero camera movement, no zoom, no pan, no tilt`) plus matching framing/optics (`eye-level medium close-up, shallow depth of field, sharp focus on eyes`).
+3. **Camera Framing & Motion:** If the user requests deliberate camera movement (dolly-in, tracking pan, crane, orbit), state the single smooth trajectory clearly with steady speed. If no camera motion is requested (or locked-off tripod stability is desired), use explicit lock phrasing (`Locked-off static camera, fixed tripod shot, zero camera movement, no zoom, no pan, no tilt`) plus matching framing/optics (`eye-level medium close-up, shallow depth of field, sharp focus on eyes`).
 4. **Lighting, Texture & Realism:** Reinforce existing start-frame lighting and tactile realism (`natural skin texture with visible pores, authentic fabric weave, catchlights in eyes, photorealistic live-action footage`). Avoid SD buzzwords (`8k`, `masterpiece`, `hyperrealistic`, `unreal engine`) which push Wan 2.2 toward glossy CGI.
 
 ## 3. Negative Prompts

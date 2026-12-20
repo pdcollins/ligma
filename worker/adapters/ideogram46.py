@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Callable
 
@@ -12,9 +13,12 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_image,
+    opt_float,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_prompt_text,
+    save_generated_images,
 )
 
 
@@ -75,36 +79,46 @@ def run_item(
 
     tuning = item.get("tuning", {})
     prompt = resolve_prompt_text(project_root, item)
+    # Compact valid Ideogram JSON prompts to avoid wasting tokens on indentation whitespace
+    # against Ideogram46Pipeline's hard 2048-token `max_sequence_length` limit.
+    if prompt.startswith("{") and prompt.endswith("}"):
+        try:
+            parsed = json.loads(prompt)
+            if isinstance(parsed, dict):
+                prompt = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+        except json.JSONDecodeError:
+            pass
     max_dim = int(tuning.get("max_reference_dim") or system.get("max_reference_dim", 1024))
     ref_paths = inputs_by_role(project_root, resolved_inputs, "reference")
     references = [load_reference_image(p, max_dim=max_dim, align=32) for p in ref_paths]
 
-    seed = int(tuning.get("seed", 42))
-    steps = int(tuning.get("steps", 12))
+    seed = opt_int(tuning, "seed", 42)
+    steps = opt_int(tuning, "steps", 12)
+    num_images = max(1, opt_int(tuning, "num_images_per_prompt", 1))
     call_kwargs: dict[str, Any] = {
         "prompt": prompt,
+        "num_inference_steps": steps,
+        "num_images_per_prompt": num_images,
         "generator": torch.Generator("cpu").manual_seed(seed),
     }
 
     if references:
         call_kwargs["reference_images"] = [references]
     else:
-        call_kwargs["height"] = int(tuning.get("height", 1024))
-        call_kwargs["width"] = int(tuning.get("width", 1024))
+        call_kwargs["height"] = opt_int(tuning, "height", 1024)
+        call_kwargs["width"] = opt_int(tuning, "width", 1024)
 
-    if tuning.get("lora_weights"):
-        call_kwargs["num_inference_steps"] = steps
-        call_kwargs["guidance_scale"] = float(tuning.get("guidance_scale", 1.0))
+    if tuning.get("lora_weights") or tuning.get("guidance_scale") is not None:
+        call_kwargs["guidance_scale"] = opt_float(tuning, "guidance_scale", 1.0)
 
     if is_cancelled():
         raise CancelledError("cancelled before Ideogram 4.6 run")
 
     on_progress(1, steps, f"Running Ideogram 4.6 ({steps} steps)...")
     with torch.inference_mode():
-        img = pipe(**call_kwargs).images[0].convert("RGB")
+        result = pipe(**call_kwargs)
     on_progress(steps, steps, "Ideogram 4.6 complete")
 
     out_path = project_root / str(item["output_path"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path)
-    return out_path
+    saved = save_generated_images(list(result.images), out_path, tuning)
+    return saved if len(saved) > 1 else saved[0]

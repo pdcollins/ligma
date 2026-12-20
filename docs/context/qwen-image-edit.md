@@ -1,6 +1,6 @@
 # Qwen-Image-Edit-2511 GGUF Local Inference (`diffusers` + PyTorch)
 
-Status: **planned** reference for instruction-based image editing using `unsloth/Qwen-Image-Edit-2511-GGUF` (quantized from `Qwen/Qwen-Image-Edit-2511`, Apache 2.0) with `diffusers.QwenImageEditPlusPipeline`.
+Inference reference for instruction-based image editing using `unsloth/Qwen-Image-Edit-2511-GGUF` (quantized from `Qwen/Qwen-Image-Edit-2511`, Apache 2.0) with `diffusers.QwenImageEditPlusPipeline` (`worker/adapters/qwen_image_edit.py`).
 
 ## Architecture & GGUF Structure
 

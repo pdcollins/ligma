@@ -77,7 +77,7 @@ fn demo_orange_cat_project() -> Project {
     vid.output_path = "outputs/warm-firelight-clip.mp4".to_owned();
     proj.work_items = vec![img, vid];
     proj.system.local_llm.enabled = true;
-    proj.system.local_llm.model_id = "unsloth/Qwen4-35B-A3B-GGUF".to_owned();
+    proj.system.local_llm.model_id = "Qwen/Qwen3-8B-GGUF".to_owned();
     proj
 }
 
@@ -174,14 +174,12 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.hf_cache_loaded = true;
         s.hf_cached_models = vec![
             CachedModel {
-                repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
+                repo_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
                 category: ModelCategory::LocalInference,
-                size_bytes: 60_800_000_000,
+                size_bytes: 5_030_000_000,
                 snapshot_count: 1,
-                path: PathBuf::from("/cache/qwen4"),
-                gguf_files: vec![
-                    "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
-                ],
+                path: PathBuf::from("/cache/qwen3-8b"),
+                gguf_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
                 supported: true,
                 detected_adapter: None,
                 supported_categories: Vec::new(),
@@ -212,6 +210,21 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 incomplete: false,
             },
             CachedModel {
+                repo_id: "MiniMaxAI/MiniMax-H3".to_owned(),
+                category: ModelCategory::VideoGeneration,
+                size_bytes: 61_700_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/minimax-h3"),
+                gguf_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::MiniMaxH3),
+                supported_categories: vec![
+                    ModelCategory::VideoGeneration,
+                    ModelCategory::AudioGeneration,
+                ],
+                incomplete: false,
+            },
+            CachedModel {
                 repo_id: "cvssp/audioldm2-large".to_owned(),
                 category: ModelCategory::AudioGeneration,
                 size_bytes: 2_950_000_000,
@@ -227,16 +240,6 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.hf_search_input.text = "flux".to_owned();
         s.hf_search_results = vec![
             HubModelResult {
-                repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
-                pipeline_tag: Some("text-to-image".to_owned()),
-                category: ModelCategory::ImageGeneration,
-                downloads: 42000,
-                likes: 950,
-                gated: true,
-                supported: true,
-                supported_categories: vec![ModelCategory::ImageGeneration],
-            },
-            HubModelResult {
                 repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
                 pipeline_tag: Some("text-to-image".to_owned()),
                 category: ModelCategory::ImageGeneration,
@@ -246,10 +249,20 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 supported: true,
                 supported_categories: vec![ModelCategory::ImageGeneration],
             },
+            HubModelResult {
+                repo_id: "black-forest-labs/FLUX.1-Kontext-dev".to_owned(),
+                pipeline_tag: Some("image-to-image".to_owned()),
+                category: ModelCategory::ImageGeneration,
+                downloads: 54000,
+                likes: 1120,
+                gated: true,
+                supported: true,
+                supported_categories: vec![ModelCategory::ImageGeneration],
+            },
         ];
         s.hardware =
             crate::hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536);
-        s.status_text = "HF cache: 4 models found".to_owned();
+        s.status_text = "HF cache: 5 models found".to_owned();
     }),
     ("hf-suggested", |s| {
         let proj = demo_orange_cat_project();
@@ -312,14 +325,12 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         let proj = demo_orange_cat_project();
         s.hf_cached_models = vec![
             CachedModel {
-                repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
+                repo_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
                 category: ModelCategory::LocalInference,
-                size_bytes: 60_800_000_000,
+                size_bytes: 5_030_000_000,
                 snapshot_count: 1,
-                path: PathBuf::from("/cache/qwen4"),
-                gguf_files: vec![
-                    "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
-                ],
+                path: PathBuf::from("/cache/qwen3-8b"),
+                gguf_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
                 supported: true,
                 detected_adapter: None,
                 supported_categories: Vec::new(),
@@ -368,9 +379,11 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         });
         s.work_item_states
             .insert("img-001".to_owned(), WorkItemRunState::Completed);
-        s.expanded_items.insert("img-001".to_owned());
         s.expanded_items.insert("vid-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemConfig("vid-001".to_owned()));
+        s.project_files.project_total_bytes = 6_480_000;
+        s.project_files.outputs_bytes = 5_240_000;
+        s.project_files.assets_bytes = 1_240_000;
         demo_cat_preview(s, "outputs/orange-cat.png");
         s.system_usage = demo_usage(24.0, 18_432, 65_536, Some((42.0, 9_216, 12_288)));
         s.status_text = "Editing Tuning (Simple mode)".to_owned();
@@ -448,14 +461,14 @@ pub(crate) const SCENES: &[SceneEntry] = &[
     ("system-config", |s| {
         let mut proj = Project::new("Editorial Studio");
         proj.system.local_llm.enabled = true;
-        proj.system.local_llm.model_id = "unsloth/Qwen4-35B-A3B-GGUF".to_owned();
+        proj.system.local_llm.model_id = "Qwen/Qwen3-8B-GGUF".to_owned();
         s.hf_cached_models = vec![CachedModel {
-            repo_id: "unsloth/Qwen4-35B-A3B-GGUF".to_owned(),
+            repo_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
             category: ModelCategory::LocalInference,
-            size_bytes: 60_800_000_000,
+            size_bytes: 5_030_000_000,
             snapshot_count: 1,
-            path: PathBuf::from("/cache/qwen4"),
-            gguf_files: vec!["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned()],
+            path: PathBuf::from("/cache/qwen3-8b"),
+            gguf_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
             supported: true,
             detected_adapter: None,
             supported_categories: Vec::new(),
@@ -541,6 +554,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             target_ids: vec!["img-001".to_owned()],
             missing_deps: true,
             auto_adjust_preview: vec!["Offload Mode -> Group Leaf Offload".to_owned()],
+            has_unadjustable_critical: true,
             warnings: vec![
                 PreflightWarning {
                     severity: WarningSeverity::Critical,
@@ -560,6 +574,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             ],
         });
         s.status_text = "Review hardware & dependency warnings before running".to_owned();
+        s.system_usage = demo_usage(12.0, 8_192, 32_768, None);
     }),
     ("settings-deps", |s| {
         s.active_menu = Some(MenuTab::Settings);
@@ -669,6 +684,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             host: "192.168.1.42".to_owned(),
             port: 47820,
             last_gpu_summary: desktop_hw.summary(),
+            auth_token: Some("demo-lan-token-47820".to_owned()),
         };
         s.config.server.enabled = true;
         s.config.server.server_name = "Desktop RTX".to_owned();

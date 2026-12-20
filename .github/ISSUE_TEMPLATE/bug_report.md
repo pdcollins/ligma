@@ -17,9 +17,9 @@ A concise description of what went wrong.
 What you expected to happen.
 
 ## Environment
-- **OS:** (e.g. Arch Linux / macOS 15 Apple Silicon)
+- **OS:** (e.g. Arch Linux / Ubuntu 24.04 / macOS 15 Apple Silicon / Windows 11)
 - **GPU & VRAM:** (e.g. RTX 3080 Ti 12 GB / M3 Max 36 GB / CPU-only)
-- **Model / Adapter:** (e.g. FLUX.2-klein, Ideogram 4.6, Qwen-Image-Edit, Wan 2.2)
+- **Model / Adapter:** (e.g. FLUX.2-klein, Ideogram 4.6, Qwen-Image-Edit, Z-Image, SDXL/3.5, Wan 2.2, MiniMax-H3, LTX-2, AudioLDM 2, MMAudio)
 - **Execution Mode:** Local / Remote LAN Server
 
 ## Logs / Error Report

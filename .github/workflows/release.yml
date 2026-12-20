@@ -82,7 +82,7 @@ jobs:
             exit 0
           fi
 
-          LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)"
+          LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
           if [[ -z "$LAST_TAG" ]]; then
             MAJOR=0; MINOR=0; PATCH=0
             RANGE="HEAD"
@@ -135,9 +135,34 @@ jobs:
           echo "bump=${BUMP}" >> "$GITHUB_OUTPUT"
           echo "create_tag=true" >> "$GITHUB_OUTPUT"
 
+  verify:
+    name: Verify Lint & Tests before Release
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting, clippy, and Rust tests
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Check Python worker syntax and unit tests
+        run: |
+          python3 -m compileall -q worker
+          python3 -m unittest discover -s worker/tests -v
+
   build:
     name: Package (${{ matrix.artifact }})
-    needs: version
+    needs: [version, verify]
     if: needs.version.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -174,8 +199,24 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-release-cargo-
 
+      - name: Stamp release version into Cargo.toml
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python3 -c '
+          import os, re
+          ver = os.environ["RELEASE_VERSION"]
+          with open("Cargo.toml", "r", encoding="utf-8") as fh:
+              text = fh.read()
+          updated, n = re.subn(r"(?m)^version\s*=\s*\"[^\"]+\"", f"version = \"{ver}\"", text, count=1)
+          assert n == 1, "failed to update Cargo.toml version"
+          with open("Cargo.toml", "w", encoding="utf-8") as fh:
+              fh.write(updated)
+          '
+
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release
 
       - name: Package Linux tarball
         if: matrix.os == 'ubuntu-latest'

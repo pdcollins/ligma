@@ -1,0 +1,744 @@
+//! Managed `llama-server` process lifecycle and OpenAI-compatible prompt expansion client.
+
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::hf::cache::resolve_cached_gguf_path;
+use crate::project::{LocalLlmConfig, WorkInput, WorkItem};
+use crate::queue::PlannedStep;
+
+use super::guides::{
+    audio_expansion_response_format, build_audio_expansion_messages,
+    build_expansion_messages_with_context, expansion_response_format,
+    parse_audio_chat_completion_body, parse_chat_completion_body,
+};
+use super::{ExpandedPromptResult, ExpansionEvent, ExpansionFailure};
+
+/// RAII wrapper around a spawned `llama-server` (or supervisor) child process.
+/// Guarantees the process is killed and reaped on drop so GPU VRAM is always freed.
+pub(crate) struct ManagedServer {
+    pub(crate) child: Child,
+    stderr_log: Arc<Mutex<Vec<String>>>,
+}
+
+impl ManagedServer {
+    pub(crate) fn stderr_tail(&self) -> String {
+        let Ok(lines) = self.stderr_log.lock() else {
+            return String::new();
+        };
+        let start = lines.len().saturating_sub(40);
+        lines[start..].join("\n")
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        // Closing stdin notifies `worker/supervise.py` immediately to terminate the child group.
+        // Wait 4.0s (> supervise.py's ~2.9s grace window) before hard-killing the supervisor so
+        // `llama-server` in its own session is never orphaned holding GPU VRAM.
+        drop(self.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ManagedServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn resolve_supervisor_script() -> Option<PathBuf> {
+    let local = PathBuf::from("worker").join("supervise.py");
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("worker").join("supervise.py");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let resources = ancestor
+                .join("Resources")
+                .join("worker")
+                .join("supervise.py");
+            if resources.is_file() {
+                return Some(resources);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn pick_free_loopback_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate loopback port for llama-server: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed reading allocated port: {e}"))?
+        .port();
+    Ok(port)
+}
+
+pub(crate) fn spawn_llama_server(
+    cfg: &LocalLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    port: u16,
+    mmproj: Option<&Path>,
+) -> Result<ManagedServer, ExpansionFailure> {
+    let server_bin = if cfg.server_bin.trim().is_empty() {
+        "llama-server"
+    } else {
+        cfg.server_bin.trim()
+    };
+
+    let mut llama_args: Vec<String> = Vec::new();
+    let mut using_hf_repo = false;
+    if let Some(gguf_path) =
+        resolve_cached_gguf_path(hf_hub_dir, &cfg.model_id, cfg.gguf_file.as_deref())
+    {
+        llama_args.push("-m".to_owned());
+        llama_args.push(gguf_path.display().to_string());
+    } else {
+        let model_id = cfg.model_id.trim();
+        if model_id.is_empty() {
+            return Err(ExpansionFailure {
+                summary: "Local LLM model is not configured".to_owned(),
+                details: "Open System Config -> Local LLM and select an installed GGUF model (such as Qwen3-8B-GGUF) before enabling prompt expansion.".to_owned(),
+                exit_code: None,
+            });
+        }
+        let hf_spec = match cfg
+            .gguf_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(file) => format!("{model_id}:{file}"),
+            None => model_id.to_owned(),
+        };
+        llama_args.push("--hf-repo".to_owned());
+        llama_args.push(hf_spec);
+        using_hf_repo = true;
+    }
+
+    llama_args.extend([
+        "--host".to_owned(),
+        "127.0.0.1".to_owned(),
+        "--port".to_owned(),
+        port.to_string(),
+        "-c".to_owned(),
+        cfg.ctx_size.max(512).to_string(),
+        "-ngl".to_owned(),
+        if cfg.gpu_layers.trim().is_empty() {
+            "auto".to_owned()
+        } else {
+            cfg.gpu_layers.trim().to_owned()
+        },
+    ]);
+    if let Some(mmproj_path) = mmproj {
+        llama_args.push("--mmproj".to_owned());
+        llama_args.push(mmproj_path.display().to_string());
+        // Cap dynamic-resolution ViT tokens so high-res reference images never overflow `-c`.
+        let has_img_cap = cfg
+            .extra_args
+            .iter()
+            .any(|a| a.trim().starts_with("--image-max-tokens"));
+        if !has_img_cap {
+            llama_args.push("--image-max-tokens".to_owned());
+            llama_args.push("1024".to_owned());
+        }
+    } else if using_hf_repo {
+        // Avoid auto-loading an unneeded vision projector during text-only prompt expansion.
+        llama_args.push("--no-mmproj".to_owned());
+    }
+    for extra in &cfg.extra_args {
+        if !extra.trim().is_empty() {
+            llama_args.push(extra.trim().to_owned());
+        }
+    }
+
+    // Wrap via `worker/supervise.py` when present so llama-server is guaranteed to exit
+    // if `ligma` itself is killed (including SIGKILL).
+    let mut cmd = if let Some(sup) = resolve_supervisor_script() {
+        let py = crate::worker::resolve_python_bin("");
+        let mut c = Command::new(py);
+        c.arg("-u").arg(sup).arg("--").arg(server_bin);
+        c.args(&llama_args);
+        c
+    } else {
+        let mut c = Command::new(server_bin);
+        c.args(&llama_args);
+        c
+    };
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    if let Some(tok) = hf_token {
+        cmd.env("HF_TOKEN", tok);
+    }
+    if let Some(hf_home) = hf_hub_dir.parent() {
+        cmd.env("HF_HOME", hf_home);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| ExpansionFailure {
+        summary: format!("Failed to start `{server_bin}`: {e}"),
+        details: format!(
+            "Command: {} {}\nError: {e}\nMake sure `llama-server` (llama.cpp) is installed and on PATH, or set the binary path in System Config.",
+            server_bin,
+            llama_args.join(" ")
+        ),
+        exit_code: None,
+    })?;
+
+    let stderr_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let log_clone = Arc::clone(&stderr_log);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Ok(mut buf) = log_clone.lock() {
+                    buf.push(line);
+                    if buf.len() > 200 {
+                        let drain = buf.len() - 200;
+                        buf.drain(0..drain);
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(ManagedServer { child, stderr_log })
+}
+
+pub(crate) fn wait_for_health(
+    server: &mut ManagedServer,
+    port: u16,
+    timeout_secs: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), ExpansionFailure> {
+    let url = format!("http://127.0.0.1:{port}/health");
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(10));
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(2)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ExpansionFailure {
+                summary: "Prompt expansion cancelled while starting llama-server".to_owned(),
+                details: String::new(),
+                exit_code: None,
+            });
+        }
+        if let Ok(Some(status)) = server.child.try_wait() {
+            return Err(ExpansionFailure {
+                summary: format!(
+                    "llama-server exited early during startup (code {:?})",
+                    status.code()
+                ),
+                details: server.stderr_tail(),
+                exit_code: status.code(),
+            });
+        }
+        if let Ok(resp) = agent.get(&url).call()
+            && resp.status().as_u16() == 200
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    Err(ExpansionFailure {
+        summary: format!("llama-server did not become ready within {timeout_secs}s"),
+        details: server.stderr_tail(),
+        exit_code: None,
+    })
+}
+
+#[derive(Serialize)]
+struct ChatTemplateKwargs {
+    enable_thinking: bool,
+}
+
+#[derive(Serialize)]
+struct ChatRequest {
+    model: String,
+    temperature: f32,
+    top_p: f32,
+    min_p: f32,
+    repeat_penalty: f32,
+    max_tokens: u32,
+    chat_template_kwargs: ChatTemplateKwargs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
+    messages: Vec<ChatMessage>,
+}
+
+#[derive(Serialize)]
+struct ChatMessage {
+    role: &'static str,
+    content: String,
+}
+
+fn post_chat_completion(
+    port: u16,
+    cfg: &LocalLlmConfig,
+    system_prompt: String,
+    user_prompt: String,
+    response_format: Option<serde_json::Value>,
+    server: &ManagedServer,
+) -> Result<String, ExpansionFailure> {
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(cfg.request_timeout_secs.max(15))))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let send_once = |rf: Option<serde_json::Value>| -> Result<(u16, String), ExpansionFailure> {
+        let req_body = ChatRequest {
+            model: "local".to_owned(),
+            temperature: cfg.temperature,
+            top_p: 0.9,
+            min_p: 0.05,
+            repeat_penalty: 1.05,
+            max_tokens: cfg.max_tokens.max(64),
+            chat_template_kwargs: ChatTemplateKwargs {
+                enable_thinking: false,
+            },
+            response_format: rf,
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: system_prompt.clone(),
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user_prompt.clone(),
+                },
+            ],
+        };
+        let req_json = serde_json::to_string(&req_body).map_err(|e| ExpansionFailure {
+            summary: format!("Failed serializing llama-server chat request: {e}"),
+            details: String::new(),
+            exit_code: None,
+        })?;
+        let mut resp = agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send(req_json)
+            .map_err(|e| ExpansionFailure {
+                summary: format!("llama-server completion request failed: {e}"),
+                details: server.stderr_tail(),
+                exit_code: None,
+            })?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| ExpansionFailure {
+                summary: format!("Failed reading llama-server response body: {e}"),
+                details: server.stderr_tail(),
+                exit_code: None,
+            })?;
+        Ok((status, text))
+    };
+
+    let has_rf = response_format.is_some();
+    let (mut status, mut text) = send_once(response_format)?;
+    // Graceful fallback if an older custom `llama-server` build rejects `response_format`.
+    if status == 400 && has_rf {
+        let retry = send_once(None)?;
+        status = retry.0;
+        text = retry.1;
+    }
+    if !(200..300).contains(&status) {
+        return Err(ExpansionFailure {
+            summary: format!("llama-server returned HTTP {status}"),
+            details: format!(
+                "Response body:\n{text}\n\nllama-server stderr:\n{}",
+                server.stderr_tail()
+            ),
+            exit_code: None,
+        });
+    }
+    Ok(text)
+}
+
+fn request_chat_expansion(
+    port: u16,
+    cfg: &LocalLlmConfig,
+    item: &WorkItem,
+    upstream_prompt: Option<&str>,
+    server: &ManagedServer,
+) -> Result<ExpandedPromptResult, ExpansionFailure> {
+    let (system_prompt, user_prompt) =
+        build_expansion_messages_with_context(item, None, upstream_prompt);
+    let rf = expansion_response_format(item);
+    let resp_text = post_chat_completion(port, cfg, system_prompt, user_prompt, rf, server)?;
+    parse_chat_completion_body(item, &resp_text).map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: format!(
+            "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+            server.stderr_tail()
+        ),
+        exit_code: None,
+    })
+}
+
+fn request_audio_chat_expansion(
+    port: u16,
+    cfg: &LocalLlmConfig,
+    item: &WorkItem,
+    server: &ManagedServer,
+) -> Result<ExpandedPromptResult, ExpansionFailure> {
+    let (system_prompt, user_prompt) = build_audio_expansion_messages(item);
+    let rf = audio_expansion_response_format(item);
+    let resp_text = post_chat_completion(port, cfg, system_prompt, user_prompt, rf, server)?;
+    parse_audio_chat_completion_body(item, &resp_text).map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: format!(
+            "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+            server.stderr_tail()
+        ),
+        exit_code: None,
+    })
+}
+
+/// Runs Phase 1 prompt expansion for all steps in `steps` where `item.expand_prompt` or
+/// `item.audio.expand_prompt` (for video items with audio enabled) is true:
+/// 1. Starts `llama-server` once on loopback.
+/// 2. Expands each opted-in work item (injecting upstream Clip N prompts for multi-clip video
+///    continuity) and its enabled audio prompt using distilled model contracts.
+/// 3. Immediately shuts down `llama-server` (via RAII Drop) so 100% of GPU VRAM is freed
+///    before Phase 2 (image/video/audio generation) starts.
+pub fn expand_batch_prompts<F>(
+    cfg: &LocalLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    steps: &mut [PlannedStep],
+    cancel: &Arc<AtomicBool>,
+    mut on_event: F,
+) -> Vec<String>
+where
+    F: FnMut(ExpansionEvent),
+{
+    // If Local LLM is disabled in System Config, gracefully bypass prompt expansion
+    // (rather than blocking with an error) so users can toggle Local LLM off cleanly.
+    if !cfg.enabled {
+        return Vec::new();
+    }
+
+    let primary_indices: Vec<usize> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.skip_unchanged_output.is_none()
+                && s.item.needs_prompt_expansion(&cfg.model_id)
+                && s.item.adapter.capabilities(&s.item.model_id).uses_prompt
+                && !s.item.composite_prompt().is_empty()
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let audio_indices: Vec<usize> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.skip_unchanged_output.is_none()
+                && s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                && s.item.audio.enabled
+                && s.item
+                    .audio
+                    .needs_prompt_expansion(&s.item.composite_prompt(), &cfg.model_id)
+                && (!s.item.audio.composite_prompt().is_empty()
+                    || !s.item.composite_prompt().is_empty())
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    if primary_indices.is_empty() && audio_indices.is_empty() {
+        return Vec::new();
+    }
+
+    let mut all_target_indices: Vec<usize> = primary_indices.clone();
+    for &idx in &audio_indices {
+        if !all_target_indices.contains(&idx) {
+            all_target_indices.push(idx);
+        }
+    }
+
+    let mut failed_ids = Vec::new();
+
+    let port = match pick_free_loopback_port() {
+        Ok(p) => p,
+        Err(msg) => {
+            let failure = ExpansionFailure {
+                summary: msg,
+                details: String::new(),
+                exit_code: None,
+            };
+            for idx in all_target_indices {
+                let id = steps[idx].item.id.clone();
+                failed_ids.push(id.clone());
+                on_event(ExpansionEvent::Failed {
+                    work_item_id: id,
+                    failure: failure.clone(),
+                });
+            }
+            return failed_ids;
+        }
+    };
+
+    for &idx in &all_target_indices {
+        on_event(ExpansionEvent::Status {
+            work_item_id: steps[idx].item.id.clone(),
+            message: format!("Starting llama-server ({})...", cfg.model_id),
+        });
+    }
+
+    let mut server = match spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None) {
+        Ok(s) => s,
+        Err(failure) => {
+            for idx in all_target_indices {
+                let id = steps[idx].item.id.clone();
+                failed_ids.push(id.clone());
+                on_event(ExpansionEvent::Failed {
+                    work_item_id: id,
+                    failure: failure.clone(),
+                });
+            }
+            return failed_ids;
+        }
+    };
+
+    if let Err(failure) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
+        for idx in all_target_indices {
+            let id = steps[idx].item.id.clone();
+            failed_ids.push(id.clone());
+            on_event(ExpansionEvent::Failed {
+                work_item_id: id,
+                failure: failure.clone(),
+            });
+        }
+        return failed_ids;
+    }
+
+    // Track effective prompt per work item ID in topological order so chained video clips
+    // (Clip N -> Clip N+1) receive Clip N's prompt for lexical continuity.
+    let mut prompt_by_id: HashMap<String, String> = steps
+        .iter()
+        .map(|s| {
+            let p = s
+                .item
+                .expanded_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| s.item.composite_prompt());
+            (s.item.id.clone(), p)
+        })
+        .collect();
+
+    for idx in primary_indices {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let item_id = steps[idx].item.id.clone();
+        let upstream_prompt = if steps[idx].item.kind == crate::project::WorkItemKind::VideoGenerate
+        {
+            steps[idx].item.inputs.iter().find_map(|inp| match inp {
+                WorkInput::WorkItemOutput { work_item_id, .. } => {
+                    prompt_by_id.get(work_item_id).cloned()
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
+        on_event(ExpansionEvent::Status {
+            work_item_id: item_id.clone(),
+            message: "Expanding prompt with local LLM...".to_owned(),
+        });
+
+        match request_chat_expansion(
+            port,
+            cfg,
+            &steps[idx].item,
+            upstream_prompt.as_deref(),
+            &server,
+        ) {
+            Ok(result) => {
+                prompt_by_id.insert(item_id.clone(), result.prompt.clone());
+                steps[idx].item.expanded_prompt = Some(result.prompt.clone());
+                steps[idx].item.expanded_negative_prompt = result.negative_prompt.clone();
+                steps[idx].item.expanded_source_hash =
+                    Some(steps[idx].item.expansion_fingerprint(&cfg.model_id));
+                on_event(ExpansionEvent::Expanded {
+                    work_item_id: item_id,
+                    result,
+                });
+            }
+            Err(failure) => {
+                failed_ids.push(item_id.clone());
+                on_event(ExpansionEvent::Failed {
+                    work_item_id: item_id,
+                    failure,
+                });
+            }
+        }
+    }
+
+    for idx in audio_indices {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let item_id = steps[idx].item.id.clone();
+        if failed_ids.contains(&item_id) {
+            continue;
+        }
+        on_event(ExpansionEvent::Status {
+            work_item_id: item_id.clone(),
+            message: "Expanding audio prompt with local LLM...".to_owned(),
+        });
+
+        match request_audio_chat_expansion(port, cfg, &steps[idx].item, &server) {
+            Ok(result) => {
+                steps[idx].item.audio.expanded_prompt = Some(result.prompt.clone());
+                steps[idx].item.audio.expanded_negative_prompt = result.negative_prompt.clone();
+                let video_ctx = steps[idx].item.composite_prompt();
+                steps[idx].item.audio.expanded_source_hash = Some(
+                    steps[idx]
+                        .item
+                        .audio
+                        .expansion_fingerprint(&video_ctx, &cfg.model_id),
+                );
+                on_event(ExpansionEvent::AudioExpanded {
+                    work_item_id: item_id,
+                    result,
+                });
+            }
+            Err(failure) => {
+                failed_ids.push(item_id.clone());
+                on_event(ExpansionEvent::Failed {
+                    work_item_id: item_id,
+                    failure,
+                });
+            }
+        }
+    }
+
+    server.shutdown();
+    failed_ids
+}
+
+/// Runs Local LLM prompt expansion on a single video work item's Audio prompt on-demand.
+pub fn expand_single_audio_prompt(
+    cfg: &LocalLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    item: &WorkItem,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ExpandedPromptResult, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Local LLM is not enabled or no GGUF model is selected".to_owned(),
+            details:
+                "Open System Config -> Local LLM, enable it, and select an installed GGUF model."
+                    .to_owned(),
+            exit_code: None,
+        });
+    }
+    if item.audio.composite_prompt().trim().is_empty() && item.composite_prompt().trim().is_empty()
+    {
+        return Err(ExpansionFailure {
+            summary: "Audio and video prompts are both empty".to_owned(),
+            details:
+                "Enter an audio prompt (or a parent video prompt for context) before expanding."
+                    .to_owned(),
+            exit_code: None,
+        });
+    }
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None)?;
+    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        server.shutdown();
+        return Err(ExpansionFailure {
+            summary: "Audio prompt expansion cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let res = request_audio_chat_expansion(port, cfg, item, &server);
+    server.shutdown();
+    res
+}
+
+/// Runs Local LLM prompt expansion on a single work item on-demand (outside of a queue run).
+pub fn expand_single_work_item_prompt(
+    cfg: &LocalLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    item: &WorkItem,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ExpandedPromptResult, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Local LLM is not enabled or no GGUF model is selected".to_owned(),
+            details:
+                "Open System Config -> Local LLM, enable it, and select an installed GGUF model."
+                    .to_owned(),
+            exit_code: None,
+        });
+    }
+    if item.composite_prompt().trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Prompt is empty".to_owned(),
+            details: "Enter a base prompt or reference description before expanding.".to_owned(),
+            exit_code: None,
+        });
+    }
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None)?;
+    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        server.shutdown();
+        return Err(ExpansionFailure {
+            summary: "Prompt expansion cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let res = request_chat_expansion(port, cfg, item, None, &server);
+    server.shutdown();
+    res
+}

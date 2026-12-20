@@ -47,5 +47,5 @@ himg = hpipe(prompt="...", height=1024, width=1024, num_inference_steps=50, guid
 
 - **`Z-Image-Turbo`:** Always keep `guidance_scale=0.0` and ~8 steps (do **not** rely on negative prompts in Turbo; `Z-Image` base uses `guidance_scale ~4.5` + `negative_prompt`).
 - **`Z-Image` Img2Img:** Uses `strength` (`0.1–1.0`, default `0.65`) when a reference image is provided.
-- **`HiDream-I1`:** `Full` supports `negative_prompt` + `guidance_scale=5.0` (50 steps); `Dev` (28 steps) and `Fast` (16 steps) are guidance-distilled (`guidance_scale=0.0`).
+- **`HiDream-I1`:** `Full` supports `negative_prompt` + `guidance_scale=5.0` (50 steps); `Dev` (28 steps) and `Fast` (16 steps) are guidance-distilled (`guidance_scale=0.0`). Pass `max_sequence_length=256` (50–140 words) so detailed prompts are not clipped at 128 tokens.
 - **LoRA:** Both `ZImagePipeline` and `HiDreamImagePipeline` support `load_lora_weights`.
