@@ -113,7 +113,7 @@ impl State {
         latest.request_if_changed(&query, |q: String| {
             let store = rune::credentials::Credentials::system();
             let token = auth::resolve_token(&store).map(|(t, _)| t);
-            hub::search_models(&q, token.as_deref(), 24)
+            hub::search_models(&q, token.as_deref(), 40)
                 .map(|res| (q, res))
                 .map_err(|e| e.to_string())
         });

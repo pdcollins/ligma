@@ -2572,7 +2572,7 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
     let eff_models = s.effective_cached_models();
     let mut llm_model_opts: Vec<(String, String, String)> = eff_models
         .iter()
-        .filter(|m| m.category == ModelCategory::LocalInference)
+        .filter(|m| m.category == ModelCategory::LocalInference && m.supported)
         .map(|m| {
             let size_str = cache::format_bytes(m.size_bytes);
             (
@@ -3087,7 +3087,7 @@ fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> El {
     let mut vision_model_opts: Vec<(String, String, String)> = s
         .effective_cached_models()
         .iter()
-        .filter(|m| m.category == ModelCategory::LocalInference)
+        .filter(|m| m.category == ModelCategory::LocalInference && m.supported)
         .map(|m| {
             let sz = cache::format_bytes(m.size_bytes);
             (
@@ -3533,7 +3533,10 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     let eff_models = s.effective_cached_models();
     let mut model_opts: Vec<(String, String, String)> = Vec::new();
     if let Some(cat) = target_cat {
-        for m in eff_models.iter().filter(|m| m.category == cat) {
+        for m in eff_models
+            .iter()
+            .filter(|m| m.category == cat && m.supported)
+        {
             model_opts.push((
                 m.repo_id.clone(),
                 format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
@@ -3629,11 +3632,17 @@ fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
             t,
             accent,
             move |s, val| {
+                let detected = s
+                    .effective_cached_models()
+                    .iter()
+                    .find(|m| m.repo_id == val)
+                    .and_then(|m| m.detected_adapter);
                 if let Some(h) = s.active_project.as_mut()
                     && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_model)
                 {
                     wi.model_id = val.clone();
-                    wi.adapter = ModelAdapter::infer_for_model(kind_copy, &val);
+                    wi.adapter = detected
+                        .unwrap_or_else(|| ModelAdapter::infer_for_model(kind_copy, &val));
                     wi.tuning.gguf_file = None;
                     s.simple_tuning.model_id = TextEdit::new(&val);
                     s.sync_json_editor_from_selection();
@@ -4847,7 +4856,7 @@ fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -
     let mut model_opts: Vec<(String, String, String)> = Vec::new();
     for m in eff_models
         .iter()
-        .filter(|m| m.category == ModelCategory::AudioGeneration)
+        .filter(|m| m.category == ModelCategory::AudioGeneration && m.supported)
     {
         model_opts.push((
             m.repo_id.clone(),
@@ -4920,8 +4929,8 @@ fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -
         .gap(10.0)
         .child(section_header_with_help(
             "AUDIO MODEL & MERGE",
-            "models",
-            "Open Knowledge Base: Supported Audio Models & Video Soundtracks",
+            "audio",
+            "Open Knowledge Base: Audio Generation & Video Soundtracks",
             tips,
             t,
             accent,
@@ -4952,8 +4961,16 @@ fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -
             t,
             accent,
             move |s, val| {
+                let detected = s
+                    .effective_cached_models()
+                    .iter()
+                    .find(|m| m.repo_id == val)
+                    .and_then(|m| m.detected_adapter);
                 s.mutate_work_item_autosave(&id_model, |wi| {
                     wi.audio.select_model(val);
+                    if let Some(adapter) = detected {
+                        wi.audio.adapter = adapter;
+                    }
                 });
             },
         ))

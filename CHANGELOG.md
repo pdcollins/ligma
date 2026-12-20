@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Hugging Face Compatibility Detection & `Supported only` Search Filter:**
+  - HF Hub search now reads `diffusers:<PipelineClass>` tags, `library_name`, and `gguf` markers and defaults to a toggleable **Supported only** filter (hide unsupported architectures like Whisper/BERT/AuraFlow by default, or flip to **All Hub models** to browse/download custom-named community fine-tunes).
+  - Local HF cache scanning now inspects `model_index.json` (`_class_name`) and `config.json` (`architectures`/`model_type`) on disk: custom-named community fine-tunes of supported architectures automatically route to their exact adapter (e.g., `StableDiffusionXLPipeline` → `Sdxl`), while unsupported cached checkpoints stay visible in **Downloaded Models** (dimmed with an `Unsupported` badge so users can still inspect disk usage and delete them) and are filtered out of Simple Tuning dropdowns.
 - **Audio Model Support & Video Soundtrack Generation (7 Audio Adapters, `project.json` v5):**
   - **Collapsible `Audio` Section in Video Work Items:** Every Video work item now features a collapsible `Audio` sub-section directly below `References` and above `Output` with an inline enable toggle, `Prompt`, `Negative Prompt` (model-gated), `Prompt Expansion`, `Expanded Prompt`, `Expanded Negative Prompt`, `Tuning` (Simple / Advanced JSON), and `References` (optional `.wav`/`.mp3`/`.flac`/`.ogg` conditioning clips).
   - **7 Hugging Face Audio Adapters:** Full end-to-end support for `Stable Audio Open` (`1.0` / `small`), `AudioLDM 2` / `MusicLDM`, `MusicGen` (`small`/`medium`/`large`/`stereo-*`/`melody`), `MMAudio` (V2A Foley), `HunyuanVideo-Foley` (V2A Foley), `TangoFlux`, and `Bark` (`bark-small` / `bark` with speaker presets).

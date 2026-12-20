@@ -238,6 +238,8 @@ fn hf_menu_toggles_and_clears_token_on_submit() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/flux"),
                 gguf_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
             }])))
     );
     let (hx, hy) = rt.find("menu-hf").unwrap();
@@ -278,6 +280,7 @@ fn hf_search_filters_and_download_lifecycle_work() {
             downloads: 40000,
             likes: 900,
             gated: true,
+            supported: true,
         },
         HubModelResult {
             repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
@@ -286,6 +289,16 @@ fn hf_search_filters_and_download_lifecycle_work() {
             downloads: 20000,
             likes: 500,
             gated: false,
+            supported: true,
+        },
+        HubModelResult {
+            repo_id: "openai/whisper-large-v3".to_owned(),
+            pipeline_tag: Some("automatic-speech-recognition".to_owned()),
+            category: ModelCategory::Other,
+            downloads: 90000,
+            likes: 3000,
+            gated: false,
+            supported: false,
         },
     ];
 
@@ -869,6 +882,8 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             snapshot_count: 1,
             path: PathBuf::new(),
             gguf_files: Vec::new(),
+            supported: true,
+            detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
         }],
         queue: Vec::new(),
     };
@@ -1404,4 +1419,55 @@ fn native_video_and_audio_preview_transport_controls_work() {
     assert!(rt_audio.find("preview-video-mute-btn").is_some());
     assert!(rt_audio.find("preview-video-step-back").is_none());
     assert!(rt_audio.find("preview-video-step-fwd").is_none());
+}
+
+#[test]
+fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let init_state = State {
+        active_menu: Some(MenuTab::HuggingFace),
+        hf_search_input: TextEdit::new("whisper"),
+        hf_search_results: vec![HubModelResult {
+            repo_id: "openai/whisper-large-v3".to_owned(),
+            pipeline_tag: Some("automatic-speech-recognition".to_owned()),
+            category: ModelCategory::Other,
+            downloads: 120_000,
+            likes: 3_500,
+            gated: false,
+            supported: false,
+        }],
+        hf_cached_models: vec![CachedModel {
+            repo_id: "fal/AuraFlow-v0.3".to_owned(),
+            category: ModelCategory::ImageGeneration,
+            size_bytes: 14_000_000_000,
+            snapshot_count: 1,
+            path: PathBuf::from("/tmp/auraflow"),
+            gguf_files: Vec::new(),
+            supported: false,
+            detected_adapter: None,
+        }],
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    rt.frame(0.0);
+
+    // Supported-only starts ON: unsupported search result is hidden with an explanatory hint.
+    assert!(rt.state.hf_search_supported_only);
+    assert!(rt.find("hf-filter-supported").is_some());
+    assert!(rt.find("hf-result-0").is_none());
+    assert!(rt.find("hf-search-hidden-note").is_some());
+
+    // Unsupported cached model stays visible with an Unsupported badge AND deletable!
+    assert!(rt.find("hf-unsupported-hf-cat-image-0").is_some());
+    assert!(rt.find("hf-delete-hf-cat-image-0").is_some());
+
+    // Toggling Supported-only OFF reveals all Hub search results.
+    rt.click("hf-filter-supported");
+    assert!(!rt.state.hf_search_supported_only);
+    assert!(rt.find("hf-result-0").is_some());
+    assert!(rt.find("hf-search-hidden-note").is_none());
 }
