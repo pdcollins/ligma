@@ -12,7 +12,7 @@ use crate::icons::{ICON_LANDSCAPE, ICON_PORTRAIT, ICON_REFRESH, ICON_SQUARE};
 use crate::project::{InputRole, ModelAdapter, PromptFormat, WorkInput, WorkItemKind};
 use crate::ui::widgets::{
     secondary_button_tx, section_header_with_help, simple_dropdown, simple_field_row,
-    simple_slider_row, simple_toggle_row, tip,
+    simple_slider_row, simple_toggle_row, simple_toggle_row_enabled, tip,
 };
 use crate::workspace::{self, AspectPreset, SizePreset};
 use crate::{LigmaDragItem, State};
@@ -214,27 +214,33 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 "When queued and run, llama-server autotunes this prompt using the packaged {adapter_name} prompting guide and saves the result in Expanded Prompt while keeping your original prompt verbatim."
             )
         } else {
-            format!(
-                "Autotune prompt for {adapter_name} at run time via Local LLM (enable Local LLM in the Work Items bar or System Config first)."
-            )
+            "Prompt Expansion unavailable: Enable Local LLM and select a GGUF model in System Config first.".to_owned()
         };
-        form = form.child(simple_toggle_row(
+        form = form.child(simple_toggle_row_enabled(
             "wi-expand-prompt",
             "wi-expand-prompt-knob",
             "Prompt Expansion",
             exp_tip,
             item.expand_prompt,
+            llm_enabled,
             tips,
             t,
             accent,
             move |s| {
+                let mut now_on = false;
                 s.mutate_work_item_autosave(&id_exp, |wi| {
                     wi.expand_prompt = !wi.expand_prompt;
+                    now_on = wi.expand_prompt;
                 });
+                if now_on {
+                    s.expanded_prompt_sections.insert(id_exp.clone());
+                } else {
+                    s.expanded_prompt_sections.remove(&id_exp);
+                }
             },
         ));
 
-        if caps.uses_negative_prompt && item.expand_prompt {
+        if caps.uses_negative_prompt && llm_enabled && item.expand_prompt {
             let id_exp_neg = id_for_cb.clone();
             form = form.child(simple_toggle_row(
                 "wi-expand-neg-prompt",

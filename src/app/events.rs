@@ -877,6 +877,7 @@ impl State {
                             item.expanded_prompt = Some(exp.prompt);
                             item.expanded_negative_prompt = exp.negative_prompt;
                             item.expanded_source_hash = Some(source_hash);
+                            self.expanded_prompt_sections.insert(work_item_id.clone());
                             if self.tree_selection
                                 == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
                                 || self.tree_selection
@@ -928,6 +929,8 @@ impl State {
                             item.audio.expanded_prompt = Some(exp.prompt);
                             item.audio.expanded_negative_prompt = exp.negative_prompt;
                             item.audio.expanded_source_hash = Some(source_hash);
+                            self.expanded_audio_prompt_sections
+                                .insert(work_item_id.clone());
                             if self.tree_selection
                                 == TreeSelection::WorkItemAudioExpandedPrompt(work_item_id.clone())
                                 || self.tree_selection

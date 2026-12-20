@@ -1381,8 +1381,9 @@ fn video_audio_section_is_collapsible_ordered_and_hides_video_inferred_controls(
     assert!(rt.find("tree-wi-0-audio-prompt").is_some());
     assert!(rt.find("tree-wi-0-audio-neg").is_some());
     assert!(rt.find("tree-wi-0-audio-expand-toggle").is_some());
-    assert!(rt.find("tree-wi-0-audio-expanded").is_some());
-    assert!(rt.find("tree-wi-0-audio-expanded-neg").is_some());
+    // Without Local LLM configured, Expanded Prompt / Expanded Negative Prompt stay collapsed underneath Prompt Expansion.
+    assert!(rt.find("tree-wi-0-audio-expanded").is_none());
+    assert!(rt.find("tree-wi-0-audio-expanded-neg").is_none());
     assert!(rt.find("tree-wi-0-audio-config").is_some());
     assert!(rt.find("tree-wi-0-audio-refs-header").is_some());
 
@@ -2180,4 +2181,110 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
     rt.click("menu-settings");
     rt.click("settings-confirm-model-change");
     assert!(rt.state.config.confirm_model_change_reset);
+}
+
+#[test]
+fn prompt_expansion_collapses_under_toggle_and_disables_without_local_llm() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Prompt Expansion UI");
+    let mut vid = WorkItem::new_video("vid-1", "Warm Clip");
+    vid.audio.enabled = true;
+    proj.work_items.push(vid);
+
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/prompt-exp"),
+            project: proj,
+        }),
+        ..State::default()
+    };
+    init_state.expanded_items.insert("vid-1".to_owned());
+    init_state
+        .expanded_audio_sections
+        .insert("vid-1".to_owned());
+    init_state.workspace_editor_split_frac = 0.65;
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1400.0), env);
+    rt.frame(0.0);
+
+    // 1. Local LLM is NOT set up: Prompt Expansion toggle and chevron are disabled & collapsed.
+    assert!(rt.find("tree-wi-0-expand-section").is_some());
+    assert!(rt.find("tree-wi-0-expand-toggle").is_some());
+    assert!(rt.find("tree-wi-0-expanded").is_none());
+    assert!(rt.find("tree-wi-0-expanded-neg").is_none());
+    assert!(rt.find("tree-wi-0-audio-expand-section").is_some());
+    assert!(rt.find("tree-wi-0-audio-expand-toggle").is_some());
+    assert!(rt.find("tree-wi-0-audio-expanded").is_none());
+    assert!(rt.find("tree-wi-0-audio-expanded-neg").is_none());
+
+    // Clicking disabled toggles/sections while Local LLM is unconfigured does nothing.
+    rt.click("tree-wi-0-expand-toggle");
+    rt.click("tree-wi-0-expand-section");
+    rt.click("tree-wi-0-audio-expand-toggle");
+    rt.click("tree-wi-0-audio-expand-section");
+    {
+        let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert!(!wi.expand_prompt);
+        assert!(!wi.audio.expand_prompt);
+    }
+    assert!(rt.find("tree-wi-0-expanded").is_none());
+    assert!(rt.find("tree-wi-0-audio-expanded").is_none());
+
+    // Tuning pane toggle is also disabled while Local LLM is not set up.
+    rt.click("tree-wi-0-config");
+    rt.click("wi-expand-prompt");
+    assert!(
+        !rt.state.active_project.as_ref().unwrap().project.work_items[0].expand_prompt,
+        "Tuning Prompt Expansion switch must stay disabled without Local LLM"
+    );
+
+    // 2. Configure Local LLM -> Prompt Expansion becomes active & collapsible underneath toggle.
+    {
+        let sys = &mut rt.state.active_project.as_mut().unwrap().project.system;
+        sys.local_llm.enabled = true;
+        sys.local_llm.model_id = "Qwen/Qwen3-8B-GGUF".to_owned();
+    }
+    rt.frame(0.016);
+
+    // Turning Prompt Expansion ON expands Expanded Prompt & Expanded Negative Prompt underneath it.
+    rt.click("tree-wi-0-expand-toggle");
+    assert!(rt.state.active_project.as_ref().unwrap().project.work_items[0].expand_prompt);
+    let toggle_y = rt.find("tree-wi-0-expand-section").unwrap().1;
+    let exp_y = rt
+        .find("tree-wi-0-expanded")
+        .expect("Expanded Prompt must appear underneath toggle")
+        .1;
+    let exp_neg_y = rt
+        .find("tree-wi-0-expanded-neg")
+        .expect("Expanded Negative Prompt must appear underneath toggle")
+        .1;
+    assert!(toggle_y < exp_y && exp_y < exp_neg_y);
+
+    // Clicking the section header collapses the children while keeping expand_prompt enabled.
+    rt.click("tree-wi-0-expand-section");
+    assert!(rt.find("tree-wi-0-expanded").is_none());
+    assert!(rt.find("tree-wi-0-expanded-neg").is_none());
+    assert!(rt.state.active_project.as_ref().unwrap().project.work_items[0].expand_prompt);
+
+    // Same collapsible behavior on Audio sub-item.
+    rt.click("tree-wi-0-audio-expand-toggle");
+    assert!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .audio
+            .expand_prompt
+    );
+    assert!(rt.find("tree-wi-0-audio-expanded").is_some());
+    assert!(rt.find("tree-wi-0-audio-expanded-neg").is_some());
+
+    rt.click("tree-wi-0-audio-expand-toggle");
+    assert!(
+        !rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .audio
+            .expand_prompt
+    );
+    assert!(rt.find("tree-wi-0-audio-expanded").is_none());
+    assert!(rt.find("tree-wi-0-audio-expanded-neg").is_none());
 }

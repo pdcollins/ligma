@@ -743,17 +743,15 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             ));
                         }
 
-                        // 2b. Per-work-item Expand & Autotune toggle directly beneath Prompt / Negative Prompt (#1, #5)
+                        // 2b. Collapsible Prompt Expansion toggle + indented Expanded Prompt / Expanded Negative Prompt
                         let id_exp_toggle = item.id.clone();
-                        let adapter_label = item.adapter.label();
+                        let id_exp_section = item.id.clone();
                         let toggle_on = llm_on && item.expand_prompt;
-                        let can_toggle = llm_on || item.expand_prompt;
+                        let exp_section_open =
+                            llm_on && s.expanded_prompt_sections.contains(&item.id);
+                        let exp_chevron = if exp_section_open { "▾" } else { "▸" };
                         let exp_toggle_tip = if llm_on {
-                            format!(
-                                "Expand & autotune this work item's prompt (including reference descriptions) specifically for {adapter_label} using Local LLM before generation."
-                            )
-                        } else if item.expand_prompt {
-                            "Local LLM is currently disabled (expansion will be skipped at run time). Click to turn off Prompt Expansion on this item.".to_owned()
+                            "Expand & autotune this work item's prompt (including reference descriptions) using Local LLM before generation. Click the label to collapse or expand LLM output fields.".to_owned()
                         } else {
                             "Prompt Expansion unavailable: Enable Local LLM and select a GGUF model in System Config first.".to_owned()
                         };
@@ -762,8 +760,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             .role("switch")
                             .checked(toggle_on)
                             .label(format!("Expand prompt for {}", item.name))
-                            .focusable(can_toggle)
-                            .cursor(if can_toggle {
+                            .focusable(llm_on)
+                            .cursor(if llm_on {
                                 Cursor::Pointer
                             } else {
                                 Cursor::Default
@@ -779,11 +777,46 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     .fill(t.knob)
                                     .absolute(if toggle_on { 16.0 } else { 2.0 }, 2.0),
                             );
-                        if can_toggle {
+                        if llm_on {
+                            let id_exp_open = item.id.clone();
                             exp_switch = exp_switch.on_press(move |s: &mut State| {
+                                let mut now_on = false;
                                 s.mutate_work_item_autosave(&id_exp_toggle, |wi| {
                                     wi.expand_prompt = !wi.expand_prompt;
+                                    now_on = wi.expand_prompt;
                                 });
+                                if now_on {
+                                    s.expanded_prompt_sections.insert(id_exp_open.clone());
+                                } else {
+                                    s.expanded_prompt_sections.remove(&id_exp_open);
+                                }
+                            });
+                        }
+                        let mut exp_label_btn = el()
+                            .key(format!("tree-wi-{idx}-expand-section"))
+                            .role("button")
+                            .label(format!("Toggle Prompt Expansion fields for {}", item.name))
+                            .focusable(llm_on)
+                            .cursor(if llm_on {
+                                Cursor::Pointer
+                            } else {
+                                Cursor::Default
+                            })
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(format!("{exp_chevron} Prompt Expansion"))
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if toggle_on { t.text } else { t.text_secondary })
+                                    .truncate(),
+                            );
+                        if llm_on {
+                            exp_label_btn = exp_label_btn.on_press(move |s: &mut State| {
+                                if !s.expanded_prompt_sections.remove(&id_exp_section) {
+                                    s.expanded_prompt_sections.insert(id_exp_section.clone());
+                                }
                             });
                         }
                         wi_section = wi_section.child(tip(
@@ -795,130 +828,123 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .justify_between()
                                 .items_center()
                                 .gap(6.0)
-                                .opacity(if llm_on { 1.0 } else { 0.48 })
-                                .aria_disabled(!can_toggle)
-                                .child(
-                                    text(format!("Prompt Expansion ({adapter_label})"))
-                                        .shrink()
-                                        .min_w(0.0)
-                                        .font(type_::MONO_CAPTION)
-                                        .color(if toggle_on { t.text } else { t.text_secondary })
-                                        .truncate(),
-                                )
+                                .opacity(if llm_on { 1.0 } else { 0.45 })
+                                .aria_disabled(!llm_on)
+                                .child(exp_label_btn)
                                 .child(exp_switch),
                             tips,
                             exp_toggle_tip,
                         ));
 
-                        // 3. Expanded Prompt (always shown; disabled/greyed when Local LLM is off or expansion disabled) (#26)
-                        let exp_active = llm_on && item.expand_prompt;
-                        let exp_meta = if item.expanded_prompt.is_some() {
-                            Some("LLM".to_owned())
-                        } else if exp_active {
-                            Some("pending".to_owned())
-                        } else {
-                            Some("disabled".to_owned())
-                        };
-                        let exp_tip = if !llm_on {
-                            "Expanded Prompt (disabled): Enable Local LLM above or in System Config to autotune prompts for this model."
-                        } else if !item.expand_prompt {
-                            "Expanded Prompt (disabled): Enable 'Prompt Expansion' in this work item's Tuning panel to generate an expanded prompt."
-                        } else {
-                            "Prompt autotuned by the local LLM for this model at run time; saved separately so your original prompt is never overwritten."
-                        };
-                        let exp_row = if exp_active || item.expanded_prompt.is_some() {
-                            tree_row_owned(
-                                format!("tree-wi-{idx}-expanded"),
-                                "Expanded Prompt".to_owned(),
-                                exp_meta,
-                                s.tree_selection
-                                    == TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
-                                18.0,
-                                t,
-                                accent,
-                                move |s: &mut State| {
-                                    s.select_tree_node(TreeSelection::WorkItemExpandedPrompt(
-                                        id_exp.clone(),
-                                    ));
-                                },
-                            )
-                        } else {
-                            tree_row_owned(
-                                format!("tree-wi-{idx}-expanded"),
-                                "Expanded Prompt".to_owned(),
-                                exp_meta,
-                                false,
-                                18.0,
-                                t,
-                                t.text_secondary,
-                                |_| {},
-                            )
-                            .opacity(0.48)
-                            .aria_disabled(true)
-                        };
-                        wi_section = wi_section.child(tip(exp_row, tips, exp_tip));
+                        if exp_section_open {
+                            // 3. Expanded Prompt (indented underneath Prompt Expansion)
+                            let exp_active = llm_on && item.expand_prompt;
+                            let exp_meta = if item.expanded_prompt.is_some() {
+                                Some("LLM".to_owned())
+                            } else if exp_active {
+                                Some("pending".to_owned())
+                            } else {
+                                Some("disabled".to_owned())
+                            };
+                            let exp_tip = if !llm_on {
+                                "Expanded Prompt (disabled): Enable Local LLM in System Config to autotune prompts for this model."
+                            } else if !item.expand_prompt {
+                                "Expanded Prompt (disabled): Turn on Prompt Expansion above to generate an expanded prompt."
+                            } else {
+                                "Prompt autotuned by the local LLM for this model at run time; saved separately so your original prompt is never overwritten."
+                            };
+                            let exp_row = if llm_on
+                                && (exp_active || item.expanded_prompt.is_some())
+                            {
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-expanded"),
+                                    "Expanded Prompt".to_owned(),
+                                    exp_meta,
+                                    s.tree_selection
+                                        == TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
+                                    32.0,
+                                    t,
+                                    accent,
+                                    move |s: &mut State| {
+                                        s.select_tree_node(TreeSelection::WorkItemExpandedPrompt(
+                                            id_exp.clone(),
+                                        ));
+                                    },
+                                )
+                            } else {
+                                tree_row_owned(
+                                    format!("tree-wi-{idx}-expanded"),
+                                    "Expanded Prompt".to_owned(),
+                                    exp_meta,
+                                    false,
+                                    32.0,
+                                    t,
+                                    t.text_secondary,
+                                    |_| {},
+                                )
+                                .opacity(0.45)
+                                .aria_disabled(true)
+                            };
+                            wi_section = wi_section.child(tip(exp_row, tips, exp_tip));
 
-                        // 4. Expanded Negative Prompt (always shown; disabled if model lacks negative prompt support or Local LLM/expansion off) (#26)
-                        let exp_neg_active = caps.uses_negative_prompt
-                            && llm_on
-                            && item.expand_prompt
-                            && item.expand_negative_prompt;
-                        let exp_neg_meta = if !caps.uses_negative_prompt {
-                            Some("n/a".to_owned())
-                        } else if item.expanded_negative_prompt.is_some() {
-                            Some("LLM".to_owned())
-                        } else if exp_neg_active {
-                            Some("pending".to_owned())
-                        } else {
-                            Some("disabled".to_owned())
-                        };
-                        let exp_neg_tip = if !caps.uses_negative_prompt {
-                            "Expanded Negative Prompt (not supported): The selected model does not use negative prompts."
-                        } else if !llm_on {
-                            "Expanded Negative Prompt (disabled): Enable Local LLM to auto-generate negative prompts."
-                        } else if !item.expand_prompt || !item.expand_negative_prompt {
-                            "Expanded Negative Prompt (disabled): Enable 'Prompt Expansion' and 'Auto-generate Negative Prompt' in Tuning."
-                        } else {
-                            "Negative prompt auto-generated by the local LLM tailored to your positive prompt."
-                        };
-                        let exp_neg_row = if exp_neg_active
-                            || (caps.uses_negative_prompt
-                                && item.expanded_negative_prompt.is_some())
-                        {
-                            tree_row_owned(
-                                format!("tree-wi-{idx}-expanded-neg"),
-                                "Expanded Negative Prompt".to_owned(),
-                                exp_neg_meta,
-                                s.tree_selection
-                                    == TreeSelection::WorkItemExpandedNegativePrompt(
-                                        item.id.clone(),
-                                    ),
-                                18.0,
-                                t,
-                                accent,
-                                move |s: &mut State| {
-                                    s.select_tree_node(
-                                        TreeSelection::WorkItemExpandedNegativePrompt(
-                                            id_exp_neg.clone(),
-                                        ),
-                                    );
-                                },
-                            )
-                        } else {
-                            tree_row_owned(
-                                format!("tree-wi-{idx}-expanded-neg"),
-                                "Expanded Negative Prompt".to_owned(),
-                                exp_neg_meta,
-                                false,
-                                18.0,
-                                t,
-                                t.text_secondary,
-                                |_| {},
-                            )
-                            .opacity(0.45)
-                            .aria_disabled(true)
-                        };
-                        wi_section = wi_section.child(tip(exp_neg_row, tips, exp_neg_tip));
+                            // 4. Expanded Negative Prompt (indented underneath Prompt Expansion)
+                            let show_neg_exp = model_selected && caps.uses_negative_prompt;
+                            if show_neg_exp {
+                                let exp_neg_active =
+                                    llm_on && item.expand_prompt && item.expand_negative_prompt;
+                                let exp_neg_meta = if item.expanded_negative_prompt.is_some() {
+                                    Some("LLM".to_owned())
+                                } else if exp_neg_active {
+                                    Some("pending".to_owned())
+                                } else {
+                                    Some("disabled".to_owned())
+                                };
+                                let exp_neg_tip = if !llm_on {
+                                    "Expanded Negative Prompt (disabled): Enable Local LLM to auto-generate negative prompts."
+                                } else if !item.expand_prompt || !item.expand_negative_prompt {
+                                    "Expanded Negative Prompt (disabled): Enable Prompt Expansion and Auto-generate Negative Prompt in Tuning."
+                                } else {
+                                    "Negative prompt auto-generated by the local LLM tailored to your positive prompt."
+                                };
+                                let exp_neg_row = if llm_on
+                                    && (exp_neg_active || item.expanded_negative_prompt.is_some())
+                                {
+                                    tree_row_owned(
+                                        format!("tree-wi-{idx}-expanded-neg"),
+                                        "Expanded Negative Prompt".to_owned(),
+                                        exp_neg_meta,
+                                        s.tree_selection
+                                            == TreeSelection::WorkItemExpandedNegativePrompt(
+                                                item.id.clone(),
+                                            ),
+                                        32.0,
+                                        t,
+                                        accent,
+                                        move |s: &mut State| {
+                                            s.select_tree_node(
+                                                TreeSelection::WorkItemExpandedNegativePrompt(
+                                                    id_exp_neg.clone(),
+                                                ),
+                                            );
+                                        },
+                                    )
+                                } else {
+                                    tree_row_owned(
+                                        format!("tree-wi-{idx}-expanded-neg"),
+                                        "Expanded Negative Prompt".to_owned(),
+                                        exp_neg_meta,
+                                        false,
+                                        32.0,
+                                        t,
+                                        t.text_secondary,
+                                        |_| {},
+                                    )
+                                    .opacity(0.45)
+                                    .aria_disabled(true)
+                                };
+                                wi_section = wi_section.child(tip(exp_neg_row, tips, exp_neg_tip));
+                            }
+                        }
                     }
 
                     let tuning_row = if model_selected {
@@ -1448,16 +1474,14 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 ));
                             }
 
-                            // 2b. Audio Prompt Expansion toggle
-                            let a_adapter_label = audio_eff_adapter.label();
+                            // 2b. Collapsible Audio Prompt Expansion toggle + indented Expanded Prompt / Negative Prompt
+                            let id_a_exp_section = item.id.clone();
                             let a_toggle_on = llm_on && item.audio.expand_prompt;
-                            let a_can_toggle = llm_on || item.audio.expand_prompt;
+                            let a_exp_section_open =
+                                llm_on && s.expanded_audio_prompt_sections.contains(&item.id);
+                            let a_exp_chevron = if a_exp_section_open { "▾" } else { "▸" };
                             let a_exp_tip = if llm_on {
-                                format!(
-                                    "Expand & autotune this video's audio prompt for {a_adapter_label} using Local LLM (with parent video visual context)."
-                                )
-                            } else if item.audio.expand_prompt {
-                                "Local LLM is disabled (audio prompt expansion will be skipped). Click to turn off Audio Prompt Expansion.".to_owned()
+                                "Expand & autotune this video's audio prompt using Local LLM (with parent video visual context). Click the label to collapse or expand LLM output fields.".to_owned()
                             } else {
                                 "Prompt Expansion unavailable: Enable Local LLM and select a GGUF model in System Config first.".to_owned()
                             };
@@ -1466,8 +1490,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .role("switch")
                                 .checked(a_toggle_on)
                                 .label(format!("Expand audio prompt for {}", item.name))
-                                .focusable(a_can_toggle)
-                                .cursor(if a_can_toggle {
+                                .focusable(llm_on)
+                                .cursor(if llm_on {
                                     Cursor::Pointer
                                 } else {
                                     Cursor::Default
@@ -1483,11 +1507,55 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         .fill(t.knob)
                                         .absolute(if a_toggle_on { 16.0 } else { 2.0 }, 2.0),
                                 );
-                            if a_can_toggle {
+                            if llm_on {
+                                let id_a_exp_open = item.id.clone();
                                 a_exp_switch = a_exp_switch.on_press(move |s: &mut State| {
+                                    let mut now_on = false;
                                     s.mutate_work_item_autosave(&id_a_exp_toggle, |wi| {
                                         wi.audio.expand_prompt = !wi.audio.expand_prompt;
+                                        now_on = wi.audio.expand_prompt;
                                     });
+                                    if now_on {
+                                        s.expanded_audio_prompt_sections
+                                            .insert(id_a_exp_open.clone());
+                                    } else {
+                                        s.expanded_audio_prompt_sections.remove(&id_a_exp_open);
+                                    }
+                                });
+                            }
+                            let mut a_exp_label_btn = el()
+                                .key(format!("tree-wi-{idx}-audio-expand-section"))
+                                .role("button")
+                                .label(format!(
+                                    "Toggle Audio Prompt Expansion fields for {}",
+                                    item.name
+                                ))
+                                .focusable(llm_on)
+                                .cursor(if llm_on {
+                                    Cursor::Pointer
+                                } else {
+                                    Cursor::Default
+                                })
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    text(format!("{a_exp_chevron} Prompt Expansion"))
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .font(type_::MONO_CAPTION)
+                                        .color(if a_toggle_on {
+                                            t.text
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .truncate(),
+                                );
+                            if llm_on {
+                                a_exp_label_btn = a_exp_label_btn.on_press(move |s: &mut State| {
+                                    if !s.expanded_audio_prompt_sections.remove(&id_a_exp_section) {
+                                        s.expanded_audio_prompt_sections
+                                            .insert(id_a_exp_section.clone());
+                                    }
                                 });
                             }
                             wi_section = wi_section.child(tip(
@@ -1499,131 +1567,125 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     .justify_between()
                                     .items_center()
                                     .gap(6.0)
-                                    .opacity(if llm_on { 1.0 } else { 0.48 })
-                                    .aria_disabled(!a_can_toggle)
-                                    .child(
-                                        text(format!("Prompt Expansion ({a_adapter_label})"))
-                                            .shrink()
-                                            .min_w(0.0)
-                                            .font(type_::MONO_CAPTION)
-                                            .color(if a_toggle_on {
-                                                t.text
-                                            } else {
-                                                t.text_secondary
-                                            })
-                                            .truncate(),
-                                    )
+                                    .opacity(if llm_on { 1.0 } else { 0.45 })
+                                    .aria_disabled(!llm_on)
+                                    .child(a_exp_label_btn)
                                     .child(a_exp_switch),
                                 tips,
                                 a_exp_tip,
                             ));
 
-                            // 3. Audio Expanded Prompt
-                            let a_exp_active = llm_on && item.audio.expand_prompt;
-                            let a_exp_meta = if item.audio.expanded_prompt.is_some() {
-                                Some("LLM".to_owned())
-                            } else if a_exp_active {
-                                Some("pending".to_owned())
-                            } else {
-                                Some("disabled".to_owned())
-                            };
-                            let a_exp_row = if a_exp_active || item.audio.expanded_prompt.is_some()
-                            {
-                                tree_row_owned(
-                                    format!("tree-wi-{idx}-audio-expanded"),
-                                    "Expanded Prompt".to_owned(),
-                                    a_exp_meta,
-                                    s.tree_selection
-                                        == TreeSelection::WorkItemAudioExpandedPrompt(
-                                            item.id.clone(),
-                                        ),
-                                    32.0,
-                                    t,
-                                    accent,
-                                    move |s: &mut State| {
-                                        s.select_tree_node(
-                                            TreeSelection::WorkItemAudioExpandedPrompt(
-                                                id_a_exp.clone(),
+                            if a_exp_section_open {
+                                // 3. Audio Expanded Prompt (indented underneath Prompt Expansion)
+                                let a_exp_active = llm_on && item.audio.expand_prompt;
+                                let a_exp_meta = if item.audio.expanded_prompt.is_some() {
+                                    Some("LLM".to_owned())
+                                } else if a_exp_active {
+                                    Some("pending".to_owned())
+                                } else {
+                                    Some("disabled".to_owned())
+                                };
+                                let a_exp_row = if llm_on
+                                    && (a_exp_active || item.audio.expanded_prompt.is_some())
+                                {
+                                    tree_row_owned(
+                                        format!("tree-wi-{idx}-audio-expanded"),
+                                        "Expanded Prompt".to_owned(),
+                                        a_exp_meta,
+                                        s.tree_selection
+                                            == TreeSelection::WorkItemAudioExpandedPrompt(
+                                                item.id.clone(),
                                             ),
-                                        );
-                                    },
-                                )
-                            } else {
-                                tree_row_owned(
-                                    format!("tree-wi-{idx}-audio-expanded"),
-                                    "Expanded Prompt".to_owned(),
-                                    a_exp_meta,
-                                    false,
-                                    32.0,
-                                    t,
-                                    t.text_secondary,
-                                    |_| {},
-                                )
-                                .opacity(0.48)
-                                .aria_disabled(true)
-                            };
-                            wi_section = wi_section.child(tip(
-                                a_exp_row,
-                                tips,
-                                "Audio prompt autotuned by the local LLM using the packaged audio guide and parent video context",
-                            ));
+                                        46.0,
+                                        t,
+                                        accent,
+                                        move |s: &mut State| {
+                                            s.select_tree_node(
+                                                TreeSelection::WorkItemAudioExpandedPrompt(
+                                                    id_a_exp.clone(),
+                                                ),
+                                            );
+                                        },
+                                    )
+                                } else {
+                                    tree_row_owned(
+                                        format!("tree-wi-{idx}-audio-expanded"),
+                                        "Expanded Prompt".to_owned(),
+                                        a_exp_meta,
+                                        false,
+                                        46.0,
+                                        t,
+                                        t.text_secondary,
+                                        |_| {},
+                                    )
+                                    .opacity(0.45)
+                                    .aria_disabled(true)
+                                };
+                                wi_section = wi_section.child(tip(
+                                    a_exp_row,
+                                    tips,
+                                    "Audio prompt autotuned by the local LLM using the packaged audio guide and parent video context",
+                                ));
 
-                            // 4. Audio Expanded Negative Prompt
-                            let a_exp_neg_active = audio_caps.uses_negative_prompt
-                                && llm_on
-                                && item.audio.expand_prompt
-                                && item.audio.expand_negative_prompt;
-                            let a_exp_neg_meta = if !audio_caps.uses_negative_prompt {
-                                Some("n/a".to_owned())
-                            } else if item.audio.expanded_negative_prompt.is_some() {
-                                Some("LLM".to_owned())
-                            } else if a_exp_neg_active {
-                                Some("pending".to_owned())
-                            } else {
-                                Some("disabled".to_owned())
-                            };
-                            let a_exp_neg_row = if a_exp_neg_active
-                                || (audio_caps.uses_negative_prompt
-                                    && item.audio.expanded_negative_prompt.is_some())
-                            {
-                                tree_row_owned(
-                                    format!("tree-wi-{idx}-audio-expanded-neg"),
-                                    "Expanded Negative Prompt".to_owned(),
-                                    a_exp_neg_meta,
-                                    s.tree_selection
-                                        == TreeSelection::WorkItemAudioExpandedNegativePrompt(
-                                            item.id.clone(),
-                                        ),
-                                    32.0,
-                                    t,
-                                    accent,
-                                    move |s: &mut State| {
-                                        s.select_tree_node(
-                                            TreeSelection::WorkItemAudioExpandedNegativePrompt(
-                                                id_a_exp_neg.clone(),
-                                            ),
-                                        );
-                                    },
-                                )
-                            } else {
-                                tree_row_owned(
-                                    format!("tree-wi-{idx}-audio-expanded-neg"),
-                                    "Expanded Negative Prompt".to_owned(),
-                                    a_exp_neg_meta,
-                                    false,
-                                    32.0,
-                                    t,
-                                    t.text_secondary,
-                                    |_| {},
-                                )
-                                .opacity(0.45)
-                                .aria_disabled(true)
-                            };
-                            wi_section = wi_section.child(tip(
-                                a_exp_neg_row,
-                                tips,
-                                "Audio negative prompt auto-generated by the local LLM for the selected audio model",
-                            ));
+                                // 4. Audio Expanded Negative Prompt (indented underneath Prompt Expansion)
+                                let show_a_neg_exp =
+                                    audio_model_selected && audio_caps.uses_negative_prompt;
+                                if show_a_neg_exp {
+                                    let a_exp_neg_active = llm_on
+                                        && item.audio.expand_prompt
+                                        && item.audio.expand_negative_prompt;
+                                    let a_exp_neg_meta =
+                                        if item.audio.expanded_negative_prompt.is_some() {
+                                            Some("LLM".to_owned())
+                                        } else if a_exp_neg_active {
+                                            Some("pending".to_owned())
+                                        } else {
+                                            Some("disabled".to_owned())
+                                        };
+                                    let a_exp_neg_row = if llm_on
+                                        && (a_exp_neg_active
+                                            || item.audio.expanded_negative_prompt.is_some())
+                                    {
+                                        tree_row_owned(
+                                            format!("tree-wi-{idx}-audio-expanded-neg"),
+                                            "Expanded Negative Prompt".to_owned(),
+                                            a_exp_neg_meta,
+                                            s.tree_selection
+                                                == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                                    item.id.clone(),
+                                                ),
+                                            46.0,
+                                            t,
+                                            accent,
+                                            move |s: &mut State| {
+                                                s.select_tree_node(
+                                                    TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                                        id_a_exp_neg.clone(),
+                                                    ),
+                                                );
+                                            },
+                                        )
+                                    } else {
+                                        tree_row_owned(
+                                            format!("tree-wi-{idx}-audio-expanded-neg"),
+                                            "Expanded Negative Prompt".to_owned(),
+                                            a_exp_neg_meta,
+                                            false,
+                                            46.0,
+                                            t,
+                                            t.text_secondary,
+                                            |_| {},
+                                        )
+                                        .opacity(0.45)
+                                        .aria_disabled(true)
+                                    };
+                                    wi_section = wi_section.child(tip(
+                                        a_exp_neg_row,
+                                        tips,
+                                        "Audio negative prompt auto-generated by the local LLM for the selected audio model",
+                                    ));
+                                }
+                            }
 
                             // 5. Audio Tuning (disabled until an audio model is selected)
                             let audio_inputs_meta = if audio_model_selected {

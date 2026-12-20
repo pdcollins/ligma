@@ -154,6 +154,66 @@ pub(crate) fn simple_toggle_row<F>(
 where
     F: Fn(&mut State) + 'static,
 {
+    simple_toggle_row_enabled(
+        key, knob_key, label_text, tooltip, checked, true, tips, t, accent, on_press,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn simple_toggle_row_enabled<F>(
+    key: &'static str,
+    knob_key: &'static str,
+    label_text: &'static str,
+    tooltip: impl Into<String>,
+    checked: bool,
+    enabled: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    on_press: F,
+) -> El
+where
+    F: Fn(&mut State) + 'static,
+{
+    let effective_checked = enabled && checked;
+    let mut sw = el()
+        .key(key)
+        .role("switch")
+        .label(label_text)
+        .checked(effective_checked)
+        .focusable(enabled)
+        .cursor(if enabled {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .size(40.0, 22.0)
+        .radius(11.0)
+        .fill(if effective_checked {
+            accent
+        } else {
+            t.control_off
+        })
+        .motion(motion::SNAPPY)
+        .child(
+            el().key(knob_key)
+                .size(18.0, 18.0)
+                .radius(9.0)
+                .fill(t.knob)
+                .shadow(1.0, 3.0, t.knob_shadow)
+                .absolute(if effective_checked { 20.0 } else { 2.0 }, 2.0)
+                .motion(motion::SNAPPY),
+        );
+    if enabled {
+        sw = sw
+            .hover_fill(if effective_checked {
+                accent.mix(Color::WHITE, 0.12)
+            } else {
+                t.control_off.mix(t.text, 0.12)
+            })
+            .on_press(on_press);
+    }
+
     tip(
         row()
             .w_full()
@@ -161,40 +221,16 @@ where
             .justify_between()
             .gap(8.0)
             .py(2.0)
+            .opacity(if enabled { 1.0 } else { 0.45 })
+            .aria_disabled(!enabled)
             .child(
                 text(label_text)
                     .shrink()
                     .font(type_::LABEL)
-                    .color(t.text)
+                    .color(if enabled { t.text } else { t.text_secondary })
                     .truncate(),
             )
-            .child(
-                el().key(key)
-                    .role("switch")
-                    .label(label_text)
-                    .checked(checked)
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .size(40.0, 22.0)
-                    .radius(11.0)
-                    .fill(if checked { accent } else { t.control_off })
-                    .hover_fill(if checked {
-                        accent.mix(Color::WHITE, 0.12)
-                    } else {
-                        t.control_off.mix(t.text, 0.12)
-                    })
-                    .motion(motion::SNAPPY)
-                    .on_press(on_press)
-                    .child(
-                        el().key(knob_key)
-                            .size(18.0, 18.0)
-                            .radius(9.0)
-                            .fill(t.knob)
-                            .shadow(1.0, 3.0, t.knob_shadow)
-                            .absolute(if checked { 20.0 } else { 2.0 }, 2.0)
-                            .motion(motion::SNAPPY),
-                    ),
-            ),
+            .child(sw),
         tips,
         tooltip,
     )

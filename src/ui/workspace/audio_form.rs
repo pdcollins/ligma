@@ -12,7 +12,7 @@ use crate::icons::ICON_REFRESH;
 use crate::project::{AudioMixMode, WorkInput};
 use crate::ui::widgets::{
     secondary_button_tx, section_header_with_help, simple_dropdown, simple_slider_row,
-    simple_toggle_row, tip,
+    simple_toggle_row, simple_toggle_row_enabled, tip,
 };
 use crate::workspace;
 use crate::{LigmaDragItem, State};
@@ -279,24 +279,32 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             adapter.label()
         )
     } else {
-        "Enable Local LLM in System Config to autotune audio prompts at run time.".to_owned()
+        "Prompt Expansion unavailable: Enable Local LLM and select a GGUF model in System Config first.".to_owned()
     };
-    form = form.child(simple_toggle_row(
+    form = form.child(simple_toggle_row_enabled(
         "wi-audio-expand-prompt",
         "wi-audio-expand-prompt-knob",
         "Prompt Expansion",
         exp_tip,
         audio.expand_prompt,
+        llm_enabled,
         tips,
         t,
         accent,
         move |s| {
+            let mut now_on = false;
             s.mutate_work_item_autosave(&id_aexp, |wi| {
                 wi.audio.expand_prompt = !wi.audio.expand_prompt;
+                now_on = wi.audio.expand_prompt;
             });
+            if now_on {
+                s.expanded_audio_prompt_sections.insert(id_aexp.clone());
+            } else {
+                s.expanded_audio_prompt_sections.remove(&id_aexp);
+            }
         },
     ));
-    if caps.uses_negative_prompt && audio.expand_prompt {
+    if caps.uses_negative_prompt && llm_enabled && audio.expand_prompt {
         let id_aneg = id_for_cb.clone();
         form = form.child(simple_toggle_row(
             "wi-audio-expand-neg",

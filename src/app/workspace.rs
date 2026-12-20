@@ -102,7 +102,17 @@ impl State {
             .unwrap_or(TreeSelection::SystemConfig);
         self.clear_media_preview();
         self.expanded_items.clear();
+        self.expanded_prompt_sections.clear();
         self.expanded_audio_sections.clear();
+        self.expanded_audio_prompt_sections.clear();
+        for wi in &handle.project.work_items {
+            if wi.expand_prompt {
+                self.expanded_prompt_sections.insert(wi.id.clone());
+            }
+            if wi.audio.expand_prompt {
+                self.expanded_audio_prompt_sections.insert(wi.id.clone());
+            }
+        }
         if let Some(first) = handle.project.work_items.first() {
             self.expanded_items.insert(first.id.clone());
         }
@@ -1764,7 +1774,9 @@ impl State {
         }
         for id in ids {
             self.expanded_items.remove(id);
+            self.expanded_prompt_sections.remove(id);
             self.expanded_audio_sections.remove(id);
+            self.expanded_audio_prompt_sections.remove(id);
             self.work_item_states.remove(id);
             self.work_item_reports.remove(id);
             if self.renaming_work_item_id.as_deref() == Some(id.as_str()) {
