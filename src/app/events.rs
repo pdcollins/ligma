@@ -455,6 +455,8 @@ impl State {
                         } => {
                             job.active_item_name = lookup_name(work_item_id);
                             job.active_message = message.clone();
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
                         QueueRunEvent::ItemReferenceDescribed {
                             work_item_id,
@@ -463,14 +465,20 @@ impl State {
                         } => {
                             job.active_item_name = lookup_name(work_item_id);
                             job.active_message = format!("Described reference #{}", input_idx + 1);
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
                         QueueRunEvent::ItemPromptExpanded { work_item_id, .. } => {
                             job.active_item_name = lookup_name(work_item_id);
                             job.active_message = "Expanded prompt".to_owned();
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
                         QueueRunEvent::ItemAudioPromptExpanded { work_item_id, .. } => {
                             job.active_item_name = lookup_name(work_item_id);
                             job.active_message = "Expanded audio prompt".to_owned();
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
                         QueueRunEvent::ItemProgress {
                             work_item_id,
@@ -501,10 +509,14 @@ impl State {
                             } else {
                                 format!("Completed {output_path}")
                             };
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
                         QueueRunEvent::ItemFailed { message, .. } => {
                             job.failed_items += 1;
                             job.active_message = format!("Failed: {message}");
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
                         QueueRunEvent::QueueFinished { completed, failed } => {
                             job.completed_items = *completed;
@@ -516,11 +528,15 @@ impl State {
                             };
                             job.active_item_name = None;
                             job.active_message = format!("{completed} done, {failed} failed");
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
                         QueueRunEvent::QueueCancelled => {
                             job.phase = crate::network::JobPhase::Cancelled;
                             job.active_item_name = None;
                             job.active_message = "Cancelled".to_owned();
+                            job.active_step = 0;
+                            job.active_total = 0;
                         }
                     }
                 }
@@ -941,13 +957,19 @@ impl State {
             AppEvent::HfAuthUpdated(next) => {
                 match &next {
                     HfAuthState::SignedIn { username, .. } => {
+                        self.hf_oauth_cancel = None;
+                        self.hf_show_token_fallback = false;
                         self.status_text = format!("Hugging Face: signed in as {username}");
                         self.spawn_sync_node_hf_token();
                     }
                     HfAuthState::Error(err) => {
+                        self.hf_oauth_cancel = None;
                         self.status_text = format!("Hugging Face auth error: {err}");
                     }
-                    HfAuthState::SignedOut | HfAuthState::Verifying => {}
+                    HfAuthState::SignedOut => {
+                        self.hf_oauth_cancel = None;
+                    }
+                    HfAuthState::SigningIn | HfAuthState::Verifying => {}
                 }
                 self.hf_auth = next;
                 true

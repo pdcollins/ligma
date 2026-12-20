@@ -197,6 +197,17 @@ fn hf_menu_toggles_and_clears_token_on_submit() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.active_menu, Some(MenuTab::HuggingFace));
     assert!(rt.find("hf-drawer").is_some());
+    assert!(rt.find("hf-oauth-signin-btn").is_some());
+    assert!(rt.find("hf-token-fallback-toggle").is_some());
+    assert!(
+        rt.find("hf-token-input").is_none(),
+        "manual token paste should stay collapsed until toggled"
+    );
+
+    let (tx_btn, ty_btn) = rt.find("hf-token-fallback-toggle").unwrap();
+    rt.pointer_down(tx_btn, ty_btn);
+    rt.pointer_up(tx_btn, ty_btn);
+    rt.frame(0.5);
     assert!(rt.find("hf-token-input").is_some());
     assert!(rt.find("hf-login-btn").is_some());
 
@@ -1674,4 +1685,228 @@ fn settings_deps_flags_outdated_packages_and_updates_install_button() {
     let a11y = rt.accessibility_json().to_string();
     assert!(a11y.contains("Update Dependencies (2)"));
     assert!(a11y.contains("UPDATE"));
+}
+
+#[test]
+fn lan_server_token_uses_copy_button_without_displaying_raw_token() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut init_state = State {
+        active_menu: Some(MenuTab::Settings),
+        ..State::default()
+    };
+    init_state.config.server.auth_token =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 1200.0), env);
+    rt.frame(0.0);
+
+    assert!(rt.find("server-copy-token-btn").is_some());
+    assert!(rt.find("server-regen-token-btn").is_some());
+    assert!(
+        rt.find("server-auth-token-text").is_none(),
+        "raw bearer token text must not be rendered inline"
+    );
+    let a11y = rt.accessibility_json().to_string();
+    assert!(
+        !a11y.contains("0123456789abcdef0123456789abcdef"),
+        "raw bearer token must not appear in rendered text"
+    );
+
+    let (cx, cy) = rt.find("server-copy-token-btn").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.status_text, "Copied LAN access token to clipboard");
+}
+
+#[test]
+fn work_item_progress_resets_step_counters_on_status_transition() {
+    use crate::network::{JobOwner, JobPhase, QueuedJobSummary};
+    use crate::worker::QueueRunEvent;
+
+    let dir = std::env::temp_dir().join(format!("ligma-progress-reset-{}", project::new_uuid_v4()));
+    let mut handle = project::Project::create(&dir, "Progress Reset").unwrap();
+    let wi = WorkItem::new_video("vid-1", "Video 1");
+    let wi_id = wi.id.clone();
+    handle.project.work_items.push(wi);
+
+    let mut init_state = State::default();
+    assert!(init_state.apply_event(AppEvent::ProjectOpened(Ok(handle))));
+    init_state.remote_queue.push(QueuedJobSummary {
+        job_id: "job-1".to_owned(),
+        project_name: "Progress Reset".to_owned(),
+        owner: JobOwner::Local,
+        phase: JobPhase::Running,
+        total_items: 1,
+        completed_items: 0,
+        failed_items: 0,
+        active_item_name: Some("Video 1".to_owned()),
+        active_message: "Wan 2.2 step 30/30".to_owned(),
+        active_step: 30,
+        active_total: 30,
+    });
+
+    // Video finishes step 30/30, then audio loading emits ItemStatus with tqdm (20/24).
+    assert!(init_state.apply_event(AppEvent::QueueEvent {
+        project_root: dir.clone(),
+        event: QueueRunEvent::ItemStatus {
+            work_item_id: wi_id,
+            message: "Loading weights: 83% (20/24)".to_owned(),
+        },
+    }));
+    assert_eq!(init_state.remote_queue[0].active_step, 0);
+    assert_eq!(init_state.remote_queue[0].active_total, 0);
+    assert_eq!(
+        init_state.remote_queue[0].active_message,
+        "Loading weights: 83% (20/24)"
+    );
+
+    let mut rt = Runtime::new(
+        init_state,
+        view,
+        (1120.0, 920.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    let a11y = rt.accessibility_json().to_string();
+    assert!(a11y.contains("Loading weights: 83% (20/24)"));
+    assert!(
+        !a11y.contains("(30/30)"),
+        "stale video step count must not appear during audio loading"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standalone_audio_work_item_tuning_and_non_autoplaying_preview() {
+    let dir =
+        std::env::temp_dir().join(format!("ligma-standalone-audio-{}", project::new_uuid_v4()));
+    let handle = project::Project::create(&dir, "Standalone Audio").unwrap();
+    let mut init_state = State::default();
+    assert!(init_state.apply_event(AppEvent::ProjectOpened(Ok(handle))));
+    let mut rt = Runtime::new(
+        init_state,
+        view,
+        (1280.0, 960.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // Add standalone Audio work item via `+ Audio` button.
+    let (ax, ay) = rt.find("wi-add-audio").expect("+ Audio button must exist");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(1.0 / 60.0);
+
+    let audio_item = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(audio_item.kind, project::WorkItemKind::AudioGenerate);
+    assert!(audio_item.output_path.ends_with(".wav"));
+    assert_eq!(audio_item.tuning.duration_s, Some(10.0));
+
+    // Select Model Tuning for the new Audio item and verify standalone audio controls appear
+    // without image/video width/height controls.
+    let mut st2 = rt.state;
+    st2.select_tree_node(TreeSelection::WorkItemConfig(audio_item.id.clone()));
+    let mut rt2 = Runtime::new(
+        st2,
+        view,
+        (1280.0, 1200.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt2.frame(0.0);
+    assert!(rt2.find("dd-wi-model").is_some());
+    assert!(rt2.find("wi-duration").is_some());
+    assert!(rt2.find("wi-steps").is_some());
+    assert!(rt2.find("wi-guidance").is_some());
+    assert!(rt2.find("wi-width").is_none());
+    assert!(rt2.find("wi-height").is_none());
+
+    // Switch model to MusicGen -> Temperature + Top-K appear, Steps disappears.
+    let mut st3 = rt2.state;
+    if let Some(h) = st3.active_project.as_mut()
+        && let Some(wi) = h
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.id == audio_item.id)
+    {
+        wi.select_model("facebook/musicgen-stereo-medium".to_owned(), None);
+    }
+    let mut rt3 = Runtime::new(
+        st3,
+        view,
+        (1280.0, 1200.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt3.frame(0.0);
+    assert!(rt3.find("wi-duration").is_some());
+    assert!(rt3.find("wi-audio-temp").is_some());
+    assert!(rt3.find("wi-audio-topk").is_some());
+    assert!(rt3.find("wi-steps").is_none());
+
+    // Switch model to Suno Bark -> Voice Preset dropdown appears.
+    let mut st4 = rt3.state;
+    if let Some(h) = st4.active_project.as_mut()
+        && let Some(wi) = h
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.id == audio_item.id)
+    {
+        wi.select_model("suno/bark-small".to_owned(), None);
+    }
+    let mut rt4 = Runtime::new(
+        st4,
+        view,
+        (1280.0, 1200.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt4.frame(0.0);
+    assert!(rt4.find("dd-wi-audio-voice").is_some());
+
+    // Previewing a generated `.wav` file opens the audio player paused (no autoplay).
+    let wav_abs = dir.join("outputs").join("audio-1.wav");
+    std::fs::create_dir_all(wav_abs.parent().unwrap()).unwrap();
+    std::fs::write(&wav_abs, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+    rt4.state
+        .open_native_media_preview("outputs/audio-1.wav".to_owned(), wav_abs, 12345, true);
+    let player = rt4
+        .state
+        .media_player
+        .as_ref()
+        .expect("audio player created");
+    assert!(
+        !player.is_playing(),
+        "audio preview must NOT autoplay; user must click Play"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

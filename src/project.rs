@@ -350,6 +350,7 @@ impl SystemConfig {
 pub enum WorkItemKind {
     ImageGenerate,
     VideoGenerate,
+    AudioGenerate,
     VideoConcat,
 }
 
@@ -358,6 +359,7 @@ impl WorkItemKind {
         match self {
             WorkItemKind::ImageGenerate => "IMG",
             WorkItemKind::VideoGenerate => "VID",
+            WorkItemKind::AudioGenerate => "AUD",
             WorkItemKind::VideoConcat => "CAT",
         }
     }
@@ -475,6 +477,16 @@ impl ModelAdapter {
                     | ModelAdapter::LtxVideo
                     | ModelAdapter::HunyuanVideo
                     | ModelAdapter::CogVideoX
+            ),
+            WorkItemKind::AudioGenerate => matches!(
+                self,
+                ModelAdapter::StableAudio
+                    | ModelAdapter::AudioLdm2
+                    | ModelAdapter::MusicGen
+                    | ModelAdapter::MmAudio
+                    | ModelAdapter::HunyuanFoley
+                    | ModelAdapter::TangoFlux
+                    | ModelAdapter::Bark
             ),
             WorkItemKind::ImageGenerate => matches!(
                 self,
@@ -1281,6 +1293,21 @@ pub struct ModelTuning {
     pub gguf_file: Option<String>,
     pub lora_weights: Option<String>,
     pub max_reference_dim: Option<u32>,
+    /// Standalone audio duration in seconds (`WorkItemKind::AudioGenerate`).
+    #[serde(default)]
+    pub duration_s: Option<f32>,
+    /// Standalone audio sampling temperature (MusicGen / Bark).
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Standalone audio top-K token sampling (MusicGen).
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    /// Standalone audio reference conditioning strength (Stable Audio / MusicGen-Melody).
+    #[serde(default)]
+    pub audio_strength: Option<f32>,
+    /// Standalone audio speaker voice preset (Suno Bark).
+    #[serde(default)]
+    pub voice_preset: Option<String>,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -1305,6 +1332,11 @@ impl Default for ModelTuning {
             gguf_file: None,
             lora_weights: None,
             max_reference_dim: None,
+            duration_s: None,
+            temperature: None,
+            top_k: None,
+            audio_strength: None,
+            voice_preset: None,
             extra: BTreeMap::new(),
         }
     }
@@ -1366,22 +1398,43 @@ impl WorkItem {
         }
 
         // Reset steps to variant/adapter default whenever the model changes.
-        let (_, _, default_steps) = crate::workspace::steps_range(next_adapter);
-        self.tuning.steps = match next_adapter {
-            ModelAdapter::Flux1 if lower.contains("schnell") => 4,
-            ModelAdapter::ZImage if lower.contains("turbo") => 8,
-            ModelAdapter::ZImage => 28,
-            ModelAdapter::Sd35 if lower.contains("turbo") => 4,
-            ModelAdapter::Sdxl if lower.contains("turbo") => 4,
-            ModelAdapter::HiDreamI1 if lower.contains("fast") => 16,
-            ModelAdapter::HiDreamI1 if lower.contains("dev") => 28,
-            ModelAdapter::HiDreamI1 => 50,
-            ModelAdapter::Ideogram46 => 12,
-            _ => default_steps,
-        };
+        if self.kind == WorkItemKind::AudioGenerate {
+            let (_, _, default_audio_steps) =
+                crate::workspace::audio_steps_range(next_adapter, &self.model_id);
+            self.tuning.steps = default_audio_steps;
+            let (d_min, d_max, d_def) =
+                crate::workspace::audio_duration_range(next_adapter, &self.model_id);
+            self.tuning.duration_s = Some(
+                self.tuning
+                    .duration_s
+                    .map(|d| d.clamp(d_min, d_max))
+                    .unwrap_or(d_def),
+            );
+            self.tuning.temperature = None;
+            self.tuning.top_k = None;
+            self.tuning.audio_strength = None;
+            self.tuning.voice_preset = None;
+        } else {
+            let (_, _, default_steps) = crate::workspace::steps_range(next_adapter);
+            self.tuning.steps = match next_adapter {
+                ModelAdapter::Flux1 if lower.contains("schnell") => 4,
+                ModelAdapter::ZImage if lower.contains("turbo") => 8,
+                ModelAdapter::ZImage => 28,
+                ModelAdapter::Sd35 if lower.contains("turbo") => 4,
+                ModelAdapter::Sdxl if lower.contains("turbo") => 4,
+                ModelAdapter::HiDreamI1 if lower.contains("fast") => 16,
+                ModelAdapter::HiDreamI1 if lower.contains("dev") => 28,
+                ModelAdapter::HiDreamI1 => 50,
+                ModelAdapter::Ideogram46 => 12,
+                _ => default_steps,
+            };
+        }
 
         // Snap spatial dimensions to the new model's pixel grid (32px vs 16px).
-        if self.kind != WorkItemKind::VideoConcat {
+        if !matches!(
+            self.kind,
+            WorkItemKind::VideoConcat | WorkItemKind::AudioGenerate
+        ) {
             self.tuning.width =
                 crate::models::snap_dimension_to_grid(next_adapter, self.tuning.width);
             self.tuning.height =
@@ -1494,6 +1547,42 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.mp4"),
+            queued: true,
+        }
+    }
+
+    pub fn new_audio(id: impl Into<String>, name: impl Into<String>) -> Self {
+        let id = id.into();
+        let name = name.into();
+        let slug = sanitize_name_for_output(&name, &id);
+        Self {
+            id,
+            name,
+            description: String::new(),
+            kind: WorkItemKind::AudioGenerate,
+            adapter: ModelAdapter::AudioLdm2,
+            model_id: "cvssp/audioldm2-large".to_owned(),
+            prompt: "Warm acoustic guitar strumming beside a softly crackling fireplace, intimate studio recording, natural room acoustics.".to_owned(),
+            negative_prompt: "low quality, distortion, harsh clipping, metallic artifacts".to_owned(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
+            expanded_source_hash: None,
+            prompt_format: PromptFormat::Plain,
+            prompt_file: None,
+            expand_prompt: false,
+            expand_negative_prompt: true,
+            inputs: Vec::new(),
+            input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
+            tuning: ModelTuning {
+                seed: 42,
+                steps: 100,
+                guidance_scale: Some(3.5),
+                duration_s: Some(10.0),
+                ..ModelTuning::default()
+            },
+            audio: VideoAudioConfig::default(),
+            output_path: format!("outputs/{slug}.wav"),
             queued: true,
         }
     }
@@ -2183,10 +2272,10 @@ impl Project {
         let ext = Path::new(&item.output_path)
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or(if item.kind == WorkItemKind::ImageGenerate {
-                "png"
-            } else {
-                "mp4"
+            .unwrap_or(match item.kind {
+                WorkItemKind::ImageGenerate => "png",
+                WorkItemKind::AudioGenerate => "wav",
+                WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat => "mp4",
             })
             .to_owned();
 
@@ -2354,10 +2443,10 @@ impl Project {
             let ext = Path::new(&item.output_path)
                 .extension()
                 .and_then(|e| e.to_str())
-                .unwrap_or(if item.kind == WorkItemKind::ImageGenerate {
-                    "png"
-                } else {
-                    "mp4"
+                .unwrap_or(match item.kind {
+                    WorkItemKind::ImageGenerate => "png",
+                    WorkItemKind::AudioGenerate => "wav",
+                    WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat => "mp4",
                 })
                 .to_owned();
             let base_name = if self

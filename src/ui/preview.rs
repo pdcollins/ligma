@@ -627,7 +627,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                 text(if let Some(err) = audio_failed_msg {
                                     format!("Could not decode this audio format natively ({err}). Open it in your system player.")
                                 } else {
-                                    "Drag onto a video work item's Audio References · Use controls below to listen".to_owned()
+                                    "Click Play below to listen · Drag onto a video or audio work item to attach as a reference".to_owned()
                                 })
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text_secondary)
@@ -1425,7 +1425,12 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                     .map(|n| format!("{n}: "))
                     .unwrap_or_default();
                 let step_part = if job.active_total > 0 {
-                    format!(" ({}/{})", job.active_step, job.active_total)
+                    let ratio = format!("{}/{}", job.active_step, job.active_total);
+                    if job.active_message.contains(&ratio) {
+                        String::new()
+                    } else {
+                        format!(" ({ratio})")
+                    }
                 } else {
                     String::new()
                 };

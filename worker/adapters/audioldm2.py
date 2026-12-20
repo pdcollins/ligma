@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import types
 from pathlib import Path
 from typing import Any, Callable
 
@@ -13,9 +15,78 @@ from ..common import (
     pick_dtype,
     resolve_audio_negative_prompt,
     resolve_audio_prompt_text,
+    resolve_standalone_audio_context,
     save_wav,
     target_audio_duration,
 )
+
+
+def _patch_language_model_compat(pipe: Any) -> None:
+    """Restores `_update_model_kwargs_for_generation` on `pipe.language_model` (GPT2Model)
+    under `transformers` 5.x where base `PreTrainedModel` no longer inherits `GenerationMixin`."""
+    lm = getattr(pipe, "language_model", None)
+    if lm is None or hasattr(lm, "_update_model_kwargs_for_generation"):
+        return
+
+    def _compat_update_model_kwargs(
+        _self: Any,
+        outputs: Any,
+        model_kwargs: dict[str, Any],
+        is_encoder_decoder: bool = False,
+        num_new_tokens: int = 1,
+    ) -> dict[str, Any]:
+        # `transformers` 5.x returns `outputs["cache"]` / `outputs.cache` (or `past_key_values`).
+        pkv = getattr(outputs, "past_key_values", None)
+        if pkv is None and isinstance(outputs, dict):
+            pkv = outputs.get("past_key_values") or outputs.get("cache")
+        if pkv is None:
+            pkv = getattr(outputs, "cache", None)
+        if pkv is not None:
+            model_kwargs["past_key_values"] = pkv
+
+        token_type_ids = model_kwargs.get("token_type_ids")
+        if token_type_ids is not None:
+            import torch
+
+            model_kwargs["token_type_ids"] = torch.cat(
+                [token_type_ids, token_type_ids[:, -num_new_tokens:]], dim=-1
+            )
+
+        pos_key = "decoder_position_ids" if is_encoder_decoder else "position_ids"
+        position_ids = model_kwargs.get(pos_key)
+        if position_ids is not None:
+            import torch
+
+            req_dim = [1] * (position_ids.dim() - 1) + [-1]
+            next_pos = (
+                torch.arange(
+                    num_new_tokens, dtype=position_ids.dtype, device=position_ids.device
+                ).view(*req_dim)
+                + position_ids[..., -1:]
+                + 1
+            )
+            model_kwargs[pos_key] = torch.cat([position_ids, next_pos], dim=-1)
+
+        mask_key = "decoder_attention_mask" if is_encoder_decoder else "attention_mask"
+        attention_mask = model_kwargs.get(mask_key)
+        if attention_mask is not None:
+            import torch
+
+            model_kwargs[mask_key] = torch.cat(
+                [
+                    attention_mask,
+                    attention_mask.new_ones((attention_mask.shape[0], num_new_tokens)),
+                ],
+                dim=-1,
+            )
+
+        cache_pos = model_kwargs.get("cache_position")
+        if cache_pos is not None:
+            model_kwargs["cache_position"] = cache_pos[-1:] + num_new_tokens
+
+        return model_kwargs
+
+    lm._update_model_kwargs_for_generation = types.MethodType(_compat_update_model_kwargs, lm)
 
 
 def _select_pipeline_class(model_id: str) -> Any:
@@ -45,6 +116,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     cls = _select_pipeline_class(model_id)
     pipe = cls.from_pretrained(model_id, torch_dtype=dtype)
+    _patch_language_model_compat(pipe)
     apply_offload(pipe, torch, system, device)
     return pipe
 
@@ -64,6 +136,8 @@ def run_audio(
 ) -> Path:
     import torch
 
+    _patch_language_model_compat(pipe)
+
     tuning = audio_cfg.get("tuning") or {}
     model_id = str(audio_cfg.get("model_id", ""))
     is_musicldm = "musicldm" in model_id.lower()
@@ -82,6 +156,11 @@ def run_audio(
         on_progress(step_idx + 1, steps, f"Audio (AudioLDM) step {step_idx + 1}/{steps}")
         return cb_kwargs
 
+    def legacy_cb(step_idx: int, _timestep: Any, _latents: Any) -> None:
+        if is_cancelled():
+            raise CancelledError("cancelled during AudioLDM denoising")
+        on_progress(step_idx + 1, steps, f"Audio (AudioLDM) step {step_idx + 1}/{steps}")
+
     gen = torch.Generator("cpu").manual_seed(seed)
     call_kwargs: dict[str, Any] = {
         "prompt": prompt,
@@ -89,17 +168,23 @@ def run_audio(
         "guidance_scale": guidance,
         "audio_length_in_s": float(duration_s),
         "generator": gen,
-        "callback_on_step_end": step_cb,
     }
     if neg:
         call_kwargs["negative_prompt"] = neg
 
+    try:
+        sig_params = inspect.signature(pipe.__call__).parameters
+    except (TypeError, ValueError):
+        sig_params = {}
+    if "callback_on_step_end" in sig_params:
+        call_kwargs["callback_on_step_end"] = step_cb
+    elif "callback" in sig_params:
+        call_kwargs["callback"] = legacy_cb
+        if "callback_steps" in sig_params:
+            call_kwargs["callback_steps"] = 1
+
     with torch.inference_mode():
-        try:
-            result = pipe(**call_kwargs)
-        except TypeError:
-            call_kwargs.pop("callback_on_step_end", None)
-            result = pipe(**call_kwargs)
+        result = pipe(**call_kwargs)
 
     audio_out = result.audios[0]
     sample_rate = int(
@@ -120,14 +205,16 @@ def run_item(
     on_progress: Callable[[int, int, str], None],
 ) -> Path:
     out_path = project_root / str(item["output_path"])
-    audio_cfg = item.get("audio") or item
+    audio_cfg, video_path, video_meta = resolve_standalone_audio_context(
+        project_root, item, resolved_inputs
+    )
     return run_audio(
         pipe=pipe,
         project_root=project_root,
         item=item,
         audio_cfg=audio_cfg,
-        video_path=None,
-        video_meta={"duration_s": 5.0, "fps": 24.0},
+        video_path=video_path,
+        video_meta=video_meta,
         audio_resolved_inputs=resolved_inputs,
         system=system,
         is_cancelled=is_cancelled,

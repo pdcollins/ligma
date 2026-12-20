@@ -627,9 +627,46 @@ def resolve_audio_negative_prompt(audio_cfg: dict[str, Any]) -> str:
 def target_audio_duration(audio_cfg: dict[str, Any], video_meta: dict[str, Any]) -> float:
     tuning = audio_cfg.get("tuning") or {}
     override = tuning.get("duration_override_s")
+    if override is None:
+        override = tuning.get("duration_s")
     if isinstance(override, (int, float)) and float(override) > 0.2:
         return float(override)
     return max(0.5, float(video_meta.get("duration_s") or 5.0))
+
+
+def resolve_standalone_audio_context(
+    project_root: Path,
+    item: dict[str, Any],
+    resolved_inputs: list[dict[str, Any]],
+) -> tuple[dict[str, Any], Path | None, dict[str, Any]]:
+    """Prepares `(audio_cfg, video_path, video_meta)` for standalone `audio_generate` work items,
+    auto-detecting any attached video clip input for V2A models while falling back to the user's
+    `tuning.duration_s` setting for text-to-audio / music / speech models."""
+    is_standalone = str(item.get("kind", "")) == "audio_generate"
+    audio_cfg = item if is_standalone else (item.get("audio") or item)
+    tuning = audio_cfg.get("tuning") or {}
+
+    video_path: Path | None = None
+    for entry in resolved_inputs:
+        rel = str(entry.get("path", ""))
+        role = str(entry.get("role", ""))
+        cand = project_root / rel
+        if not cand.is_file():
+            continue
+        if role == "video_clip" or cand.suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"}:
+            video_path = cand
+            break
+
+    if video_path is not None:
+        video_meta = probe_video_metadata(video_path, tuning)
+    else:
+        dur = tuning.get("duration_s")
+        if dur is None:
+            dur = tuning.get("duration_override_s")
+        dur_f = float(dur) if isinstance(dur, (int, float)) and float(dur) > 0.2 else 10.0
+        video_meta = {"duration_s": dur_f, "fps": 24.0, "has_audio": False}
+
+    return audio_cfg, video_path, video_meta
 
 
 def save_wav(out_path: Path, audio: Any, sample_rate: int) -> Path:

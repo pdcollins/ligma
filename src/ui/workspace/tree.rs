@@ -174,6 +174,34 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     "Add a new video generation work item (Wan 2.2/2.1, MiniMax-H3, LTX-2/LTX-Video, HunyuanVideo, CogVideoX)",
                 ))
                 .child(tip(
+                    compact_button("wi-add-audio", "+ Audio", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("aud"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Audio",
+                                    "wav",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Audio 1".to_owned(), "outputs/audio-1.wav".to_owned())
+                            });
+                        let mut item = WorkItem::new_audio(id, label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                    }),
+                    tips,
+                    "Add a standalone audio generation work item (AudioLDM 2, Stable Audio Open, MusicGen, MMAudio, TangoFlux, Bark, HunyuanVideo-Foley)",
+                ))
+                .child(tip(
                     compact_button("wi-add-concat", "+ Concat", t, accent, |s| {
                         let id = s
                             .active_project
@@ -219,7 +247,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     if !s.work_items_collapsed {
         if handle.project.work_items.is_empty() {
             wi_section = wi_section.child(
-                text("Use + Image, + Video, or + Concat above to add a work item.")
+                text("Use + Image, + Video, + Audio, or + Concat above to add a work item.")
                     .font(type_::MONO_CAPTION)
                     .color(t.text_secondary)
                     .wrap(),

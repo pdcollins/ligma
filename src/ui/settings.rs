@@ -2,12 +2,12 @@
 //! hardware detection summary, and runtime dependency installer.
 
 use rune::tok::{self, Theme, radius, type_};
-use rune::{Color, Cursor, El, ScrollSpec, col, el, hairline, row, text, text_input};
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, hairline, row, text, text_input};
 
 use crate::config::RestoreBehavior;
 use crate::ui::widgets::{
-    field_input, mode_segmented_toggle, primary_button, secondary_button, section_header_with_help,
-    simple_field_row, simple_toggle_row, tip, toggle_switch,
+    field_input, mode_segmented_toggle, primary_button, secondary_button, secondary_button_tx,
+    section_header_with_help, simple_field_row, simple_toggle_row, tip, toggle_switch,
 };
 use crate::workspace::ConfigEditMode;
 use crate::{RemoteServerState, State};
@@ -557,22 +557,41 @@ fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
         );
 
     if !s.config.server.auth_token.trim().is_empty() {
-        let tok_preview = s.config.server.auth_token.clone();
+        let tok_for_copy = s.config.server.auth_token.clone();
         server_card = server_card.child(
-            col()
+            row()
+                .key("server-auth-token-row")
                 .w_full()
-                .gap(4.0)
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text("LAN Access Token")
+                        .shrink()
+                        .min_w(0.0)
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .truncate(),
+                )
                 .child(
                     row()
-                        .w_full()
-                        .justify_between()
                         .items_center()
                         .gap(6.0)
-                        .child(
-                            text("LAN Access Token (Bearer)")
-                                .font(type_::LABEL)
-                                .color(t.text),
-                        )
+                        .child(tip(
+                            secondary_button_tx(
+                                "server-copy-token-btn",
+                                "Copy",
+                                t,
+                                accent,
+                                move |s: &mut State, tx: &mut Tx| {
+                                    tx.copy(tok_for_copy.clone());
+                                    s.status_text =
+                                        "Copied LAN access token to clipboard".to_owned();
+                                },
+                            ),
+                            tips,
+                            "Copy the LAN server bearer token to your clipboard (paste into the client's Server Access Token field)",
+                        ))
                         .child(tip(
                             secondary_button(
                                 "server-regen-token-btn",
@@ -584,14 +603,6 @@ fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
                             tips,
                             "Generate a new random bearer token (connected LAN clients will need the updated token)",
                         )),
-                )
-                .child(
-                    text(tok_preview)
-                        .key("server-auth-token-text")
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .selectable(true)
-                        .wrap(),
                 ),
         );
     }
@@ -749,7 +760,7 @@ fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
             .w_full()
             .on_edit(|s: &mut State| &mut s.client_manual_token_edit),
             tips,
-            "Bearer token shown on the remote server under Settings -> Client / Server Networking",
+            "Bearer token copied from the remote server under Settings -> Client / Server Networking",
         ));
 
     // Discovered servers from the last LAN scan.

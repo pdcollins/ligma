@@ -269,6 +269,13 @@ impl SimpleTuningEdits {
                 .parse::<u32>()
                 .map_err(|_| "Height must be a positive integer".to_owned())?
                 .max(16);
+        } else if item.kind == crate::project::WorkItemKind::AudioGenerate {
+            item.tuning.seed = self
+                .seed
+                .text
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "Seed must be a non-negative integer".to_owned())?;
         }
 
         if caps.uses_num_images {
@@ -527,6 +534,8 @@ pub(crate) struct State {
     pub(crate) media_scrub_w: f32,
     pub(crate) media_poll_accum_s: f64,
     pub(crate) hf_auth: HfAuthState,
+    pub(crate) hf_oauth_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) hf_show_token_fallback: bool,
     pub(crate) hf_token_input: SecretInput,
     pub(crate) hf_cached_models: Vec<CachedModel>,
     pub(crate) hf_cache_loaded: bool,
@@ -670,6 +679,8 @@ impl Default for State {
             media_scrub_w: 180.0,
             media_poll_accum_s: 0.0,
             hf_auth: HfAuthState::SignedOut,
+            hf_oauth_cancel: None,
+            hf_show_token_fallback: false,
             hf_token_input: SecretInput::empty().single_line(),
             hf_cached_models: Vec::new(),
             hf_cache_loaded: false,

@@ -1861,13 +1861,17 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                 HfAuthState::SignedIn { username, .. } => {
                     format!("Signed in to Hugging Face as @{username}.")
                 }
+                HfAuthState::SigningIn => {
+                    "Waiting for Hugging Face sign-in in your browser...".to_owned()
+                }
                 HfAuthState::Error(e) => format!("Auth error: {e}"),
                 HfAuthState::SignedOut => {
-                    "Not signed in. Open models like FLUX.2-klein-4B work without a token, while gated models require a free Hugging Face account.".to_owned()
+                    "Not signed in. Open models like FLUX.2-klein-4B work without logging in, while gated models require a free Hugging Face account.".to_owned()
                 }
-                _ => "Checking Hugging Face credentials...".to_owned(),
+                HfAuthState::Verifying => "Checking Hugging Face credentials...".to_owned(),
             };
             let is_signed_in = matches!(&s.hf_auth, HfAuthState::SignedIn { .. });
+            let is_signing_in = matches!(&s.hf_auth, HfAuthState::SigningIn);
             let mut c = col()
                 .w_full()
                 .gap(10.0)
@@ -1885,64 +1889,105 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                             t.text_secondary
                         })
                         .wrap(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(tip(
-                            secondary_button(
-                                "tour-hf-get-token",
-                                "Get Token in Browser",
-                                t,
-                                accent,
-                                |s: &mut State| s.open_hf_signin_in_browser(),
-                            ),
-                            tips,
-                            "Open Hugging Face in your browser to create a Read access token",
-                        ))
-                        .child(tip(
-                            secondary_button(
-                                "tour-hf-create-account",
-                                "Create Free Account",
-                                t,
-                                accent,
-                                |s: &mut State| s.open_hf_signup_in_browser(),
-                            ),
-                            tips,
-                            "Create a free Hugging Face account in your browser",
-                        )),
                 );
             if !is_signed_in {
-                c = c.child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
+                if is_signing_in {
+                    c = c.child(secondary_button(
+                        "tour-hf-oauth-cancel",
+                        "Cancel Sign-In",
+                        t,
+                        accent,
+                        |s: &mut State| s.cancel_hf_oauth_login(),
+                    ));
+                } else {
+                    c = c
                         .child(
-                            secret_input(&s.hf_token_input, type_::BODY)
-                                .key("tour-hf-token-input")
-                                .label("Hugging Face Access Token")
-                                .placeholder("hf_...", t.text_secondary)
-                                .grow(1.0)
-                                .min_w(160.0)
-                                .px(10.0)
-                                .py(6.0)
-                                .radius(radius::SM)
-                                .fill(t.bg)
-                                .border(1.0, t.card_border)
-                                .color(t.text)
-                                .on_secret_edit(|s: &mut State| &mut s.hf_token_input)
-                                .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_hf_login()),
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .child(tip(
+                                    primary_button(
+                                        "tour-hf-oauth-signin",
+                                        "Sign in with Hugging Face",
+                                        accent,
+                                        t.knob,
+                                        |s: &mut State| s.spawn_hf_oauth_login(),
+                                    ),
+                                    tips,
+                                    "Sign in seamlessly via Hugging Face OAuth 2.0 (PKCE) in your browser",
+                                ))
+                                .child(tip(
+                                    secondary_button(
+                                        "tour-hf-create-account",
+                                        "Create Free Account",
+                                        t,
+                                        accent,
+                                        |s: &mut State| s.open_hf_signup_in_browser(),
+                                    ),
+                                    tips,
+                                    "Create a free Hugging Face account in your browser",
+                                )),
                         )
-                        .child(primary_button(
-                            "tour-hf-signin",
-                            "Sign In",
-                            accent,
-                            t.knob,
-                            |s: &mut State| s.submit_hf_login(),
-                        )),
-                );
+                        .child(
+                            el().key("tour-hf-token-fallback-toggle")
+                                .role("button")
+                                .label("Toggle manual token entry")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .on_press(|s: &mut State| {
+                                    s.hf_show_token_fallback = !s.hf_show_token_fallback;
+                                })
+                                .child(
+                                    text(if s.hf_show_token_fallback {
+                                        "Hide manual token entry ▾"
+                                    } else {
+                                        "Or paste an access token ▸"
+                                    })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                                ),
+                        );
+                    if s.hf_show_token_fallback {
+                        c = c.child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .items_center()
+                                .child(
+                                    secret_input(&s.hf_token_input, type_::BODY)
+                                        .key("tour-hf-token-input")
+                                        .label("Hugging Face Access Token")
+                                        .placeholder("hf_...", t.text_secondary)
+                                        .grow(1.0)
+                                        .min_w(160.0)
+                                        .px(10.0)
+                                        .py(6.0)
+                                        .radius(radius::SM)
+                                        .fill(t.bg)
+                                        .border(1.0, t.card_border)
+                                        .color(t.text)
+                                        .on_secret_edit(|s: &mut State| &mut s.hf_token_input)
+                                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                            s.submit_hf_login()
+                                        }),
+                                )
+                                .child(primary_button(
+                                    "tour-hf-signin",
+                                    "Sign In",
+                                    accent,
+                                    t.knob,
+                                    |s: &mut State| s.submit_hf_login(),
+                                ))
+                                .child(secondary_button(
+                                    "tour-hf-get-token",
+                                    "Create Token",
+                                    t,
+                                    accent,
+                                    |s: &mut State| s.open_hf_signin_in_browser(),
+                                )),
+                        );
+                    }
+                }
             }
             c
         }

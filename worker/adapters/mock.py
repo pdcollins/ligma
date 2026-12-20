@@ -72,6 +72,28 @@ def run_item(
         if not input_path.is_file():
             raise FileNotFoundError(f"missing chained/asset input: {entry['path']}")
 
+    out_path = project_root / str(item["output_path"])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.suffix.lower() == ".wav" or str(item.get("kind", "")) == "audio_generate":
+        from ..common import resolve_standalone_audio_context
+
+        audio_cfg, video_path, video_meta = resolve_standalone_audio_context(
+            project_root, item, resolved_inputs
+        )
+        return run_audio(
+            pipe=pipe,
+            project_root=project_root,
+            item=item,
+            audio_cfg=audio_cfg,
+            video_path=video_path,
+            video_meta=video_meta,
+            audio_resolved_inputs=resolved_inputs,
+            system=system,
+            is_cancelled=is_cancelled,
+            on_progress=on_progress,
+            out_wav_path=out_path,
+        )
+
     tuning = item.get("tuning", {})
     steps = max(1, min(int(tuning.get("steps", 4)), 8))
     delay_ms = int(tuning.get("extra", {}).get("mock_step_delay_ms", 0))
@@ -84,8 +106,6 @@ def run_item(
         if delay_ms > 0:
             time.sleep(delay_ms / 1000.0)
 
-    out_path = project_root / str(item["output_path"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.suffix.lower() == ".png":
         w = int(tuning.get("width", 64))
         h = int(tuning.get("height", 64))

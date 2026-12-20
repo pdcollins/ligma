@@ -397,6 +397,60 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(json.loads(lines[0]), {"event": "ready", "ok": True})
         self.assertIn("STRAY THIRD PARTY NOISE", proc.stderr)
 
+    def test_standalone_audio_generate_item_writes_valid_wav(self) -> None:
+        import wave
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            item = {
+                "id": "aud-1",
+                "kind": "audio_generate",
+                "adapter": "mock",
+                "model_id": "mock/audio-v1",
+                "prompt": "warm acoustic guitar beside a fireplace",
+                "output_path": "outputs/audio-1.wav",
+                "tuning": {"steps": 2, "seed": 11, "duration_s": 1.0},
+            }
+            events = self._run_session(
+                [
+                    {
+                        "id": 1,
+                        "op": "run_item",
+                        "project_root": str(root),
+                        "system": {"skip_existing_outputs": False},
+                        "item": item,
+                        "resolved_inputs": [],
+                    },
+                    {"id": 2, "op": "unload"},
+                    {"id": 3, "op": "shutdown"},
+                ]
+            )
+            done = [e for e in events if e.get("event") == "done"]
+            self.assertEqual(len(done), 1)
+            wav_path = root / "outputs" / "audio-1.wav"
+            self.assertTrue(wav_path.is_file())
+            with wave.open(str(wav_path), "rb") as wf:
+                self.assertEqual(wf.getframerate(), 16000)
+                self.assertEqual(wf.getnframes(), 16000)
+
+    def test_audioldm2_compat_patch_and_legacy_callback(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import types
+        from worker.adapters.audioldm2 import _patch_language_model_compat
+
+        class FakeLM:
+            pass
+
+        pipe = types.SimpleNamespace(language_model=FakeLM())
+        self.assertFalse(hasattr(pipe.language_model, "_update_model_kwargs_for_generation"))
+        _patch_language_model_compat(pipe)
+        self.assertTrue(callable(getattr(pipe.language_model, "_update_model_kwargs_for_generation")))
+
+        # Verify cache key fallback works without torch tensors when attention_mask is omitted.
+        fake_outputs = {"cache": "dummy_dynamic_cache"}
+        updated = pipe.language_model._update_model_kwargs_for_generation(fake_outputs, {})
+        self.assertEqual(updated.get("past_key_values"), "dummy_dynamic_cache")
 
 
 if __name__ == "__main__":

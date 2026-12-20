@@ -62,6 +62,49 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                         "Remove stored Hugging Face token from OS keychain",
                     )),
             ),
+        HfAuthState::SigningIn => col()
+            .key("hf-auth-card")
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, accent.alpha(0.6))
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text("Waiting for browser sign-in...")
+                                    .key("hf-auth-status")
+                                    .font(type_::LABEL)
+                                    .color(t.text),
+                            )
+                            .child(
+                                text("Complete Hugging Face authorization in your browser to finish signing in.")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .wrap(),
+                            ),
+                    )
+                    .child(tip(
+                        secondary_button(
+                            "hf-oauth-cancel-btn",
+                            "Cancel",
+                            t,
+                            accent,
+                            |s: &mut State| s.cancel_hf_oauth_login(),
+                        ),
+                        tips,
+                        "Cancel the pending Hugging Face browser sign-in",
+                    )),
+            ),
         HfAuthState::Verifying => col()
             .key("hf-auth-card")
             .w_full()
@@ -70,7 +113,7 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
             .fill(t.bg)
             .border(1.0, t.card_border)
             .child(
-                text("Verifying Hugging Face token...")
+                text("Verifying Hugging Face credentials...")
                     .key("hf-auth-status")
                     .font(type_::BODY)
                     .color(t.text_secondary),
@@ -98,67 +141,117 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                         .wrap(),
                 );
             }
-            card.child(
-                text("Sign in via browser to create a free Read token (stored securely in your OS keychain), or create a new Hugging Face account.")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary)
-                    .wrap(),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        tip(
+            card = card
+                .child(
+                    text("Sign in with Hugging Face in your browser to download gated models (stored securely in your OS keychain).")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(
+                    tip(
+                        primary_button(
+                            "hf-oauth-signin-btn",
+                            "Sign in with Hugging Face",
+                            accent,
+                            t.knob,
+                            |s: &mut State| s.spawn_hf_oauth_login(),
+                        )
+                        .w_full(),
+                        tips,
+                        "Sign in seamlessly via Hugging Face OAuth 2.0 (PKCE) in your browser",
+                    ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            el().key("hf-token-fallback-toggle")
+                                .role("button")
+                                .label("Toggle manual Hugging Face access token entry")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .py(4.0)
+                                .on_press(|s: &mut State| {
+                                    s.hf_show_token_fallback = !s.hf_show_token_fallback;
+                                })
+                                .child(
+                                    text(if s.hf_show_token_fallback {
+                                        "Hide token paste ▾"
+                                    } else {
+                                        "Or paste token ▸"
+                                    })
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                                ),
+                        )
+                        .child(tip(
                             secondary_button(
-                                "hf-browser-signin-btn",
-                                "Get Token in Browser",
+                                "hf-create-account-btn",
+                                "Create Account",
                                 t,
                                 accent,
-                                |s: &mut State| s.open_hf_signin_in_browser(),
+                                |s: &mut State| s.open_hf_signup_in_browser(),
                             ),
                             tips,
-                            "Open Hugging Face in your browser to sign in and generate a read-only access token",
-                        )
-                        .grow(1.0),
+                            "Open https://huggingface.co/join in your browser to create a free Hugging Face account",
+                        )),
+                );
+
+            if s.hf_show_token_fallback {
+                card = card
+                    .child(
+                        secret_input(&s.hf_token_input, type_::BODY)
+                            .key("hf-token-input")
+                            .label("Hugging Face access token")
+                            .placeholder("Paste hf_... read token", t.text_secondary)
+                            .w_full()
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(radius::SM)
+                            .fill(t.card)
+                            .border(1.0, t.card_border)
+                            .color(t.text)
+                            .on_secret_edit(|s: &mut State| &mut s.hf_token_input)
+                            .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_hf_login()),
                     )
-                    .child(tip(
-                        secondary_button(
-                            "hf-create-account-btn",
-                            "Create Account",
-                            t,
-                            accent,
-                            |s: &mut State| s.open_hf_signup_in_browser(),
-                        ),
-                        tips,
-                        "Open https://huggingface.co/join in your browser to create a free Hugging Face account",
-                    )),
-            )
-            .child(
-                secret_input(&s.hf_token_input, type_::BODY)
-                    .key("hf-token-input")
-                    .label("Hugging Face access token")
-                    .placeholder("Paste hf_... read token", t.text_secondary)
-                    .w_full()
-                    .px(8.0)
-                    .py(6.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .color(t.text)
-                    .on_secret_edit(|s: &mut State| &mut s.hf_token_input),
-            )
-            .child(tip(
-                primary_button(
-                    "hf-login-btn",
-                    "Sign In",
-                    accent,
-                    t.knob,
-                    |s: &mut State| s.submit_hf_login(),
-                ),
-                tips,
-                "Verify this Hugging Face access token and store it securely in your OS keychain",
-            ))
+                    .child(
+                        row()
+                            .w_full()
+                            .flex_wrap()
+                            .gap(6.0)
+                            .child(
+                                tip(
+                                    primary_button(
+                                        "hf-login-btn",
+                                        "Sign In",
+                                        accent,
+                                        t.knob,
+                                        |s: &mut State| s.submit_hf_login(),
+                                    ),
+                                    tips,
+                                    "Verify this Hugging Face access token and store it securely in your OS keychain",
+                                )
+                                .grow(1.0),
+                            )
+                            .child(tip(
+                                secondary_button(
+                                    "hf-browser-signin-btn",
+                                    "Create Token",
+                                    t,
+                                    accent,
+                                    |s: &mut State| s.open_hf_signin_in_browser(),
+                                ),
+                                tips,
+                                "Open Hugging Face in your browser to manually create a read-only access token",
+                            )),
+                    );
+            }
+            card
         }
     };
 

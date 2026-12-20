@@ -376,19 +376,32 @@ impl State {
         let Some(handle) = &self.active_project else {
             return;
         };
-        let is_concat = handle
+        let wi_kind = handle
             .project
             .work_items
             .iter()
             .find(|w| w.id == work_item_id)
-            .is_some_and(|w| w.kind == WorkItemKind::VideoConcat);
-        let filters = if is_concat {
-            vec![(
+            .map(|w| w.kind);
+        let filters = match wi_kind {
+            Some(WorkItemKind::VideoConcat) => vec![(
                 "Videos".to_owned(),
                 vec!["mp4".to_owned(), "mov".to_owned(), "mkv".to_owned()],
-            )]
-        } else {
-            vec![(
+            )],
+            Some(WorkItemKind::AudioGenerate) => vec![(
+                "Audio & Video".to_owned(),
+                vec![
+                    "wav".to_owned(),
+                    "mp3".to_owned(),
+                    "flac".to_owned(),
+                    "ogg".to_owned(),
+                    "m4a".to_owned(),
+                    "mp4".to_owned(),
+                    "mov".to_owned(),
+                    "mkv".to_owned(),
+                    "webm".to_owned(),
+                ],
+            )],
+            _ => vec![(
                 "Images".to_owned(),
                 vec![
                     "png".to_owned(),
@@ -396,7 +409,7 @@ impl State {
                     "jpeg".to_owned(),
                     "webp".to_owned(),
                 ],
-            )]
+            )],
         };
         let opts = FileDialogOptions {
             title: "Select reference file(s) to copy into project".to_owned(),

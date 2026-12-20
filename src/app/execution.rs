@@ -481,14 +481,18 @@ impl State {
             )
         });
         let has_real_audio_work = steps.iter().any(|s| {
-            s.item.kind == crate::project::WorkItemKind::VideoGenerate
-                && s.item.audio.enabled
-                && s.item.audio.effective_adapter() != ModelAdapter::Mock
+            (s.item.kind == crate::project::WorkItemKind::AudioGenerate
+                && s.item.adapter != ModelAdapter::Mock)
+                || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                    && s.item.audio.enabled
+                    && s.item.audio.effective_adapter() != ModelAdapter::Mock)
         });
         let needs_mmaudio = steps.iter().any(|s| {
-            s.item.kind == crate::project::WorkItemKind::VideoGenerate
-                && s.item.audio.enabled
-                && s.item.audio.effective_adapter() == ModelAdapter::MmAudio
+            (s.item.kind == crate::project::WorkItemKind::AudioGenerate
+                && s.item.adapter == ModelAdapter::MmAudio)
+                || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                    && s.item.audio.enabled
+                    && s.item.audio.effective_adapter() == ModelAdapter::MmAudio)
         });
         let needs_wan_ftfy = steps.iter().any(|s| s.item.adapter == ModelAdapter::Wan22);
         let needs_bnb = has_real_gpu_work
@@ -510,7 +514,11 @@ impl State {
             || (handle.project.system.vision_llm.enabled
                 && steps.iter().any(|s| {
                     !s.resolved_inputs.is_empty()
-                        && s.item.kind != crate::project::WorkItemKind::VideoConcat
+                        && !matches!(
+                            s.item.kind,
+                            crate::project::WorkItemKind::VideoConcat
+                                | crate::project::WorkItemKind::AudioGenerate
+                        )
                 }));
 
         let targeting_remote = handle.project.system.execution_server_id.is_some();
@@ -643,7 +651,11 @@ impl State {
                 && !handle.project.system.vision_llm.model_id.trim().is_empty()
                 && steps.iter().any(|s| {
                     !s.resolved_inputs.is_empty()
-                        && s.item.kind != crate::project::WorkItemKind::VideoConcat
+                        && !matches!(
+                            s.item.kind,
+                            crate::project::WorkItemKind::VideoConcat
+                                | crate::project::WorkItemKind::AudioGenerate
+                        )
                 })
             {
                 let hub_dir = hf::cache::resolve_hf_hub_dir(self.config.hf_cache_dir.as_deref());

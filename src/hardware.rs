@@ -601,6 +601,29 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
+            ModelAdapter::HunyuanFoley
+                if item.kind == crate::project::WorkItemKind::AudioGenerate =>
+            {
+                let has_video = step.resolved_inputs.iter().any(|inp| {
+                    inp.role == crate::project::InputRole::VideoClip
+                        || matches!(
+                            std::path::Path::new(&inp.path)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.to_ascii_lowercase())
+                                .as_deref(),
+                            Some("mp4" | "mov" | "mkv" | "webm")
+                        )
+                });
+                if !has_video {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope,
+                        title: "HunyuanVideo-Foley requires a video clip input".to_owned(),
+                        suggestion: "Attach a Video Clip input (from Assets or an upstream Video item), or switch to a text-to-audio model such as AudioLDM 2, Stable Audio, MusicGen, MMAudio, TangoFlux, or Bark.".to_owned(),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -679,7 +702,11 @@ pub fn evaluate_queue_compatibility(
     let any_vision_needed = system.vision_llm.enabled
         && steps.iter().any(|s| {
             !s.resolved_inputs.is_empty()
-                && s.item.kind != crate::project::WorkItemKind::VideoConcat
+                && !matches!(
+                    s.item.kind,
+                    crate::project::WorkItemKind::VideoConcat
+                        | crate::project::WorkItemKind::AudioGenerate
+                )
         });
     if any_vision_needed && system.vision_llm.model_id.trim().is_empty() {
         warnings.push(PreflightWarning {

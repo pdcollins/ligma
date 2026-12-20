@@ -34,16 +34,24 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     let target_cat = match item.kind {
         WorkItemKind::ImageGenerate => Some(ModelCategory::ImageGeneration),
         WorkItemKind::VideoGenerate => Some(ModelCategory::VideoGeneration),
+        WorkItemKind::AudioGenerate => Some(ModelCategory::AudioGeneration),
         WorkItemKind::VideoConcat => None,
     };
 
     let eff_models = s.effective_cached_models();
     let mut model_opts: Vec<(String, String, String)> = Vec::new();
     if let Some(cat) = target_cat {
-        for m in eff_models
-            .iter()
-            .filter(|m| m.supports_category(cat) && m.supported)
-        {
+        for m in eff_models.iter().filter(|m| {
+            m.supports_category(cat)
+                && m.supported
+                && (item.kind != WorkItemKind::AudioGenerate
+                    || m.detected_adapter
+                        .map(|a| a.is_valid_for_kind(WorkItemKind::AudioGenerate))
+                        .unwrap_or_else(|| {
+                            ModelAdapter::infer_for_audio_model(&m.repo_id)
+                                .is_valid_for_kind(WorkItemKind::AudioGenerate)
+                        }))
+        }) {
             model_opts.push((
                 m.repo_id.clone(),
                 format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
@@ -81,6 +89,23 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_i2v",
                 "zai-org/CogVideoX-5b",
                 "zai-org/CogVideoX-5b-I2V",
+            ],
+            ModelCategory::AudioGeneration => &[
+                "cvssp/audioldm2-large",
+                "cvssp/audioldm2",
+                "cvssp/audioldm2-music",
+                "ucsd-reach/musicldm",
+                "stabilityai/stable-audio-open-1.0",
+                "stabilityai/stable-audio-open-small",
+                "facebook/musicgen-stereo-medium",
+                "facebook/musicgen-stereo-large",
+                "facebook/musicgen-small",
+                "facebook/musicgen-stereo-melody",
+                "hkchengrex/MMAudio",
+                "tencent/HunyuanVideo-Foley",
+                "declare-lab/TangoFlux",
+                "suno/bark-small",
+                "suno/bark",
             ],
             _ => &[],
         };
@@ -296,15 +321,171 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     form = form.child(simple_field_row(
         "wi-output-path",
         "Output Path",
-        "Project-relative path where this work item's output image or video will be saved",
+        "Project-relative path where this work item's output image, video, or audio file will be saved",
         &s.simple_tuning.output_path,
-        "outputs/shot-001.png",
+        if item.kind == WorkItemKind::AudioGenerate {
+            "outputs/audio-1.wav"
+        } else {
+            "outputs/shot-001.png"
+        },
         tips,
         t,
         |s| &mut s.simple_tuning.output_path,
     ));
 
-    if caps.uses_seed_steps_size {
+    if item.kind == WorkItemKind::AudioGenerate {
+        let adapter = item.adapter;
+        let id_seed = id_for_cb.clone();
+        let seed_row = tip(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text("Seed").w(120.0).font(type_::LABEL).color(t.text))
+                .child(
+                    text_input(&s.simple_tuning.seed, type_::MONO_CAPTION)
+                        .key("wi-seed")
+                        .label("Audio RNG seed")
+                        .grow(1.0)
+                        .min_w(90.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .color(t.text)
+                        .on_edit(|s: &mut State| &mut s.simple_tuning.seed)
+                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                            s.autosave_simple_tuning_from_edits()
+                        }),
+                )
+                .child(tip(
+                    el().key("wi-seed-refresh")
+                        .role("button")
+                        .label("Randomize seed")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(radius::SM)
+                        .fill(t.control_track)
+                        .hover_fill(t.hover)
+                        .on_press(move |s: &mut State| {
+                            let next_seed = workspace::random_valid_seed();
+                            s.mutate_work_item_autosave(&id_seed, |wi| {
+                                wi.tuning.seed = next_seed;
+                            });
+                        })
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(4.0)
+                                .child(icon(&ICON_REFRESH, 13.0).color(accent))
+                                .child(text("Random").font(type_::MONO_CAPTION).color(t.text)),
+                        ),
+                    tips,
+                    "Pick a random audio RNG seed and save immediately",
+                )),
+            tips,
+            "Deterministic RNG seed for reproducible standalone audio synthesis",
+        );
+
+        form = form
+            .child(hairline(t.separator))
+            .child(section_header_with_help(
+                "AUDIO PARAMETERS",
+                "audio",
+                "Open Knowledge Base: Audio Generation & Standalone Audio Work Items",
+                tips,
+                t,
+                accent,
+            ))
+            .child(seed_row);
+
+        // Duration (seconds) slider for standalone audio items
+        let (d_min, d_max, d_def) = workspace::audio_duration_range(adapter, &item.model_id);
+        let use_def_dur = item.tuning.duration_s.is_none();
+        let cur_dur = item.tuning.duration_s.unwrap_or(d_def);
+        let dur_out_of_range = !use_def_dur && (cur_dur < d_min || cur_dur > d_max);
+        let id_dur_set = id_for_cb.clone();
+        let id_dur_def = id_for_cb.clone();
+        form = form.child(simple_slider_row(
+            "wi-duration",
+            "Duration (s)",
+            "Target length of the generated audio clip in seconds (if a Video Clip input is attached for a V2A model, video duration is used)",
+            cur_dur,
+            d_min,
+            d_max,
+            0.5,
+            false,
+            use_def_dur,
+            dur_out_of_range,
+            format!("{d_def:.1}"),
+            tips,
+            t,
+            accent,
+            move |s: &mut State, v: f32| {
+                let snapped = (v * 2.0).round() / 2.0;
+                s.mutate_work_item_autosave(&id_dur_set, |wi| {
+                    wi.tuning.duration_s = Some(snapped.clamp(d_min, d_max));
+                });
+            },
+            Some(move |s: &mut State| {
+                s.mutate_work_item_autosave(&id_dur_def, |wi| {
+                    wi.tuning.duration_s = if wi.tuning.duration_s.is_some() {
+                        None
+                    } else {
+                        Some(d_def)
+                    };
+                });
+            }),
+        ));
+
+        if caps.uses_steps {
+            let (st_min, st_max, st_def) = workspace::audio_steps_range(adapter, &item.model_id);
+            let cur_steps = item.tuning.steps;
+            let steps_out_of_range = cur_steps < st_min || cur_steps > st_max;
+            let id_st_set = id_for_cb.clone();
+            let id_st_def = id_for_cb.clone();
+            form = form.child(simple_slider_row(
+                "wi-steps",
+                "Steps",
+                "Denoising / flow-matching steps for this audio model",
+                cur_steps as f32,
+                st_min as f32,
+                st_max as f32,
+                1.0,
+                true,
+                cur_steps == st_def && !steps_out_of_range,
+                steps_out_of_range,
+                st_def.to_string(),
+                tips,
+                t,
+                accent,
+                move |s: &mut State, v: f32| {
+                    let stepped = v.round().clamp(st_min as f32, st_max as f32) as u32;
+                    s.mutate_work_item_autosave(&id_st_set, |wi| {
+                        wi.tuning.steps = stepped;
+                    });
+                },
+                Some(move |s: &mut State| {
+                    s.mutate_work_item_autosave(&id_st_def, |wi| {
+                        wi.tuning.steps = if wi.tuning.steps == st_def {
+                            if st_def < st_max {
+                                st_def + 5
+                            } else {
+                                st_def.saturating_sub(5).max(st_min)
+                            }
+                        } else {
+                            st_def
+                        };
+                    });
+                }),
+            ));
+        }
+    }
+
+    if caps.uses_seed_steps_size && item.kind != WorkItemKind::AudioGenerate {
         let adapter = item.adapter;
         let cur_w = item.tuning.width;
         let cur_h = item.tuning.height;
@@ -618,7 +799,11 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     }
 
     if caps.uses_guidance_scale {
-        let (g_min, g_max, g_def) = workspace::guidance_range(item.adapter);
+        let (g_min, g_max, g_def) = if item.kind == WorkItemKind::AudioGenerate {
+            workspace::audio_guidance_range(item.adapter, &item.model_id)
+        } else {
+            workspace::guidance_range(item.adapter)
+        };
         let use_def = item.tuning.guidance_scale.is_none();
         let cur_g = item.tuning.guidance_scale.unwrap_or(g_def);
         let out_of_range = !use_def && (cur_g < g_min || cur_g > g_max);
@@ -656,6 +841,153 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             }),
         ));
     }
+    if item.kind == WorkItemKind::AudioGenerate {
+        if caps.uses_audio_temperature {
+            let (t_min, t_max, t_def) = workspace::audio_temperature_range(item.adapter);
+            let use_def = item.tuning.temperature.is_none();
+            let cur_t = item.tuning.temperature.unwrap_or(t_def);
+            let out_of_range = !use_def && (cur_t < t_min || cur_t > t_max);
+            let id_t_set = id_for_cb.clone();
+            let id_t_def = id_for_cb.clone();
+            form = form.child(simple_slider_row(
+                "wi-audio-temp",
+                "Temperature",
+                "Autoregressive token sampling temperature (higher = more musical/vocal variation, lower = steadier)",
+                cur_t,
+                t_min,
+                t_max,
+                0.05,
+                false,
+                use_def,
+                out_of_range,
+                format!("{t_def:.2}"),
+                tips,
+                t,
+                accent,
+                move |s: &mut State, v: f32| {
+                    let snapped = (v * 20.0).round() / 20.0;
+                    s.mutate_work_item_autosave(&id_t_set, |wi| {
+                        wi.tuning.temperature = Some(snapped);
+                    });
+                },
+                Some(move |s: &mut State| {
+                    s.mutate_work_item_autosave(&id_t_def, |wi| {
+                        wi.tuning.temperature = if wi.tuning.temperature.is_some() {
+                            None
+                        } else {
+                            Some(t_def)
+                        };
+                    });
+                }),
+            ));
+        }
+        if caps.uses_audio_top_k {
+            let (k_min, k_max, k_def) = workspace::audio_top_k_range();
+            let use_def = item.tuning.top_k.is_none();
+            let cur_k = item.tuning.top_k.unwrap_or(k_def);
+            let out_of_range = !use_def && (cur_k < k_min || cur_k > k_max);
+            let id_k_set = id_for_cb.clone();
+            let id_k_def = id_for_cb.clone();
+            form = form.child(simple_slider_row(
+                "wi-audio-topk",
+                "Top-K",
+                "Limits MusicGen token sampling to the top-K most probable audio codebook tokens",
+                cur_k as f32,
+                k_min as f32,
+                k_max as f32,
+                10.0,
+                true,
+                use_def,
+                out_of_range,
+                k_def.to_string(),
+                tips,
+                t,
+                accent,
+                move |s: &mut State, v: f32| {
+                    let snapped = ((v / 10.0).round() as u32 * 10).clamp(k_min, k_max);
+                    s.mutate_work_item_autosave(&id_k_set, |wi| {
+                        wi.tuning.top_k = Some(snapped);
+                    });
+                },
+                Some(move |s: &mut State| {
+                    s.mutate_work_item_autosave(&id_k_def, |wi| {
+                        wi.tuning.top_k = if wi.tuning.top_k.is_some() {
+                            None
+                        } else {
+                            Some(k_def)
+                        };
+                    });
+                }),
+            ));
+        }
+        if caps.uses_audio_strength {
+            let use_def = item.tuning.audio_strength.is_none();
+            let cur_as = item.tuning.audio_strength.unwrap_or(0.75);
+            let out_of_range = !use_def && !(0.05..=1.0).contains(&cur_as);
+            let id_as_set = id_for_cb.clone();
+            let id_as_def = id_for_cb.clone();
+            form = form.child(simple_slider_row(
+                "wi-audio-strength",
+                "Ref Strength",
+                "Conditioning influence when an Audio Reference is attached (Stable Audio Open / MusicGen-Melody)",
+                cur_as,
+                0.05,
+                1.0,
+                0.05,
+                false,
+                use_def,
+                out_of_range,
+                "0.75".to_owned(),
+                tips,
+                t,
+                accent,
+                move |s: &mut State, v: f32| {
+                    let snapped = (v * 20.0).round() / 20.0;
+                    s.mutate_work_item_autosave(&id_as_set, |wi| {
+                        wi.tuning.audio_strength = Some(snapped);
+                    });
+                },
+                Some(move |s: &mut State| {
+                    s.mutate_work_item_autosave(&id_as_def, |wi| {
+                        wi.tuning.audio_strength = if wi.tuning.audio_strength.is_some() {
+                            None
+                        } else {
+                            Some(0.75)
+                        };
+                    });
+                }),
+            ));
+        }
+        if caps.uses_voice_preset {
+            let id_vp = id_for_cb.clone();
+            let cur_vp = item
+                .tuning
+                .voice_preset
+                .clone()
+                .unwrap_or_else(|| "Auto (Model Default)".to_owned());
+            let vp_opts: Vec<(String, String, String)> = workspace::bark_voice_presets()
+                .iter()
+                .map(|(v, lbl, tip_s)| ((*v).to_owned(), (*lbl).to_owned(), (*tip_s).to_owned()))
+                .collect();
+            form = form.child(simple_dropdown(
+                "wi-audio-voice",
+                "Voice Preset",
+                "Speaker timbre preset for Suno Bark narration/speech synthesis",
+                cur_vp,
+                vp_opts,
+                s.open_dropdown.as_deref() == Some("wi-audio-voice"),
+                tips,
+                t,
+                accent,
+                move |s, val| {
+                    s.mutate_work_item_autosave(&id_vp, |wi| {
+                        wi.tuning.voice_preset = (!val.is_empty()).then_some(val);
+                    });
+                },
+            ));
+        }
+    }
+
     if caps.uses_guidance_scale_2 {
         let use_def = item.tuning.guidance_scale_2.is_none();
         let cur_g2 = item.tuning.guidance_scale_2.unwrap_or(3.5);
@@ -1199,8 +1531,19 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         ));
 
     if item.inputs.is_empty() {
+        let empty_inputs_hint = match item.kind {
+            WorkItemKind::AudioGenerate => {
+                "Optional: drop audio references (.wav, .mp3, .flac, .ogg, .m4a) for melody/style conditioning, or a video clip for V2A Foley models."
+            }
+            WorkItemKind::VideoConcat => {
+                "Drop video clips here from Outputs, Assets, or your file manager — or chain upstream videos below."
+            }
+            _ => {
+                "Drop images here from Preview, Outputs, Assets, or your file manager — or browse below."
+            }
+        };
         inputs_card = inputs_card.child(
-            text("Drop images here from Preview, Outputs, Assets, or your file manager — or browse below.")
+            text(empty_inputs_hint)
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
                 .wrap(),

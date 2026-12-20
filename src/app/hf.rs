@@ -27,6 +27,62 @@ impl State {
         });
     }
 
+    pub(crate) fn spawn_hf_oauth_login(&mut self) {
+        if let Some(prev) = self.hf_oauth_cancel.take() {
+            prev.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let Some(client_id) = auth::resolve_oauth_client_id() else {
+            self.hf_show_token_fallback = true;
+            self.hf_auth = HfAuthState::Error(auth::HfAuthError::OAuthNotConfigured.to_string());
+            self.status_text =
+                "Hugging Face OAuth client_id not configured yet — use token fallback or set LIGMA_HF_OAUTH_CLIENT_ID"
+                    .to_owned();
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.hf_oauth_cancel = Some(cancel.clone());
+        self.hf_auth = HfAuthState::SigningIn;
+        self.status_text = "Waiting for Hugging Face sign-in in your browser...".to_owned();
+
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("hf-oauth-login", move || {
+            let next = match auth::run_oauth_pkce_flow(
+                &client_id,
+                &cancel,
+                auth::open_url_in_system_browser,
+            ) {
+                Ok(session) => {
+                    let store = rune::credentials::Credentials::system();
+                    match auth::save_oauth_session(&store, &session) {
+                        Ok(()) => HfAuthState::SignedIn {
+                            username: session.username,
+                            source: TokenSource::OAuth,
+                        },
+                        Err(err) => HfAuthState::Error(err.to_string()),
+                    }
+                }
+                Err(auth::HfAuthError::Cancelled) => HfAuthState::SignedOut,
+                Err(err) => HfAuthState::Error(err.to_string()),
+            };
+            let _ = tx.send(AppEvent::HfAuthUpdated(next));
+            waker();
+        });
+    }
+
+    pub(crate) fn cancel_hf_oauth_login(&mut self) {
+        if let Some(cancel) = self.hf_oauth_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if matches!(self.hf_auth, HfAuthState::SigningIn) {
+            self.hf_auth = HfAuthState::SignedOut;
+            self.status_text = "Cancelled Hugging Face sign-in".to_owned();
+        }
+    }
+
     pub(crate) fn submit_hf_login(&mut self) {
         let token = self.hf_token_input.expose_secret(|s| s.trim().to_owned());
         self.hf_token_input.clear_and_hide();

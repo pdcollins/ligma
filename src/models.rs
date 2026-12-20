@@ -260,6 +260,7 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
     // Permissive fallbacks for shorthand user strings (`qwen`, `flux`, `ltx`, `hunyuan`).
     match kind {
         WorkItemKind::VideoConcat => ModelAdapter::VideoConcat,
+        WorkItemKind::AudioGenerate => infer_audio_adapter(model_id),
         WorkItemKind::VideoGenerate => {
             if lower.contains("ltx") {
                 ModelAdapter::LtxVideo

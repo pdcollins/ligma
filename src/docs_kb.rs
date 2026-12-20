@@ -129,8 +129,13 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
         id: "audio",
         category: "Models",
         title: "Audio Generation & Video Soundtracks",
-        summary: "Adding synthesized soundtracks, Foley, music, or speech to Video work items with automatic duration inference and FFmpeg muxing.",
+        summary: "Standalone Audio (`+ Audio`) work items and post-video soundtracks, Foley, music, or speech with automatic duration inference and FFmpeg muxing.",
         sections: &[
+            KbSection {
+                heading: "Standalone Audio Work Items (`+ Audio`)",
+                body: "Click **+ Audio** in the Work Items header to create an independent Audio (`AUD`) work item that outputs a `.wav` file directly — supporting `AudioLDM 2` / `MusicLDM`, `Stable Audio Open 1.0 / Small`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, and `Suno Bark`.\n\
+Simple Tuning exposes standalone parameters relevant to your chosen audio model: **Duration (s)** (clamped to the model's supported length), **Seed**, **Steps**, **Guidance Scale**, **Temperature**, **Top-K**, **Voice Preset**, and optional **Audio Reference** or **Video Clip** inputs. Generated `.wav` files preview directly in the Preview pane and wait paused until you click **Play** (no autoplay).",
+            },
             KbSection {
                 heading: "Collapsible Audio Section in Video Work Items",
                 body: "Every Video (`VID`) work item includes a collapsible `Audio` section directly below `References` and above `Output`. Flip its inline toggle ON to expand its full authoring tree: `Prompt`, `Negative Prompt` (shown for CFG-capable models), `Prompt Expansion`, `Expanded Prompt`, `Expanded Negative Prompt`, `Tuning` (Simple / Advanced JSON), and `References` (optional `.wav`/`.mp3`/`.flac`/`.ogg` conditioning clips for melody or style).",
@@ -252,11 +257,11 @@ Because duration, FPS, and resolution are inferred automatically from the video,
         sections: &[
             KbSection {
                 heading: "Work Item Types & Chaining (DAG)",
-                body: "Projects hold any number of Image (`IMG`), Video (`VID`), and Concat (`CAT`) work items. You can attach project files from `assets/` OR chain an upstream work item's output directly into a downstream item:\n\
+                body: "Projects hold any number of Image (`IMG`), Video (`VID`), Audio (`AUD`), and Concat (`CAT`) work items. You can attach project files from `assets/` OR chain an upstream work item's output directly into a downstream item:\n\
 • **Reference**: Character, wardrobe, style, or multi-reference conditioning (`FLUX.2`, `FLUX.1-Kontext`, `Ideogram 4.6`, `Qwen-Image-Edit`, `Qwen-Image-2.1`, `Z-Image`, `SDXL`/`SD 3.5`/`SD 1.5`, `MiniMax-H3 ref2va`).\n\
 • **First Frame / Last Frame**: Start and optional end keyframes for `Wan 2.2`, `MiniMax-H3 fl2va`, `LTX-2`/`LTX-Video`, `HunyuanVideo`, and `CogVideoX`. Chaining an upstream `.mp4` into a downstream video's First Frame automatically extracts the final RGB frame for seamless multi-clip continuity.\n\
-• **Video Clip**: Ordered video segments fed into a lossless FFmpeg Concat step (reorderable with `^` / `v` buttons in Tuning).\n\
-• **Audio Reference**: Optional `.wav`/`.mp3`/`.flac`/`.ogg` conditioning clips inside a Video item's `Audio` section.\n\
+• **Video Clip**: Ordered video segments fed into a lossless FFmpeg Concat step (reorderable with `^` / `v` buttons in Tuning), or attached to a standalone V2A Foley Audio item.\n\
+• **Audio Reference**: Optional `.wav`/`.mp3`/`.flac`/`.ogg` conditioning clips for standalone Audio items or a Video item's `Audio` section.\n\
 When you run the queue, ligma sorts dependencies topologically, catches missing inputs/cycles up front, and supports one-click **Retry Failed** if any item errors.",
             },
             KbSection {
@@ -269,8 +274,8 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
             KbSection {
                 heading: "Preview Zoom/Pan, Native Video/Audio Player & Suggested Models",
                 body: "• **Preview Zoom & Pan**: Scroll the mouse wheel or use `-` / slider / `+` / `Reset` (`100%`–`600%`). When zoomed in, left-click drag pans; at `100%` fit view, dragging links the preview into work items.\n\
-• **Native MP4 Video & Audio Previews**: Play `.mp4`/`.mov` videos and `.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a` audio directly in-app (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux) with Play/Pause, timeline scrub, Loop, Mute, and Volume — plus `Open in System Player` fallback if a codec is unavailable.\n\
-• **Hugging Face Manager**: **Search & Download** defaults to **Supported only** (toggleable to browse all Hub models), **Suggested Models** lists curated ungated Image, Video, Audio, Text LLM, and Vision I2T GGUF picks by VRAM tier, and **Downloaded Models** inspects on-disk metadata to auto-detect custom fine-tunes and flag incomplete downloads.",
+• **Native MP4 Video & Audio Previews**: Play `.mp4`/`.mov` videos and `.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a` audio directly in-app (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux) with Play/Pause, timeline scrub, Loop, Mute, and Volume — plus `Open in System Player` fallback if a codec is unavailable. Standalone audio previews never autoplay; click **Play** to start.\n\
+• **Hugging Face Manager**: Sign in via 1-click **Sign in with Hugging Face** OAuth 2.0 (PKCE) in your browser (with a collapsible **Or paste token** fallback), browse Hub models (**Supported only** by default), pick hardware-tiered ungated **Suggested Models**, and manage **Downloaded Models** with metadata auto-detection and incomplete-download resume.",
             },
         ],
         related: &["models", "audio", "diffusion", "system-config", "shortcuts"],

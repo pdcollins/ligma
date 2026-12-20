@@ -10,6 +10,7 @@ from ..common import (
     configure_torch_runtime,
     pick_device,
     resolve_audio_prompt_text,
+    resolve_standalone_audio_context,
     save_wav,
     target_audio_duration,
 )
@@ -89,14 +90,16 @@ def run_item(
     on_progress: Callable[[int, int, str], None],
 ) -> Path:
     out_path = project_root / str(item["output_path"])
-    audio_cfg = item.get("audio") or item
+    audio_cfg, video_path, video_meta = resolve_standalone_audio_context(
+        project_root, item, resolved_inputs
+    )
     return run_audio(
         pipe=pipe,
         project_root=project_root,
         item=item,
         audio_cfg=audio_cfg,
-        video_path=None,
-        video_meta={"duration_s": 5.0, "fps": 24.0},
+        video_path=video_path,
+        video_meta=video_meta,
         audio_resolved_inputs=resolved_inputs,
         system=system,
         is_cancelled=is_cancelled,

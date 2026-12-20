@@ -457,6 +457,8 @@ impl JobCoordinator {
                                 rec.summary.active_item_name =
                                     item_names.get(work_item_id).cloned();
                                 rec.summary.active_message = message.clone();
+                                rec.summary.active_step = 0;
+                                rec.summary.active_total = 0;
                             }
                             QueueRunEvent::ItemReferenceDescribed {
                                 work_item_id,
@@ -477,6 +479,8 @@ impl JobCoordinator {
                                     item_names.get(work_item_id).cloned();
                                 rec.summary.active_message =
                                     format!("Described reference #{}", input_idx + 1);
+                                rec.summary.active_step = 0;
+                                rec.summary.active_total = 0;
                             }
                             QueueRunEvent::ItemPromptExpanded {
                                 work_item_id,
@@ -487,6 +491,8 @@ impl JobCoordinator {
                                     work_item_id.clone(),
                                     (expanded_prompt.clone(), expanded_negative_prompt.clone()),
                                 );
+                                rec.summary.active_step = 0;
+                                rec.summary.active_total = 0;
                             }
                             QueueRunEvent::ItemAudioPromptExpanded {
                                 work_item_id,
@@ -497,6 +503,8 @@ impl JobCoordinator {
                                     work_item_id.clone(),
                                     (expanded_prompt.clone(), expanded_negative_prompt.clone()),
                                 );
+                                rec.summary.active_step = 0;
+                                rec.summary.active_total = 0;
                             }
                             QueueRunEvent::ItemProgress {
                                 work_item_id,
@@ -537,6 +545,8 @@ impl JobCoordinator {
                                 );
                                 rec.summary.completed_items += 1;
                                 rec.summary.active_message = format!("Completed {output_path}");
+                                rec.summary.active_step = 0;
+                                rec.summary.active_total = 0;
                                 rec.outputs.push(RemoteOutputMeta {
                                     work_item_id: work_item_id.clone(),
                                     rel_path: output_path.clone(),
@@ -561,6 +571,8 @@ impl JobCoordinator {
                                 rec.reports.insert(work_item_id.clone(), report.clone());
                                 rec.summary.failed_items += 1;
                                 rec.summary.active_message = format!("Failed: {message}");
+                                rec.summary.active_step = 0;
+                                rec.summary.active_total = 0;
                             }
                             QueueRunEvent::QueueFinished { completed, failed } => {
                                 rec.summary.completed_items = *completed;
@@ -573,11 +585,15 @@ impl JobCoordinator {
                                 rec.summary.active_item_name = None;
                                 rec.summary.active_message =
                                     format!("{completed} done, {failed} failed");
+                                rec.summary.active_step = 0;
+                                rec.summary.active_total = 0;
                             }
                             QueueRunEvent::QueueCancelled => {
                                 rec.summary.phase = JobPhase::Cancelled;
                                 rec.summary.active_item_name = None;
                                 rec.summary.active_message = "Cancelled".to_owned();
+                                rec.summary.active_step = 0;
+                                rec.summary.active_total = 0;
                             }
                         }
                     }

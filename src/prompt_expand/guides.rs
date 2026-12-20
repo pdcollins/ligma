@@ -540,7 +540,9 @@ pub fn build_expansion_messages_with_context(
         | ModelAdapter::HunyuanFoley
         | ModelAdapter::TangoFlux
         | ModelAdapter::Bark => {
-            let contract = audio_adapter_contract(item.adapter, &item.model_id, expand_neg, 5.0);
+            let target_dur = item.tuning.duration_s.unwrap_or(10.0);
+            let contract =
+                audio_adapter_contract(item.adapter, &item.model_id, expand_neg, target_dur);
             (RUNTIME_AUDIO_RULES, contract)
         }
         ModelAdapter::VideoConcat | ModelAdapter::Mock => (
@@ -568,10 +570,18 @@ pub fn build_expansion_messages_with_context(
     let orientation = aspect_orientation_label(item.tuning.width, item.tuning.height);
     let inputs_section = format_attached_inputs_section(item);
 
-    let mut user = format!(
-        "Target model ID: {}\nResolution: {}x{} ({orientation})",
-        item.model_id, item.tuning.width, item.tuning.height
-    );
+    let mut user = if item.kind == crate::project::WorkItemKind::AudioGenerate {
+        let dur_s = item.tuning.duration_s.unwrap_or(10.0);
+        format!(
+            "Target model ID: {}\nTarget Audio Duration: ~{dur_s:.1}s",
+            item.model_id
+        )
+    } else {
+        format!(
+            "Target model ID: {}\nResolution: {}x{} ({orientation})",
+            item.model_id, item.tuning.width, item.tuning.height
+        )
+    };
     if item.kind == crate::project::WorkItemKind::VideoGenerate {
         let fps = item.tuning.fps.unwrap_or(24).max(1);
         let frames = item.tuning.num_frames.unwrap_or(121);

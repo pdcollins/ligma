@@ -688,6 +688,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         };
         s.config.server.enabled = true;
         s.config.server.server_name = "Desktop RTX".to_owned();
+        s.config.server.auth_token = "demo-lan-token-47820".to_owned();
         s.config.upsert_remembered_server(srv.clone());
         s.sync_settings_edits();
         s.lan_setup = LanSetupReport {

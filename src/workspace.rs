@@ -636,7 +636,29 @@ pub fn default_chain_role(downstream: &WorkItem) -> InputRole {
                 InputRole::FirstFrame
             }
         }
+        WorkItemKind::AudioGenerate => {
+            if downstream
+                .adapter
+                .capabilities(&downstream.model_id)
+                .is_video_conditioned_audio
+            {
+                InputRole::VideoClip
+            } else {
+                InputRole::AudioReference
+            }
+        }
         WorkItemKind::VideoConcat => InputRole::VideoClip,
+    }
+}
+
+/// Recommended `(min, max, default)` duration in seconds for standalone `AudioGenerate` work items.
+pub fn audio_duration_range(adapter: ModelAdapter, model_id: &str) -> (f32, f32, f32) {
+    let lower = model_id.to_ascii_lowercase();
+    match adapter {
+        ModelAdapter::StableAudio if lower.contains("small") => (1.0, 11.0, 8.0),
+        ModelAdapter::StableAudio => (1.0, 47.0, 10.0),
+        ModelAdapter::MmAudio | ModelAdapter::HunyuanFoley => (1.0, 30.0, 8.0),
+        _ => (1.0, 30.0, 10.0),
     }
 }
 
