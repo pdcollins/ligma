@@ -298,27 +298,53 @@ impl State {
             wi.audio.adapter =
                 crate::project::ModelAdapter::infer_for_audio_model(&wi.audio.model_id);
         }
+        let remote_target = handle
+            .project
+            .system
+            .execution_server_id
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .remembered_servers
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.host.clone(), s.port, s.name.clone()))
+            });
         let Some(waker) = self.waker.clone() else {
             return;
         };
         let tx = self.event_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.on_demand_gpu_task = Some(format!("Expanding audio prompt for {}...", wi.name));
+        let target_label = remote_target
+            .as_ref()
+            .map(|(_, _, n)| format!(" on {n}"))
+            .unwrap_or_default();
+        self.on_demand_gpu_task = Some(format!(
+            "Expanding audio prompt for {}{target_label}...",
+            wi.name
+        ));
         self.on_demand_gpu_cancel = Some(cancel.clone());
-        self.status_text = format!("Expanding audio prompt for {} with Local LLM...", wi.name);
+        self.status_text = format!(
+            "Expanding audio prompt for {} with Local LLM{target_label}...",
+            wi.name
+        );
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("llm-expand-single-audio", move || {
-            let store = rune::credentials::Credentials::system();
-            let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
-            let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
-            let result = crate::prompt_expand::expand_single_audio_prompt(
-                &llm_cfg,
-                &hub_dir,
-                hf_token.as_deref(),
-                &wi,
-                &cancel,
-            );
+            let result = if let Some((host, port, _)) = remote_target {
+                network::remote_expand_audio_prompt(&host, port, &llm_cfg, &wi)
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+                let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::prompt_expand::expand_single_audio_prompt(
+                    &llm_cfg,
+                    &hub_dir,
+                    hf_token.as_deref(),
+                    &wi,
+                    &cancel,
+                )
+            };
             let _ = tx.send(AppEvent::OnDemandAudioPromptExpanded {
                 work_item_id,
                 result,
