@@ -11,7 +11,7 @@ use crate::queue::{self, PlannedStep, WorkItemRunState};
 use crate::workspace::TreeSelection;
 use crate::{
     ActiveRemoteJob, ActiveVariationRun, AppEvent, GenerateVariationsModalState,
-    PreflightPromptState, PreflightRunTarget, State, VariationRunSpec,
+    PreflightPromptState, PreflightRunTarget, State,
 };
 
 impl State {
@@ -541,12 +541,6 @@ impl State {
 
     pub(crate) fn open_variations_modal(&mut self, work_item_id: String) {
         self.context_menu = None;
-        if self.is_gpu_busy() {
-            self.status_text =
-                "Another GPU task is currently running — wait for it to finish or cancel it first."
-                    .to_owned();
-            return;
-        }
         self.flush_active_editor_into_project();
         let Some(handle) = self.active_project.as_ref() else {
             return;
@@ -607,7 +601,117 @@ impl State {
             return;
         };
         self.variations_count_edit = rune::TextEdit::new(count.to_string());
-        self.spawn_generate_variations(modal.work_item_id, count);
+        self.enqueue_variations(modal.work_item_id, count);
+    }
+
+    pub(crate) fn enqueue_variations(&mut self, base_work_item_id: String, count: usize) {
+        if !(1..=100).contains(&count) {
+            self.status_text = "Variation count must be between 1 and 100.".to_owned();
+            return;
+        }
+        self.flush_active_editor_into_project();
+        self.context_menu = None;
+        let active_snaps = self.active_queue_snapshots.clone();
+        let added = {
+            let Some(handle) = self.active_project.as_mut() else {
+                self.status_text = "Open a project with work items first".to_owned();
+                return;
+            };
+            let Some(item) = handle
+                .project
+                .work_items
+                .iter()
+                .find(|w| w.id == base_work_item_id)
+                .cloned()
+            else {
+                self.status_text = "Selected work item no longer exists".to_owned();
+                return;
+            };
+            if item.kind == WorkItemKind::VideoConcat {
+                self.status_text =
+                    "Video concatenation is deterministic and does not use a seed.".to_owned();
+                return;
+            }
+            let seeds = crate::workspace::random_unique_seeds(count, item.tuning.seed);
+            let audio_seeds = if item.kind == WorkItemKind::VideoGenerate && item.audio.enabled {
+                Some(crate::workspace::random_unique_seeds(
+                    count,
+                    item.audio.tuning.seed,
+                ))
+            } else {
+                None
+            };
+            let root = handle.root.clone();
+            let history = handle.project.output_history.clone();
+            let added_entries = handle.project.enqueue_variations_with_active(
+                &base_work_item_id,
+                &seeds,
+                audio_seeds.as_deref(),
+                &active_snaps,
+            );
+            if let Some(entries) = added_entries {
+                let start_idx = handle
+                    .project
+                    .queued_items
+                    .len()
+                    .saturating_sub(entries.len());
+                project::freeze_queued_items_static_inputs_to_provenance(
+                    &root,
+                    &history,
+                    &mut handle.project.queued_items[start_idx..],
+                );
+                let frozen_entries = handle.project.queued_items[start_idx..].to_vec();
+                Some((item.name, frozen_entries, handle.project.queued_items.len()))
+            } else {
+                None
+            }
+        };
+        let Some((base_name, entries, pending)) = added else {
+            return;
+        };
+        let count_added = entries.len();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+
+        if self.config.queue_behavior == crate::config::QueueBehavior::Continuous {
+            // In Continuous mode targeting a LAN server, immediately bundle and stream all
+            // variation snapshots together unless chained to an in-flight upstream step.
+            if self.selected_remote_server().is_some()
+                && self.on_demand_gpu_task.is_none()
+                && self.active_local_job_id.is_none()
+            {
+                let blocked_upstream = entries.iter().find_map(|e| self.in_flight_upstream_name(e));
+                if let Some(up_name) = blocked_upstream {
+                    for e in &entries {
+                        self.deferred_lan_queue_ids.insert(e.id.clone());
+                    }
+                    self.status_text = format!(
+                        "Queued {count_added} variation(s) of '{base_name}' — waiting for '{up_name}' to finish before streaming to server"
+                    );
+                } else {
+                    self.spawn_run_queued_subset(entries);
+                }
+                return;
+            }
+            // Locally in Continuous mode: start immediately if idle; otherwise auto-start on QueueFinished.
+            if !self.queue_running && !self.is_gpu_busy() {
+                self.spawn_run_queue();
+                return;
+            }
+            self.status_text = format!(
+                "Added {count_added} variation(s) of '{base_name}' to queue ({pending} pending — will auto-start when current run finishes)"
+            );
+            return;
+        }
+
+        // Batching (Default) mode: hold variations in the Working Queue until the user runs the queue.
+        self.status_text = if self.queue_running {
+            format!(
+                "Added {count_added} variation(s) of '{base_name}' to queue ({pending} pending — click Run Queue after current run finishes)"
+            )
+        } else {
+            format!("Added {count_added} variation(s) of '{base_name}' to queue ({pending} queued)")
+        };
     }
 
     pub(crate) fn build_active_variation_run_from_steps(
@@ -727,9 +831,6 @@ impl State {
                         collect_queued(snap);
                     }
                 }
-                PreflightRunTarget::Variations(spec) => {
-                    live.extend(project::collect_provenance_blobs_from_steps(&spec.steps));
-                }
                 PreflightRunTarget::WorkItemIds(_) => {}
             }
         }
@@ -742,77 +843,6 @@ impl State {
         live
     }
 
-    pub(crate) fn spawn_generate_variations(&mut self, base_work_item_id: String, count: usize) {
-        let allow_remote_pipeline = self.can_submit_remote_batch();
-        if !allow_remote_pipeline && self.is_gpu_busy() {
-            self.status_text =
-                "Another GPU task is currently running — wait for it to finish or cancel it first."
-                    .to_owned();
-            return;
-        }
-        if !(1..=100).contains(&count) {
-            self.status_text = "Variation count must be between 1 and 100.".to_owned();
-            return;
-        }
-        self.flush_active_editor_into_project();
-        self.context_menu = None;
-        let Some(handle) = self.active_project.as_ref() else {
-            self.status_text = "Open a project with work items first".to_owned();
-            return;
-        };
-        let Some(item) = handle
-            .project
-            .work_items
-            .iter()
-            .find(|w| w.id == base_work_item_id)
-        else {
-            self.status_text = "Selected work item no longer exists".to_owned();
-            return;
-        };
-        if item.kind == WorkItemKind::VideoConcat {
-            self.status_text =
-                "Video concatenation is deterministic and does not use a seed.".to_owned();
-            return;
-        }
-
-        let base_work_item_name = item.name.clone();
-        let seeds = crate::workspace::random_unique_seeds(count, item.tuning.seed);
-        let audio_seeds = if item.kind == WorkItemKind::VideoGenerate && item.audio.enabled {
-            Some(crate::workspace::random_unique_seeds(
-                count,
-                item.audio.tuning.seed,
-            ))
-        } else {
-            None
-        };
-        let mut steps = match queue::plan_variations_with_history(
-            &handle.project.work_items,
-            &handle.project.output_history,
-            &base_work_item_id,
-            &seeds,
-            audio_seeds.as_deref(),
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                self.status_text = format!("Queue error: {err}");
-                return;
-            }
-        };
-        queue::annotate_unchanged_steps(
-            &handle.root,
-            &handle.project.output_history,
-            &handle.project.system,
-            &mut steps,
-        );
-        project::freeze_step_static_inputs_to_provenance(&handle.root, &mut steps);
-
-        self.spawn_run_target(PreflightRunTarget::Variations(VariationRunSpec {
-            base_work_item_id,
-            base_work_item_name,
-            steps,
-        }));
-    }
-
     pub(crate) fn spawn_run_work_items(&mut self, target_ids: Vec<String>) {
         self.spawn_run_target(PreflightRunTarget::WorkItemIds(target_ids));
     }
@@ -821,9 +851,7 @@ impl State {
         let allow_remote_pipeline = self.can_submit_remote_batch()
             && matches!(
                 target,
-                PreflightRunTarget::PendingQueue(_)
-                    | PreflightRunTarget::RetrySnapshots(_)
-                    | PreflightRunTarget::Variations(_)
+                PreflightRunTarget::PendingQueue(_) | PreflightRunTarget::RetrySnapshots(_)
             );
         if !allow_remote_pipeline && self.is_gpu_busy() {
             self.status_text = "Another GPU task is already running".to_owned();
@@ -860,7 +888,6 @@ impl State {
                     return;
                 }
             },
-            PreflightRunTarget::Variations(spec) => spec.steps.clone(),
         };
         queue::annotate_unchanged_steps(
             &handle.root,
@@ -1248,25 +1275,6 @@ impl State {
                         };
                         (changes, remaining_crit)
                     }
-                    PreflightRunTarget::Variations(spec) => {
-                        let mut sim_sys = h.project.system.clone();
-                        let mut sim_steps = spec.steps.clone();
-                        let changes = hardware::auto_adjust_planned_steps_for_preflight(
-                            hw,
-                            &mut sim_sys,
-                            &mut sim_steps,
-                        );
-                        let remaining_crit = if changes.is_empty() {
-                            warnings
-                                .iter()
-                                .any(|w| w.severity == WarningSeverity::Critical)
-                        } else {
-                            hardware::evaluate_queue_compatibility(hw, &sim_sys, &sim_steps)
-                                .iter()
-                                .any(|w| w.severity == WarningSeverity::Critical)
-                        };
-                        (changes, remaining_crit)
-                    }
                 })
                 .unwrap_or_else(|| {
                     (
@@ -1297,7 +1305,6 @@ impl State {
             PreflightRunTarget::PendingQueue(items) => self.execute_queued_items(items, true),
             PreflightRunTarget::RetrySnapshots(items) => self.execute_queued_items(items, false),
             PreflightRunTarget::WorkItemIds(ids) => self.execute_planned_queue(ids),
-            PreflightRunTarget::Variations(spec) => self.execute_planned_variations(spec),
         }
     }
 
@@ -1358,22 +1365,6 @@ impl State {
                     }
                 }
                 PreflightRunTarget::WorkItemIds(ids)
-            }
-            PreflightRunTarget::Variations(mut spec) => {
-                if let (Some(hw), Some(handle)) = (eff_hw, self.active_project.as_mut()) {
-                    let changes = hardware::auto_adjust_planned_steps_for_preflight(
-                        &hw,
-                        &mut handle.project.system,
-                        &mut spec.steps,
-                    );
-                    if !changes.is_empty() {
-                        self.status_text = format!("Auto-adjusted: {}", changes.join("; "));
-                        self.sync_json_editor_from_selection();
-                        self.mark_project_dirty();
-                        self.spawn_save_project();
-                    }
-                }
-                PreflightRunTarget::Variations(spec)
             }
         };
         self.execute_run_target(target);
@@ -1510,7 +1501,8 @@ impl State {
         }
 
         let updated_handle = self.active_project.clone().unwrap_or(handle);
-        self.execute_planned_steps(updated_handle, steps, None);
+        let active_variation = Self::build_active_variation_run_from_steps(&steps, None);
+        self.execute_planned_steps(updated_handle, steps, active_variation);
     }
 
     pub(crate) fn execute_planned_queue(&mut self, target_ids: Vec<String>) {
@@ -1554,78 +1546,6 @@ impl State {
             self.work_item_reports.remove(&step.item.id);
         }
         self.execute_planned_steps(handle, steps, None);
-    }
-
-    pub(crate) fn execute_planned_variations(&mut self, mut spec: VariationRunSpec) {
-        self.preflight_modal = None;
-        let allow_remote_pipeline = self.can_submit_remote_batch();
-        if self.queue_running && !allow_remote_pipeline {
-            self.status_text = "Queue is already running".to_owned();
-            return;
-        }
-        if self.project_dirty {
-            self.spawn_save_project_inner(true);
-        }
-        let Some(handle) = self.active_project.clone() else {
-            self.status_text = "Open a project with work items first".to_owned();
-            return;
-        };
-        if spec.steps.is_empty() {
-            self.status_text = "No variation steps planned".to_owned();
-            return;
-        }
-        project::freeze_step_static_inputs_to_provenance(&handle.root, &mut spec.steps);
-
-        if !self.queue_running {
-            self.active_queue_source_map.clear();
-            self.active_queue_snapshots.clear();
-        }
-        for step in &spec.steps {
-            let source_id = step
-                .source_work_item_id
-                .clone()
-                .or_else(|| step.variation_of.clone())
-                .unwrap_or_else(|| step.item.id.clone());
-            self.active_queue_source_map
-                .insert(step.item.id.clone(), source_id.clone());
-            self.active_queue_snapshots.insert(
-                step.item.id.clone(),
-                QueuedWorkItem {
-                    id: step.item.id.clone(),
-                    source_work_item_id: source_id.clone(),
-                    item: step.item.clone(),
-                    upstream_snapshots: Vec::new(),
-                    linked_queue_deps: BTreeMap::new(),
-                },
-            );
-            if step.variation_of.is_none()
-                && handle
-                    .project
-                    .work_items
-                    .iter()
-                    .any(|w| w.id == step.item.id)
-            {
-                self.work_item_states
-                    .insert(step.item.id.clone(), WorkItemRunState::Queued);
-                self.work_item_reports.remove(&step.item.id);
-            }
-        }
-        if handle
-            .project
-            .work_items
-            .iter()
-            .any(|w| w.id == spec.base_work_item_id)
-        {
-            self.work_item_states
-                .insert(spec.base_work_item_id.clone(), WorkItemRunState::Queued);
-            self.work_item_reports.remove(&spec.base_work_item_id);
-        }
-
-        let active_variation = Self::build_active_variation_run_from_steps(
-            &spec.steps,
-            Some(&spec.base_work_item_name),
-        );
-        self.execute_planned_steps(handle, spec.steps, active_variation);
     }
 
     fn execute_planned_steps(
@@ -1819,6 +1739,8 @@ impl State {
                         item: step.item.clone(),
                         upstream_snapshots: Vec::new(),
                         linked_queue_deps: BTreeMap::new(),
+                        variation_of: step.variation_of.clone(),
+                        variation_batch_id: None,
                     },
                 );
                 if !completed_step_ids.contains(&step.item.id)

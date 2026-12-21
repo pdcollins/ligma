@@ -1747,10 +1747,23 @@ impl State {
                     if !self.queue_running {
                         self.reset_active_work_item_states();
                     }
-                    self.status_text = format!(
-                        "Variations finished for {}: {} done, {} failed",
-                        run.base_work_item_name, run.completed, run.failed
-                    );
+                    self.try_stream_unblocked_deferred_lan_items();
+                    let pending_count = self
+                        .active_project
+                        .as_ref()
+                        .map(|h| h.project.queued_items.len())
+                        .unwrap_or(0);
+                    if !self.queue_running
+                        && pending_count > 0
+                        && self.config.queue_behavior == QueueBehavior::Continuous
+                    {
+                        self.spawn_run_queue();
+                    } else {
+                        self.status_text = format!(
+                            "Variations finished for {}: {} done, {} failed",
+                            run.base_work_item_name, run.completed, run.failed
+                        );
+                    }
                 } else {
                     if !self.queue_running {
                         self.reset_active_work_item_states();

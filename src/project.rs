@@ -2168,6 +2168,16 @@ pub struct QueuedWorkItem {
     /// that upstream item was already waiting in `queued_items` at enqueue time.
     #[serde(default)]
     pub linked_queue_deps: BTreeMap<String, String>,
+    /// When this queued entry was created by **Generate Variations...**, holds the base
+    /// `WorkItem::id` so Vision I2T / Local LLM expansion deduplicate across the batch and
+    /// `skip_existing_outputs` never skips variations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variation_of: Option<String>,
+    /// Shared batch UUID across variations generated together so `plan_queued_items_with_history`
+    /// deduplicates any shared frozen `upstream_snapshots` into a single upstream step while
+    /// keeping every individual queued entry self-contained if others are removed with `-`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variation_batch_id: Option<String>,
 }
 
 impl QueuedWorkItem {
@@ -3172,17 +3182,11 @@ impl Project {
     /// Same as `enqueue_work_item`, but also checks `active_snapshots` (items currently
     /// executing in an active local or LAN run) so a downstream work item added mid-run links
     /// directly to the in-flight upstream snapshot instead of regenerating it redundantly.
-    pub fn enqueue_work_item_with_active(
-        &mut self,
-        work_item_id: &str,
+    fn collect_upstream_snapshots_for_enqueue(
+        &self,
+        source: &WorkItem,
         active_snapshots: &BTreeMap<String, QueuedWorkItem>,
-    ) -> Option<QueuedWorkItem> {
-        let source = self
-            .work_items
-            .iter()
-            .find(|w| w.id == work_item_id)?
-            .clone();
-
+    ) -> (Vec<WorkItem>, BTreeMap<String, String>) {
         let mut upstream_snapshots: Vec<WorkItem> = Vec::new();
         let mut linked_queue_deps: BTreeMap<String, String> = BTreeMap::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -3201,7 +3205,7 @@ impl Project {
                 }
             }
         };
-        collect_refs(&source, &mut stack);
+        collect_refs(source, &mut stack);
 
         while let Some(up_id) = stack.pop() {
             if !seen.insert(up_id.clone()) {
@@ -3243,6 +3247,21 @@ impl Project {
                 upstream_snapshots.push(live_up.clone());
             }
         }
+        (upstream_snapshots, linked_queue_deps)
+    }
+
+    pub fn enqueue_work_item_with_active(
+        &mut self,
+        work_item_id: &str,
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+    ) -> Option<QueuedWorkItem> {
+        let source = self
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)?
+            .clone();
+        let (upstream_snapshots, linked_queue_deps) =
+            self.collect_upstream_snapshots_for_enqueue(&source, active_snapshots);
 
         let entry = QueuedWorkItem {
             id: new_uuid_v4(),
@@ -3250,9 +3269,71 @@ impl Project {
             item: source,
             upstream_snapshots,
             linked_queue_deps,
+            variation_of: None,
+            variation_batch_id: None,
         };
         self.queued_items.push(entry.clone());
         Some(entry)
+    }
+
+    /// Appends `seeds.len()` immutable seed-variation `QueuedWorkItem` snapshots of
+    /// `base_work_item_id` into `self.queued_items` without modifying `self.work_items`.
+    /// All variations share a `variation_batch_id` so upstream dependencies are planned once
+    /// when run together, while each entry remains self-contained if others are removed with `-`.
+    pub fn enqueue_variations_with_active(
+        &mut self,
+        base_work_item_id: &str,
+        seeds: &[u64],
+        audio_seeds: Option<&[u64]>,
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+    ) -> Option<Vec<QueuedWorkItem>> {
+        if seeds.is_empty() {
+            return None;
+        }
+        let source = self
+            .work_items
+            .iter()
+            .find(|w| w.id == base_work_item_id)?
+            .clone();
+        if source.kind == WorkItemKind::VideoConcat {
+            return None;
+        }
+        let (upstream_snapshots, linked_queue_deps) =
+            self.collect_upstream_snapshots_for_enqueue(&source, active_snapshots);
+
+        let batch_id = new_uuid_v4();
+        let mut used_paths: HashSet<String> = HashSet::with_capacity(seeds.len());
+        let mut added = Vec::with_capacity(seeds.len());
+
+        for (idx, &seed) in seeds.iter().enumerate() {
+            let mut item = source.clone();
+            item.name = format!("{} (seed {seed})", source.name);
+            item.tuning.seed = seed;
+            if item.kind == WorkItemKind::VideoGenerate
+                && item.audio.enabled
+                && let Some(a_seed) = audio_seeds.and_then(|s| s.get(idx).copied())
+            {
+                item.audio.tuning.seed = a_seed;
+            }
+            let mut out_path = variation_output_path(&source.output_path, seed);
+            while !used_paths.insert(out_path.to_ascii_lowercase()) {
+                out_path = variation_output_path(&source.output_path, seed);
+            }
+            item.output_path = out_path;
+
+            let entry = QueuedWorkItem {
+                id: new_uuid_v4(),
+                source_work_item_id: source.id.clone(),
+                item,
+                upstream_snapshots: upstream_snapshots.clone(),
+                linked_queue_deps: linked_queue_deps.clone(),
+                variation_of: Some(source.id.clone()),
+                variation_batch_id: Some(batch_id.clone()),
+            };
+            self.queued_items.push(entry.clone());
+            added.push(entry);
+        }
+        Some(added)
     }
 
     /// Removes a specific queued entry by its unique `QueuedWorkItem::id`.
@@ -4204,6 +4285,66 @@ pub fn freeze_step_static_inputs_to_provenance(
     // Always advance the epoch so any older background GC thread scheduled before this batch
     // aborts cleanly instead of pruning reused `.provenance/` inputs.
     bump_provenance_epoch();
+}
+
+/// Snapshots static input files (`AssetFile`, `OutputRef`, `prompt_file`) on queued items
+/// (including their `upstream_snapshots`) into `.provenance/` so queued entries stay self-contained
+/// even if the parent work item, asset, or output is deleted before **Run Queue** is clicked.
+pub fn freeze_queued_items_static_inputs_to_provenance(
+    project_root: &Path,
+    output_history: &[OutputRecord],
+    items: &mut [QueuedWorkItem],
+) {
+    let mut archived_cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut archive_cached = |rel: &str| -> Option<String> {
+        if rel.trim().is_empty() || is_preserved_input_path(rel) {
+            return None;
+        }
+        if let Some(cached) = archived_cache.get(rel) {
+            return Some(cached.clone());
+        }
+        if let Ok(Some(blob)) = archive_work_item_input_to_provenance(project_root, rel) {
+            archived_cache.insert(rel.to_owned(), blob.clone());
+            Some(blob)
+        } else {
+            None
+        }
+    };
+
+    let mut freeze_wi = |wi: &mut WorkItem| {
+        if let Some(pf) = wi.prompt_file.clone()
+            && let Some(blob) = archive_cached(&pf)
+        {
+            wi.prompt_file = Some(blob);
+        }
+        for inp in wi.inputs.iter_mut().chain(wi.audio.inputs.iter_mut()) {
+            match inp {
+                WorkInput::AssetFile { path, .. } => {
+                    if let Some(blob) = archive_cached(path) {
+                        *path = blob;
+                    }
+                }
+                WorkInput::OutputRef { output_id, role } => {
+                    if let Some(rec) = output_history.iter().find(|r| r.id == *output_id)
+                        && let Some(blob) = archive_cached(&rec.path)
+                    {
+                        *inp = WorkInput::AssetFile {
+                            path: blob,
+                            role: *role,
+                        };
+                    }
+                }
+                WorkInput::WorkItemOutput { .. } => {}
+            }
+        }
+    };
+
+    for q in items.iter_mut() {
+        freeze_wi(&mut q.item);
+        for up in q.upstream_snapshots.iter_mut() {
+            freeze_wi(up);
+        }
+    }
 }
 
 /// Deletes any files in `<project_root>/.provenance/` no longer referenced by any `OutputRecord`,

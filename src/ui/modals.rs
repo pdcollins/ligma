@@ -1784,6 +1784,18 @@ pub(crate) fn generate_variations_modal(
     if modal.audio_enabled {
         notes.push("Attached audio seeds will also be randomized per variation.".to_owned());
     }
+    match s.config.queue_behavior {
+        crate::config::QueueBehavior::Batching => {
+            notes.push(
+                "Batching mode: variations are added to the Working Queue until you click Run Queue."
+                    .to_owned(),
+            );
+        }
+        crate::config::QueueBehavior::Continuous => {
+            notes
+                .push("Continuous mode: variations are queued and start automatically.".to_owned());
+        }
+    }
 
     let mut dialog = col()
         .key("variations-modal")
@@ -1890,7 +1902,11 @@ pub(crate) fn generate_variations_modal(
                     ))
                     .child(primary_button(
                         "modal-variations-submit",
-                        "Generate",
+                        if s.config.queue_behavior == crate::config::QueueBehavior::Continuous {
+                            "Queue & Run"
+                        } else {
+                            "Add to Queue"
+                        },
                         accent,
                         t.knob,
                         |s: &mut State| s.submit_variations_modal(),

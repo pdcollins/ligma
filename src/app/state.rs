@@ -208,15 +208,6 @@ impl Drop for RemoteMonitorHandle {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct VariationRunSpec {
-    pub(crate) base_work_item_id: String,
-    pub(crate) base_work_item_name: String,
-    /// Pre-planned immutable steps (any upstream work items + N seed-variation work items),
-    /// frozen at submission time so editing or deleting the live work item never breaks the run.
-    pub(crate) steps: Vec<crate::queue::PlannedStep>,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) enum PreflightRunTarget {
     /// Immutable snapshots waiting in `project.queued_items` (drained when execution begins).
     PendingQueue(Vec<QueuedWorkItem>),
@@ -224,8 +215,6 @@ pub(crate) enum PreflightRunTarget {
     RetrySnapshots(Vec<QueuedWorkItem>),
     /// Direct live work items (e.g. right-click `Run This Item` or fallback retry).
     WorkItemIds(Vec<String>),
-    /// Ephemeral random-seed variations for a single live work item.
-    Variations(VariationRunSpec),
 }
 
 #[derive(Clone, Debug)]

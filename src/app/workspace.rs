@@ -2811,10 +2811,21 @@ impl State {
             else {
                 return;
             };
+            let root = handle.root.clone();
+            let history = handle.project.output_history.clone();
             handle
                 .project
                 .enqueue_work_item_with_active(&work_item_id, &active_snaps)
-                .map(|entry| (entry, handle.project.queued_items.len()))
+                .map(|_| {
+                    let last_idx = handle.project.queued_items.len().saturating_sub(1);
+                    project::freeze_queued_items_static_inputs_to_provenance(
+                        &root,
+                        &history,
+                        &mut handle.project.queued_items[last_idx..],
+                    );
+                    let frozen = handle.project.queued_items[last_idx].clone();
+                    (frozen, handle.project.queued_items.len())
+                })
         };
         let Some((entry, pending)) = added else {
             return;

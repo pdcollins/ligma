@@ -3136,13 +3136,17 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
     assert!(handled);
     assert!(rt.state.variations_modal.is_none());
 
-    // 5. Re-open and submit 3 variations -> queues ephemerally without adding items to project.
+    // 5. Re-open and submit 3 variations in default Batching mode -> queues 3 immutable snapshots
+    //    into `project.queued_items` WITHOUT running right away or adding work items to project.
     rt.state.open_variations_modal("wi-hero".to_owned());
     rt.state.variations_count_edit.text = "3".to_owned();
     rt.state.submit_variations_modal();
 
     assert!(rt.state.variations_modal.is_none());
-    assert!(rt.state.queue_running);
+    assert!(
+        !rt.state.queue_running,
+        "Batching mode must NOT start variations immediately"
+    );
     assert_eq!(
         rt.state
             .active_project
@@ -3153,6 +3157,33 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
             .len(),
         2,
         "Variations must NOT add work items to the project"
+    );
+    let queued_vars = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items
+        .clone();
+    assert_eq!(queued_vars.len(), 3);
+    assert!(
+        queued_vars
+            .iter()
+            .all(|q| q.variation_of.as_deref() == Some("wi-hero"))
+    );
+
+    // Click Run Queue -> starts all 3 queued variations together as one batch.
+    rt.state.spawn_run_queue();
+    assert!(rt.state.queue_running);
+    assert!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .is_empty()
     );
     let active_run = rt
         .state
@@ -3166,7 +3197,7 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
     // 6. Simulate progress and completion events -> records outputs and restores cleanly.
     let seeds = [11111_u64, 22222_u64, 33333_u64];
     for (idx, seed) in seeds.iter().enumerate() {
-        let step_id = format!("wi-hero::var-{}", idx + 1);
+        let step_id = queued_vars[idx].id.clone();
         let out_rel = format!("outputs/hero-{seed}.png");
         std::fs::write(dir.join(&out_rel), b"pngdata").unwrap();
         let mut produced = img.clone();
@@ -3261,6 +3292,17 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
     let items_after = &rt.state.active_project.as_ref().unwrap().project.work_items;
     assert_eq!(items_after.len(), 3);
     assert_eq!(items_after[2].tuning.seed, 22222);
+
+    // 7. In Continuous mode, submitting variations queues AND starts immediately!
+    rt.state.config.queue_behavior = crate::config::QueueBehavior::Continuous;
+    rt.state.open_variations_modal("wi-hero".to_owned());
+    rt.state.variations_count_edit.text = "2".to_owned();
+    rt.state.submit_variations_modal();
+    assert!(rt.state.queue_running);
+    assert_eq!(
+        rt.state.active_variation_run.as_ref().map(|r| r.total),
+        Some(2)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4840,8 +4882,33 @@ fn lan_variations_survive_parent_deletion_and_concurrent_pipelining() {
     );
     state.apply_event(AppEvent::ProjectOpened(Ok(handle)));
 
-    // 1. Submit 3 variations of img-1 to the LAN server.
-    state.spawn_generate_variations("img-1".to_owned(), 3);
+    // 1. In Batching mode on LAN, enqueueing 2 variations of img-2 holds them in `queued_items`
+    //    without starting immediately; clearing them lets us test Continuous mode next.
+    state.config.queue_behavior = QueueBehavior::Batching;
+    state.enqueue_variations("img-2".to_owned(), 2);
+    assert!(state.active_remote_jobs.is_empty());
+    assert_eq!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        2
+    );
+    state
+        .active_project
+        .as_mut()
+        .unwrap()
+        .project
+        .queued_items
+        .clear();
+
+    // 2. Switch to Continuous mode and submit 3 variations of img-1 -> immediately bundles all 3
+    //    together and streams to the LAN server!
+    state.config.queue_behavior = QueueBehavior::Continuous;
+    state.enqueue_variations("img-1".to_owned(), 3);
     assert_eq!(state.active_remote_jobs.len(), 1);
     let var_runner_id = state.active_remote_jobs[0].runner_id.clone();
     let var_steps = state.active_remote_jobs[0].steps.clone();
@@ -5008,6 +5075,8 @@ fn provenance_gc_guards_stale_epochs_tmp_files_failed_retries_and_preflight() {
             item: wi,
             upstream_snapshots: Vec::new(),
             linked_queue_deps: BTreeMap::new(),
+            variation_of: None,
+            variation_batch_id: None,
         },
     );
     state.spawn_prune_provenance_and_rescan();

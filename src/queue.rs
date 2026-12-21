@@ -349,6 +349,7 @@ pub fn plan_queued_items_with_history(
     let history_ids: HashSet<&str> = output_history.iter().map(|r| r.id.as_str()).collect();
 
     let rewrite_inputs = |q: &QueuedWorkItem, inputs: &[WorkInput]| -> Vec<WorkInput> {
+        let dep_scope = q.variation_batch_id.as_deref().unwrap_or(q.id.as_str());
         inputs
             .iter()
             .map(|inp| match inp {
@@ -370,7 +371,7 @@ pub fn plan_queued_items_with_history(
                         }
                     }
                     WorkInput::WorkItemOutput {
-                        work_item_id: format!("{}::dep::{work_item_id}", q.id),
+                        work_item_id: format!("{dep_scope}::dep::{work_item_id}"),
                         role: *role,
                     }
                 }
@@ -382,10 +383,16 @@ pub fn plan_queued_items_with_history(
     let mut virtual_items: Vec<WorkItem> = Vec::with_capacity(queued_items.len() * 2);
     let mut target_ids: Vec<String> = Vec::with_capacity(queued_items.len());
     let mut source_by_step_id: HashMap<String, String> = HashMap::new();
+    let mut variation_by_step_id: HashMap<String, String> = HashMap::new();
+    let mut seen_scoped_deps: HashSet<String> = HashSet::new();
 
     for q in queued_items {
+        let dep_scope = q.variation_batch_id.as_deref().unwrap_or(q.id.as_str());
         for snap in &q.upstream_snapshots {
-            let scoped_id = format!("{}::dep::{}", q.id, snap.id);
+            let scoped_id = format!("{dep_scope}::dep::{}", snap.id);
+            if !seen_scoped_deps.insert(scoped_id.clone()) {
+                continue;
+            }
             let mut dep_item = snap.clone();
             dep_item.id = scoped_id.clone();
             dep_item.inputs = rewrite_inputs(q, &snap.inputs);
@@ -403,6 +410,9 @@ pub fn plan_queued_items_with_history(
             q_item.audio.inputs = rewrite_inputs(q, &q.item.audio.inputs);
         }
         source_by_step_id.insert(q.id.clone(), q.source_work_item_id.clone());
+        if let Some(var_of) = &q.variation_of {
+            variation_by_step_id.insert(q.id.clone(), var_of.clone());
+        }
         target_ids.push(q.id.clone());
         virtual_items.push(q_item);
     }
@@ -410,6 +420,7 @@ pub fn plan_queued_items_with_history(
     let mut steps = plan_execution_with_history(&virtual_items, output_history, &target_ids, true)?;
     for step in &mut steps {
         step.source_work_item_id = source_by_step_id.get(&step.item.id).cloned();
+        step.variation_of = variation_by_step_id.get(&step.item.id).cloned();
     }
     Ok(steps)
 }
@@ -419,6 +430,7 @@ pub fn plan_queued_items_with_history(
 /// and then one ephemeral `PlannedStep` is emitted per seed in `seeds` without modifying
 /// `items`. When `audio_seeds` is provided for a video item with audio enabled, each
 /// variation also receives the corresponding audio RNG seed.
+#[cfg(test)]
 pub fn plan_variations_with_history(
     items: &[WorkItem],
     output_history: &[OutputRecord],
@@ -843,6 +855,83 @@ mod tests {
         assert_eq!(proj.work_items[1].tuning.seed, 42);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_queued_variations_deduplicates_shared_upstream_and_survives_partial_removal() {
+        let mut proj = crate::project::Project::new("Queued Var Test");
+        let mut img = WorkItem::new_image("img-1", "Base Image");
+        img.output_path = "outputs/base-img.png".to_owned();
+
+        let mut vid = WorkItem::new_video("vid-1", "Hero Clip");
+        vid.output_path = "outputs/hero-clip.mp4".to_owned();
+        vid.tuning.seed = 42;
+        vid.audio.enabled = true;
+        vid.audio.tuning.seed = 77;
+        vid.audio.select_model("facebook/musicgen-small".to_owned());
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        proj.work_items = vec![img, vid];
+
+        let seeds = [111, 222, 333];
+        let audio_seeds = [1001, 2002, 3003];
+        let queued = proj
+            .enqueue_variations_with_active("vid-1", &seeds, Some(&audio_seeds), &BTreeMap::new())
+            .expect("enqueue_variations_with_active should succeed");
+        assert_eq!(queued.len(), 3);
+        assert_eq!(proj.queued_items.len(), 3);
+
+        // Planning all 3 queued variations deduplicates the shared upstream `img-1` into 1 step.
+        let completed = BTreeMap::new();
+        let steps =
+            plan_queued_items_with_history(&proj.queued_items, &proj.output_history, &completed)
+                .expect("queued variation planning should succeed");
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].variation_of, None);
+        assert_eq!(steps[0].source_work_item_id.as_deref(), Some("img-1"));
+        let shared_upstream_id = steps[0].item.id.clone();
+
+        for (i, &seed) in seeds.iter().enumerate() {
+            let step = &steps[i + 1];
+            assert_eq!(step.variation_of.as_deref(), Some("vid-1"));
+            assert_eq!(step.source_work_item_id.as_deref(), Some("vid-1"));
+            assert_eq!(step.item.tuning.seed, seed);
+            assert_eq!(step.item.audio.tuning.seed, audio_seeds[i]);
+            assert_eq!(
+                step.item.output_path,
+                format!("outputs/hero-clip-{seed}.mp4")
+            );
+            assert_eq!(step.resolved_inputs.len(), 1);
+            assert_eq!(
+                step.resolved_inputs[0].from_work_item.as_deref(),
+                Some(shared_upstream_id.as_str())
+            );
+        }
+
+        // Removing 2 of the 3 queued variations leaves the remaining 1 self-contained.
+        assert!(proj.remove_queued_item(&queued[0].id).is_some());
+        assert!(proj.remove_queued_item(&queued[1].id).is_some());
+        assert_eq!(proj.queued_items.len(), 1);
+
+        let remaining_steps =
+            plan_queued_items_with_history(&proj.queued_items, &proj.output_history, &completed)
+                .expect("remaining single variation should still plan cleanly");
+        assert_eq!(remaining_steps.len(), 2);
+        assert_eq!(
+            remaining_steps[0].source_work_item_id.as_deref(),
+            Some("img-1")
+        );
+        assert_eq!(remaining_steps[1].variation_of.as_deref(), Some("vid-1"));
+        assert_eq!(remaining_steps[1].item.tuning.seed, 333);
+        assert_eq!(remaining_steps[1].item.audio.tuning.seed, 3003);
+        assert_eq!(
+            remaining_steps[1].resolved_inputs[0]
+                .from_work_item
+                .as_deref(),
+            Some(remaining_steps[0].item.id.as_str())
+        );
     }
 
     #[test]
