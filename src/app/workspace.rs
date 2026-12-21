@@ -203,14 +203,26 @@ impl State {
         let Some(handle) = self.active_project.as_mut() else {
             return Ok(());
         };
+        let mut changed = false;
         let res = match &self.tree_selection {
-            TreeSelection::SystemConfig => self.simple_sys.apply_to(&mut handle.project.system),
+            TreeSelection::SystemConfig => {
+                let mut candidate = handle.project.system.clone();
+                self.simple_sys.apply_to(&mut candidate).map(|()| {
+                    if candidate != handle.project.system {
+                        handle.project.system = candidate;
+                        changed = true;
+                    }
+                })
+            }
             TreeSelection::WorkItemConfig(id) => {
                 let mut candidate = handle.project.clone();
                 if let Some(item) = candidate.work_items.iter_mut().find(|w| w.id == *id) {
                     self.simple_tuning.apply_to(item)?;
                     candidate.validate().map_err(|e| e.to_string())?;
-                    handle.project = candidate;
+                    if candidate != handle.project {
+                        handle.project = candidate;
+                        changed = true;
+                    }
                     Ok(())
                 } else {
                     Ok(())
@@ -221,7 +233,10 @@ impl State {
                 if let Some(item) = candidate.work_items.iter_mut().find(|w| w.id == *id) {
                     self.simple_audio_tuning.apply_to(&mut item.audio)?;
                     candidate.validate().map_err(|e| e.to_string())?;
-                    handle.project = candidate;
+                    if candidate != handle.project {
+                        handle.project = candidate;
+                        changed = true;
+                    }
                     Ok(())
                 } else {
                     Ok(())
@@ -236,6 +251,9 @@ impl State {
             return Err(err);
         }
         self.editor_error = None;
+        if changed {
+            self.mark_project_dirty();
+        }
         Ok(())
     }
 
@@ -3116,6 +3134,29 @@ impl State {
                 {
                     self.mark_project_dirty();
                     return true;
+                }
+                false
+            }
+            TreeSelection::WorkItemConfig(id)
+                if self.editor_config_mode == ConfigEditMode::Simple =>
+            {
+                let needs_sync = handle
+                    .project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .is_some_and(|wi| !self.simple_tuning.matches_item(wi));
+                if needs_sync {
+                    let mut candidate = handle.project.clone();
+                    if let Some(item) = candidate.work_items.iter_mut().find(|w| w.id == *id)
+                        && self.simple_tuning.apply_to(item).is_ok()
+                        && candidate.validate().is_ok()
+                        && candidate != handle.project
+                    {
+                        handle.project = candidate;
+                        self.mark_project_dirty();
+                        return true;
+                    }
                 }
                 false
             }

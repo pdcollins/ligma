@@ -6162,4 +6162,61 @@ fn simple_tuning_multi_lora_stacking_weight_file_scale_and_trigger_work() {
             .len(),
         1
     );
+
+    // Typing a manual trigger word WITHOUT pressing Enter must live-sync, mark project dirty,
+    // survive subsequent slider/toggle mutations, and persist across tree selection switches!
+    rt.state.project_dirty = false;
+    rt.state.simple_tuning.lora_triggers[0].text = "my custom trigger".to_owned();
+    assert!(rt.state.sync_live_editor_state());
+    assert!(rt.state.project_dirty);
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .loras[0]
+            .trigger_word
+            .as_deref(),
+        Some("my custom trigger")
+    );
+    // Idle follow-up poll returns false (no spurious redraws).
+    assert!(!rt.state.sync_live_editor_state());
+
+    // Even if another control mutates before poll runs, `mutate_work_item_autosave` flushes first!
+    rt.state.simple_tuning.lora_triggers[0].text = "preserved across toggle".to_owned();
+    rt.click("wi-lora-trigger-auto-0");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .loras[0]
+            .trigger_word
+            .as_deref(),
+        Some("preserved across toggle")
+    );
+    assert_eq!(
+        rt.state.simple_tuning.lora_triggers[0].text,
+        "preserved across toggle"
+    );
+
+    // Switching away to Prompt without pressing Enter flushes, marks dirty, and immediately triggers save!
+    rt.state.project_dirty = false;
+    let gen_before_switch = rt.state.autosave_gen;
+    rt.state.simple_tuning.lora_triggers[0].text = "saved on switch".to_owned();
+    rt.state
+        .select_tree_node(TreeSelection::WorkItemPrompt("img-1".to_owned()));
+    assert!(
+        rt.state.autosave_gen > gen_before_switch,
+        "switching away after typing trigger word must mark dirty before saving"
+    );
+    assert!(
+        !rt.state.project_dirty,
+        "select_tree_node must trigger save and clear project_dirty"
+    );
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .loras[0]
+            .trigger_word
+            .as_deref(),
+        Some("saved on switch")
+    );
 }

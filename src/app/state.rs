@@ -298,6 +298,66 @@ impl SimpleTuningEdits {
         }
     }
 
+    /// Fast allocation-free check returning `true` when all Simple Tuning text edits
+    /// already match `item`, keeping `poll` idle-quiet when the user isn't typing.
+    pub(crate) fn matches_item(&self, item: &WorkItem) -> bool {
+        let caps = item.adapter.capabilities(&item.model_id);
+        if self.output_path.text.trim() != item.output_path {
+            return false;
+        }
+        if caps.uses_seed_steps_size {
+            if self.seed.text.trim().parse::<u64>().ok() != Some(item.tuning.seed)
+                || self
+                    .width
+                    .text
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .map(|v| v.max(16))
+                    != Some(item.tuning.width)
+                || self
+                    .height
+                    .text
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .map(|v| v.max(16))
+                    != Some(item.tuning.height)
+            {
+                return false;
+            }
+        } else if item.kind == crate::project::WorkItemKind::AudioGenerate
+            && self.seed.text.trim().parse::<u64>().ok() != Some(item.tuning.seed)
+        {
+            return false;
+        }
+        if caps.uses_num_images
+            && self
+                .num_images
+                .text
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .map(|v| v.clamp(1, 16))
+                != Some(item.tuning.num_images_per_prompt)
+        {
+            return false;
+        }
+        if caps.uses_lora_weights && !self.lora_triggers.is_empty() {
+            let loras = item.tuning.effective_loras();
+            for (idx, edit) in self.lora_triggers.iter().enumerate() {
+                if let Some(slot) = loras.get(idx) {
+                    let trimmed = edit.text.trim();
+                    let next = (!trimmed.is_empty()).then_some(trimmed);
+                    if slot.trigger_word.as_deref() != next {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
         // Only apply fields that are actually edited via TextEdit in Simple Tuning.
         // Model selection lives in the work item tree (locked here), and slider/radio/pill

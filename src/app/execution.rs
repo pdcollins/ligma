@@ -1396,6 +1396,13 @@ impl State {
         item_id: &str,
         f: impl FnOnce(&mut WorkItem),
     ) {
+        // Flush any in-progress Simple Tuning text edits (e.g. manual LoRA trigger word,
+        // seed, dimensions) BEFORE mutating so `sync_simple_edits_from_selection` never clobbers them.
+        if self.editor_config_mode == crate::workspace::ConfigEditMode::Simple
+            && matches!(&self.tree_selection, TreeSelection::WorkItemConfig(id) if id == item_id)
+        {
+            let _ = self.flush_simple_edits_into_project(false);
+        }
         if let Some(h) = self.active_project.as_mut()
             && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == item_id)
         {
