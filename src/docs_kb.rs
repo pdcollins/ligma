@@ -136,7 +136,61 @@ pub const KB_ARTICLES: &[KbArticle] = &[
 See the dedicated Audio Generation & Video Soundtracks article for workflow, merging, and tuning details.",
             },
         ],
-        related: &["audio", "diffusion", "local-llm", "hardware", "work-items"],
+        related: &[
+            "loras",
+            "audio",
+            "diffusion",
+            "local-llm",
+            "hardware",
+            "work-items",
+        ],
+    },
+    KbArticle {
+        id: "loras",
+        category: "Models",
+        title: "LoRA Adapters, Custom LoRAs & Troubleshooting",
+        summary: "Downloading and stacking LoRAs/LoKrs, installing custom local .safetensors LoRAs, and fixing black images or compatibility issues.",
+        sections: &[
+            KbSection {
+                heading: "Finding, Downloading & Stacking LoRAs",
+                body: "• Open the **HF** sidebar drawer and switch to the **LoRAs** tab to browse and download LoRA/LoKr adapters from Hugging Face. Use **Supported only** and the quick base-model filter pills to narrow results, inspect individual `.safetensors` files before downloading, and manage cached adapters in **Downloaded LoRAs** (each row displays a **Supported** or **Not supported** badge plus whether its base model is installed).\n\
+• In **Simple Tuning**, pick any installed compatible LoRA (matched by both model family and size variant — e.g. `FLUX.2-klein 9B` vs. `4B`, `Wan 2.2 5B` vs. `14B`, `SD 3.5 Medium` vs. `Large`). Click **+ Add LoRA** to stack multiple adapters, adjust each LoRA's **Strength** (`0.00`–`2.00`), pick a specific `.safetensors` **Weight File** for multi-file repos, or target `High-Noise` vs. `Low-Noise` on dual-transformer `Wan 2.2 A14B`.\n\
+• **Trigger Words (`Auto` / `Manual`)**: Enter or edit an unquoted trigger phrase per LoRA. When **Auto** is enabled, ligma preserves the exact unquoted trigger word during Local LLM Prompt Expansion and automatically prepends it to the prompt sent to the diffusion model (even when Prompt Expansion is OFF), skipping it if you already placed it in your prompt and never mutating your saved base prompt.",
+            },
+            KbSection {
+                heading: "Adding Custom / Local LoRAs (Not on Hugging Face)",
+                body: "You can load custom `.safetensors` LoRAs (e.g. trained locally with `ai-toolkit`, Kohya, or SimpleTuner, or downloaded outside Hugging Face) in two ways:\n\
+• **Option 1 — Full UI Discovery (Recommended, HF Cache Folder)**: Create a folder inside your Hugging Face hub cache (`$HF_HOME/hub`, defaulting to `~/.cache/huggingface/hub` on Linux/macOS or `%USERPROFILE%\\.cache\\huggingface\\hub` on Windows) following this layout:\n\
+  `models--<namespace>--<name>/snapshots/local/your_lora.safetensors`\n\
+  (For example: `models--local--my-klein-style/snapshots/local/my_style.safetensors`).\n\
+  Click **Refresh** in the **HF → LoRAs** tab and ligma scans the `.safetensors` header (`ss_base_model_version` / `modelspec.architecture`) automatically.\n\
+• **Explicit Compatibility & Trigger Metadata (`.ligma-lora-meta.json`)**: If a custom `.safetensors` file lacks architecture metadata or appears as **Not supported** / unknown base model, drop a small `.ligma-lora-meta.json` file alongside it in `snapshots/local/` (or add YAML frontmatter to `README.md` with `base_model:` and `instance_prompt:`):\n\
+  `{\"base_model\": \"black-forest-labs/FLUX.2-klein-9B\", \"trigger_words\": [\"my_style\"]}`\n\
+  Other common `base_model` values: `black-forest-labs/FLUX.2-klein-4B`, `black-forest-labs/FLUX.1-dev`, `stabilityai/stable-diffusion-xl-base-1.0`, `Wan-AI/Wan2.2-TI2V-5B-Diffusers`, `Qwen/Qwen-Image-Edit-2511`, `Tongyi-MAI/Z-Image-Turbo`. Once detected, the LoRA appears in **Downloaded LoRAs**, Simple Tuning dropdowns, and LAN server sync.\n\
+• **Option 2 — Direct File Path (Advanced JSON Tuning)**: Switch a work item's Tuning view to **Advanced** and set `tuning.loras` directly to an absolute `.safetensors` file path or folder (e.g. `{\"repo_id\": \"/path/to/my_style.safetensors\", \"scale\": 0.8}`). Note that the path must exist on whichever machine runs inference (your LAN server when offloading).",
+            },
+            KbSection {
+                heading: "Troubleshooting: Completely Black Images (NaN / Inf Overflow)",
+                body: "A completely solid black PNG (`#000000`) with no Python error almost always means activations or latents overflowed to `NaN` or `Inf` during denoising or VAE decode (Diffusers casts `NaN` pixels to `0`). Check these causes in order:\n\
+• **LoKr Adapters + CPU/Group Offload (`sequential_cpu` / `group_leaf`)**: PEFT `LoKr` layers store weights in `nn.ParameterDict` submodules whose `__getitem__` bypasses `Module.forward()`. Under `sequential_cpu` offload, `accelerate` left LoKr tensors on `meta` device — silently producing uninitialized CUDA memory / `NaN` (solid black images) — and crashed `group_leaf` with a CPU/CUDA device mismatch. ligma automatically bakes and unloads unquantized `LoKr`/ParameterDict adapters (`safe_fusing=True`) into plain linear weights before applying offload so all offload modes work identically. If you load a LoKr on a **quantized** model (`bnb_nf4` / `gguf`, where fusing is not possible), set **System Config → Offload Mode** to **Model CPU Offload** or **None**.\n\
+• **Precision (`float16` vs. `bfloat16`)**: Verify **System Config → Precision (dtype)** is set to **`bfloat16`** (not `float16`) for `FLUX.2`, `FLUX.1`, `SD 3.5`, `Wan 2.2`, `Qwen-Image`, `Z-Image`, and `Ideogram 4.6`. `float16` overflows easily once LoRA deltas amplify attention activations.\n\
+• **High Stacked Strengths or Distilled vs. Base Mismatch**: On 4-step distilled models (`FLUX.2-klein-9b-kv`, `FLUX.1-schnell`, `Z-Image-Turbo`), stacking multiple LoRAs both at `1.0` — or applying a LoRA trained for an undistilled base model (e.g. `FLUX.2-klein-base-9B`) — can push the large 4-step Euler jumps into `NaN`. Test each LoRA individually first, then dial stacked strengths down to `0.5`–`0.8` each.",
+            },
+            KbSection {
+                heading: "Troubleshooting: Other Common LoRA Issues",
+                body: "• **Stacking Standard LoRAs with BFL Fused-QKV LoKr Checkpoints**: Diffusers forbids loading a fused-QKV `LoKr` while an unfused-QKV `LoRA` is active (`to_q`/`to_k`/`to_v`). On unquantized pipelines, ligma automatically orders standard LoRAs first, bakes them into base weights at their exact scales, unloads PEFT wrappers, and then loads & bakes the LoKr cleanly on top — no manual reordering required.\n\
+• **LoRA Missing from Simple Tuning Dropdown**: Open **HF → LoRAs → Downloaded LoRAs** and check its compatibility badge. Only **Supported** LoRAs matching both your work item's model family AND size variant (`9B` vs. `4B`, `5B` vs. `14B`) appear in Simple Tuning. If a custom LoRA shows as unknown/unsupported, add `.ligma-lora-meta.json` and click **Refresh**.\n\
+• **Missing `peft` Dependency**: If loading a LoRA reports missing `peft`, open **Settings → Runtime Dependencies** and click **Install / Update Dependencies**.\n\
+• **Trigger Word Not Appearing or Rendering as Literal Text**: Keep **Auto** turned ON in the LoRA row (or include the phrase in your prompt) and leave trigger words **unquoted** — double quotes tell modern text-capable models (`FLUX.2`, `Ideogram 4.6`, `Qwen-Image`, `Z-Image`) to render the trigger phrase literally as text inside the image.",
+            },
+        ],
+        related: &[
+            "models",
+            "system-config",
+            "work-items",
+            "local-llm",
+            "hardware",
+        ],
     },
     KbArticle {
         id: "audio",
@@ -226,7 +280,7 @@ Because duration, FPS, and resolution are inferred automatically from the video,
 • **Strict GPU Mutual Exclusion**: Only one GPU-intensive task (Queue Run, Vision I2T Generate, or Expand Now) runs at a time, and `llama-server` shuts down cleanly between phases so 100% of VRAM is freed for diffusion.",
             },
         ],
-        related: &["system-config", "models", "dependencies"],
+        related: &["system-config", "models", "loras", "dependencies"],
     },
     KbArticle {
         id: "system-config",
@@ -293,7 +347,14 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
 • **Hugging Face Manager**: Sign in via 1-click **Sign in with Hugging Face** OAuth 2.0 (PKCE) in your browser (with a collapsible **Or paste token** fallback), search Hub models or paste an exact `org/repo` / Hugging Face URL (**Supported only** by default), or browse hardware-tiered ungated **Suggested Models**. Click any model card to expand the inline **Variant Inspector** before downloading—showing exact file sizes, multi-shard GGUF totals, bit-depth filter pills (`1b`–`16b`), hardware fit badges (**VRAM** / **GPU+RAM** / **Too large**), a **★ Recommended** pick for your GPU/RAM, an optional **Include Vision mmproj** projector toggle, and Diffusers precision/format profiles (skipping redundant `.ckpt`/`.bin`/Flax/ONNX duplicates). In **Downloaded Models**, expand multi-quant GGUF repos to inspect per-variant disk usage, add another quantization (**+ Add variant**), or delete individual quantizations without removing the entire repo.",
             },
         ],
-        related: &["models", "audio", "diffusion", "system-config", "shortcuts"],
+        related: &[
+            "models",
+            "loras",
+            "audio",
+            "diffusion",
+            "system-config",
+            "shortcuts",
+        ],
     },
     KbArticle {
         id: "shortcuts",
@@ -443,5 +504,11 @@ mod tests {
         assert!(multi_hits.iter().any(|a| a.id == "hardware"));
         let shortcut_hits = search_articles("Ctrl+S Escape");
         assert!(shortcut_hits.iter().any(|a| a.id == "shortcuts"));
+        let lora_black_hits = search_articles("black image lora");
+        assert!(lora_black_hits.iter().any(|a| a.id == "loras"));
+        let custom_lora_hits = search_articles("custom lora .ligma-lora-meta.json");
+        assert!(custom_lora_hits.iter().any(|a| a.id == "loras"));
+        let lokr_hits = search_articles("lokr sequential_cpu");
+        assert!(lokr_hits.iter().any(|a| a.id == "loras"));
     }
 }

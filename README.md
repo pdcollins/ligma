@@ -31,7 +31,7 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 - **Guided Editing** — Pick a model and get clean, model-aware presets, sliders, and defaults that fit your hardware and keep everything autosaved. Switch to raw JSON editing whenever you want direct control.
 - **Local AI Prompt Expansion & Reference Understanding** — Run optional local LLMs to turn rough ideas into detailed, model-tailored prompts and automatically describe attached reference images before generating—keeping your original prompts intact.
 - **Immutable Queue, Variations & One-Click Restore** — Queue immutable snapshots or random-seed variations from any work item, edit immediately without affecting queued runs, and follow every individual item across **In Progress**, **Queued**, and **Completed** (in either **Batching** or **Continuous** queue mode). Past outputs are never overwritten—restore any standalone output in one click or bring back an entire chained workflow with its references intact.
-- **Built-in Hugging Face, LoRAs & One-Click Setup** — Sign in with Hugging Face right from the app, inspect exact download sizes and pick specific GGUF quantizations or Diffusers profiles, search and download compatible **LoRA adapters** (with clear supported/unsupported model badges) into a dedicated LoRAs section, stack multiple LoRAs with per-LoRA strength and trigger-word helpers in Simple Tuning, and install Python ML dependencies automatically from Settings.
+- **Built-in Hugging Face, LoRAs & One-Click Setup** — Sign in with Hugging Face right from the app, inspect exact download sizes and pick specific GGUF quantizations or Diffusers profiles, browse and download compatible **LoRA / LoKr adapters** (with clear supported/unsupported model badges) in a dedicated **LoRAs** tab, stack multiple LoRAs with per-LoRA strength sliders and automatic unquoted trigger-word helpers in Simple Tuning (including custom local `.safetensors` LoRAs), and install Python ML dependencies automatically from Settings.
 - **LAN Client / Server Offloading** — Turn a desktop GPU into a private LAN render server and work smoothly from a laptop on your network. Hardware checks, model lists, prompt expansion, and a shared live queue stay in sync with automatic reconnection.
 
 ---
@@ -62,12 +62,12 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 </table>
 
 <details>
-<summary><strong>More Screenshots</strong> (Output History, Knowledge Base, Hardware Preflight Warnings, Light Theme)</summary>
+<summary><strong>More Screenshots</strong> (Hugging Face LoRAs &amp; Stacking, Output History, Knowledge Base, Hardware Preflight Warnings, Light Theme)</summary>
 <br />
 
-| Output History &amp; One-Click Restore | In-App Knowledge Base | Hardware Preflight Warnings | Light Theme |
-| :---: | :---: | :---: | :---: |
-| <img src="docs/media/outputs-history.png" alt="Retained Output History and References" /> | <img src="docs/media/knowledge-base.png" alt="Knowledge Base Wiki" /> | <img src="docs/media/preflight-warnings.png" alt="Queue Preflight Warnings" /> | <img src="docs/media/light-theme.png" alt="Light Theme" /> |
+| Hugging Face LoRAs &amp; Compatibility | Output History &amp; One-Click Restore | In-App Knowledge Base | Hardware Preflight Warnings | Light Theme |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="docs/media/hf-loras.png" alt="Hugging Face LoRAs Tab and Simple Tuning LoRA Stacking" /> | <img src="docs/media/outputs-history.png" alt="Retained Output History and References" /> | <img src="docs/media/knowledge-base.png" alt="Knowledge Base Wiki" /> | <img src="docs/media/preflight-warnings.png" alt="Queue Preflight Warnings" /> | <img src="docs/media/light-theme.png" alt="Light Theme" /> |
 
 </details>
 
@@ -76,8 +76,10 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 ## Supported Models
 
 <details>
-<summary><strong>Browse Supported Models</strong> (Image, Video, Audio &amp; Local LLMs)</summary>
+<summary><strong>Browse Supported Models</strong> (Image, Video, Audio, Local LLMs &amp; Multi-LoRA Adapters)</summary>
 <br />
+
+> **LoRA &amp; LoKr Support:** Multi-LoRA stacking (with per-LoRA strength sliders, multi-file weight selectors, and automatic unquoted trigger words) is supported across all 16 Diffusers LoRA-capable image and video adapters (`FLUX.2-klein`, `FLUX.2-dev`, `FLUX.1` / `Kontext`, `Ideogram 4.6`, `Qwen-Image` / `2.1` / `Edit`, `Z-Image`, `HiDream-I1`, `SDXL`, `SD 3.5`, `SD 1.5`, `Wan 2.2`, `MiniMax-H3`, `LTX-2` / `LTX-Video`, `HunyuanVideo` v1, and `CogVideoX`).
 
 ### Image
 
@@ -176,10 +178,11 @@ Once connected, model lists, hardware checks, prompt expansion, and your working
 ## Troubleshooting &amp; FAQ
 
 <details>
-<summary><strong>Common Questions (Gated Models, VRAM Offload, Linux Display, LAN Firewalls)</strong></summary>
+<summary><strong>Common Questions (Gated Models, LoRAs &amp; Black Images, VRAM Offload, Linux Display, LAN Firewalls)</strong></summary>
 <br />
 
 - **Gated Hugging Face models (e.g. Ideogram 4.6, FLUX.2):** Accept the model license on huggingface.co, then click **Sign in with Hugging Face** in the **HF** sidebar drawer (or expand **Or paste token** to use a Fine-Grained Read token).
+- **Adding custom local LoRAs &amp; troubleshooting black images:** Place custom `.safetensors` LoRAs under `$HF_HOME/hub/models--<namespace>--<name>/snapshots/local/` (with an optional `.ligma-lora-meta.json` containing `base_model` and `trigger_words`) and click **Refresh** in **HF → LoRAs**. If a LoRA generation ever produces a black image, verify `bfloat16` precision in `System Config`, lower stacked LoRA strengths (e.g. `0.5`–`0.8` on 4-step distilled models), or open the in-app **Knowledge Base → LoRA Adapters, Custom LoRAs &amp; Troubleshooting** guide.
 - **Running on 12–16 GB VRAM GPUs:** Keep **Offload Mode** set to *Sequential CPU Offload* or *Group Leaf Offload* in `System Config`, and enable *4-bit NF4* quantization for large models like Ideogram 4.6. The Queue Preflight dialog flags unsafe combinations before a run starts.
 - **Linux windowed startup error (`libxkbcommon` / `wayland`):** Install `libxkbcommon` and `wayland`; headless `--snap` and `--tree` runs require no display server.
 - **LAN server not discovered automatically:** Verify both machines are on the same subnet and that TCP `47820` + UDP `47821` are open, or add `<server-ip>:47820` manually in **Settings → Client / Server Networking**.
