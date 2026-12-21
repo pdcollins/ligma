@@ -2103,6 +2103,20 @@ pub struct OutputRecord {
     pub provenance_blobs: Vec<ProvenanceBlob>,
 }
 
+impl OutputRecord {
+    /// Returns `true` when this output relied on an upstream work-item chain (captured upstream
+    /// snapshots or any `WorkInput::WorkItemOutput` input reference).
+    pub fn has_work_item_chain(&self) -> bool {
+        !self.upstream_snapshots.is_empty()
+            || self
+                .work_item_snapshot
+                .inputs
+                .iter()
+                .chain(self.work_item_snapshot.audio.inputs.iter())
+                .any(|inp| matches!(inp, WorkInput::WorkItemOutput { .. }))
+    }
+}
+
 impl Default for OutputRecord {
     fn default() -> Self {
         Self {

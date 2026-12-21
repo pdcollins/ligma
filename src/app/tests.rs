@@ -843,10 +843,9 @@ fn references_dropdown_pending_preview_output_restore_clear_and_disk_sizes_work(
         .project
         .work_items
         .len();
-    // With default RestoreBehavior::Ask, restoring opens the restore mode dialog.
+    // Standalone output (no upstream work-item chain) restores immediately without a dialog.
     rt.state.restore_work_item_from_output(rec.id.clone());
-    assert!(rt.state.restore_output_modal.is_some());
-    rt.state.execute_restore_from_output(rec.id, false, false);
+    assert!(rt.state.restore_output_modal.is_none());
     let after = rt
         .state
         .active_project
@@ -856,6 +855,27 @@ fn references_dropdown_pending_preview_output_restore_clear_and_disk_sizes_work(
         .work_items
         .len();
     assert_eq!(after, before + 1);
+
+    // Chained output (relies on an upstream work item) DOES present the restore mode dialog.
+    let chained_rec = {
+        let proj = &mut rt.state.active_project.as_mut().unwrap().project;
+        let up_snap = proj.work_items[0].clone();
+        let mut child_snap = WorkItem::new_video("vid-chain-snap", "Chained Clip");
+        child_snap.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: up_snap.id.clone(),
+            role: InputRole::FirstFrame,
+        });
+        proj.record_output(
+            "outputs/vid-chain-snap.mp4".to_owned(),
+            1024,
+            child_snap,
+            vec![up_snap],
+        )
+    };
+    rt.state
+        .restore_work_item_from_output(chained_rec.id.clone());
+    assert!(rt.state.restore_output_modal.is_some());
+    rt.state.restore_output_modal = None;
     // Collapse expanded items so the OUTPUTS section is visible without scrolling.
     rt.state.expanded_items.clear();
     rt.state.work_items_collapsed = true;
@@ -1157,7 +1177,7 @@ fn uuid_provenance_output_rename_drag_drop_and_preview_lru_work() {
     assert_eq!(plan.len(), 2);
     assert_eq!(plan[1].resolved_inputs[0].path, "outputs/golden_final.png");
 
-    // 3. Restore work item from immutable provenance bundle -> opens restore dialog by default, then restores!
+    // 3. Standalone work item restores immediately from its immutable provenance bundle (no dialog).
     let before_count = state
         .active_project
         .as_ref()
@@ -1166,8 +1186,7 @@ fn uuid_provenance_output_rename_drag_drop_and_preview_lru_work() {
         .work_items
         .len();
     state.restore_work_item_from_output(rec.id.clone());
-    assert!(state.restore_output_modal.is_some());
-    state.execute_restore_from_output(rec.id.clone(), false, false);
+    assert!(state.restore_output_modal.is_none());
     let proj = &state.active_project.as_ref().unwrap().project;
     assert_eq!(proj.work_items.len(), before_count + 1);
     let restored = proj.work_items.last().unwrap();
@@ -3234,13 +3253,11 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
         42
     );
 
-    // Restoring a variation output opens the restore dialog and creates a new work item with that exact winning seed.
+    // Restoring a standalone variation output restores immediately with that exact winning seed (no dialog).
     let winning_rec_id = history[1].id.clone();
     rt.state
         .restore_work_item_from_output(winning_rec_id.clone());
-    assert!(rt.state.restore_output_modal.is_some());
-    rt.state
-        .execute_restore_from_output(winning_rec_id, true, false);
+    assert!(rt.state.restore_output_modal.is_none());
     let items_after = &rt.state.active_project.as_ref().unwrap().project.work_items;
     assert_eq!(items_after.len(), 3);
     assert_eq!(items_after[2].tuning.seed, 22222);

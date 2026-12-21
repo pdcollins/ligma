@@ -927,6 +927,16 @@ impl State {
 
     pub(crate) fn restore_work_item_from_output(&mut self, record_id: String) {
         self.context_menu = None;
+        // Standalone outputs (no upstream work-item chain) restore immediately without a dialog.
+        let has_chain = self
+            .active_project
+            .as_ref()
+            .and_then(|h| h.project.output_record_by_id(&record_id))
+            .is_some_and(crate::project::OutputRecord::has_work_item_chain);
+        if !has_chain {
+            self.execute_restore_from_output(record_id, false, false);
+            return;
+        }
         match self.config.restore_behavior {
             RestoreBehavior::EntireChain => {
                 self.execute_restore_from_output(record_id, false, false);
