@@ -2203,7 +2203,7 @@ fn lora_stack_section(
         let auto_toggle = tip(
             el().key(format!("wi-lora-trigger-auto-{idx}"))
                 .role("switch")
-                .label(format!("Auto-include trigger for LoRA {}", idx + 1))
+                .label(format!("Auto-add trigger for LoRA {}", idx + 1))
                 .checked(auto_on)
                 .focusable(true)
                 .cursor(Cursor::Pointer)
@@ -2236,12 +2236,12 @@ fn lora_stack_section(
                     });
                 })
                 .child(
-                    text(if auto_on { "Auto" } else { "Manual" })
+                    text(if auto_on { "Add" } else { "Off" })
                         .font(type_::MONO_CAPTION)
                         .color(if auto_on { accent } else { t.text_secondary }),
                 ),
             tips,
-            "When Auto is on, this unquoted trigger phrase is preserved verbatim during Prompt Expansion and automatically prepended at generation time unless already present in your prompt (never quoted so text-rendering models won't paint it as signage).",
+            "Add (ON): automatically keeps this unquoted trigger phrase during Prompt Expansion and prepends it at generation time unless already present in your prompt (without modifying your saved Prompt). Off: ignores this field so you can type the trigger into your prompt yourself or leave it out.",
         );
 
         let trigger_row = tip(
@@ -2285,7 +2285,7 @@ fn lora_stack_section(
                 )
                 .child(auto_toggle),
             tips,
-            "LoRA activation keyword/phrase (auto-filled from README.md if declared, or type your own). Kept unquoted and automatically applied when Auto is enabled.",
+            "Editable LoRA trigger phrase (pre-filled from metadata if available, or type your own). Set the toggle to Add to automatically include it unquoted at generation time, or Off to keep it as a saved note only.",
         );
         card = card.child(trigger_row);
 
