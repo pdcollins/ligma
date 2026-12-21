@@ -17,10 +17,10 @@ use crate::project;
 use crate::ui::widgets::{field_input, primary_button, secondary_button, secondary_button_tx, tip};
 use crate::workspace::TreeSelection;
 use crate::{
-    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteOutputConfirmState,
-    DeleteProjectConfirmState, DeleteWorkItemConfirmState, GenerateVariationsModalState,
-    ModelChangeConfirmState, PreflightPromptState, RenameOutputSource, RestoreOutputModalState,
-    State, default_projects_parent_dir,
+    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteHfVariantConfirmState,
+    DeleteOutputConfirmState, DeleteProjectConfirmState, DeleteWorkItemConfirmState,
+    GenerateVariationsModalState, ModelChangeConfirmState, PreflightPromptState,
+    RenameOutputSource, RestoreOutputModalState, State, default_projects_parent_dir,
 };
 
 pub(crate) fn delete_project_confirm_modal(
@@ -1067,6 +1067,8 @@ pub(crate) fn context_menu_overlay(
             cached_model,
         } => {
             let repo_open = repo_id.clone();
+            let repo_inspect = repo_id.clone();
+            let is_cached_ctx = cached_model.is_some();
             let mut c = col()
                 .key("hf-model-context-menu")
                 .w(menu_w)
@@ -1078,6 +1080,20 @@ pub(crate) fn context_menu_overlay(
                 .shadow(6.0, 18.0, t.shadow)
                 .absolute(left, top)
                 .child(context_menu_item(
+                    "ctx-hf-inspect-variants",
+                    "Inspect Variants & Sizes",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.context_menu = None;
+                        if is_cached_ctx {
+                            s.inspect_cached_hf_repo_variants(repo_inspect.clone());
+                        } else {
+                            s.toggle_expand_hf_repo(repo_inspect.clone());
+                        }
+                    },
+                ))
+                .child(context_menu_item(
                     "ctx-hf-show-browser",
                     "Show in Browser",
                     accent,
@@ -1087,7 +1103,7 @@ pub(crate) fn context_menu_overlay(
             if let Some(model) = cached_model.clone() {
                 c = c.child(hairline(t.separator)).child(context_menu_item(
                     "ctx-hf-delete-cache",
-                    "Delete from Model Cache...",
+                    "Delete Entire Repo from Cache...",
                     danger,
                     danger.alpha(0.18),
                     move |s| {
@@ -1390,6 +1406,109 @@ pub(crate) fn hf_delete_confirm_modal(
         );
 
     el().key("hf-delete-modal-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 145))
+        .child(dialog)
+}
+
+pub(crate) fn hf_delete_variant_confirm_modal(
+    req: &DeleteHfVariantConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let req_to_delete = req.clone();
+    let size_label = cache::format_bytes(req.size_bytes);
+    let remaining_variants = req.model.gguf_variants.len().saturating_sub(1);
+    let extra_note = if remaining_variants == 0 {
+        "This is the last cached quantization in this repository, so the repository folder will also be removed."
+            .to_owned()
+    } else {
+        format!(
+            "Other cached quantization(s) ({remaining_variants} remaining) and Vision mmproj files in {} will be kept intact.",
+            req.model.repo_id
+        )
+    };
+
+    let dialog = col()
+        .key("hf-delete-variant-modal")
+        .w(440.0)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(
+            text(format!("Delete variant {}?", req.variant_label))
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "Remove {} ({}, {} file(s)) from {} in your local Hugging Face cache?",
+                req.variant_label,
+                size_label,
+                req.files.len(),
+                req.model.repo_id
+            ))
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            text(extra_note)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Esc to cancel")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(secondary_button(
+                            "hf-delete-variant-cancel",
+                            "Cancel",
+                            t,
+                            accent,
+                            |s: &mut State| s.hf_confirm_delete_variant = None,
+                        ))
+                        .child(
+                            el().key("hf-delete-variant-confirm")
+                                .role("button")
+                                .label("Confirm delete variant")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(12.0)
+                                .py(6.0)
+                                .radius(radius::SM)
+                                .center()
+                                .fill(danger)
+                                .hover_fill(danger.mix(Color::WHITE, 0.14))
+                                .press_fill(danger.mix(Color::BLACK, 0.14))
+                                .motion(motion::SNAPPY)
+                                .on_press(move |s: &mut State| {
+                                    s.spawn_delete_hf_variant(req_to_delete.clone());
+                                })
+                                .child(text("Delete Variant").font(type_::LABEL).color(t.knob)),
+                        ),
+                ),
+        );
+
+    el().key("hf-delete-variant-modal-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()

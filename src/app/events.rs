@@ -825,12 +825,58 @@ impl State {
             }
             AppEvent::HfModelDeleted(Ok(repo_id)) => {
                 self.hf_cached_models.retain(|m| m.repo_id != repo_id);
+                self.hf_expanded_cached_repos.remove(&repo_id);
+                if self.hf_inspected_cached_repo.as_deref() == Some(repo_id.as_str()) {
+                    self.hf_inspected_cached_repo = None;
+                }
                 self.status_text = format!("Deleted cached model: {repo_id}");
                 self.spawn_scan_hf_cache();
                 true
             }
             AppEvent::HfModelDeleted(Err(err)) => {
                 self.status_text = format!("Delete model failed: {err}");
+                true
+            }
+            AppEvent::HfVariantDeleted {
+                repo_id,
+                variant_label,
+                result: Ok(removed_repo),
+            } => {
+                if removed_repo {
+                    self.hf_cached_models.retain(|m| m.repo_id != repo_id);
+                    self.hf_expanded_cached_repos.remove(&repo_id);
+                }
+                self.status_text = format!("Deleted cached variant: {repo_id} · {variant_label}");
+                self.spawn_scan_hf_cache();
+                true
+            }
+            AppEvent::HfVariantDeleted {
+                repo_id,
+                variant_label,
+                result: Err(err),
+            } => {
+                self.status_text =
+                    format!("Delete variant failed ({repo_id} · {variant_label}): {err}");
+                true
+            }
+            AppEvent::HfManifestFetched { repo_id, result } => {
+                match result {
+                    Ok(manifest) => {
+                        let count = manifest.variants.len();
+                        let total = crate::hf::cache::format_bytes(manifest.total_repo_bytes);
+                        self.hf_manifests
+                            .insert(repo_id.clone(), crate::RepoManifestState::Ready(manifest));
+                        self.status_text =
+                            format!("Inspected {repo_id}: {count} variant(s), {total} total");
+                    }
+                    Err(err) => {
+                        self.hf_manifests.insert(
+                            repo_id.clone(),
+                            crate::RepoManifestState::Error(err.clone()),
+                        );
+                        self.status_text = format!("Failed inspecting {repo_id}: {err}");
+                    }
+                }
                 true
             }
             AppEvent::HfDownload(ev) => match ev {

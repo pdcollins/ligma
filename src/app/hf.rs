@@ -3,8 +3,9 @@ use std::sync::atomic::AtomicBool;
 
 use crate::hf::auth::{self, HfAuthState, TokenSource};
 use crate::hf::cache::{self, CachedModel};
-use crate::hf::hub::{self, DownloadEvent, DownloadState};
-use crate::{AppEvent, State};
+use crate::hf::hub::{self, DownloadEvent, DownloadSelection, DownloadState};
+use crate::hf::variants::{RepoManifest, RepoVariant};
+use crate::{AppEvent, DeleteHfVariantConfirmState, RepoManifestState, State};
 
 impl State {
     pub(crate) fn spawn_check_hf_auth(&mut self) {
@@ -197,16 +198,165 @@ impl State {
         });
     }
 
+    pub(crate) fn spawn_delete_hf_variant(&mut self, req: DeleteHfVariantConfirmState) {
+        self.hf_confirm_delete_variant = None;
+        let repo_id = req.model.repo_id.clone();
+        let variant_label = req.variant_label.clone();
+        self.status_text = format!("Deleting {repo_id} · {variant_label}...");
+        let Some(waker) = self.waker.clone() else {
+            if let Some(m) = self
+                .hf_cached_models
+                .iter_mut()
+                .find(|m| m.repo_id == repo_id)
+            {
+                m.gguf_variants.retain(|v| v.label != variant_label);
+                m.gguf_files.retain(|f| !req.files.contains(f));
+                m.cached_weight_files.retain(|f| !req.files.contains(f));
+                m.size_bytes = m.size_bytes.saturating_sub(req.size_bytes);
+                if m.gguf_variants.is_empty() && m.gguf_files.is_empty() {
+                    self.hf_cached_models.retain(|c| c.repo_id != repo_id);
+                }
+            }
+            self.status_text = format!("Deleted cached variant: {repo_id} · {variant_label}");
+            return;
+        };
+        let hub_dir = cache::resolve_hf_hub_dir(self.config.hf_cache_dir.as_deref());
+        let model_path = req.model.path;
+        let files = req.files;
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("hf-variant-delete", move || {
+            let res = cache::delete_cached_gguf_variant(&hub_dir, &model_path, &files)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::HfVariantDeleted {
+                repo_id,
+                variant_label,
+                result: res,
+            });
+            waker();
+        });
+    }
+
+    pub(crate) fn toggle_expand_hf_repo(&mut self, repo_id: String) {
+        if self.hf_expanded_repo.as_deref() == Some(repo_id.as_str()) {
+            self.hf_expanded_repo = None;
+            return;
+        }
+        self.hf_expanded_repo = Some(repo_id.clone());
+        self.hf_variant_bucket_filter = None;
+        self.hf_include_mmproj = true;
+        self.hf_selected_mmproj_idx = 0;
+        self.ensure_hf_manifest_loaded(&repo_id, false);
+    }
+
+    pub(crate) fn inspect_cached_hf_repo_variants(&mut self, repo_id: String) {
+        self.hf_inspected_cached_repo = Some(repo_id.clone());
+        self.hf_expanded_repo = Some(repo_id.clone());
+        self.hf_variant_bucket_filter = None;
+        self.hf_include_mmproj = true;
+        self.hf_selected_mmproj_idx = 0;
+        self.ensure_hf_manifest_loaded(&repo_id, false);
+    }
+
+    pub(crate) fn ensure_hf_manifest_loaded(&mut self, repo_id: &str, force: bool) {
+        if !force
+            && matches!(
+                self.hf_manifests.get(repo_id),
+                Some(RepoManifestState::Loading | RepoManifestState::Ready(_))
+            )
+        {
+            return;
+        }
+        self.hf_manifests
+            .insert(repo_id.to_owned(), RepoManifestState::Loading);
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let repo = repo_id.to_owned();
+        let _ = rune::task::spawn("hf-manifest-fetch", move || {
+            let store = rune::credentials::Credentials::system();
+            let token = auth::resolve_token(&store).map(|(t, _)| t);
+            let res = hub::fetch_repo_manifest(&repo, token.as_deref()).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::HfManifestFetched {
+                repo_id: repo,
+                result: res,
+            });
+            waker();
+        });
+    }
+
+    /// Builds a targeted `DownloadSelection` for a chosen `RepoVariant` (attaching optional
+    /// companion Vision `mmproj` and tiny root metadata files for GGUF repos).
+    pub(crate) fn build_variant_download_selection(
+        &self,
+        manifest: &RepoManifest,
+        variant: &RepoVariant,
+    ) -> DownloadSelection {
+        if variant.kind == crate::hf::variants::RepoVariantKind::FullRepo {
+            return DownloadSelection::FullRepo;
+        }
+        let mut files = variant.files.clone();
+        let mut total_bytes = variant.size_bytes;
+        let mut label = variant.label.clone();
+
+        if manifest.is_gguf_repo {
+            if self.hf_include_mmproj
+                && let Some(mm) = manifest
+                    .mmproj_options
+                    .get(self.hf_selected_mmproj_idx)
+                    .or_else(|| manifest.mmproj_options.first())
+            {
+                if !files.contains(&mm.path) {
+                    files.push(mm.path.clone());
+                    total_bytes = total_bytes.saturating_add(mm.size_bytes);
+                }
+                label = format!("{label} + mmproj");
+            }
+            for meta in &manifest.metadata_files {
+                if !files.contains(&meta.path) {
+                    files.push(meta.path.clone());
+                    total_bytes = total_bytes.saturating_add(meta.size_bytes);
+                }
+            }
+        }
+
+        DownloadSelection::Files {
+            variant_label: label,
+            files,
+            exclude_globs: variant.exclude_globs.clone(),
+            total_bytes: Some(total_bytes),
+        }
+    }
+
     pub(crate) fn spawn_hf_download(&mut self, repo_id: String) {
+        let selection = self
+            .hf_last_download_selection
+            .get(&repo_id)
+            .cloned()
+            .unwrap_or(DownloadSelection::FullRepo);
+        self.spawn_hf_download_selection(repo_id, selection);
+    }
+
+    pub(crate) fn spawn_hf_download_selection(
+        &mut self,
+        repo_id: String,
+        selection: DownloadSelection,
+    ) {
         if self.hf_download.is_downloading() {
             self.status_text = "A model download is already in progress".to_owned();
             return;
         }
+        self.hf_last_download_selection
+            .insert(repo_id.clone(), selection.clone());
+
         let cancel = Arc::new(AtomicBool::new(false));
-        let detail = format!("Downloading {repo_id}...");
+        let display = selection.display_title(&repo_id);
+        let detail = format!("Downloading {display}...");
+        let variant_label = selection.variant_label().map(str::to_owned);
         self.status_text = detail.clone();
         self.hf_download = DownloadState::Downloading {
             repo_id: repo_id.clone(),
+            variant_label,
             detail,
             progress: Some(0.0),
             cancel: cancel.clone(),
@@ -226,6 +376,7 @@ impl State {
 
             let res = hub::download_model_to_cache(
                 &repo_id,
+                &selection,
                 override_dir.as_deref(),
                 token.as_deref(),
                 &cancel,
@@ -263,15 +414,44 @@ impl State {
         }
     }
 
-    pub(crate) fn is_model_cached(&self, repo_id: &str) -> bool {
-        self.hf_cached_models
-            .iter()
-            .any(|m| m.repo_id == repo_id && !m.incomplete)
-    }
-
     pub(crate) fn is_model_incomplete(&self, repo_id: &str) -> bool {
         self.hf_cached_models
             .iter()
             .any(|m| m.repo_id == repo_id && m.incomplete)
+    }
+
+    pub(crate) fn cached_model_for(&self, repo_id: &str) -> Option<&CachedModel> {
+        self.hf_cached_models
+            .iter()
+            .find(|m| m.repo_id.eq_ignore_ascii_case(repo_id))
+    }
+
+    /// Returns `(weight_cached, mmproj_missing)` for a specific `RepoVariant` in `manifest`.
+    pub(crate) fn variant_cache_status(
+        &self,
+        manifest: &RepoManifest,
+        variant: &RepoVariant,
+    ) -> (bool, bool) {
+        let Some(cached) = self.cached_model_for(&manifest.repo_id) else {
+            return (false, false);
+        };
+        let weight_cached = match variant.kind {
+            crate::hf::variants::RepoVariantKind::FullRepo => !cached.incomplete,
+            crate::hf::variants::RepoVariantKind::Gguf
+            | crate::hf::variants::RepoVariantKind::DiffusersProfile => {
+                cached.has_all_weight_files(&variant.files)
+            }
+        };
+        if !weight_cached {
+            return (false, false);
+        }
+        let mmproj_missing = manifest.is_gguf_repo
+            && self.hf_include_mmproj
+            && manifest
+                .mmproj_options
+                .get(self.hf_selected_mmproj_idx)
+                .or_else(|| manifest.mmproj_options.first())
+                .is_some_and(|mm| !cached.mmproj_files.iter().any(|c| c.path == mm.path));
+        (true, mmproj_missing)
     }
 }

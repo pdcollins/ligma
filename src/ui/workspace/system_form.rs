@@ -177,9 +177,10 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
         ));
     }
 
-    let selected_llm_ggufs: Vec<(String, String, String)> = eff_models
+    let selected_llm_model = eff_models
         .iter()
-        .find(|m| m.repo_id == sys.local_llm.model_id)
+        .find(|m| m.repo_id == sys.local_llm.model_id);
+    let selected_llm_ggufs: Vec<(String, String, String)> = selected_llm_model
         .map(|m| {
             let mut v = vec![(
                 String::new(),
@@ -187,9 +188,10 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                 "Automatically picks the first valid .gguf model shard in the cached snapshot (ignoring mmproj files).".to_owned(),
             )];
             v.extend(m.gguf_files.iter().map(|f| {
+                let label = m.format_gguf_option_label(f);
                 (
                     f.clone(),
-                    f.clone(),
+                    label,
                     format!("Use quantization file `{f}` with llama-server (higher Q number = better quality, more VRAM/RAM)."),
                 )
             }));
@@ -463,7 +465,12 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
             let cur_gguf = sys
                 .local_llm
                 .gguf_file
-                .clone()
+                .as_deref()
+                .map(|f| {
+                    selected_llm_model
+                        .map(|m| m.format_gguf_option_label(f))
+                        .unwrap_or_else(|| crate::hf::variants::friendly_gguf_label(f))
+                })
                 .unwrap_or_else(|| "Auto-select first GGUF".to_owned());
             form = form.child(simple_dropdown(
                 "sys-llm-gguf",
@@ -691,10 +698,11 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
             "Download a vision-capable GGUF model (e.g. Qwen2.5-VL / Qwen3-VL / Gemma-3 with mmproj) from the Hugging Face menu".to_owned(),
         ));
     }
-    let selected_vision_ggufs: Vec<(String, String, String)> = s
+    let selected_vision_model = s
         .effective_cached_models()
         .iter()
-        .find(|m| m.repo_id == sys.vision_llm.model_id)
+        .find(|m| m.repo_id == sys.vision_llm.model_id);
+    let selected_vision_ggufs: Vec<(String, String, String)> = selected_vision_model
         .map(|m| {
             let mut opts = vec![(
                 String::new(),
@@ -704,7 +712,8 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
             )];
             for f in &m.gguf_files {
                 if !f.to_ascii_lowercase().contains("mmproj") {
-                    opts.push((f.clone(), f.clone(), format!("Use quantization file {f}")));
+                    let label = m.format_gguf_option_label(f);
+                    opts.push((f.clone(), label, format!("Use quantization file `{f}`")));
                 }
             }
             opts
@@ -784,7 +793,12 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
             let cur_v_gguf = sys
                 .vision_llm
                 .gguf_file
-                .clone()
+                .as_deref()
+                .map(|f| {
+                    selected_vision_model
+                        .map(|m| m.format_gguf_option_label(f))
+                        .unwrap_or_else(|| crate::hf::variants::friendly_gguf_label(f))
+                })
                 .unwrap_or_else(|| "Auto-select first GGUF".to_owned());
             form = form.child(simple_dropdown(
                 "sys-vision-llm-gguf",

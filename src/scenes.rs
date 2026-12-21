@@ -11,9 +11,10 @@ use crate::hardware::{
     self, HardwareProfile, PreflightWarning, SystemUsageSnapshot, WarningSeverity,
 };
 use crate::hf::auth::{HfAuthState, TokenSource};
-use crate::hf::cache::{CachedModel, ModelCategory};
+use crate::hf::cache::{CachedGgufVariant, CachedModel, ModelCategory};
 use crate::hf::hub::{DownloadState, HubModelResult};
 use crate::hf::suggested::SuggestedTierFilter;
+use crate::hf::variants::{RepoFileEntry, build_repo_manifest};
 use crate::network::{self, JobPhase, LanSetupReport, QueuedJobSummary, ServerInfo};
 use crate::project::{InputRole, OffloadMode, Project, ProjectHandle, WorkInput, WorkItem};
 use crate::queue::WorkItemRunState;
@@ -166,7 +167,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         demo_cat_preview(s, "outputs/orange-cat.png");
         s.system_usage = demo_usage(16.0, 15_360, 65_536, Some((18.0, 4_096, 12_288)));
         s.active_menu = Some(MenuTab::HuggingFace);
-        s.drawer_width = 360.0;
+        s.drawer_width = 440.0;
         s.hf_auth = HfAuthState::SignedIn {
             username: "studio-user".to_owned(),
             source: TokenSource::CachedFile,
@@ -180,6 +181,15 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/qwen3-8b"),
                 gguf_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
+                gguf_variants: vec![CachedGgufVariant {
+                    label: "Q4_K_M".to_owned(),
+                    primary_file: "Qwen3-8B-Q4_K_M.gguf".to_owned(),
+                    files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
+                    size_bytes: 5_030_000_000,
+                    incomplete: false,
+                }],
+                mmproj_files: Vec::new(),
+                cached_weight_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
                 supported: true,
                 detected_adapter: None,
                 supported_categories: Vec::new(),
@@ -192,6 +202,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/flux2"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
                 supported_categories: Vec::new(),
@@ -204,6 +217,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/wan22"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
                 supported_categories: Vec::new(),
@@ -216,6 +232,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/minimax-h3"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::MiniMaxH3),
                 supported_categories: vec![
@@ -231,38 +250,97 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/audioldm2"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
                 supported_categories: Vec::new(),
                 incomplete: false,
             },
         ];
-        s.hf_search_input.text = "flux".to_owned();
+        let gib: u64 = 1024 * 1024 * 1024;
+        let qwen_demo_repo = "Qwen/Qwen3-30B-A3B-GGUF";
+        let qwen_manifest = build_repo_manifest(
+            qwen_demo_repo,
+            &[
+                RepoFileEntry {
+                    path: "config.json".to_owned(),
+                    size_bytes: 1_536,
+                },
+                RepoFileEntry {
+                    path: "mmproj-BF16.gguf".to_owned(),
+                    size_bytes: 1_180_000_000,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-IQ2_XS.gguf".to_owned(),
+                    size_bytes: 9 * gib,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-IQ3_XXS.gguf".to_owned(),
+                    size_bytes: 13 * gib,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
+                    size_bytes: 10 * gib,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-UD-Q4_K_M-00002-of-00002.gguf".to_owned(),
+                    size_bytes: 8 * gib,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-Q5_K_M.gguf".to_owned(),
+                    size_bytes: 22 * gib,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-Q6_K.gguf".to_owned(),
+                    size_bytes: 25 * gib,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-Q8_0.gguf".to_owned(),
+                    size_bytes: 33 * gib,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-BF16-00001-of-00002.gguf".to_owned(),
+                    size_bytes: 32 * gib,
+                },
+                RepoFileEntry {
+                    path: "Qwen3-30B-A3B-BF16-00002-of-00002.gguf".to_owned(),
+                    size_bytes: 30 * gib,
+                },
+            ],
+        );
+        s.hf_manifests.insert(
+            qwen_demo_repo.to_owned(),
+            crate::RepoManifestState::Ready(qwen_manifest),
+        );
+        s.hf_expanded_repo = Some(qwen_demo_repo.to_owned());
+        s.hf_search_input.text = "qwen3 gguf".to_owned();
         s.hf_search_results = vec![
+            HubModelResult {
+                repo_id: qwen_demo_repo.to_owned(),
+                pipeline_tag: Some("text-generation".to_owned()),
+                category: ModelCategory::LocalInference,
+                downloads: 92_400,
+                likes: 2_310,
+                gated: false,
+                supported: true,
+                supported_categories: vec![ModelCategory::LocalInference],
+            },
             HubModelResult {
                 repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
                 pipeline_tag: Some("text-to-image".to_owned()),
                 category: ModelCategory::ImageGeneration,
-                downloads: 68000,
-                likes: 1400,
+                downloads: 68_000,
+                likes: 1_400,
                 gated: false,
-                supported: true,
-                supported_categories: vec![ModelCategory::ImageGeneration],
-            },
-            HubModelResult {
-                repo_id: "black-forest-labs/FLUX.1-Kontext-dev".to_owned(),
-                pipeline_tag: Some("image-to-image".to_owned()),
-                category: ModelCategory::ImageGeneration,
-                downloads: 54000,
-                likes: 1120,
-                gated: true,
                 supported: true,
                 supported_categories: vec![ModelCategory::ImageGeneration],
             },
         ];
         s.hardware =
             crate::hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536);
-        s.status_text = "HF cache: 5 models found".to_owned();
+        s.status_text = "Inspected Qwen/Qwen3-30B-A3B-GGUF: 7 variants, 183.1 GB total".to_owned();
     }),
     ("hf-suggested", |s| {
         let proj = demo_orange_cat_project();
@@ -275,7 +353,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         demo_cat_preview(s, "outputs/orange-cat.png");
         s.system_usage = demo_usage(14.0, 14_336, 65_536, Some((12.0, 2_048, 12_288)));
         s.active_menu = Some(MenuTab::HuggingFace);
-        s.drawer_width = 360.0;
+        s.drawer_width = 440.0;
         s.hardware =
             crate::hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536);
         s.hf_suggested_filter = SuggestedTierFilter::Auto;
@@ -284,7 +362,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
     ("hf-scanning", |s| {
         s.active_menu = Some(MenuTab::HuggingFace);
         s.hf_cache_scanning = true;
-        s.drawer_width = 400.0;
+        s.drawer_width = 440.0;
         s.hf_cached_models = vec![CachedModel {
             repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
             category: ModelCategory::ImageGeneration,
@@ -292,18 +370,22 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             snapshot_count: 1,
             path: PathBuf::from("/cache/flux2"),
             gguf_files: Vec::new(),
+            gguf_variants: Vec::new(),
+            mmproj_files: Vec::new(),
+            cached_weight_files: Vec::new(),
             supported: true,
             detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
             supported_categories: Vec::new(),
             incomplete: false,
         }];
         s.hf_download = DownloadState::Downloading {
-            repo_id: "ideogram-ai/Ideogram-4.6-dev".to_owned(),
-            detail: "Downloading ideogram-ai/Ideogram-4.6-dev (4/12)".to_owned(),
+            repo_id: "Qwen/Qwen3-30B-A3B-GGUF".to_owned(),
+            variant_label: Some("UD-Q4_K_M".to_owned()),
+            detail: "Downloading Qwen3-30B-A3B-GGUF · UD-Q4_K_M (11.2 / 18.0 GB, 62%)".to_owned(),
             progress: Some(0.62),
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        s.status_text = "Downloading ideogram-ai/Ideogram-4.6-dev (62%)".to_owned();
+        s.status_text = "Downloading Qwen3-30B-A3B-GGUF · UD-Q4_K_M (62%)".to_owned();
     }),
     ("light", |s| {
         s.config.dark_mode = false;
@@ -336,6 +418,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/qwen3-8b"),
                 gguf_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: None,
                 supported_categories: Vec::new(),
@@ -348,6 +433,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/flux2"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
                 supported_categories: Vec::new(),
@@ -360,6 +448,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/wan22"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
                 supported_categories: Vec::new(),
@@ -372,6 +463,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/audioldm2"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
                 supported_categories: Vec::new(),
@@ -415,6 +509,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/wan22"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Wan22),
                 supported_categories: Vec::new(),
@@ -427,6 +524,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/audioldm2"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::AudioLdm2),
                 supported_categories: Vec::new(),
@@ -439,6 +539,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 snapshot_count: 1,
                 path: PathBuf::from("/cache/musicgen"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::MusicGen),
                 supported_categories: Vec::new(),
@@ -474,6 +577,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             snapshot_count: 1,
             path: PathBuf::from("/cache/qwen3-8b"),
             gguf_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
+            gguf_variants: Vec::new(),
+            mmproj_files: Vec::new(),
+            cached_weight_files: Vec::new(),
             supported: true,
             detected_adapter: None,
             supported_categories: Vec::new(),

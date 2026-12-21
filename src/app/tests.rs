@@ -251,6 +251,9 @@ fn hf_menu_toggles_and_clears_token_on_submit() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/flux"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
                 supported_categories: Vec::new(),
@@ -340,19 +343,197 @@ fn hf_search_filters_and_download_lifecycle_work() {
     assert!(rt.find("hf-result-0").is_some());
     assert!(rt.find("hf-result-1").is_none());
 
-    let (dx, dy) = rt.find("hf-download-0").unwrap();
-    rt.pointer_down(dx, dy);
-    rt.pointer_up(dx, dy);
-    rt.frame(1.0 / 60.0);
+    // Clicking the model expands the inline variant inspector (loading state first).
+    rt.click("hf-result-toggle-0");
+    assert_eq!(
+        rt.state.hf_expanded_repo.as_deref(),
+        Some("Wan-AI/Wan2.2-TI2V-5B-Diffusers")
+    );
+    assert!(rt.find("hf-variant-inspector").is_some());
+
+    // Simulate HF tree manifest arrival -> exact size & Download button appear.
+    let manifest = crate::hf::variants::build_repo_manifest(
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        &[
+            crate::hf::variants::RepoFileEntry {
+                path: "model_index.json".to_owned(),
+                size_bytes: 512,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "transformer/diffusion_pytorch_model.safetensors".to_owned(),
+                size_bytes: 11_000_000_000,
+            },
+        ],
+    );
+    rt.state.apply_event(AppEvent::HfManifestFetched {
+        repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+        result: Ok(manifest),
+    });
+    // Trigger a frame rebuild (direct `rt.state` edits don't flag Rune dirty without an input).
+    rt.click("hf-result-toggle-0");
+    rt.click("hf-result-toggle-0");
+
+    rt.click("hf-variant-get-0");
     assert!(rt.state.hf_download.is_downloading());
     assert!(rt.find("hf-download-cancel").is_some());
 
-    let (cx, cy) = rt.find("hf-download-cancel").unwrap();
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
-    rt.frame(1.0 / 60.0);
+    rt.click("hf-download-cancel");
     assert!(!rt.state.hf_download.is_downloading());
     assert!(rt.state.status_text.contains("Cancelled"));
+}
+
+#[test]
+fn hf_variant_inspector_filters_mmproj_targeted_download_and_variant_delete_work() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let repo_id = "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF";
+    let manifest = crate::hf::variants::build_repo_manifest(
+        repo_id,
+        &[
+            crate::hf::variants::RepoFileEntry {
+                path: "config.json".to_owned(),
+                size_bytes: 2048,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "mmproj-BF16.gguf".to_owned(),
+                size_bytes: GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "mmproj-F16.gguf".to_owned(),
+                size_bytes: GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "model-IQ2_S.gguf".to_owned(),
+                size_bytes: 13 * GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "model-IQ3_S.gguf".to_owned(),
+                size_bytes: 16 * GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "UD-Q4_K_M/model-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
+                size_bytes: 20 * GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "UD-Q4_K_M/model-UD-Q4_K_M-00002-of-00002.gguf".to_owned(),
+                size_bytes: 15 * GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "model-Q5_K_M.gguf".to_owned(),
+                size_bytes: 42 * GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "model-Q6_K.gguf".to_owned(),
+                size_bytes: 51 * GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "model-Q8_0.gguf".to_owned(),
+                size_bytes: 60 * GIB,
+            },
+            crate::hf::variants::RepoFileEntry {
+                path: "model-BF16.gguf".to_owned(),
+                size_bytes: 113 * GIB,
+            },
+        ],
+    );
+
+    let mut init = State {
+        active_menu: Some(MenuTab::HuggingFace),
+        drawer_width: 440.0,
+        hardware: crate::hardware::parse_nvidia_smi_csv(
+            "NVIDIA GeForce RTX 3080 Ti, 12288, 8.6",
+            65_536,
+        ),
+        hf_search_input: TextEdit::new(repo_id),
+        hf_search_results: vec![HubModelResult {
+            repo_id: repo_id.to_owned(),
+            pipeline_tag: Some("text-generation".to_owned()),
+            category: ModelCategory::LocalInference,
+            downloads: 18_500,
+            likes: 410,
+            gated: false,
+            supported: true,
+            supported_categories: vec![ModelCategory::LocalInference],
+        }],
+        hf_cached_models: vec![CachedModel {
+            repo_id: repo_id.to_owned(),
+            category: ModelCategory::LocalInference,
+            size_bytes: 13 * GIB,
+            snapshot_count: 1,
+            path: PathBuf::from("/tmp/huihui"),
+            gguf_files: vec!["model-IQ2_S.gguf".to_owned()],
+            gguf_variants: vec![crate::hf::cache::CachedGgufVariant {
+                label: "IQ2_S".to_owned(),
+                primary_file: "model-IQ2_S.gguf".to_owned(),
+                files: vec!["model-IQ2_S.gguf".to_owned()],
+                size_bytes: 13 * GIB,
+                incomplete: false,
+            }],
+            mmproj_files: Vec::new(),
+            cached_weight_files: vec!["model-IQ2_S.gguf".to_owned()],
+            supported: true,
+            detected_adapter: None,
+            supported_categories: vec![ModelCategory::LocalInference],
+            incomplete: false,
+        }],
+        ..State::default()
+    };
+    init.hf_manifests.insert(
+        repo_id.to_owned(),
+        crate::RepoManifestState::Ready(manifest),
+    );
+
+    let mut rt = Runtime::new(
+        init,
+        view,
+        (1280.0, 1400.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // Expand the search result and verify Recommended card, mmproj toggle (default ON), and bit pills.
+    rt.click("hf-result-toggle-0");
+    assert!(rt.find("hf-variant-inspector").is_some());
+    assert!(rt.find("hf-variant-recommended").is_some());
+    assert!(rt.find("hf-mmproj-toggle").is_some());
+    assert!(rt.state.hf_include_mmproj);
+    assert!(rt.find("hf-bucket-4b").is_some());
+
+    // Filter to 4-bit variants only.
+    rt.click("hf-bucket-4b");
+    assert_eq!(
+        rt.state.hf_variant_bucket_filter,
+        Some(crate::hf::variants::QuantBucket::Bit4)
+    );
+
+    // Toggle mmproj OFF before downloading -> targeted selection must include ONLY the 2 UD-Q4_K_M shards + config.json!
+    rt.click("hf-mmproj-toggle");
+    assert!(!rt.state.hf_include_mmproj);
+
+    rt.click("hf-variant-rec-get");
+    assert!(rt.state.hf_download.is_downloading());
+    assert_eq!(rt.state.hf_download.active_variant(), Some("UD-Q4_K_M"));
+    let sel = rt.state.hf_last_download_selection.get(repo_id).unwrap();
+    match sel {
+        crate::hf::hub::DownloadSelection::Files { files, .. } => {
+            assert!(files.contains(&"UD-Q4_K_M/model-UD-Q4_K_M-00001-of-00002.gguf".to_owned()));
+            assert!(files.contains(&"UD-Q4_K_M/model-UD-Q4_K_M-00002-of-00002.gguf".to_owned()));
+            assert!(!files.iter().any(|f| f.contains("BF16")));
+            assert!(!files.iter().any(|f| f.contains("mmproj")));
+        }
+        other => panic!("expected targeted Files selection, got {other:?}"),
+    }
+
+    // Expand the cached repo in DOWNLOADED MODELS and trigger per-variant delete modal.
+    rt.click("hf-cached-toggle-hf-cat-local-0");
+    assert!(rt.find("hf-cached-variant-del-hf-cat-local-0-0").is_some());
+    rt.click("hf-cached-variant-del-hf-cat-local-0-0");
+    assert!(rt.find("hf-delete-variant-modal").is_some());
+    rt.click("hf-delete-variant-confirm");
+    assert!(rt.find("hf-delete-variant-modal").is_none());
+    assert!(rt.state.hf_cached_models.is_empty());
 }
 
 #[test]
@@ -389,6 +570,9 @@ fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
         snapshot_count: 1,
         path: PathBuf::from("/tmp/flux2-klein"),
         gguf_files: Vec::new(),
+        gguf_variants: Vec::new(),
+        mmproj_files: Vec::new(),
+        cached_weight_files: Vec::new(),
         supported: true,
         detected_adapter: Some(ModelAdapter::Flux2KleinKv),
         supported_categories: vec![ModelCategory::ImageGeneration],
@@ -981,6 +1165,9 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             snapshot_count: 1,
             path: PathBuf::new(),
             gguf_files: Vec::new(),
+            gguf_variants: Vec::new(),
+            mmproj_files: Vec::new(),
+            cached_weight_files: Vec::new(),
             supported: true,
             detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
             supported_categories: Vec::new(),
@@ -1388,7 +1575,7 @@ fn hf_suggested_models_defaults_to_none_and_expands_for_hardware_tier() {
     assert!(rt.find("hf-suggested-list").is_some());
     assert!(rt.find("hf-suggested-item-0").is_some());
     assert!(rt.find("hf-suggested-item-1").is_some());
-    assert!(rt.find("hf-suggested-download-0").is_some());
+    assert!(rt.find("hf-suggested-toggle-0").is_some());
 
     // Clicking None collapses the list again.
     let (nx, ny) = rt.find("hf-suggested-none").expect("hf-suggested-none");
@@ -1679,6 +1866,9 @@ fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
             snapshot_count: 1,
             path: PathBuf::from("/tmp/auraflow"),
             gguf_files: Vec::new(),
+            gguf_variants: Vec::new(),
+            mmproj_files: Vec::new(),
+            cached_weight_files: Vec::new(),
             supported: false,
             detected_adapter: None,
             supported_categories: Vec::new(),
@@ -1730,6 +1920,9 @@ fn multi_capability_minimax_h3_is_selectable_in_both_video_and_audio_dropdowns()
             snapshot_count: 1,
             path: PathBuf::from("/tmp/minimax-h3"),
             gguf_files: Vec::new(),
+            gguf_variants: Vec::new(),
+            mmproj_files: Vec::new(),
+            cached_weight_files: Vec::new(),
             supported: true,
             detected_adapter: Some(crate::project::ModelAdapter::MiniMaxH3),
             supported_categories: vec![
@@ -2102,6 +2295,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/wan22"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(ModelAdapter::Wan22),
                 supported_categories: vec![ModelCategory::VideoGeneration],
@@ -2114,6 +2310,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/ltx"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(ModelAdapter::LtxVideo),
                 supported_categories: vec![ModelCategory::VideoGeneration],
@@ -2126,6 +2325,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/audioldm2"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(ModelAdapter::AudioLdm2),
                 supported_categories: vec![ModelCategory::AudioGeneration],
@@ -2138,6 +2340,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/musicgen"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: Some(ModelAdapter::MusicGen),
                 supported_categories: vec![ModelCategory::AudioGeneration],
@@ -2414,6 +2619,9 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/models--nvidia--nemotron"),
                 gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: false,
                 detected_adapter: None,
                 supported_categories: vec![ModelCategory::LocalInference],
@@ -2426,6 +2634,9 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/models--qwen--vl"),
                 gguf_files: vec!["Qwen3-VL-8B-Q4_K_M.gguf".to_owned()],
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: None,
                 supported_categories: vec![ModelCategory::LocalInference],
@@ -2438,6 +2649,9 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 snapshot_count: 1,
                 path: PathBuf::from("/tmp/models--unsloth--qwen3"),
                 gguf_files: vec!["Qwen3-8B-Q4_K_M.gguf".to_owned()],
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: None,
                 supported_categories: vec![ModelCategory::LocalInference],
@@ -2488,6 +2702,9 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
             snapshot_count: 1,
             path: PathBuf::from("/tmp/models--nvidia--nemotron"),
             gguf_files: Vec::new(),
+            gguf_variants: Vec::new(),
+            mmproj_files: Vec::new(),
+            cached_weight_files: Vec::new(),
             supported: false,
             detected_adapter: None,
             supported_categories: vec![ModelCategory::LocalInference],

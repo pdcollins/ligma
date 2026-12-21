@@ -45,6 +45,27 @@ fn default_supported() -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedGgufVariant {
+    /// Human-readable quant label (e.g. `UD-Q4_K_M`, `Q4_K_M`).
+    pub label: String,
+    /// Primary `.gguf` relative path (shard 1 for multi-shard GGUFs).
+    pub primary_file: String,
+    /// All relative file paths belonging to this variant (all shards).
+    pub files: Vec<String>,
+    /// Summed byte size across all cached shards of this variant.
+    pub size_bytes: u64,
+    /// True if a multi-shard GGUF is missing one or more expected shards.
+    #[serde(default)]
+    pub incomplete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedModel {
     pub repo_id: String,
     pub category: ModelCategory,
@@ -54,6 +75,15 @@ pub struct CachedModel {
     pub path: PathBuf,
     #[serde(default)]
     pub gguf_files: Vec<String>,
+    /// Detailed per-variant GGUF metadata (labels, shard lists, exact sizes, shard completeness).
+    #[serde(default)]
+    pub gguf_variants: Vec<CachedGgufVariant>,
+    /// Cached multimodal Vision projector files (`*mmproj*.gguf`) with sizes.
+    #[serde(default)]
+    pub mmproj_files: Vec<CachedFileEntry>,
+    /// Cached weight file relative paths (`.gguf`, `.safetensors`, `.bin`, `.ckpt`, `.pt`) for exact variant matching.
+    #[serde(default)]
+    pub cached_weight_files: Vec<String>,
     /// Whether ligma has a compatible pipeline adapter or `llama-server` GGUF support for this model.
     #[serde(default = "default_supported")]
     pub supported: bool,
@@ -70,6 +100,42 @@ pub struct CachedModel {
 }
 
 impl CachedModel {
+    /// Returns true if every weight file in `files` is present in this cached model's snapshots.
+    pub fn has_all_weight_files(&self, files: &[String]) -> bool {
+        let weight_targets: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|f| is_weight_file_path(f))
+            .collect();
+        if weight_targets.is_empty() {
+            return !self.incomplete;
+        }
+        weight_targets.iter().all(|wanted| {
+            self.cached_weight_files.iter().any(|c| c == wanted)
+                || self.gguf_files.iter().any(|g| g == wanted)
+                || self.mmproj_files.iter().any(|m| m.path == *wanted)
+                || self
+                    .gguf_variants
+                    .iter()
+                    .any(|v| !v.incomplete && v.files.iter().any(|f| f == wanted))
+        })
+    }
+
+    /// Returns the display label with size for a cached GGUF file (e.g. `UD-Q4_K_M (35.2 GB)`).
+    pub fn format_gguf_option_label(&self, rel_path: &str) -> String {
+        if let Some(v) = self
+            .gguf_variants
+            .iter()
+            .find(|v| v.primary_file == rel_path)
+        {
+            if v.size_bytes > 0 {
+                return format!("{} ({})", v.label, format_bytes(v.size_bytes));
+            }
+            return v.label.clone();
+        }
+        crate::hf::variants::friendly_gguf_label(rel_path)
+    }
+
     /// Returns all media categories this cached model can serve.
     pub fn effective_categories(&self) -> Vec<ModelCategory> {
         if !self.supported_categories.is_empty() {
@@ -267,6 +333,9 @@ struct SnapshotMeta {
     pipeline_class: Option<String>,
     config_classes: Vec<String>,
     missing_weights: bool,
+    gguf_variants: Vec<CachedGgufVariant>,
+    mmproj_files: Vec<CachedFileEntry>,
+    cached_weight_files: Vec<String>,
 }
 
 fn resolve_cached_model_support(
@@ -376,6 +445,9 @@ pub fn scan_hf_cache(
             snapshot_count,
             path,
             gguf_files,
+            gguf_variants: meta.gguf_variants,
+            mmproj_files: meta.mmproj_files,
+            cached_weight_files: meta.cached_weight_files,
             supported,
             detected_adapter,
             supported_categories,
@@ -426,6 +498,127 @@ pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), Cach
         prune_unreferenced_shared_blobs(&hub_canon, &shared_dir, &candidate_shared);
     }
     Ok(())
+}
+
+/// Removes a single cached GGUF variant (all its shard files) from `model_path` and prunes
+/// any local or hub-shared blobs no longer referenced by other files. If no selectable GGUF
+/// weight files remain in the repo afterwards, removes the entire `models--*` cache directory
+/// and returns `Ok(true)`; otherwise returns `Ok(false)`.
+pub fn delete_cached_gguf_variant(
+    hub_dir: &Path,
+    model_path: &Path,
+    variant_files: &[String],
+) -> Result<bool, CacheError> {
+    let hub_canon = fs::canonicalize(hub_dir)?;
+    let model_canon = fs::canonicalize(model_path)?;
+    let is_direct_child = model_canon.parent() == Some(hub_canon.as_path());
+    let has_models_prefix = model_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("models--"));
+    if !is_direct_child || !has_models_prefix {
+        return Err(CacheError(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to modify path outside Hugging Face hub cache",
+        )));
+    }
+
+    let safe_rels: Vec<PathBuf> = variant_files
+        .iter()
+        .filter_map(|rel| crate::bundle::validate_bundle_rel_path(rel).ok())
+        .collect();
+    if safe_rels.is_empty() {
+        return Ok(false);
+    }
+
+    let local_blobs_canon = fs::canonicalize(model_canon.join("blobs")).ok();
+    let shared_blobs_canon = fs::canonicalize(hub_canon.join("blobs")).ok();
+    let mut candidate_local_blobs: HashSet<PathBuf> = HashSet::new();
+    let mut candidate_shared_blobs: Vec<PathBuf> = Vec::new();
+
+    let snapshots_dir = model_canon.join("snapshots");
+    if let Ok(snaps) = fs::read_dir(&snapshots_dir) {
+        for snap in snaps.flatten() {
+            if !snap.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let snap_root = snap.path();
+            for rel in &safe_rels {
+                let target = snap_root.join(rel);
+                if fs::symlink_metadata(&target).is_err() {
+                    continue;
+                }
+                if let Ok(canon) = fs::canonicalize(&target) {
+                    if let Some(ref lb) = local_blobs_canon
+                        && canon.starts_with(lb)
+                        && canon != *lb
+                    {
+                        candidate_local_blobs.insert(canon.clone());
+                    }
+                    if let Some(ref sb) = shared_blobs_canon
+                        && canon.starts_with(sb)
+                        && canon != *sb
+                    {
+                        candidate_shared_blobs.push(canon);
+                    }
+                }
+                let _ = fs::remove_file(&target);
+                // Clean up now-empty parent subdirectories inside the snapshot.
+                let mut parent = target.parent();
+                while let Some(dir) = parent {
+                    if dir == snap_root || !dir.starts_with(&snap_root) {
+                        break;
+                    }
+                    if fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+            }
+        }
+    }
+
+    // Check if any selectable GGUF weight files remain across snapshots.
+    let mut remaining_ggufs = Vec::new();
+    let mut seen_remaining = HashSet::new();
+    if let Ok(snaps) = fs::read_dir(&snapshots_dir) {
+        for snap in snaps.flatten() {
+            if snap.file_type().is_ok_and(|ft| ft.is_dir()) {
+                let snap_root = snap.path();
+                collect_gguf_entries(
+                    &snap_root,
+                    &snap_root,
+                    &mut seen_remaining,
+                    &mut remaining_ggufs,
+                );
+            }
+        }
+    }
+    if remaining_ggufs.is_empty() {
+        delete_cached_model(hub_dir, model_path)?;
+        return Ok(true);
+    }
+
+    // Prune unreferenced local blobs inside `model_canon/blobs`.
+    if !candidate_local_blobs.is_empty() {
+        let mut still_referenced = HashSet::new();
+        let mut ignored = 0u64;
+        collect_canonical_files(&snapshots_dir, &mut still_referenced, &mut ignored);
+        for blob in candidate_local_blobs {
+            if !still_referenced.contains(&blob) {
+                let _ = fs::remove_file(&blob);
+            }
+        }
+    }
+
+    // Prune unreferenced hub-shared blobs.
+    if let Some(shared_dir) = shared_blobs_canon
+        && !candidate_shared_blobs.is_empty()
+    {
+        prune_unreferenced_shared_blobs(&hub_canon, &shared_dir, &candidate_shared_blobs);
+    }
+
+    Ok(false)
 }
 
 /// Returns `true` only when `blobs_dir` contains a `.incomplete` blob whose finished `<etag>`
@@ -551,6 +744,16 @@ fn read_json_small(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&raw).ok()
 }
 
+fn is_weight_file_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        || lower.ends_with(".safetensors")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".ckpt")
+        || lower.ends_with(".pt")
+        || lower.ends_with(".pth")
+}
+
 fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, SnapshotMeta) {
     let Ok(entries) = fs::read_dir(snapshots_dir) else {
         return (0, Vec::new(), Vec::new(), SnapshotMeta::default());
@@ -560,6 +763,19 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
     let mut gguf_files = Vec::new();
     let mut seen_gguf = HashSet::new();
     let mut meta = SnapshotMeta::default();
+
+    // Collect every weight file and detailed GGUF/mmproj entry across snapshots.
+    let mut weight_file_set: HashSet<String> = HashSet::new();
+    let mut mmproj_map: BTreeMap<String, u64> = BTreeMap::new();
+    struct GgufGroup {
+        parent_dir: String,
+        stem: String,
+        expected_total: Option<usize>,
+        shards: BTreeMap<String, (usize, u64)>,
+        seen_canons: HashSet<PathBuf>,
+    }
+    let mut gguf_groups: BTreeMap<(String, String), GgufGroup> = BTreeMap::new();
+
     for entry in entries.flatten() {
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             count += 1;
@@ -599,8 +815,121 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
                 meta.missing_weights = true;
             }
             collect_gguf_entries(&snap_root, &snap_root, &mut seen_gguf, &mut gguf_files);
+
+            // Walk snapshot recursively for weight files, mmproj, and GGUF shard details.
+            let mut stack = vec![snap_root.clone()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for item in rd.flatten() {
+                    let p = item.path();
+                    let Ok(smeta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if smeta.file_type().is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    let Ok(rel) = p.strip_prefix(&snap_root) else {
+                        continue;
+                    };
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !is_weight_file_path(&rel_str) {
+                        continue;
+                    }
+                    // Verify backing target exists (not a broken symlink).
+                    let Ok(canon) = fs::canonicalize(&p) else {
+                        continue;
+                    };
+                    let Ok(tmeta) = fs::metadata(&canon) else {
+                        continue;
+                    };
+                    if !tmeta.is_file() {
+                        continue;
+                    }
+                    let fsize = tmeta.len();
+                    weight_file_set.insert(rel_str.clone());
+
+                    let lower = rel_str.to_ascii_lowercase();
+                    if lower.ends_with(".gguf") {
+                        let (parent_dir, file_name) = match rel_str.rsplit_once('/') {
+                            Some((d, n)) => (d, n),
+                            None => ("", rel_str.as_str()),
+                        };
+                        if file_name.to_ascii_lowercase().contains("mmproj") {
+                            mmproj_map.entry(rel_str).or_insert(fsize);
+                        } else {
+                            let (stem, shard_idx, expected_total) =
+                                match crate::hf::variants::parse_gguf_shard(file_name) {
+                                    Some((s, idx, total)) => (s.to_owned(), idx, Some(total)),
+                                    None => {
+                                        let s = &file_name[..file_name.len().saturating_sub(5)];
+                                        (s.to_owned(), 1, None)
+                                    }
+                                };
+                            let key = (parent_dir.to_owned(), stem.clone());
+                            let grp = gguf_groups.entry(key).or_insert_with(|| GgufGroup {
+                                parent_dir: parent_dir.to_owned(),
+                                stem,
+                                expected_total,
+                                shards: BTreeMap::new(),
+                                seen_canons: HashSet::new(),
+                            });
+                            if grp.expected_total.is_none() {
+                                grp.expected_total = expected_total;
+                            }
+                            if grp.seen_canons.insert(canon) {
+                                grp.shards.insert(rel_str, (shard_idx, fsize));
+                            } else {
+                                grp.shards.entry(rel_str).or_insert((shard_idx, 0));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+
+    // Build `CachedGgufVariant` list and flag missing GGUF shards.
+    let mut gguf_variants: Vec<CachedGgufVariant> = Vec::with_capacity(gguf_groups.len());
+    for (_, grp) in gguf_groups {
+        let mut shard_list: Vec<(usize, String, u64)> = grp
+            .shards
+            .into_iter()
+            .map(|(path, (idx, sz))| (idx, path, sz))
+            .collect();
+        shard_list.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let incomplete_shards = grp.expected_total.is_some_and(|total| {
+            total > 1
+                && (1..=total).any(|needed| !shard_list.iter().any(|(idx, _, _)| *idx == needed))
+        });
+        if incomplete_shards {
+            meta.missing_weights = true;
+        }
+        let total_size: u64 = shard_list.iter().map(|s| s.2).sum();
+        let files_vec: Vec<String> = shard_list.iter().map(|s| s.1.clone()).collect();
+        let primary_file = files_vec.first().cloned().unwrap_or_default();
+        let (label, _) = crate::hf::variants::extract_gguf_quant(&grp.stem, &grp.parent_dir);
+        gguf_variants.push(CachedGgufVariant {
+            label,
+            primary_file,
+            files: files_vec,
+            size_bytes: total_size,
+            incomplete: incomplete_shards,
+        });
+    }
+    gguf_variants.sort_by(|a, b| a.size_bytes.cmp(&b.size_bytes).then(a.label.cmp(&b.label)));
+
+    meta.gguf_variants = gguf_variants;
+    meta.mmproj_files = mmproj_map
+        .into_iter()
+        .map(|(path, size_bytes)| CachedFileEntry { path, size_bytes })
+        .collect();
+    let mut cached_weights: Vec<String> = weight_file_set.into_iter().collect();
+    cached_weights.sort();
+    meta.cached_weight_files = cached_weights;
+
     gguf_files.sort();
     (count, files, gguf_files, meta)
 }
@@ -1238,6 +1567,83 @@ mod tests {
         assert!(h3.supports_category(ModelCategory::VideoGeneration));
         assert!(h3.supports_category(ModelCategory::AudioGeneration));
         assert!(!h3.supports_category(ModelCategory::ImageGeneration));
+
+        let _ = fs::remove_dir_all(&hub);
+    }
+
+    #[test]
+    fn scans_gguf_variants_detects_missing_shards_and_deletes_single_variant() {
+        let hub = temp_hub("gguf-variants");
+        let model_dir = hub.join("models--huihui-ai--Huihui-Qwen4-35B-A3B-abliterated-GGUF");
+        let snap = model_dir.join("snapshots").join("rev1");
+        let q4_dir = snap.join("UD-Q4_K_M");
+        fs::create_dir_all(&q4_dir).unwrap();
+        // Complete 2-shard UD-Q4_K_M + single-file Q8_0 + mmproj
+        fs::write(
+            q4_dir.join("model-UD-Q4_K_M-00001-of-00002.gguf"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+        fs::write(
+            q4_dir.join("model-UD-Q4_K_M-00002-of-00002.gguf"),
+            vec![2u8; 2048],
+        )
+        .unwrap();
+        fs::write(snap.join("model-Q8_0.gguf"), vec![3u8; 8192]).unwrap();
+        fs::write(snap.join("mmproj-BF16.gguf"), vec![4u8; 1024]).unwrap();
+
+        let models = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        assert!(!m.incomplete);
+        assert_eq!(m.gguf_variants.len(), 2);
+        assert_eq!(m.mmproj_files.len(), 1);
+        assert_eq!(m.mmproj_files[0].size_bytes, 1024);
+
+        let q4 = m
+            .gguf_variants
+            .iter()
+            .find(|v| v.label == "UD-Q4_K_M")
+            .unwrap();
+        assert_eq!(q4.size_bytes, 6144);
+        assert_eq!(q4.files.len(), 2);
+        assert!(!q4.incomplete);
+        assert!(m.has_all_weight_files(&q4.files));
+
+        // Delete ONLY UD-Q4_K_M: repo stays alive with Q8_0 intact!
+        let removed_repo = delete_cached_gguf_variant(&hub, &model_dir, &q4.files).unwrap();
+        assert!(!removed_repo);
+        assert!(!q4_dir.exists());
+
+        let models2 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        assert_eq!(models2.len(), 1);
+        assert_eq!(models2[0].gguf_variants.len(), 1);
+        assert_eq!(models2[0].gguf_variants[0].label, "Q8_0");
+
+        // Add a broken 1-of-2 shard -> incomplete must flip to true!
+        fs::write(
+            snap.join("model-UD-Q5_K_M-00001-of-00002.gguf"),
+            vec![5u8; 512],
+        )
+        .unwrap();
+        let models3 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        assert!(models3[0].incomplete);
+        let q5 = models3[0]
+            .gguf_variants
+            .iter()
+            .find(|v| v.label == "UD-Q5_K_M")
+            .unwrap();
+        assert!(q5.incomplete);
+
+        // Deleting the last remaining variants removes the entire repo folder cleanly.
+        let all_remaining: Vec<String> = models3[0]
+            .gguf_variants
+            .iter()
+            .flat_map(|v| v.files.clone())
+            .collect();
+        let removed_all = delete_cached_gguf_variant(&hub, &model_dir, &all_remaining).unwrap();
+        assert!(removed_all);
+        assert!(!model_dir.exists());
 
         let _ = fs::remove_dir_all(&hub);
     }

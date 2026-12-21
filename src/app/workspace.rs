@@ -1695,6 +1695,8 @@ impl State {
         self.hf_search_results.clear();
         self.hf_search_error = None;
         self.hf_search_filter = None;
+        self.hf_expanded_repo = None;
+        self.hf_variant_bucket_filter = None;
     }
 
     pub(crate) fn open_url_in_browser(&mut self, url: &str, status: &str) {

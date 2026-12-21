@@ -360,8 +360,13 @@ impl State {
             self.active_menu = None;
         } else {
             self.active_menu = Some(tab);
-            if tab == MenuTab::HuggingFace && !self.hf_cache_loaded && !self.hf_cache_scanning {
-                self.spawn_scan_hf_cache();
+            if tab == MenuTab::HuggingFace {
+                if self.drawer_width < 420.0 {
+                    self.drawer_width = 440.0;
+                }
+                if !self.hf_cache_loaded && !self.hf_cache_scanning {
+                    self.spawn_scan_hf_cache();
+                }
             } else if tab == MenuTab::Settings {
                 if !self.deps.checked {
                     self.spawn_check_dependencies();

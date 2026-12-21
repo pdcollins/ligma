@@ -1,67 +1,88 @@
-//! Hugging Face drawer: keychain/env auth, Hub search, downloads, and local cache management.
+//! Hugging Face drawer: keychain/env auth, expandable Hub search & variant inspector
+//! (pre-download sizes, GGUF quant buckets, Vision mmproj, Diffusers profiles, hardware fit),
+//! targeted downloads, and per-variant local cache management.
 
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
-    Align, Color, Cursor, Drag, El, Phase, PointerPress, Tx, col, el, hairline, row, secret_input,
-    text,
+    Align, Color, Cursor, Drag, El, Phase, PointerPress, ScrollSpec, Tx, col, el, hairline, row,
+    secret_input, text,
 };
 
 use crate::hardware::HardwareTier;
 use crate::hf::auth::HfAuthState;
 use crate::hf::cache::{self, CachedModel, ModelCategory};
-use crate::hf::hub::{self, DownloadState};
+use crate::hf::hub::{self, DownloadSelection, DownloadState};
 use crate::hf::suggested::{self, SuggestedTierFilter};
+use crate::hf::variants::{self, HardwareFit, QuantBucket, RepoManifest, RepoVariant};
 use crate::ui::widgets::{field_input, primary_button, secondary_button, tip};
 use crate::{
-    ContextMenuState, ContextMenuTarget, DELETE_COL_W, MAX_SIZE_COL_W, MIN_SIZE_COL_W, State,
+    ContextMenuState, ContextMenuTarget, DELETE_COL_W, DeleteHfVariantConfirmState, MAX_SIZE_COL_W,
+    MIN_SIZE_COL_W, RepoManifestState, State,
 };
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
 
 pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
     let auth_card = match &s.hf_auth {
-        HfAuthState::SignedIn { username, source } => col()
-            .key("hf-auth-card")
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.card_border)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(8.0)
-                    .child(
-                        col()
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                text(format!("Signed in as {username}"))
-                                    .key("hf-auth-status")
-                                    .font(type_::LABEL)
-                                    .color(t.text)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(format!("Source: {}", source.label()))
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary),
-                            ),
-                    )
-                    .child(tip(
-                        secondary_button(
-                            "hf-logout-btn",
-                            "Sign Out",
-                            t,
-                            accent,
-                            |s: &mut State| s.spawn_hf_logout(),
+        HfAuthState::SignedIn { username, source } => tip(
+            row()
+                .key("hf-auth-card")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, t.card_border)
+                .child(
+                    row()
+                        .shrink()
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            el().size(7.0, 7.0)
+                                .radius(3.5)
+                                .fill(tok::accent(4, s.config.dark_mode)),
+                        )
+                        .child(
+                            text(format!("Signed in as {username}"))
+                                .key("hf-auth-status")
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
                         ),
-                        tips,
-                        "Remove stored Hugging Face token from OS keychain",
-                    )),
+                )
+                .child(tip(
+                    secondary_button(
+                        "hf-logout-btn",
+                        "Sign Out",
+                        t,
+                        accent,
+                        |s: &mut State| s.spawn_hf_logout(),
+                    ),
+                    tips,
+                    "Remove stored Hugging Face token from OS keychain",
+                )),
+            tips,
+            format!(
+                "Signed in to Hugging Face as `{username}` (token source: {})",
+                source.label()
             ),
+        ),
         HfAuthState::SigningIn => col()
             .key("hf-auth-card")
             .w_full()
@@ -320,8 +341,57 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         );
     }
 
+    if let Some(inspected_repo) = s.hf_inspected_cached_repo.as_deref()
+        && s.hf_expanded_repo.as_deref() == Some(inspected_repo)
+    {
+        cache_section = cache_section.child(
+            col()
+                .key("hf-inspected-cached-card")
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, accent.alpha(0.55))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(format!("Variants · {inspected_repo}"))
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            el().key("hf-inspected-cached-close")
+                                .role("button")
+                                .label("Close variant inspector")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(22.0, 22.0)
+                                .radius(radius::SM)
+                                .center()
+                                .fill(t.control_track)
+                                .hover_fill(t.hover)
+                                .on_press(|s: &mut State| {
+                                    s.hf_inspected_cached_repo = None;
+                                    s.hf_expanded_repo = None;
+                                })
+                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        ),
+                )
+                .child(hf_variant_inspector(s, inspected_repo, None, t, accent)),
+        );
+    }
+
     for category in ModelCategory::PRIMARY {
         cache_section = cache_section.child(hf_category_group(
+            s,
             category,
             &s.hf_cached_models,
             s.hf_size_col_w,
@@ -336,6 +406,7 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         .any(|m| m.category == ModelCategory::Other)
     {
         cache_section = cache_section.child(hf_category_group(
+            s,
             ModelCategory::Other,
             &s.hf_cached_models,
             s.hf_size_col_w,
@@ -504,35 +575,34 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
     let mut list = col().key("hf-suggested-list").w_full().gap(6.0);
 
     for (idx, item) in models.iter().enumerate() {
-        let cached = s.is_model_cached(item.repo_id);
-        let incomplete = s.is_model_incomplete(item.repo_id);
+        let cached_model = s.cached_model_for(item.repo_id);
+        let cached = cached_model.is_some_and(|m| !m.incomplete);
+        let incomplete = cached_model.is_some_and(|m| m.incomplete);
         let downloading_this = s.hf_download.active_repo() == Some(item.repo_id);
-        let repo_for_dl = item.repo_id.to_owned();
+        let expanded = s.hf_expanded_repo.as_deref() == Some(item.repo_id)
+            && s.hf_inspected_cached_repo.as_deref() != Some(item.repo_id);
+        let repo_for_toggle = item.repo_id.to_owned();
         let repo_for_ctx = item.repo_id.to_owned();
 
-        let right_control = if cached {
-            text("Cached")
+        let status_badge = if downloading_this {
+            text("Active").font(type_::MONO_CAPTION).color(accent)
+        } else if cached {
+            let label = match cached_model.map(|m| m.gguf_variants.len()).unwrap_or(0) {
+                n if n > 1 => format!("{n} quants"),
+                1 => "Cached".to_owned(),
+                _ => "Cached".to_owned(),
+            };
+            text(label)
                 .font(type_::MONO_CAPTION)
                 .color(tok::accent(4, s.config.dark_mode))
-        } else if downloading_this {
-            text("Active").font(type_::MONO_CAPTION).color(accent)
+        } else if incomplete {
+            text("Incomplete")
+                .font(type_::MONO_CAPTION)
+                .color(tok::accent(3, s.config.dark_mode))
         } else {
-            let btn_label = if incomplete { "Resume" } else { "Get" };
-            el().key(format!("hf-suggested-download-{idx}"))
-                .role("button")
-                .label(format!("{btn_label} {}", item.repo_id))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(10.0)
-                .py(4.0)
-                .radius(radius::SM)
-                .center()
-                .fill(accent)
-                .hover_fill(accent.mix(Color::WHITE, 0.14))
-                .press_fill(accent.mix(Color::BLACK, 0.14))
-                .motion(motion::SNAPPY)
-                .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
-                .child(text(btn_label).font(type_::MONO_CAPTION).color(t.knob))
+            text(if expanded { "Hide" } else { "Inspect" })
+                .font(type_::MONO_CAPTION)
+                .color(accent)
         };
 
         let meta_text = format!(
@@ -542,52 +612,101 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
             item.size_hint
         );
 
-        list = list.child(tip(
-            row()
-                .key(format!("hf-suggested-item-{idx}"))
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap(6.0)
-                .padding(8.0)
-                .radius(radius::SM)
-                .fill(t.bg)
-                .border(1.0, t.card_border)
-                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                    s.open_dropdown = None;
-                    s.context_menu = Some(ContextMenuState {
-                        target: ContextMenuTarget::HfModel {
-                            repo_id: repo_for_ctx.clone(),
-                            cached_model: None,
-                        },
-                        x: pos.x,
-                        y: pos.y,
-                    });
-                })
-                .child(
-                    col()
-                        .shrink()
-                        .gap(2.0)
-                        .child(
-                            text(item.repo_id)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text)
-                                .truncate(),
-                        )
-                        .child(
-                            text(meta_text)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(right_control),
-            tips,
-            format!(
-                "Open-weight model (no HF login required). Right-click `{}` to view on Hugging Face.",
-                item.repo_id
-            ),
-        ));
+        let header = row()
+            .key(format!("hf-suggested-toggle-{idx}"))
+            .role("button")
+            .label(format!("Inspect variants for {}", item.repo_id))
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap(6.0)
+            .padding(8.0)
+            .radius(radius::SM)
+            .hover_fill(t.hover.alpha(0.65))
+            .on_press(move |s: &mut State| {
+                s.hf_inspected_cached_repo = None;
+                s.toggle_expand_hf_repo(repo_for_toggle.clone());
+            })
+            .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                s.open_dropdown = None;
+                s.context_menu = Some(ContextMenuState {
+                    target: ContextMenuTarget::HfModel {
+                        repo_id: repo_for_ctx.clone(),
+                        cached_model: None,
+                    },
+                    x: pos.x,
+                    y: pos.y,
+                });
+            })
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(if expanded { "▾" } else { "▸" })
+                            .font(type_::MONO_CAPTION)
+                            .color(if expanded { accent } else { t.text_secondary }),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(item.repo_id)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(meta_text)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .wrap(),
+                            ),
+                    ),
+            )
+            .child(status_badge);
+
+        let mut card = col()
+            .key(format!("hf-suggested-item-{idx}"))
+            .w_full()
+            .radius(radius::SM)
+            .fill(t.bg)
+            .border(
+                1.0,
+                if expanded {
+                    accent.alpha(0.55)
+                } else {
+                    t.card_border
+                },
+            )
+            .child(tip(
+                header,
+                tips,
+                format!(
+                    "Click to inspect exact download size and select a variant for `{}` (no HF login required). Right-click to open on Hugging Face.",
+                    item.repo_id
+                ),
+            ));
+
+        if expanded {
+            card = card
+                .child(hairline(t.separator))
+                .child(col().w_full().padding(8.0).child(hf_variant_inspector(
+                    s,
+                    item.repo_id,
+                    item.preferred_quant(),
+                    t,
+                    accent,
+                )));
+        }
+
+        list = list.child(card);
     }
 
     section.child(list)
@@ -648,7 +767,7 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
         field_input(
             "hf-search-input",
             &s.hf_search_input,
-            "Search HF models...",
+            "Search HF models or paste org/repo...",
             t,
         )
         .grow(1.0)
@@ -832,6 +951,7 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                         .child(
                             text(detail.clone())
                                 .shrink()
+                                .min_w(0.0)
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text)
                                 .truncate(),
@@ -890,12 +1010,30 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
         0
     };
     if !visible.is_empty() {
-        let mut results_col = col().key("hf-search-results").w_full().gap(6.0);
-        for (idx, item) in visible.iter().take(8).enumerate() {
-            let cached = s.is_model_cached(&item.repo_id);
-            let incomplete = s.is_model_incomplete(&item.repo_id);
+        let shown = visible.len().min(20);
+        let summary_text = if visible.len() > shown {
+            format!(
+                "Showing {shown} of {} models · click to inspect variants",
+                visible.len()
+            )
+        } else {
+            format!("{shown} model(s) · click any model to inspect sizes & variants")
+        };
+        let mut results_col = col().key("hf-search-results").w_full().gap(6.0).child(
+            text(summary_text)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        );
+
+        for (idx, item) in visible.iter().take(20).enumerate() {
+            let cached_model = s.cached_model_for(&item.repo_id);
+            let cached = cached_model.is_some_and(|m| !m.incomplete);
+            let incomplete = cached_model.is_some_and(|m| m.incomplete);
             let downloading_this = s.hf_download.active_repo() == Some(item.repo_id.as_str());
-            let repo_for_dl = item.repo_id.clone();
+            let expanded = s.hf_expanded_repo.as_deref() == Some(item.repo_id.as_str())
+                && s.hf_inspected_cached_repo.as_deref() != Some(item.repo_id.as_str());
+            let repo_for_toggle = item.repo_id.clone();
 
             let mut meta_text = if item.supported_categories.len() > 1 {
                 item.supported_categories
@@ -912,6 +1050,9 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
             } else {
                 item.category.label().to_owned()
             };
+            if item.downloads > 0 {
+                meta_text.push_str(&format!(" · ↓ {}", format_compact_count(item.downloads)));
+            }
             if item.gated {
                 meta_text.push_str(" · gated");
             }
@@ -922,107 +1063,138 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                 meta_text.push_str(" · unsupported");
             }
 
-            let right_control = if cached {
-                text("Cached")
+            let right_control = if downloading_this {
+                text("Active").font(type_::MONO_CAPTION).color(accent)
+            } else if cached {
+                let q_count = cached_model.map(|m| m.gguf_variants.len()).unwrap_or(0);
+                let label = if q_count > 1 {
+                    format!("{q_count} quants")
+                } else {
+                    "Cached".to_owned()
+                };
+                text(label)
                     .font(type_::MONO_CAPTION)
                     .color(tok::accent(4, s.config.dark_mode))
-            } else if downloading_this {
-                text("Active").font(type_::MONO_CAPTION).color(accent)
+            } else if incomplete {
+                text("Incomplete")
+                    .font(type_::MONO_CAPTION)
+                    .color(tok::accent(3, s.config.dark_mode))
             } else {
-                let btn_label = if incomplete { "Resume" } else { "Get" };
-                el().key(format!("hf-download-{idx}"))
-                    .role("button")
-                    .label(format!("{btn_label} {}", item.repo_id))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(10.0)
-                    .py(4.0)
-                    .radius(radius::SM)
-                    .center()
-                    .fill(if item.supported {
+                text(if expanded { "Hide" } else { "Variants" })
+                    .font(type_::MONO_CAPTION)
+                    .color(if item.supported {
                         accent
                     } else {
-                        t.control_track
+                        t.text_secondary
                     })
-                    .hover_fill(if item.supported {
-                        accent.mix(Color::WHITE, 0.14)
-                    } else {
-                        t.hover
-                    })
-                    .press_fill(if item.supported {
-                        accent.mix(Color::BLACK, 0.14)
-                    } else {
-                        t.press
-                    })
-                    .motion(motion::SNAPPY)
-                    .on_press(move |s: &mut State| s.spawn_hf_download(repo_for_dl.clone()))
-                    .child(
-                        text(btn_label)
-                            .font(type_::MONO_CAPTION)
-                            .color(if item.supported { t.knob } else { t.text }),
-                    )
             };
 
             let repo_for_ctx = item.repo_id.clone();
             let row_tip = if item.supported {
                 format!(
-                    "Right-click `{}` to open on Hugging Face in your browser",
+                    "Click to inspect exact file sizes and variants for `{}` before downloading. Right-click to open on Hugging Face.",
                     item.repo_id
                 )
             } else {
                 format!(
-                    "`{}` is not recognized as a supported ligma adapter or GGUF LLM (custom-named fine-tunes of supported architectures may still work once downloaded). Right-click to open on Hugging Face.",
+                    "`{}` is not recognized as a supported ligma adapter or GGUF LLM. Click to inspect files or right-click to open on Hugging Face.",
                     item.repo_id
                 )
             };
-            results_col = results_col.child(tip(
-                row()
-                    .key(format!("hf-result-{idx}"))
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(6.0)
-                    .padding(8.0)
-                    .radius(radius::SM)
-                    .fill(t.bg)
-                    .border(1.0, t.card_border)
-                    .opacity(if item.supported { 1.0 } else { 0.68 })
-                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                        s.open_dropdown = None;
-                        s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::HfModel {
-                                repo_id: repo_for_ctx.clone(),
-                                cached_model: None,
-                            },
-                            x: pos.x,
-                            y: pos.y,
-                        });
-                    })
-                    .child(
-                        col()
-                            .shrink()
-                            .gap(2.0)
-                            .child(
-                                text(item.repo_id.clone())
-                                    .font(type_::MONO_CAPTION)
-                                    .color(if item.supported {
-                                        t.text
-                                    } else {
-                                        t.text_secondary
-                                    })
-                                    .truncate(),
-                            )
-                            .child(
-                                text(meta_text)
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(right_control),
-                tips,
-                row_tip,
-            ));
+
+            let header = row()
+                .key(format!("hf-result-toggle-{idx}"))
+                .role("button")
+                .label(format!("Inspect variants for {}", item.repo_id))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .padding(8.0)
+                .radius(radius::SM)
+                .hover_fill(t.hover.alpha(0.65))
+                .on_press(move |s: &mut State| {
+                    s.hf_inspected_cached_repo = None;
+                    s.toggle_expand_hf_repo(repo_for_toggle.clone());
+                })
+                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                    s.open_dropdown = None;
+                    s.context_menu = Some(ContextMenuState {
+                        target: ContextMenuTarget::HfModel {
+                            repo_id: repo_for_ctx.clone(),
+                            cached_model: None,
+                        },
+                        x: pos.x,
+                        y: pos.y,
+                    });
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(if expanded { "▾" } else { "▸" })
+                                .font(type_::MONO_CAPTION)
+                                .color(if expanded { accent } else { t.text_secondary }),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(item.repo_id.clone())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(if item.supported {
+                                            t.text
+                                        } else {
+                                            t.text_secondary
+                                        })
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(meta_text)
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary)
+                                        .truncate(),
+                                ),
+                        ),
+                )
+                .child(right_control);
+
+            let mut card = col()
+                .key(format!("hf-result-{idx}"))
+                .w_full()
+                .radius(radius::SM)
+                .fill(t.bg)
+                .border(
+                    1.0,
+                    if expanded {
+                        accent.alpha(0.55)
+                    } else {
+                        t.card_border
+                    },
+                )
+                .opacity(if item.supported { 1.0 } else { 0.72 })
+                .child(tip(header, tips, row_tip));
+
+            if expanded {
+                card = card.child(hairline(t.separator)).child(
+                    col().w_full().padding(8.0).child(hf_variant_inspector(
+                        s,
+                        &item.repo_id,
+                        None,
+                        t,
+                        accent,
+                    )),
+                );
+            }
+
+            results_col = results_col.child(card);
         }
         section = section.child(results_col);
     } else if hidden_unsupported > 0 {
@@ -1038,6 +1210,698 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
     }
 
     section
+}
+
+fn hf_variant_inspector(
+    s: &State,
+    repo_id: &str,
+    preferred_quant: Option<&str>,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let tips = s.config.enable_tooltips;
+    let dark = s.config.dark_mode;
+    let state = s.hf_manifests.get(repo_id);
+
+    match state {
+        None | Some(RepoManifestState::Loading) => col()
+            .key("hf-variant-inspector")
+            .w_full()
+            .py(6.0)
+            .gap(4.0)
+            .child(
+                text("Inspecting repository files & sizes...")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            ),
+        Some(RepoManifestState::Error(err)) => {
+            let repo_retry = repo_id.to_owned();
+            let repo_open = repo_id.to_owned();
+            col()
+                .key("hf-variant-inspector")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text(err.clone())
+                        .font(type_::MONO_CAPTION)
+                        .color(tok::accent(2, dark))
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(6.0)
+                        .child(
+                            el().key("hf-variant-retry")
+                                .role("button")
+                                .label("Retry inspecting repository")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(10.0)
+                                .py(4.0)
+                                .radius(radius::SM)
+                                .center()
+                                .fill(t.card)
+                                .hover_fill(t.hover)
+                                .border(1.0, t.card_border)
+                                .hover_border(accent.alpha(0.65))
+                                .motion(motion::SNAPPY)
+                                .on_press(move |s: &mut State| {
+                                    s.ensure_hf_manifest_loaded(&repo_retry, true);
+                                })
+                                .child(text("Retry").font(type_::MONO_CAPTION).color(t.text)),
+                        )
+                        .child(
+                            el().key("hf-variant-open-hf")
+                                .role("button")
+                                .label("Open repository on Hugging Face")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(10.0)
+                                .py(4.0)
+                                .radius(radius::SM)
+                                .center()
+                                .fill(t.card)
+                                .hover_fill(t.hover)
+                                .border(1.0, t.card_border)
+                                .hover_border(accent.alpha(0.65))
+                                .motion(motion::SNAPPY)
+                                .on_press(move |s: &mut State| {
+                                    s.open_hf_model_in_browser(&repo_open);
+                                })
+                                .child(text("Open on HF").font(type_::MONO_CAPTION).color(accent)),
+                        ),
+                )
+        }
+        Some(RepoManifestState::Ready(manifest)) => {
+            hf_variant_inspector_ready(s, manifest, preferred_quant, tips, dark, t, accent)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hf_variant_inspector_ready(
+    s: &State,
+    manifest: &RepoManifest,
+    preferred_quant: Option<&str>,
+    tips: bool,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    // Use local hardware profile since HF drawer downloads save to local disk.
+    let local_hw = s.hardware.as_ref();
+    let ok_color = tok::accent(4, dark);
+    let warn_color = tok::accent(3, dark);
+    let danger_color = tok::accent(2, dark);
+
+    let selected_mmproj = if manifest.is_gguf_repo && s.hf_include_mmproj {
+        manifest
+            .mmproj_options
+            .get(s.hf_selected_mmproj_idx)
+            .or_else(|| manifest.mmproj_options.first())
+    } else {
+        None
+    };
+    let extra_mmproj_bytes = selected_mmproj.map(|m| m.size_bytes).unwrap_or(0);
+    let meta_bytes = if manifest.is_gguf_repo {
+        manifest.metadata_bytes()
+    } else {
+        0
+    };
+
+    let summary_left = if manifest.is_gguf_repo {
+        format!(
+            "{} variant(s) · {} full repo",
+            manifest.variants.len(),
+            cache::format_bytes(manifest.total_repo_bytes)
+        )
+    } else if manifest.variants.len() > 1 {
+        format!(
+            "{} profiles · {} full repo",
+            manifest.variants.len(),
+            cache::format_bytes(manifest.total_repo_bytes)
+        )
+    } else {
+        format!(
+            "{} file(s) · {}",
+            manifest.total_file_count,
+            cache::format_bytes(manifest.total_repo_bytes)
+        )
+    };
+
+    let hw_caption = local_hw.map(|hw| {
+        if hw.unified_memory {
+            format!("{:.0} GB unified", hw.system_ram_gb())
+        } else if hw.vram_mb > 0 {
+            format!("{:.0}G VRAM / {:.0}G RAM", hw.vram_gb(), hw.system_ram_gb())
+        } else {
+            format!("CPU · {:.0}G RAM", hw.system_ram_gb())
+        }
+    });
+
+    let mut summary_row = row()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(6.0)
+        .child(
+            text(summary_left)
+                .shrink()
+                .min_w(0.0)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        );
+    if let Some(hw_lbl) = hw_caption {
+        summary_row = summary_row.child(
+            text(hw_lbl)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    }
+
+    let mut panel = col()
+        .key("hf-variant-inspector")
+        .w_full()
+        .gap(8.0)
+        .child(summary_row);
+
+    // Vision mmproj toggle & precision selector when companion projector files exist.
+    if manifest.is_gguf_repo && !manifest.mmproj_options.is_empty() {
+        let active_mm = manifest
+            .mmproj_options
+            .get(s.hf_selected_mmproj_idx)
+            .or_else(|| manifest.mmproj_options.first())
+            .unwrap();
+        let mm_included = s.hf_include_mmproj;
+
+        let mut mm_bar = col()
+            .w_full()
+            .gap(4.0)
+            .padding(6.0)
+            .radius(radius::SM)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(tip(
+                row()
+                    .key("hf-mmproj-toggle")
+                    .role("checkbox")
+                    .checked(mm_included)
+                    .label("Include Vision mmproj projector")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .on_press(|s: &mut State| s.hf_include_mmproj = !s.hf_include_mmproj)
+                    .child(
+                        row()
+                            .shrink()
+                            .min_w(0.0)
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                el().size(14.0, 14.0)
+                                    .radius(3.0)
+                                    .center()
+                                    .fill(if mm_included { accent } else { t.control_off })
+                                    .child(
+                                        text(if mm_included { "✓" } else { "" })
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.knob),
+                                    ),
+                            )
+                            .child(
+                                text("Include Vision mmproj")
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(format!(
+                            "{} · +{}",
+                            active_mm.label,
+                            cache::format_bytes(active_mm.size_bytes)
+                        ))
+                        .font(type_::MONO_CAPTION)
+                        .color(if mm_included {
+                            accent
+                        } else {
+                            t.text_secondary
+                        }),
+                    ),
+                tips,
+                "Multimodal projector required for Vision Image-to-Text (`llama-server --mmproj`). Uncheck to skip if you only need text prompt expansion.",
+            ));
+
+        if mm_included && manifest.mmproj_options.len() > 1 {
+            let mut pills = row().w_full().flex_wrap().gap(4.0);
+            for (m_idx, mm) in manifest.mmproj_options.iter().enumerate() {
+                let sel = m_idx == s.hf_selected_mmproj_idx;
+                pills = pills.child(
+                    el().key(format!("hf-mmproj-opt-{m_idx}"))
+                        .role("radio")
+                        .checked(sel)
+                        .label(format!("mmproj {}", mm.label))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if sel { accent } else { t.control_track })
+                        .hover_fill(if sel { accent } else { t.hover })
+                        .on_press(move |s: &mut State| s.hf_selected_mmproj_idx = m_idx)
+                        .child(
+                            text(format!(
+                                "{} ({})",
+                                mm.label,
+                                cache::format_bytes(mm.size_bytes)
+                            ))
+                            .font(type_::MONO_CAPTION)
+                            .color(if sel {
+                                t.knob
+                            } else {
+                                t.text_secondary
+                            }),
+                        ),
+                );
+            }
+            mm_bar = mm_bar.child(pills);
+        }
+
+        panel = panel.child(mm_bar);
+    }
+
+    // Recommended variant callout for multi-variant repos.
+    let rec_idx = if manifest.variants.len() > 1 {
+        variants::recommend_variant(manifest, local_hw, extra_mmproj_bytes, preferred_quant)
+    } else {
+        None
+    };
+
+    if let Some(r_idx) = rec_idx
+        && let Some(rec) = manifest.variants.get(r_idx)
+    {
+        let total_sz = rec
+            .size_bytes
+            .saturating_add(extra_mmproj_bytes)
+            .saturating_add(meta_bytes);
+        let fit = variants::estimate_hardware_fit(
+            rec.size_bytes.saturating_add(extra_mmproj_bytes),
+            local_hw,
+        );
+        let rec_btn = variant_action_button(
+            s,
+            manifest,
+            rec,
+            "hf-variant-rec-get".to_owned(),
+            fit,
+            dark,
+            t,
+            accent,
+        );
+        let fit_pill = hardware_fit_pill(
+            fit,
+            rec.size_bytes.saturating_add(extra_mmproj_bytes),
+            local_hw,
+            tips,
+            ok_color,
+            warn_color,
+            danger_color,
+        );
+
+        panel = panel.child(
+            row()
+                .key("hf-variant-recommended")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .padding(7.0)
+                .radius(radius::SM)
+                .fill(accent.alpha(0.11))
+                .border(1.0, accent.alpha(0.42))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(format!("★ Recommended · {}", rec.label))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    text(cache::format_bytes(total_sz))
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                )
+                                .child(fit_pill),
+                        ),
+                )
+                .child(rec_btn),
+        );
+    }
+
+    // Bit-depth filter bar when a GGUF repo has many variants (> 5).
+    let buckets = manifest.available_buckets();
+    if manifest.is_gguf_repo && manifest.variants.len() > 5 && buckets.len() > 1 {
+        let mut bucket_row = row()
+            .key("hf-variant-buckets")
+            .w_full()
+            .flex_wrap()
+            .gap(4.0)
+            .child(quant_bucket_pill(
+                "hf-bucket-all".to_owned(),
+                "All".to_owned(),
+                None,
+                s.hf_variant_bucket_filter.is_none(),
+                tips,
+                "Show all quantization variants".to_owned(),
+                t,
+                accent,
+            ));
+        for b in buckets {
+            let active = s.hf_variant_bucket_filter == Some(b);
+            bucket_row = bucket_row.child(quant_bucket_pill(
+                format!("hf-bucket-{}", b.short_label()),
+                b.short_label().to_owned(),
+                Some(b),
+                active,
+                tips,
+                format!("Show {} quantization variants", b.label()),
+                t,
+                accent,
+            ));
+        }
+        panel = panel.child(bucket_row);
+    }
+
+    // Filtered variant rows.
+    let filtered: Vec<(usize, &RepoVariant)> = manifest
+        .variants
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| {
+            s.hf_variant_bucket_filter
+                .is_none_or(|b| v.quant_bucket == Some(b))
+        })
+        .collect();
+
+    let mut list = col().key("hf-variant-list").w_full().gap(4.0);
+    for (v_idx, var) in &filtered {
+        let total_sz = var
+            .size_bytes
+            .saturating_add(extra_mmproj_bytes)
+            .saturating_add(meta_bytes);
+        let fit = variants::estimate_hardware_fit(
+            var.size_bytes.saturating_add(extra_mmproj_bytes),
+            local_hw,
+        );
+        let is_rec = rec_idx == Some(*v_idx);
+
+        let mut title_line = row().w_full().items_center().gap(5.0).child(
+            text(var.label.clone())
+                .shrink()
+                .min_w(0.0)
+                .font(type_::MONO_CAPTION)
+                .color(if fit == HardwareFit::TooLarge {
+                    t.text_secondary
+                } else {
+                    t.text
+                })
+                .truncate(),
+        );
+        if is_rec {
+            title_line = title_line.child(text("★").font(type_::MONO_CAPTION).color(accent));
+        }
+
+        let mut meta_line = row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(
+                text(cache::format_bytes(total_sz))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+            .child(hardware_fit_pill(
+                fit,
+                var.size_bytes.saturating_add(extra_mmproj_bytes),
+                local_hw,
+                tips,
+                ok_color,
+                warn_color,
+                danger_color,
+            ));
+        if let Some(detail) = &var.detail {
+            meta_line = meta_line.child(
+                text(detail.clone())
+                    .shrink()
+                    .min_w(0.0)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+            );
+        }
+
+        let action = variant_action_button(
+            s,
+            manifest,
+            var,
+            format!("hf-variant-get-{v_idx}"),
+            fit,
+            dark,
+            t,
+            accent,
+        );
+
+        let row_tooltip = format!(
+            "{} · {} ({} file(s))\n{}",
+            var.label,
+            cache::format_bytes(total_sz),
+            var.files.len(),
+            fit.explain(var.size_bytes.saturating_add(extra_mmproj_bytes), local_hw)
+        );
+
+        list = list.child(tip(
+            row()
+                .key(format!("hf-variant-row-{v_idx}"))
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .px(7.0)
+                .py(5.0)
+                .radius(radius::SM)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .opacity(if fit == HardwareFit::TooLarge {
+                    0.72
+                } else {
+                    1.0
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(title_line)
+                        .child(meta_line),
+                )
+                .child(action),
+            tips,
+            row_tooltip,
+        ));
+    }
+
+    if filtered.len() > 7 {
+        panel = panel.child(
+            col()
+                .w_full()
+                .h(260.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        );
+    } else {
+        panel = panel.child(list);
+    }
+
+    panel
+}
+
+#[allow(clippy::too_many_arguments)]
+fn variant_action_button(
+    s: &State,
+    manifest: &RepoManifest,
+    variant: &RepoVariant,
+    key: String,
+    fit: HardwareFit,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let ok_color = tok::accent(4, dark);
+    let downloading_this = s.hf_download.active_repo() == Some(manifest.repo_id.as_str())
+        && s.hf_download
+            .active_variant()
+            .is_none_or(|v| v.starts_with(&variant.label));
+
+    if downloading_this {
+        return text("Active").font(type_::MONO_CAPTION).color(accent);
+    }
+
+    let (weight_cached, mmproj_missing) = s.variant_cache_status(manifest, variant);
+    if weight_cached && !mmproj_missing {
+        return text("Cached").font(type_::MONO_CAPTION).color(ok_color);
+    }
+
+    let repo_id = manifest.repo_id.clone();
+    let selection = if weight_cached && mmproj_missing {
+        // Download only the missing companion Vision mmproj file!
+        let mm = manifest
+            .mmproj_options
+            .get(s.hf_selected_mmproj_idx)
+            .or_else(|| manifest.mmproj_options.first())
+            .cloned();
+        if let Some(mm) = mm {
+            DownloadSelection::Files {
+                variant_label: format!("mmproj {}", mm.label),
+                files: vec![mm.path],
+                exclude_globs: Vec::new(),
+                total_bytes: Some(mm.size_bytes),
+            }
+        } else {
+            s.build_variant_download_selection(manifest, variant)
+        }
+    } else {
+        s.build_variant_download_selection(manifest, variant)
+    };
+
+    let btn_label = if weight_cached && mmproj_missing {
+        "+ mmproj"
+    } else {
+        "Get"
+    };
+    let is_too_large = fit == HardwareFit::TooLarge && !weight_cached;
+
+    el().key(key)
+        .role("button")
+        .label(format!(
+            "{btn_label} {} {}",
+            manifest.repo_id, variant.label
+        ))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .px(9.0)
+        .py(4.0)
+        .radius(radius::SM)
+        .center()
+        .fill(if is_too_large {
+            t.control_track
+        } else {
+            accent
+        })
+        .hover_fill(if is_too_large {
+            t.hover
+        } else {
+            accent.mix(Color::WHITE, 0.14)
+        })
+        .press_fill(if is_too_large {
+            t.press
+        } else {
+            accent.mix(Color::BLACK, 0.14)
+        })
+        .motion(motion::SNAPPY)
+        .on_press(move |s: &mut State| {
+            s.spawn_hf_download_selection(repo_id.clone(), selection.clone());
+        })
+        .child(
+            text(btn_label)
+                .font(type_::MONO_CAPTION)
+                .color(if is_too_large { t.text } else { t.knob }),
+        )
+}
+
+fn hardware_fit_pill(
+    fit: HardwareFit,
+    bytes: u64,
+    hw: Option<&crate::hardware::HardwareProfile>,
+    tips: bool,
+    ok_color: Color,
+    warn_color: Color,
+    danger_color: Color,
+) -> El {
+    let badge = fit.badge();
+    if badge.is_empty() {
+        return el();
+    }
+    let color = match fit {
+        HardwareFit::FitsVram => ok_color,
+        HardwareFit::HybridGpuRam => warn_color,
+        HardwareFit::TooLarge => danger_color,
+        HardwareFit::Unknown => return el(),
+    };
+    tip(
+        el().px(5.0)
+            .py(1.0)
+            .radius(3.0)
+            .fill(color.alpha(0.18))
+            .child(text(badge).font(type_::MONO_CAPTION).color(color)),
+        tips,
+        fit.explain(bytes, hw),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quant_bucket_pill(
+    key: String,
+    label: String,
+    bucket: Option<QuantBucket>,
+    selected: bool,
+    tips: bool,
+    tooltip: String,
+    t: Theme,
+    accent: Color,
+) -> El {
+    tip(
+        el().key(key)
+            .role("tab")
+            .label(format!("Filter {label} variants"))
+            .a11y_selected(selected)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .fill(if selected { accent } else { t.card })
+            .hover_fill(if selected {
+                accent.mix(Color::WHITE, 0.14)
+            } else {
+                t.hover
+            })
+            .border(1.0, if selected { accent } else { t.card_border })
+            .on_press(move |s: &mut State| s.hf_variant_bucket_filter = bucket)
+            .child(text(label).font(type_::MONO_CAPTION).color(if selected {
+                t.knob
+            } else {
+                t.text_secondary
+            })),
+        tips,
+        tooltip,
+    )
 }
 
 fn hf_filter_pill(
@@ -1084,7 +1948,9 @@ fn hf_filter_pill(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hf_category_group(
+    s: &State,
     category: ModelCategory,
     models: &[CachedModel],
     size_col_w: f32,
@@ -1187,6 +2053,11 @@ fn hf_category_group(
             let repo_for_resume = model.repo_id.clone();
             let unsupported = !model.supported;
             let incomplete = model.incomplete;
+            let has_gguf_details =
+                !model.gguf_variants.is_empty() || !model.mmproj_files.is_empty();
+            let cached_expanded =
+                has_gguf_details && s.hf_expanded_cached_repos.contains(&model.repo_id);
+
             let del_tip = format!(
                 "Delete `{}` from your local Hugging Face model cache (asks for confirmation first)",
                 model.repo_id
@@ -1201,30 +2072,61 @@ fn hf_category_group(
                     "{} (Unsupported) · Not recognized as a supported diffusion/audio adapter or GGUF LLM — kept here so you can inspect disk usage or delete it. Right-click for actions.",
                     model.repo_id
                 )
+            } else if has_gguf_details {
+                format!(
+                    "{} · Click to inspect cached quantization(s) & add/remove variants. Right-click for actions.",
+                    model.repo_id
+                )
             } else {
                 format!(
-                    "{} · Right-click to open on Hugging Face in browser or delete from cache",
+                    "{} · Right-click to inspect variants, open on Hugging Face, or delete from cache",
                     model.repo_id
                 )
             };
+
             let mut name_row = row()
                 .grow(1.0)
                 .min_w(0.0)
                 .items_center()
                 .gap(4.0)
                 .pr(4.0)
-                .opacity(if unsupported { 0.55 } else { 1.0 })
-                .child(
-                    text(model.repo_id.clone())
-                        .shrink()
-                        .font(type_::MONO_CAPTION)
-                        .color(if unsupported {
-                            t.text_secondary
-                        } else {
-                            t.text
+                .opacity(if unsupported { 0.55 } else { 1.0 });
+
+            if has_gguf_details {
+                let repo_toggle = model.repo_id.clone();
+                name_row = name_row.child(
+                    el().key(format!("hf-cached-toggle-{group_key}-{idx}"))
+                        .role("button")
+                        .label(format!("Toggle cached variants for {}", model.repo_id))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(2.0)
+                        .on_press(move |s: &mut State| {
+                            if !s.hf_expanded_cached_repos.remove(&repo_toggle) {
+                                s.hf_expanded_cached_repos.insert(repo_toggle.clone());
+                            }
                         })
-                        .truncate(),
+                        .child(
+                            text(if cached_expanded { "▾" } else { "▸" })
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
                 );
+            }
+
+            name_row = name_row.child(
+                text(model.repo_id.clone())
+                    .shrink()
+                    .min_w(0.0)
+                    .font(type_::MONO_CAPTION)
+                    .color(if unsupported {
+                        t.text_secondary
+                    } else {
+                        t.text
+                    })
+                    .truncate(),
+            );
+
             let eff_cats = model.effective_categories();
             let multi_cat_badge = if eff_cats.len() > 1 && !incomplete && !unsupported {
                 Some(
@@ -1286,7 +2188,21 @@ fn hf_category_group(
                         .fill(accent.alpha(0.16))
                         .child(text(badge).font(type_::MONO_CAPTION).color(accent)),
                 );
+            } else if has_gguf_details && !cached_expanded {
+                let badge = if model.gguf_variants.len() == 1 {
+                    model.gguf_variants[0].label.clone()
+                } else {
+                    format!("{} quants", model.gguf_variants.len())
+                };
+                name_row = name_row.child(
+                    el().px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(accent.alpha(0.14))
+                        .child(text(badge).font(type_::MONO_CAPTION).color(accent)),
+                );
             }
+
             table = table.child(
                 row()
                     .w_full()
@@ -1339,6 +2255,128 @@ fn hf_category_group(
                         )),
                     ),
             );
+
+            if cached_expanded {
+                let mut sub_col = col()
+                    .w_full()
+                    .pl(14.0)
+                    .pr(4.0)
+                    .py(4.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(t.card);
+
+                for (v_idx, v) in model.gguf_variants.iter().enumerate() {
+                    let req = DeleteHfVariantConfirmState {
+                        model: model.clone(),
+                        variant_label: v.label.clone(),
+                        files: v.files.clone(),
+                        size_bytes: v.size_bytes,
+                    };
+                    let mut left = row().grow(1.0).min_w(0.0).items_center().gap(4.0).child(
+                        text(v.label.clone())
+                            .shrink()
+                            .min_w(0.0)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text)
+                            .truncate(),
+                    );
+                    if v.incomplete {
+                        left = left.child(
+                            text("missing shards")
+                                .font(type_::MONO_CAPTION)
+                                .color(warn_color),
+                        );
+                    }
+                    sub_col = sub_col.child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(left)
+                            .child(
+                                text(cache::format_bytes(v.size_bytes))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            )
+                            .child(tip(
+                                el().key(format!(
+                                    "hf-cached-variant-del-{group_key}-{idx}-{v_idx}"
+                                ))
+                                .role("button")
+                                .label(format!("Delete {} {}", model.repo_id, v.label))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(18.0, 18.0)
+                                .radius(radius::SM)
+                                .center()
+                                .hover_fill(danger.alpha(0.25))
+                                .on_press(move |s: &mut State| {
+                                    s.hf_confirm_delete_variant = Some(req.clone());
+                                })
+                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                                tips,
+                                format!("Delete only the `{}` quantization from cache", v.label),
+                            )),
+                    );
+                }
+
+                for mm in &model.mmproj_files {
+                    let mm_name = mm.path.rsplit('/').next().unwrap_or(&mm.path);
+                    sub_col = sub_col.child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                text(format!("Vision mmproj · {mm_name}"))
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(cache::format_bytes(mm.size_bytes))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    );
+                }
+
+                let repo_add = model.repo_id.clone();
+                sub_col = sub_col.child(
+                    row().w_full().justify_end().pt(2.0).child(tip(
+                        el().key(format!("hf-cached-add-variants-{group_key}-{idx}"))
+                            .role("button")
+                            .label(format!("Browse more variants for {}", model.repo_id))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(radius::SM)
+                            .fill(accent.alpha(0.16))
+                            .hover_fill(accent.alpha(0.28))
+                            .on_press(move |s: &mut State| {
+                                s.inspect_cached_hf_repo_variants(repo_add.clone());
+                            })
+                            .child(
+                                text("+ Add variant")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                        tips,
+                        format!(
+                            "Inspect all available quantizations and mmproj files for `{}` on Hugging Face",
+                            model.repo_id
+                        ),
+                    )),
+                );
+
+                table = table.child(sub_col);
+            }
         }
 
         card = card.child(table);

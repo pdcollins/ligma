@@ -36,6 +36,15 @@ impl SuggestedModel {
             ModelCategory::Other => "Other",
         }
     }
+
+    /// Suggested default quantization hint when inspecting GGUF repositories.
+    pub fn preferred_quant(self) -> Option<&'static str> {
+        if self.repo_id.to_ascii_lowercase().contains("gguf") {
+            Some("Q4_K_M")
+        } else {
+            None
+        }
+    }
 }
 
 const UNSUPPORTED_SUGGESTIONS: &[SuggestedModel] = &[

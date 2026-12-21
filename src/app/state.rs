@@ -11,8 +11,9 @@ use crate::deps::{DepInstallEvent, DependencyReport};
 use crate::hardware::{HardwareProfile, PreflightWarning, SystemUsageSnapshot};
 use crate::hf::auth::HfAuthState;
 use crate::hf::cache::{CachedModel, ModelCategory};
-use crate::hf::hub::{DownloadEvent, DownloadState, HubModelResult};
+use crate::hf::hub::{DownloadEvent, DownloadSelection, DownloadState, HubModelResult};
 use crate::hf::suggested::SuggestedTierFilter;
+use crate::hf::variants::{QuantBucket, RepoManifest};
 use crate::icons::{ICON_FOLDER, ICON_HELP, ICON_SETTINGS};
 use crate::network::{
     DiscoveredServer, JobCoordinator, LanServerHandle, LanSetupReport, LocalNodeSnapshot,
@@ -157,6 +158,15 @@ pub(crate) enum AppEvent {
     HfSignedOut(Result<(), String>),
     HfCacheScanned(Result<Vec<CachedModel>, String>),
     HfModelDeleted(Result<String, String>),
+    HfVariantDeleted {
+        repo_id: String,
+        variant_label: String,
+        result: Result<bool, String>,
+    },
+    HfManifestFetched {
+        repo_id: String,
+        result: Result<RepoManifest, String>,
+    },
     HfDownload(DownloadEvent),
     LanSetupChecked(LanSetupReport),
     LanDiscoveryFinished(Vec<DiscoveredServer>),
@@ -391,6 +401,21 @@ pub(crate) enum ContextMenuTarget {
     ErrorReport {
         work_item_id: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RepoManifestState {
+    Loading,
+    Ready(RepoManifest),
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteHfVariantConfirmState {
+    pub(crate) model: CachedModel,
+    pub(crate) variant_label: String,
+    pub(crate) files: Vec<String>,
+    pub(crate) size_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -662,6 +687,7 @@ pub(crate) struct State {
     pub(crate) hf_cache_loaded: bool,
     pub(crate) hf_cache_scanning: bool,
     pub(crate) hf_confirm_delete: Option<CachedModel>,
+    pub(crate) hf_confirm_delete_variant: Option<DeleteHfVariantConfirmState>,
     pub(crate) hf_search_input: TextEdit,
     pub(crate) hf_search_filter: Option<ModelCategory>,
     pub(crate) hf_search_supported_only: bool,
@@ -669,6 +695,14 @@ pub(crate) struct State {
     pub(crate) hf_search_error: Option<String>,
     pub(crate) hf_search_latest: Option<Latest<SearchReply>>,
     pub(crate) hf_suggested_filter: SuggestedTierFilter,
+    pub(crate) hf_manifests: BTreeMap<String, RepoManifestState>,
+    pub(crate) hf_expanded_repo: Option<String>,
+    pub(crate) hf_inspected_cached_repo: Option<String>,
+    pub(crate) hf_variant_bucket_filter: Option<QuantBucket>,
+    pub(crate) hf_include_mmproj: bool,
+    pub(crate) hf_selected_mmproj_idx: usize,
+    pub(crate) hf_expanded_cached_repos: BTreeSet<String>,
+    pub(crate) hf_last_download_selection: BTreeMap<String, DownloadSelection>,
     pub(crate) hf_download: DownloadState,
     pub(crate) tour_open: bool,
     pub(crate) tour_step: usize,
@@ -835,6 +869,7 @@ impl Default for State {
             hf_cache_loaded: false,
             hf_cache_scanning: false,
             hf_confirm_delete: None,
+            hf_confirm_delete_variant: None,
             hf_search_input: TextEdit::default(),
             hf_search_filter: None,
             hf_search_supported_only: true,
@@ -842,6 +877,14 @@ impl Default for State {
             hf_search_error: None,
             hf_search_latest: None,
             hf_suggested_filter: SuggestedTierFilter::None,
+            hf_manifests: BTreeMap::new(),
+            hf_expanded_repo: None,
+            hf_inspected_cached_repo: None,
+            hf_variant_bucket_filter: None,
+            hf_include_mmproj: true,
+            hf_selected_mmproj_idx: 0,
+            hf_expanded_cached_repos: BTreeSet::new(),
+            hf_last_download_selection: BTreeMap::new(),
             hf_download: DownloadState::Idle,
             tour_open: false,
             tour_step: 0,

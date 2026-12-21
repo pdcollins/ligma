@@ -1,6 +1,7 @@
 //! Hugging Face Hub model search (autocomplete) and cancellable background downloads
 //! into the local HF cache directory. Always call network/disk functions off the UI thread.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::hf::auth::default_hf_home;
 use crate::hf::cache::{self, ModelCategory};
+use crate::hf::variants::{self, RepoFileEntry, RepoManifest};
 
 const HF_API_MODELS: &str = "https://huggingface.co/api/models";
 
@@ -38,11 +40,63 @@ impl HubModelResult {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadSelection {
+    /// Download all files in the repository.
+    FullRepo,
+    /// Download a specific subset of files (e.g. a single GGUF quant + optional mmproj, or a Diffusers profile).
+    Files {
+        variant_label: String,
+        files: Vec<String>,
+        exclude_globs: Vec<String>,
+        total_bytes: Option<u64>,
+    },
+}
+
+impl DownloadSelection {
+    pub fn variant_label(&self) -> Option<&str> {
+        match self {
+            DownloadSelection::FullRepo => None,
+            DownloadSelection::Files { variant_label, .. } => Some(variant_label.as_str()),
+        }
+    }
+
+    pub fn total_bytes(&self) -> Option<u64> {
+        match self {
+            DownloadSelection::FullRepo => None,
+            DownloadSelection::Files { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    pub fn display_title(&self, repo_id: &str) -> String {
+        match self {
+            DownloadSelection::FullRepo => repo_id.to_owned(),
+            DownloadSelection::Files {
+                variant_label,
+                total_bytes,
+                ..
+            } => {
+                let short_repo = repo_id.rsplit('/').next().unwrap_or(repo_id);
+                match total_bytes {
+                    Some(b) if *b > 0 => {
+                        format!(
+                            "{short_repo} · {variant_label} ({})",
+                            cache::format_bytes(*b)
+                        )
+                    }
+                    _ => format!("{short_repo} · {variant_label}"),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum DownloadState {
     Idle,
     Downloading {
         repo_id: String,
+        variant_label: Option<String>,
         detail: String,
         progress: Option<f32>,
         cancel: Arc<AtomicBool>,
@@ -58,6 +112,13 @@ impl DownloadState {
         match self {
             DownloadState::Idle => None,
             DownloadState::Downloading { repo_id, .. } => Some(repo_id.as_str()),
+        }
+    }
+
+    pub fn active_variant(&self) -> Option<&str> {
+        match self {
+            DownloadState::Idle => None,
+            DownloadState::Downloading { variant_label, .. } => variant_label.as_deref(),
         }
     }
 
@@ -180,6 +241,62 @@ pub fn build_search_url(query: &str, limit: usize) -> String {
     format!("{HF_API_MODELS}?search={encoded}&limit={limit}&sort=downloads&direction=-1")
 }
 
+/// Normalizes a user search query (supporting pasted `https://huggingface.co/org/repo/...` URLs)
+/// and returns `(search_query, exact_repo_id_if_detected)`.
+pub fn normalize_repo_query(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+
+    let stripped_url = trimmed
+        .strip_prefix("https://huggingface.co/")
+        .or_else(|| trimmed.strip_prefix("http://huggingface.co/"))
+        .or_else(|| trimmed.strip_prefix("https://hf.co/"))
+        .or_else(|| trimmed.strip_prefix("http://hf.co/"))
+        .or_else(|| trimmed.strip_prefix("huggingface.co/"))
+        .or_else(|| trimmed.strip_prefix("hf.co/"));
+
+    if let Some(rest) = stripped_url {
+        let clean = rest
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(rest)
+            .trim_matches('/');
+        let parts: Vec<&str> = clean.split('/').collect();
+        if parts.len() >= 2 && is_valid_repo_segment(parts[0]) && is_valid_repo_segment(parts[1]) {
+            let repo = format!("{}/{}", parts[0], parts[1]);
+            return (repo.clone(), Some(repo));
+        }
+    }
+
+    if let Some((org, repo)) = trimmed.split_once('/')
+        && !repo.contains('/')
+        && is_valid_repo_segment(org)
+        && is_valid_repo_segment(repo)
+    {
+        return (trimmed.to_owned(), Some(trimmed.to_owned()));
+    }
+
+    (trimmed.to_owned(), None)
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn encode_repo_path(repo_id: &str) -> String {
+    repo_id
+        .split('/')
+        .map(encode_query_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Evaluates whether a Hugging Face Hub search result is compatible with ligma's supported
 /// diffusion/audio adapters or `llama-server` GGUF inference, returning
 /// `(primary_category, supported, supported_categories)`.
@@ -246,57 +363,60 @@ pub fn classify_hub_model(
     (base_cat, false, vec![base_cat])
 }
 
+fn parse_model_item(item: &serde_json::Value) -> Option<HubModelResult> {
+    let repo_id = item
+        .get("id")
+        .or_else(|| item.get("modelId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let pipeline_tag = item
+        .get("pipeline_tag")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let library_name = item.get("library_name").and_then(|v| v.as_str());
+    let tags: Vec<String> = item
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let downloads = item.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0);
+    let likes = item.get("likes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let gated = match item.get("gated") {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => !s.is_empty() && s != "false",
+        _ => false,
+    };
+    let (category, supported, supported_categories) =
+        classify_hub_model(repo_id, pipeline_tag.as_deref(), library_name, &tags);
+
+    Some(HubModelResult {
+        repo_id: repo_id.to_owned(),
+        pipeline_tag,
+        category,
+        downloads,
+        likes,
+        gated,
+        supported,
+        supported_categories,
+    })
+}
+
 /// Pure JSON parser for `GET /api/models` search results.
 pub fn parse_search_results(body: &str) -> Result<Vec<HubModelResult>, HubError> {
     let items: Vec<serde_json::Value> =
         serde_json::from_str(body).map_err(|e| HubError::Parse(e.to_string()))?;
 
     let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(repo_id) = item
-            .get("id")
-            .or_else(|| item.get("modelId"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-
-        let pipeline_tag = item
-            .get("pipeline_tag")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
-        let library_name = item.get("library_name").and_then(|v| v.as_str());
-        let tags: Vec<String> = item
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let downloads = item.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0);
-        let likes = item.get("likes").and_then(|v| v.as_u64()).unwrap_or(0);
-        let gated = match item.get("gated") {
-            Some(serde_json::Value::Bool(b)) => *b,
-            Some(serde_json::Value::String(s)) => !s.is_empty() && s != "false",
-            _ => false,
-        };
-        let (category, supported, supported_categories) =
-            classify_hub_model(repo_id, pipeline_tag.as_deref(), library_name, &tags);
-
-        out.push(HubModelResult {
-            repo_id: repo_id.to_owned(),
-            pipeline_tag,
-            category,
-            downloads,
-            likes,
-            gated,
-            supported,
-            supported_categories,
-        });
+    for item in &items {
+        if let Some(parsed) = parse_model_item(item) {
+            out.push(parsed);
+        }
     }
     Ok(out)
 }
@@ -322,17 +442,18 @@ pub fn filter_results_by_category(
     filter_search_results(results, filter, false)
 }
 
-/// Queries Hugging Face Hub for models matching `query`. Blocks; call off the UI thread.
+/// Queries Hugging Face Hub for models matching `query` (also accepting pasted HF URLs
+/// and performing an exact `org/repo` lookup when detected). Blocks; call off the UI thread.
 pub fn search_models(
     query: &str,
     token: Option<&str>,
     limit: usize,
 ) -> Result<Vec<HubModelResult>, HubError> {
-    let trimmed = query.trim();
-    if trimmed.len() < 2 {
+    let (normalized, exact_repo) = normalize_repo_query(query);
+    if normalized.len() < 2 {
         return Ok(Vec::new());
     }
-    let url = build_search_url(trimmed, limit);
+    let url = build_search_url(&normalized, limit);
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
@@ -353,7 +474,168 @@ pub fn search_models(
         .body_mut()
         .read_to_string()
         .map_err(|e| HubError::Parse(e.to_string()))?;
-    parse_search_results(&body)
+    let mut results = parse_search_results(&body)?;
+
+    if let Some(exact) = exact_repo {
+        if let Some(pos) = results
+            .iter()
+            .position(|r| r.repo_id.eq_ignore_ascii_case(&exact))
+        {
+            if pos > 0 {
+                let item = results.remove(pos);
+                results.insert(0, item);
+            }
+        } else if let Some(found) = fetch_model_summary(&agent, &exact, token) {
+            results.insert(0, found);
+        }
+    }
+
+    Ok(results)
+}
+
+fn fetch_model_summary(
+    agent: &ureq::Agent,
+    repo_id: &str,
+    token: Option<&str>,
+) -> Option<HubModelResult> {
+    let url = format!("{HF_API_MODELS}/{}", encode_repo_path(repo_id));
+    let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+    if let Some(tok) = token {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    let mut resp = req.call().ok()?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let body = resp.body_mut().read_to_string().ok()?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    parse_model_item(&val)
+}
+
+fn parse_next_link(link_header: &str) -> Option<String> {
+    for part in link_header.split(',') {
+        let mut segments = part.split(';');
+        let url_part = segments.next()?.trim();
+        let is_next = segments.any(|s| s.trim().eq_ignore_ascii_case("rel=\"next\""));
+        if is_next
+            && let Some(inner) = url_part.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+            && inner.starts_with("https://huggingface.co/")
+        {
+            return Some(inner.to_owned());
+        }
+    }
+    None
+}
+
+/// Fetches a repository's recursive file listing and builds its structured `RepoManifest`
+/// (GGUF quants, multi-shard totals, companion `mmproj`, or Diffusers profiles).
+/// Blocks; always call off the UI thread.
+pub fn fetch_repo_manifest(repo_id: &str, token: Option<&str>) -> Result<RepoManifest, HubError> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let encoded = encode_repo_path(repo_id);
+    let mut next_url = Some(format!(
+        "{HF_API_MODELS}/{encoded}/tree/main?recursive=true"
+    ));
+    let mut all_entries: Vec<RepoFileEntry> = Vec::new();
+    let mut page = 0usize;
+
+    while let Some(url) = next_url.take() {
+        page += 1;
+        let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+        if let Some(tok) = token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let mut resp = req.call().map_err(|e| HubError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            return Err(HubError::Unauthorized(repo_id.to_owned()));
+        }
+        if !(200..300).contains(&status) {
+            if page == 1 {
+                // Fallback to `/api/models/{repo_id}?blobs=true` in case the default branch isn't `main`.
+                return fetch_manifest_via_blobs(&agent, repo_id, token);
+            }
+            return Err(HubError::Network(format!("HTTP {status}")));
+        }
+
+        let link_next = resp
+            .headers()
+            .get("link")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_next_link);
+
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| HubError::Parse(e.to_string()))?;
+        let entries = variants::parse_tree_response(&body).map_err(HubError::Parse)?;
+        all_entries.extend(entries);
+
+        if page < 6 {
+            next_url = link_next;
+        }
+    }
+
+    Ok(variants::build_repo_manifest(repo_id, &all_entries))
+}
+
+fn fetch_manifest_via_blobs(
+    agent: &ureq::Agent,
+    repo_id: &str,
+    token: Option<&str>,
+) -> Result<RepoManifest, HubError> {
+    let url = format!("{HF_API_MODELS}/{}?blobs=true", encode_repo_path(repo_id));
+    let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+    if let Some(tok) = token {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    let mut resp = req.call().map_err(|e| HubError::Network(e.to_string()))?;
+    let status = resp.status().as_u16();
+    if status == 401 || status == 403 {
+        return Err(HubError::Unauthorized(repo_id.to_owned()));
+    }
+    if !(200..300).contains(&status) {
+        return Err(HubError::Network(format!("HTTP {status}")));
+    }
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| HubError::Parse(e.to_string()))?;
+    let meta: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| HubError::Parse(e.to_string()))?;
+
+    let entries: Vec<RepoFileEntry> = meta
+        .get("siblings")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let path = s.get("rfilename").and_then(|v| v.as_str())?;
+                    if crate::bundle::validate_bundle_rel_path(path).is_err() {
+                        return None;
+                    }
+                    let size_bytes = s
+                        .get("lfs")
+                        .and_then(|l| l.get("size"))
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| s.get("size").and_then(|v| v.as_u64()))
+                        .unwrap_or(0);
+                    Some(RepoFileEntry {
+                        path: path.to_owned(),
+                        size_bytes,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(variants::build_repo_manifest(repo_id, &entries))
 }
 
 /// Resolves the `HF_HOME` directory from an optional cache override.
@@ -388,10 +670,12 @@ pub fn parse_cli_progress_percent(line: &str) -> Option<f32> {
     Some((val / 100.0).clamp(0.0, 1.0))
 }
 
-/// Downloads `repo_id` into the local HF cache directory, preferring `hf download` CLI if available
-/// (with `HF_TOKEN` passed via env var only) and falling back to a pure-Rust HF cache downloader.
+/// Downloads `repo_id` (either full repo or a targeted `DownloadSelection`) into the local
+/// HF cache directory, preferring `hf download` CLI if available (with `HF_TOKEN` passed via
+/// env var only) and falling back to a pure-Rust HF cache downloader.
 pub fn download_model_to_cache<F>(
     repo_id: &str,
+    selection: &DownloadSelection,
     hf_cache_override: Option<&Path>,
     token: Option<&str>,
     cancel: &Arc<AtomicBool>,
@@ -405,11 +689,36 @@ where
         return Err(HubError::Cancelled);
     }
 
-    let res = if let Some(hf_bin) = find_hf_cli() {
-        on_progress(format!("Downloading {repo_id} via hf CLI..."), Some(0.0));
-        download_via_hf_cli(&hf_bin, repo_id, &hf_home, token, cancel, on_progress)
+    let can_use_cli = match selection {
+        DownloadSelection::FullRepo => true,
+        DownloadSelection::Files {
+            files,
+            exclude_globs,
+            ..
+        } => {
+            if !exclude_globs.is_empty() && files.len() > 16 {
+                true
+            } else {
+                let args_bytes: usize = files.iter().map(|f| f.len() + 1).sum();
+                args_bytes <= 20_000
+            }
+        }
+    };
+
+    let display = selection.display_title(repo_id);
+    let res = if can_use_cli && let Some(hf_bin) = find_hf_cli() {
+        on_progress(format!("Downloading {display} via hf CLI..."), Some(0.0));
+        download_via_hf_cli(
+            &hf_bin,
+            repo_id,
+            selection,
+            &hf_home,
+            token,
+            cancel,
+            on_progress,
+        )
     } else {
-        download_via_http(repo_id, &hf_home, token, cancel, on_progress)
+        download_via_http(repo_id, selection, &hf_home, token, cancel, on_progress)
     };
     if res.is_ok() {
         let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
@@ -444,6 +753,7 @@ fn find_hf_cli() -> Option<PathBuf> {
 fn download_via_hf_cli<F>(
     hf_bin: &Path,
     repo_id: &str,
+    selection: &DownloadSelection,
     hf_home: &Path,
     token: Option<&str>,
     cancel: &Arc<AtomicBool>,
@@ -453,9 +763,26 @@ where
     F: FnMut(String, Option<f32>) + Send + 'static,
 {
     let mut cmd = Command::new(hf_bin);
-    cmd.arg("download")
-        .arg(repo_id)
-        .env("HF_HOME", hf_home)
+    cmd.arg("download").arg(repo_id);
+    match selection {
+        DownloadSelection::FullRepo => {}
+        DownloadSelection::Files {
+            files,
+            exclude_globs,
+            ..
+        } => {
+            if !exclude_globs.is_empty() && files.len() > 16 {
+                for pat in exclude_globs {
+                    cmd.arg("--exclude").arg(pat);
+                }
+            } else {
+                for f in files {
+                    cmd.arg(f);
+                }
+            }
+        }
+    }
+    cmd.env("HF_HOME", hf_home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -464,9 +791,9 @@ where
         cmd.env("HF_TOKEN", tok);
     }
 
+    let display = selection.display_title(repo_id);
     let mut child = cmd.spawn()?;
     let stderr_handle = child.stderr.take().map(|pipe| {
-        let repo = repo_id.to_owned();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(pipe);
             let mut last_line = String::new();
@@ -491,7 +818,7 @@ where
                             }
                             if let Some(frac) = parse_cli_progress_percent(trimmed) {
                                 let pct = (frac * 100.0).round() as u32;
-                                on_progress(format!("Downloading {repo} ({pct}%)"), Some(frac));
+                                on_progress(format!("Downloading {display} ({pct}%)"), Some(frac));
                             }
                             last_line = trimmed.to_owned();
                         }
@@ -532,6 +859,7 @@ where
 
 fn download_via_http<F>(
     repo_id: &str,
+    selection: &DownloadSelection,
     hf_home: &Path,
     token: Option<&str>,
     cancel: &Arc<AtomicBool>,
@@ -548,8 +876,9 @@ where
         .build()
         .new_agent();
 
-    on_progress(format!("Fetching manifest for {repo_id}..."), Some(0.0));
-    let meta_url = format!("{HF_API_MODELS}/{repo_id}");
+    let display = selection.display_title(repo_id);
+    on_progress(format!("Fetching manifest for {display}..."), Some(0.0));
+    let meta_url = format!("{HF_API_MODELS}/{}?blobs=true", encode_repo_path(repo_id));
     let mut req = agent.get(&meta_url).header("User-Agent", "ligma/0.1");
     if let Some(tok) = token {
         req = req.header("Authorization", &format!("Bearer {tok}"));
@@ -575,17 +904,46 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
 
-    let siblings: Vec<String> = meta
+    let all_siblings: Vec<(String, u64)> = meta
         .get("siblings")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|entry| entry.get("rfilename").and_then(|v| v.as_str()))
-                .filter(|name| crate::bundle::validate_bundle_rel_path(name).is_ok())
-                .map(str::to_owned)
+                .filter_map(|entry| {
+                    let name = entry.get("rfilename").and_then(|v| v.as_str())?;
+                    if crate::bundle::validate_bundle_rel_path(name).is_err() {
+                        return None;
+                    }
+                    let size = entry
+                        .get("lfs")
+                        .and_then(|l| l.get("size"))
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| entry.get("size").and_then(|v| v.as_u64()))
+                        .unwrap_or(0);
+                    Some((name.to_owned(), size))
+                })
                 .collect()
         })
         .unwrap_or_default();
+
+    let siblings: Vec<(String, u64)> = match selection {
+        DownloadSelection::FullRepo => all_siblings,
+        DownloadSelection::Files { files, .. } => {
+            let wanted: HashSet<&str> = files.iter().map(String::as_str).collect();
+            let mut filtered: Vec<(String, u64)> = all_siblings
+                .into_iter()
+                .filter(|(name, _)| wanted.contains(name.as_str()))
+                .collect();
+            if filtered.is_empty() {
+                filtered = files
+                    .iter()
+                    .filter(|name| crate::bundle::validate_bundle_rel_path(name).is_ok())
+                    .map(|name| (name.clone(), 0))
+                    .collect();
+            }
+            filtered
+        }
+    };
 
     let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
     let repo_cache = hf_home.join("hub").join(cache_dir_name);
@@ -594,20 +952,42 @@ where
     fs::create_dir_all(&snap_dir)?;
     fs::create_dir_all(&refs_dir)?;
 
+    let total_expected_bytes: u64 = siblings
+        .iter()
+        .map(|(_, s)| *s)
+        .sum::<u64>()
+        .max(selection.total_bytes().unwrap_or(0));
+    let mut completed_bytes: u64 = 0;
+
     let total = siblings.len().max(1);
-    for (idx, filename) in siblings.iter().enumerate() {
+    for (idx, (filename, manifest_size)) in siblings.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(HubError::Cancelled);
         }
-        let base_frac = idx as f32 / total as f32;
-        on_progress(
-            format!("Downloading {repo_id} ({}/{total}): {filename}", idx + 1),
-            Some(base_frac),
-        );
 
         let safe_rel = crate::bundle::validate_bundle_rel_path(filename)
             .map_err(|e| HubError::Network(e.to_string()))?;
         let target = snap_dir.join(&safe_rel);
+        // Fast-resume: skip already-downloaded files whose on-disk size matches manifest size.
+        if *manifest_size > 0
+            && let Ok(existing) = fs::metadata(&target)
+            && existing.is_file()
+            && existing.len() == *manifest_size
+        {
+            completed_bytes = completed_bytes.saturating_add(*manifest_size);
+            continue;
+        }
+
+        let base_frac = if total_expected_bytes > 0 {
+            (completed_bytes as f32 / total_expected_bytes as f32).clamp(0.0, 1.0)
+        } else {
+            idx as f32 / total as f32
+        };
+        on_progress(
+            format!("Downloading {display} ({}/{total}): {filename}", idx + 1),
+            Some(base_frac),
+        );
+
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -666,18 +1046,29 @@ where
 
             if last_report.elapsed() >= Duration::from_millis(120) {
                 last_report = Instant::now();
-                let file_frac = content_len
-                    .map(|len| (written as f32 / len as f32).clamp(0.0, 1.0))
-                    .unwrap_or(0.5);
-                let overall = ((idx as f32 + file_frac) / total as f32).clamp(0.0, 1.0);
+                let overall = if total_expected_bytes > 0 {
+                    (completed_bytes.saturating_add(written) as f32 / total_expected_bytes as f32)
+                        .clamp(0.0, 1.0)
+                } else {
+                    let file_frac = content_len
+                        .map(|len| (written as f32 / len as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.5);
+                    ((idx as f32 + file_frac) / total as f32).clamp(0.0, 1.0)
+                };
                 let pct = (overall * 100.0).round() as u32;
-                on_progress(
+                let msg = if total_expected_bytes > 0 {
                     format!(
-                        "Downloading {repo_id} ({}/{total}, {pct}%): {filename}",
+                        "Downloading {display} ({} / {}, {pct}%)",
+                        cache::format_bytes(completed_bytes.saturating_add(written)),
+                        cache::format_bytes(total_expected_bytes)
+                    )
+                } else {
+                    format!(
+                        "Downloading {display} ({}/{total}, {pct}%): {filename}",
                         idx + 1
-                    ),
-                    Some(overall),
-                );
+                    )
+                };
+                on_progress(msg, Some(overall));
             }
         }
         out.flush()?;
@@ -691,10 +1082,11 @@ where
             )));
         }
         fs::rename(&tmp, &target)?;
+        completed_bytes = completed_bytes.saturating_add(written);
     }
 
     fs::write(refs_dir.join("main"), sha)?;
-    on_progress(format!("Downloaded {repo_id} (100%)"), Some(1.0));
+    on_progress(format!("Downloaded {display} (100%)"), Some(1.0));
     Ok(())
 }
 
@@ -782,13 +1174,39 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let state = DownloadState::Downloading {
             repo_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
+            variant_label: Some("Q4_K_M".to_owned()),
             detail: "Downloading...".to_owned(),
             progress: Some(0.42),
             cancel: cancel.clone(),
         };
         assert!(state.is_downloading());
         assert_eq!(state.active_repo(), Some("Qwen/Qwen3-8B-GGUF"));
+        assert_eq!(state.active_variant(), Some("Q4_K_M"));
         state.cancel_active();
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn normalize_repo_query_handles_urls_and_exact_repo_ids() {
+        assert_eq!(
+            normalize_repo_query(
+                "https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF/tree/main"
+            ),
+            (
+                "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF".to_owned(),
+                Some("huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF".to_owned())
+            )
+        );
+        assert_eq!(
+            normalize_repo_query("Qwen/Qwen3-8B-GGUF"),
+            (
+                "Qwen/Qwen3-8B-GGUF".to_owned(),
+                Some("Qwen/Qwen3-8B-GGUF".to_owned())
+            )
+        );
+        assert_eq!(
+            normalize_repo_query("flux klein"),
+            ("flux klein".to_owned(), None)
+        );
     }
 }

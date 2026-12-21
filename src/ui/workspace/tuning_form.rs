@@ -109,9 +109,8 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         ));
 
         if caps.uses_gguf_file {
-            let gguf_opts: Vec<(String, String, String)> = eff_models
-                .iter()
-                .find(|m| m.repo_id == item.model_id)
+            let cached_item_model = eff_models.iter().find(|m| m.repo_id == item.model_id);
+            let gguf_opts: Vec<(String, String, String)> = cached_item_model
                 .map(|m| {
                     let mut v = vec![(
                         String::new(),
@@ -119,9 +118,10 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                         "Automatically chooses the first compatible .gguf transformer file in the cached model.".to_owned(),
                     )];
                     v.extend(m.gguf_files.iter().map(|f| {
+                        let label = m.format_gguf_option_label(f);
                         (
                             f.clone(),
-                            f.clone(),
+                            label,
                             format!("Load quantized GGUF weight `{f}` (Q4_K_M is the recommended 12 GB floor; Q6_K/Q8_0 for 24+ GB)."),
                         )
                     }));
@@ -133,7 +133,12 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 let cur_gguf = item
                     .tuning
                     .gguf_file
-                    .clone()
+                    .as_deref()
+                    .map(|f| {
+                        cached_item_model
+                            .map(|m| m.format_gguf_option_label(f))
+                            .unwrap_or_else(|| crate::hf::variants::friendly_gguf_label(f))
+                    })
                     .unwrap_or_else(|| "Auto-select GGUF".to_owned());
                 form = form.child(simple_dropdown(
                     "wi-gguf",

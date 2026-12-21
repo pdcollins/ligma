@@ -39,7 +39,7 @@ pub(crate) const STATUS_BAR_H: f32 = 26.0;
 pub(crate) const MENU_RAIL_W: f32 = 48.0;
 pub(crate) const DEFAULT_DRAWER_W: f32 = 304.0;
 pub(crate) const MIN_DRAWER_W: f32 = 256.0;
-pub(crate) const MAX_DRAWER_W: f32 = 580.0;
+pub(crate) const MAX_DRAWER_W: f32 = 680.0;
 pub(crate) const DEFAULT_SIZE_COL_W: f32 = 66.0;
 pub(crate) const MIN_SIZE_COL_W: f32 = 52.0;
 pub(crate) const MAX_SIZE_COL_W: f32 = 160.0;
@@ -231,6 +231,7 @@ pub(crate) fn has_blocking_modal(s: &State) -> bool {
         || s.new_project_modal_open
         || s.clear_outputs_modal_open
         || s.hf_confirm_delete.is_some()
+        || s.hf_confirm_delete_variant.is_some()
         || s.preflight_modal.is_some()
         || s.tour_open
 }
@@ -307,6 +308,10 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.hf_confirm_delete.is_some() {
             s.hf_confirm_delete = None;
+            return true;
+        }
+        if s.hf_confirm_delete_variant.is_some() {
+            s.hf_confirm_delete_variant = None;
             return true;
         }
         if s.preflight_modal.is_some() {
