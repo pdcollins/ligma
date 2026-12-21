@@ -1377,7 +1377,6 @@ pub struct WorkItem {
     #[serde(default)]
     pub audio: VideoAudioConfig,
     pub output_path: String,
-    pub queued: bool,
 }
 
 impl Default for WorkItem {
@@ -1561,7 +1560,6 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.png"),
-            queued: true,
         }
     }
 
@@ -1602,7 +1600,6 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.mp4"),
-            queued: true,
         }
     }
 
@@ -1638,7 +1635,6 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.wav"),
-            queued: true,
         }
     }
 
@@ -1672,7 +1668,6 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.mp4"),
-            queued: true,
         }
     }
     /// Swaps two attached inputs along with their parallel Vision I2T descriptions and hashes.
@@ -1940,7 +1935,7 @@ impl WorkItem {
 
     /// Returns `true` if `self` and `prior` have identical generation-affecting settings
     /// (kind, adapter, model, prompts, prompt format/file, expansion toggle, inputs, and tuning).
-    /// Non-output metadata like display `name`, `description`, `queued`, and versioned `output_path`
+    /// Non-output metadata like display `name`, `description`, and versioned `output_path`
     /// are intentionally ignored.
     pub fn matches_prior_run(&self, prior: &WorkItem) -> bool {
         self.kind == prior.kind
@@ -2125,6 +2120,166 @@ impl Default for OutputRecord {
     }
 }
 
+/// An immutable, self-contained snapshot of a work item added to the project queue via `+`.
+/// Subsequent edits or deletions to `Project::work_items` never alter a queued entry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueuedWorkItem {
+    /// Unique immutable queue entry ID (UUID v4) used as the execution step ID so multiple
+    /// queued snapshots of the same source work item never collide.
+    pub id: String,
+    /// Original `WorkItem::id` in `Project::work_items` at enqueue time (used for output
+    /// history attribution, disk-usage accounting, and live UI badges).
+    pub source_work_item_id: String,
+    /// Full deep-cloned frozen snapshot of the work item's parameters at enqueue time.
+    pub item: WorkItem,
+    /// Frozen transitive upstream `WorkItem` snapshots captured at enqueue time so editing
+    /// or deleting upstream work items never mutates a queued downstream run.
+    #[serde(default)]
+    pub upstream_snapshots: Vec<WorkItem>,
+    /// Maps original upstream `work_item_id` -> already-queued `QueuedWorkItem::id` when
+    /// that upstream item was already waiting in `queued_items` at enqueue time.
+    #[serde(default)]
+    pub linked_queue_deps: BTreeMap<String, String>,
+}
+
+impl QueuedWorkItem {
+    /// Concise single-line discriminator for the Working Queue list so multiple snapshots of
+    /// the same source work item are immediately distinguishable.
+    pub fn summary_subtitle(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.item.kind == WorkItemKind::VideoConcat {
+            parts.push(format!("{} clip(s)", self.item.inputs.len()));
+        } else {
+            let model_short = if self.item.model_id.trim().is_empty() {
+                "no model"
+            } else {
+                self.item
+                    .model_id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(self.item.model_id.as_str())
+            };
+            parts.push(model_short.to_owned());
+            parts.push(format!("seed {}", self.item.tuning.seed));
+            match self.item.kind {
+                WorkItemKind::ImageGenerate => {
+                    parts.push(format!(
+                        "{}×{}",
+                        self.item.tuning.width, self.item.tuning.height
+                    ));
+                }
+                WorkItemKind::VideoGenerate => {
+                    if let Some(frames) = self.item.tuning.num_frames {
+                        parts.push(format!("{frames}f"));
+                    }
+                    if self.item.audio.enabled {
+                        parts.push("+audio".to_owned());
+                    }
+                }
+                WorkItemKind::AudioGenerate => {
+                    if let Some(dur) = self.item.tuning.duration_s {
+                        parts.push(format!("{dur:.1}s"));
+                    }
+                }
+                WorkItemKind::VideoConcat => {}
+            }
+        }
+        let prompt_clean: String = self
+            .item
+            .prompt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !prompt_clean.is_empty() {
+            let snippet = if prompt_clean.chars().count() > 42 {
+                let s: String = prompt_clean.chars().take(41).collect();
+                format!("\"{s}…\"")
+            } else {
+                format!("\"{prompt_clean}\"")
+            };
+            parts.push(snippet);
+        }
+        parts.join(" · ")
+    }
+
+    /// Detailed multi-line hover tooltip exposing the frozen parameters of this queued snapshot.
+    pub fn detail_tooltip(&self) -> String {
+        let mut lines = vec![format!(
+            "{} [{}] (immutable snapshot)",
+            self.item.name,
+            self.item.kind.badge()
+        )];
+        if self.item.kind != WorkItemKind::VideoConcat {
+            let model = if self.item.model_id.trim().is_empty() {
+                "<none selected>"
+            } else {
+                self.item.model_id.as_str()
+            };
+            lines.push(format!("Model: {model}"));
+            match self.item.kind {
+                WorkItemKind::ImageGenerate => {
+                    lines.push(format!(
+                        "Seed: {} · Steps: {} · Size: {}×{}",
+                        self.item.tuning.seed,
+                        self.item.tuning.steps,
+                        self.item.tuning.width,
+                        self.item.tuning.height
+                    ));
+                }
+                WorkItemKind::VideoGenerate => {
+                    let frames = self.item.tuning.num_frames.unwrap_or(0);
+                    let fps = self.item.tuning.fps.unwrap_or(24);
+                    lines.push(format!(
+                        "Seed: {} · Steps: {} · {}×{} · {frames}f @ {fps}fps",
+                        self.item.tuning.seed,
+                        self.item.tuning.steps,
+                        self.item.tuning.width,
+                        self.item.tuning.height
+                    ));
+                    if self.item.audio.enabled {
+                        lines.push(format!(
+                            "Audio: {} (seed {})",
+                            if self.item.audio.model_id.trim().is_empty() {
+                                "<none>"
+                            } else {
+                                self.item.audio.model_id.as_str()
+                            },
+                            self.item.audio.tuning.seed
+                        ));
+                    }
+                }
+                WorkItemKind::AudioGenerate => {
+                    let dur = self.item.tuning.duration_s.unwrap_or(0.0);
+                    lines.push(format!(
+                        "Seed: {} · Steps: {} · Duration: {dur:.1}s",
+                        self.item.tuning.seed, self.item.tuning.steps
+                    ));
+                }
+                WorkItemKind::VideoConcat => {}
+            }
+        } else {
+            lines.push(format!("Clips: {}", self.item.inputs.len()));
+        }
+        let prompt_clean: String = self
+            .item
+            .prompt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !prompt_clean.is_empty() {
+            let excerpt = if prompt_clean.chars().count() > 140 {
+                let s: String = prompt_clean.chars().take(139).collect();
+                format!("{s}…")
+            } else {
+                prompt_clean
+            };
+            lines.push(format!("Prompt: {excerpt}"));
+        }
+        lines.join("\n")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Project {
@@ -2139,6 +2294,8 @@ pub struct Project {
     pub workflows: Vec<WorkflowRef>,
     pub system: SystemConfig,
     pub work_items: Vec<WorkItem>,
+    #[serde(default)]
+    pub queued_items: Vec<QueuedWorkItem>,
     pub output_history: Vec<OutputRecord>,
 }
 
@@ -2156,6 +2313,7 @@ impl Default for Project {
             workflows: Vec::new(),
             system: SystemConfig::default(),
             work_items: Vec::new(),
+            queued_items: Vec::new(),
             output_history: Vec::new(),
         }
     }
@@ -2666,6 +2824,92 @@ impl Project {
 
     pub fn output_record_by_path(&self, rel_path: &str) -> Option<&OutputRecord> {
         self.output_history.iter().find(|r| r.path == rel_path)
+    }
+
+    /// Captures a deep-cloned, immutable `QueuedWorkItem` snapshot of `work_item_id` (plus
+    /// frozen snapshots of any transitive upstream `WorkItemOutput` dependencies) and appends
+    /// it to `self.queued_items`. Editing or deleting the live work item afterwards never
+    /// alters this queued entry.
+    pub fn enqueue_work_item(&mut self, work_item_id: &str) -> Option<QueuedWorkItem> {
+        let source = self
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)?
+            .clone();
+
+        let mut upstream_snapshots: Vec<WorkItem> = Vec::new();
+        let mut linked_queue_deps: BTreeMap<String, String> = BTreeMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(source.id.clone());
+
+        let mut stack: Vec<String> = Vec::new();
+        let collect_refs = |w: &WorkItem, out: &mut Vec<String>| {
+            let audio_slice: &[WorkInput] = if w.audio.enabled {
+                &w.audio.inputs
+            } else {
+                &[]
+            };
+            for inp in w.inputs.iter().chain(audio_slice.iter()) {
+                if let WorkInput::WorkItemOutput { work_item_id, .. } = inp {
+                    out.push(work_item_id.clone());
+                }
+            }
+        };
+        collect_refs(&source, &mut stack);
+
+        while let Some(up_id) = stack.pop() {
+            if !seen.insert(up_id.clone()) {
+                continue;
+            }
+            if let Some(latest_queued) = self
+                .queued_items
+                .iter()
+                .rev()
+                .find(|q| q.source_work_item_id == up_id)
+            {
+                linked_queue_deps.insert(up_id.clone(), latest_queued.id.clone());
+                let mut frozen = latest_queued.item.clone();
+                frozen.id = up_id.clone();
+                collect_refs(&frozen, &mut stack);
+                upstream_snapshots.push(frozen);
+                for gp in &latest_queued.upstream_snapshots {
+                    if seen.insert(gp.id.clone()) {
+                        upstream_snapshots.push(gp.clone());
+                    }
+                }
+            } else if let Some(live_up) = self.work_items.iter().find(|w| w.id == up_id) {
+                collect_refs(live_up, &mut stack);
+                upstream_snapshots.push(live_up.clone());
+            }
+        }
+
+        let entry = QueuedWorkItem {
+            id: new_uuid_v4(),
+            source_work_item_id: source.id.clone(),
+            item: source,
+            upstream_snapshots,
+            linked_queue_deps,
+        };
+        self.queued_items.push(entry.clone());
+        Some(entry)
+    }
+
+    /// Removes a specific queued entry by its unique `QueuedWorkItem::id`.
+    pub fn remove_queued_item(&mut self, queue_entry_id: &str) -> Option<QueuedWorkItem> {
+        let pos = self
+            .queued_items
+            .iter()
+            .position(|q| q.id == queue_entry_id)?;
+        Some(self.queued_items.remove(pos))
+    }
+
+    /// Counts how many pending immutable snapshots in `self.queued_items` originated from
+    /// `work_item_id`.
+    pub fn queued_count_for_work_item(&self, work_item_id: &str) -> usize {
+        self.queued_items
+            .iter()
+            .filter(|q| q.source_work_item_id == work_item_id)
+            .count()
     }
 
     /// Restores the work item (and any upstream work items in its immutable provenance bundle)
@@ -4154,5 +4398,55 @@ mod tests {
             is_uuid_v4_str(stem),
             "UUID base output should produce a fresh UUID stem without appending seed, got {uuid_var}"
         );
+    }
+
+    #[test]
+    fn queued_work_items_are_immutable_and_support_multiple_snapshots() {
+        let mut proj = Project::new("Queue Immutability");
+        let mut img = WorkItem::new_image("img-1", "Hero Portrait");
+        img.prompt = "red coat in snow".to_owned();
+        img.tuning.seed = 101;
+        proj.work_items.push(img);
+
+        let q1 = proj.enqueue_work_item("img-1").unwrap();
+
+        // Edit the live work item and queue a second distinct snapshot.
+        proj.work_items[0].prompt = "blue jacket on beach".to_owned();
+        proj.work_items[0].tuning.seed = 202;
+        let q2 = proj.enqueue_work_item("img-1").unwrap();
+
+        // Further edit and then delete the live work item.
+        proj.work_items[0].prompt = "deleted prompt".to_owned();
+        proj.work_items.clear();
+
+        assert_eq!(proj.queued_items.len(), 2);
+        assert_ne!(q1.id, q2.id);
+        assert_eq!(proj.queued_items[0].item.prompt, "red coat in snow");
+        assert_eq!(proj.queued_items[0].item.tuning.seed, 101);
+        assert_eq!(proj.queued_items[1].item.prompt, "blue jacket on beach");
+        assert_eq!(proj.queued_items[1].item.tuning.seed, 202);
+        assert_eq!(proj.queued_count_for_work_item("img-1"), 2);
+
+        // Removing the first queued entry leaves only the second intact.
+        let removed = proj.remove_queued_item(&q1.id).unwrap();
+        assert_eq!(removed.id, q1.id);
+        assert_eq!(proj.queued_items.len(), 1);
+        assert_eq!(proj.queued_items[0].id, q2.id);
+    }
+
+    #[test]
+    fn legacy_project_json_with_work_item_queued_flag_loads_cleanly() {
+        let legacy = r#"{
+            "schema_version": 5,
+            "name": "Legacy Queue",
+            "work_items": [{
+                "id": "img-1",
+                "name": "Shot 1",
+                "queued": true
+            }]
+        }"#;
+        let proj: Project = serde_json::from_str(legacy).unwrap();
+        assert_eq!(proj.work_items.len(), 1);
+        assert!(proj.queued_items.is_empty());
     }
 }

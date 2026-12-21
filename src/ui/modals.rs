@@ -700,14 +700,15 @@ pub(crate) fn context_menu_overlay(
             else {
                 return el();
             };
-            let has_report = s.work_item_reports.contains_key(&item.id);
+            let report_key = s.report_key_for_work_item(&item.id);
+            let has_report = report_key.is_some();
             let supports_variations = item.kind != project::WorkItemKind::VideoConcat;
             let id_rename = item.id.clone();
             let id_run = item.id.clone();
             let id_vars = item.id.clone();
             let id_tuning = item.id.clone();
             let id_browse = item.id.clone();
-            let id_report = item.id.clone();
+            let id_report = report_key.unwrap_or_else(|| item.id.clone());
 
             let mut c = col()
                 .key("work-item-context-menu")
@@ -744,17 +745,13 @@ pub(crate) fn context_menu_overlay(
             }
             c = c
                 .child(context_menu_item(
-                    "ctx-toggle-queue",
-                    if item.queued {
-                        "Remove from Queue"
-                    } else {
-                        "Add to Queue"
-                    },
+                    "ctx-enqueue",
+                    "Add to Queue",
                     t.text,
                     t.hover,
                     move |s| {
                         s.context_menu = None;
-                        s.toggle_work_item_queued(idx);
+                        s.enqueue_work_item(idx);
                     },
                 ))
                 .child(context_menu_item_tx(

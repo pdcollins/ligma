@@ -166,6 +166,28 @@ impl RestoreBehavior {
     }
 }
 
+/// Controls how newly queued work items are handled while a queue run is already active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueBehavior {
+    /// Wait until the user clicks Run Queue again after the active batch completes.
+    /// Allows grouping items by model for maximum pipeline reuse and single-pass LLM expansion.
+    #[default]
+    Batching,
+    /// Automatically pick up and generate items added after a queue was started as soon as the
+    /// active run finishes. Pipelines cannot be reused across the boundary between runs.
+    Continuous,
+}
+
+impl QueueBehavior {
+    pub fn label(self) -> &'static str {
+        match self {
+            QueueBehavior::Batching => "Batching (Default)",
+            QueueBehavior::Continuous => "Continuous",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -191,6 +213,8 @@ pub struct AppConfig {
     pub has_completed_tour: bool,
     #[serde(default)]
     pub restore_behavior: RestoreBehavior,
+    #[serde(default)]
+    pub queue_behavior: QueueBehavior,
     #[serde(default = "default_true")]
     pub autosave_enabled: bool,
     #[serde(default = "default_autosave_interval_secs")]
@@ -218,6 +242,7 @@ impl Default for AppConfig {
             confirm_model_change_reset: true,
             has_completed_tour: false,
             restore_behavior: RestoreBehavior::Ask,
+            queue_behavior: QueueBehavior::Batching,
             autosave_enabled: true,
             autosave_interval_secs: default_autosave_interval_secs(),
             linked_projects: Vec::new(),
@@ -447,5 +472,19 @@ mod tests {
         assert_eq!(cfg.linked_projects.len(), 1);
         assert_eq!(cfg.linked_projects[0].path, p2);
         assert_eq!(cfg.last_project_path, None);
+    }
+
+    #[test]
+    fn queue_behavior_defaults_to_batching_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dark_mode":false}"#).unwrap();
+        assert_eq!(legacy.queue_behavior, QueueBehavior::Batching);
+
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.queue_behavior, QueueBehavior::Batching);
+        cfg.queue_behavior = QueueBehavior::Continuous;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"queue_behavior\":\"continuous\""));
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.queue_behavior, QueueBehavior::Continuous);
     }
 }

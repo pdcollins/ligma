@@ -10,6 +10,7 @@ use rune::{
     SurfaceFit, Tx, WheelEvent, col, el, hairline, icon, row, text, text_input,
 };
 
+use crate::config::QueueBehavior;
 use crate::hf::cache;
 use crate::icons::{
     ICON_EYE, ICON_EYE_OFF, ICON_LOOP, ICON_MUSIC, ICON_PAUSE, ICON_PLAY, ICON_REFRESH,
@@ -1228,11 +1229,12 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
     let warn_color = tok::accent(3, s.config.dark_mode);
     let danger_color = tok::accent(2, s.config.dark_mode);
 
-    let queued_count = s
+    let queued_items: &[crate::project::QueuedWorkItem] = s
         .active_project
         .as_ref()
-        .map(|h| h.project.work_items.iter().filter(|w| w.queued).count())
-        .unwrap_or(0);
+        .map(|h| h.project.queued_items.as_slice())
+        .unwrap_or(&[]);
+    let queued_count = queued_items.len();
 
     let active_count = s
         .coordinator_queue
@@ -1242,10 +1244,10 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         .count()
         + usize::from(s.on_demand_gpu_task.is_some());
     let total_queue_jobs = s.coordinator_queue.len() + s.remote_queue.len();
-    let has_failed_items = s
-        .work_item_states
-        .values()
-        .any(|st| matches!(st, WorkItemRunState::Failed { .. }));
+    let has_failed_items = !s.failed_queue_snapshots.is_empty()
+        || s.work_item_states
+            .values()
+            .any(|st| matches!(st, WorkItemRunState::Failed { .. }));
     let has_finished = s
         .coordinator_queue
         .iter()
@@ -1253,10 +1255,18 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         .any(|j| !j.phase.is_active())
         || !s.work_item_reports.is_empty();
 
-    let header_title = if active_count > 0 {
+    let header_title = if active_count > 0 && queued_count > 0 {
+        format!("QUEUE ({active_count} active · {queued_count} queued)")
+    } else if active_count > 0 {
         format!("QUEUE ({active_count} active)")
     } else if let Some(srv) = &s.lan_server {
-        format!("QUEUE · LAN :{}", srv.port)
+        if queued_count > 0 {
+            format!("QUEUE ({queued_count} queued) · LAN :{}", srv.port)
+        } else {
+            format!("QUEUE · LAN :{}", srv.port)
+        }
+    } else if queued_count > 0 {
+        format!("QUEUE ({queued_count} queued)")
     } else if total_queue_jobs > 0 {
         format!("QUEUE ({total_queue_jobs})")
     } else {
@@ -1407,20 +1417,19 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         );
     }
 
-    if s.coordinator_queue.is_empty()
-        && s.remote_queue.is_empty()
-        && s.work_item_reports.is_empty()
-        && s.on_demand_gpu_task.is_none()
-    {
+    let has_jobs_or_reports = !s.coordinator_queue.is_empty()
+        || !s.remote_queue.is_empty()
+        || !s.work_item_reports.is_empty()
+        || s.on_demand_gpu_task.is_some();
+
+    if !has_jobs_or_reports && queued_items.is_empty() {
         let empty_msg = if let Some(srv) = &s.lan_server {
             format!(
-                "Listening for LAN clients on :{} — local runs and incoming remote jobs appear here.",
+                "Listening for LAN clients on :{} — local runs, queued snapshots, and incoming remote jobs appear here.",
                 srv.port
             )
-        } else if queued_count > 0 {
-            format!("{queued_count} work item(s) queued. Click Run Queue to start generation.")
         } else {
-            "No active jobs. Queue work items on the left and click Run Queue.".to_owned()
+            "No active or queued items. Click + on any work item to add an immutable snapshot to the queue.".to_owned()
         };
         list = list.child(
             text(empty_msg)
@@ -1666,6 +1675,131 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         .truncate(),
                 );
             list = list.child(report_card);
+        }
+
+        if !queued_items.is_empty() {
+            let mode_badge = if s.queue_running {
+                match s.config.queue_behavior {
+                    QueueBehavior::Batching => Some((
+                        "waits for Run Queue",
+                        t.text_secondary,
+                        "Batching mode (default): these items wait until you click Run Queue again so models can be grouped for pipeline reuse. Change in Settings -> Queue Behavior.",
+                    )),
+                    QueueBehavior::Continuous => Some((
+                        "auto-starts next",
+                        accent,
+                        "Continuous mode: these items will automatically start generating as soon as the current run finishes. Note: pipelines are not reused across the boundary between runs.",
+                    )),
+                }
+            } else {
+                None
+            };
+
+            let mut section_hdr = row()
+                .key("queue-pending-header")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .pt(if has_jobs_or_reports { 4.0 } else { 0.0 })
+                .child(
+                    text(format!("QUEUED ITEMS ({queued_count})"))
+                        .font(type_::SECTION)
+                        .color(t.text_secondary),
+                );
+            if let Some((badge_text, badge_col, badge_tip)) = mode_badge {
+                section_hdr = section_hdr.child(tip(
+                    el().px(5.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(badge_col.alpha(0.14))
+                        .child(text(badge_text).font(type_::MONO_CAPTION).color(badge_col)),
+                    tips,
+                    badge_tip,
+                ));
+            }
+            list = list.child(section_hdr);
+
+            for (q_idx, q_item) in queued_items.iter().enumerate() {
+                let remove_id = q_item.id.clone();
+                let subtitle = q_item.summary_subtitle();
+                let detail_tip = q_item.detail_tooltip();
+
+                let info = col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(5.0)
+                            .child(
+                                text(format!("#{}", q_idx + 1))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            )
+                            .child(
+                                el().px(4.0)
+                                    .py(1.0)
+                                    .radius(3.0)
+                                    .fill(t.control_track)
+                                    .child(
+                                        text(q_item.item.kind.badge())
+                                            .font(type_::MONO_CAPTION)
+                                            .color(accent),
+                                    ),
+                            )
+                            .child(
+                                text(q_item.item.name.clone())
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(subtitle)
+                            .w_full()
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .truncate(),
+                    );
+
+                let remove_btn = tip(
+                    el().key(format!("queue-pending-remove-{q_idx}"))
+                        .role("button")
+                        .label(format!("Remove {} from queue", q_item.item.name))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(22.0, 22.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(t.control_track)
+                        .hover_fill(danger_color.alpha(0.25))
+                        .press_fill(danger_color.alpha(0.45))
+                        .on_press(move |s: &mut State| s.remove_queued_item(&remove_id))
+                        .child(text("-").font(type_::LABEL).color(t.text_secondary)),
+                    tips,
+                    "Remove this immutable snapshot from the queue",
+                );
+
+                let pending_row = row()
+                    .key(format!("queue-pending-item-{q_idx}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(radius::SM)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .child(tip(info, tips, detail_tip))
+                    .child(remove_btn);
+                list = list.child(pending_row);
+            }
         }
     }
 

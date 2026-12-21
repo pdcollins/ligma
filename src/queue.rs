@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 
-use crate::project::{InputRole, OutputRecord, SystemConfig, WorkInput, WorkItem};
+use crate::project::{InputRole, OutputRecord, QueuedWorkItem, SystemConfig, WorkInput, WorkItem};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedInput {
@@ -29,6 +29,10 @@ pub struct PlannedStep {
     /// live UI progress tracking can group variations without adding items to the project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variation_of: Option<String>,
+    /// Original project `WorkItem::id` when this step was planned from an immutable
+    /// `QueuedWorkItem` snapshot (where `item.id` is the unique queue entry ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_work_item_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,9 +314,98 @@ pub fn plan_execution_with_history(
             audio_resolved_inputs,
             skip_unchanged_output: None,
             variation_of: None,
+            source_work_item_id: None,
         });
     }
 
+    Ok(steps)
+}
+
+/// Plans a topologically sorted execution sequence from immutable `QueuedWorkItem` snapshots.
+///
+/// Each queued entry keeps its unique `QueuedWorkItem::id` as `step.item.id` (so multiple
+/// queued snapshots from the same source work item never collide during execution or prompt
+/// expansion) while recording `step.source_work_item_id` for output attribution.
+/// Chained `WorkItemOutput` dependencies link to:
+/// 1. another `QueuedWorkItem` in the same batch (if present via `linked_queue_deps`),
+/// 2. a previously completed queued item's `OutputRecord` (via `completed_queue_outputs`), or
+/// 3. the entry's own frozen `upstream_snapshots` (guaranteeing immutability even if live
+///    project work items were later edited or deleted).
+pub fn plan_queued_items_with_history(
+    queued_items: &[QueuedWorkItem],
+    output_history: &[OutputRecord],
+    completed_queue_outputs: &BTreeMap<String, String>,
+) -> Result<Vec<PlannedStep>, QueueError> {
+    if queued_items.is_empty() {
+        return Err(QueueError::EmptyQueue);
+    }
+
+    let batch_ids: HashSet<&str> = queued_items.iter().map(|q| q.id.as_str()).collect();
+    let history_ids: HashSet<&str> = output_history.iter().map(|r| r.id.as_str()).collect();
+
+    let rewrite_inputs = |q: &QueuedWorkItem, inputs: &[WorkInput]| -> Vec<WorkInput> {
+        inputs
+            .iter()
+            .map(|inp| match inp {
+                WorkInput::WorkItemOutput { work_item_id, role } => {
+                    if let Some(linked_q_id) = q.linked_queue_deps.get(work_item_id) {
+                        if batch_ids.contains(linked_q_id.as_str()) {
+                            return WorkInput::WorkItemOutput {
+                                work_item_id: linked_q_id.clone(),
+                                role: *role,
+                            };
+                        }
+                        if let Some(out_rec_id) = completed_queue_outputs.get(linked_q_id)
+                            && history_ids.contains(out_rec_id.as_str())
+                        {
+                            return WorkInput::OutputRef {
+                                output_id: out_rec_id.clone(),
+                                role: *role,
+                            };
+                        }
+                    }
+                    WorkInput::WorkItemOutput {
+                        work_item_id: format!("{}::dep::{work_item_id}", q.id),
+                        role: *role,
+                    }
+                }
+                other => other.clone(),
+            })
+            .collect()
+    };
+
+    let mut virtual_items: Vec<WorkItem> = Vec::with_capacity(queued_items.len() * 2);
+    let mut target_ids: Vec<String> = Vec::with_capacity(queued_items.len());
+    let mut source_by_step_id: HashMap<String, String> = HashMap::new();
+
+    for q in queued_items {
+        for snap in &q.upstream_snapshots {
+            let scoped_id = format!("{}::dep::{}", q.id, snap.id);
+            let mut dep_item = snap.clone();
+            dep_item.id = scoped_id.clone();
+            dep_item.inputs = rewrite_inputs(q, &snap.inputs);
+            if dep_item.audio.enabled {
+                dep_item.audio.inputs = rewrite_inputs(q, &snap.audio.inputs);
+            }
+            source_by_step_id.insert(scoped_id, snap.id.clone());
+            virtual_items.push(dep_item);
+        }
+
+        let mut q_item = q.item.clone();
+        q_item.id = q.id.clone();
+        q_item.inputs = rewrite_inputs(q, &q.item.inputs);
+        if q_item.audio.enabled {
+            q_item.audio.inputs = rewrite_inputs(q, &q.item.audio.inputs);
+        }
+        source_by_step_id.insert(q.id.clone(), q.source_work_item_id.clone());
+        target_ids.push(q.id.clone());
+        virtual_items.push(q_item);
+    }
+
+    let mut steps = plan_execution_with_history(&virtual_items, output_history, &target_ids, true)?;
+    for step in &mut steps {
+        step.source_work_item_id = source_by_step_id.get(&step.item.id).cloned();
+    }
     Ok(steps)
 }
 
@@ -415,10 +508,16 @@ pub fn annotate_unchanged_steps(
                 .adapter
                 .capabilities(&step.item.model_id)
                 .uses_prompt;
+            let lookup_id = step
+                .source_work_item_id
+                .as_deref()
+                .unwrap_or(step.item.id.as_str());
             output_history
                 .iter()
-                .find(|r| r.work_item_id == step.item.id)
-                .filter(|r| {
+                .find(|r| {
+                    if r.work_item_id != lookup_id {
+                        return false;
+                    }
                     let prior_llm_enabled = r
                         .system_snapshot
                         .as_ref()
@@ -738,5 +837,101 @@ mod tests {
         assert_eq!(proj.work_items[1].tuning.seed, 42);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_queued_items_preserves_multiple_immutable_snapshots_and_chains() {
+        let mut proj = crate::project::Project::new("Immutable Queue Plan");
+        let mut img = WorkItem::new_image("img-1", "Portrait");
+        img.prompt = "sunset portrait".to_owned();
+        img.tuning.seed = 11;
+        img.output_path = "outputs/portrait.png".to_owned();
+
+        let mut vid = WorkItem::new_video("vid-1", "Clip");
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        vid.prompt = "gentle breeze".to_owned();
+        vid.output_path = "outputs/clip.mp4".to_owned();
+
+        proj.work_items = vec![img, vid];
+
+        // Queue Portrait (seed 11) and Clip chained to it, then edit Portrait and queue again (seed 22).
+        let q_img1 = proj.enqueue_work_item("img-1").unwrap();
+        let q_vid1 = proj.enqueue_work_item("vid-1").unwrap();
+        proj.work_items[0].prompt = "midnight neon portrait".to_owned();
+        proj.work_items[0].tuning.seed = 22;
+        let q_img2 = proj.enqueue_work_item("img-1").unwrap();
+
+        // Further edit live items — must not affect already-queued snapshots.
+        proj.work_items[0].prompt = "mutated after queueing".to_owned();
+
+        let steps = plan_queued_items_with_history(
+            &proj.queued_items,
+            &proj.output_history,
+            &BTreeMap::new(),
+        )
+        .expect("immutable queue planning should succeed");
+
+        // All 3 queued entries execute; q_img1 and q_img2 share model so they group together,
+        // and q_vid1 depends directly on q_img1 (no duplicate upstream img-1!).
+        assert_eq!(steps.len(), 3);
+        let vid_step = steps.iter().find(|s| s.item.id == q_vid1.id).unwrap();
+        assert_eq!(vid_step.source_work_item_id.as_deref(), Some("vid-1"));
+        assert_eq!(vid_step.resolved_inputs.len(), 1);
+        assert_eq!(
+            vid_step.resolved_inputs[0].from_work_item.as_deref(),
+            Some(q_img1.id.as_str())
+        );
+
+        let s1 = steps.iter().find(|s| s.item.id == q_img1.id).unwrap();
+        let s2 = steps.iter().find(|s| s.item.id == q_img2.id).unwrap();
+        assert_eq!(s1.item.prompt, "sunset portrait");
+        assert_eq!(s1.item.tuning.seed, 11);
+        assert_eq!(s1.source_work_item_id.as_deref(), Some("img-1"));
+        assert_eq!(s2.item.prompt, "midnight neon portrait");
+        assert_eq!(s2.item.tuning.seed, 22);
+        assert_eq!(s2.source_work_item_id.as_deref(), Some("img-1"));
+
+        // Model-locality groups q_img1 and q_img2 consecutively before switching to video model.
+        assert_eq!(steps[0].item.id, q_img1.id);
+        assert_eq!(steps[1].item.id, q_img2.id);
+        assert_eq!(steps[2].item.id, q_vid1.id);
+    }
+
+    #[test]
+    fn plan_queued_items_reuses_completed_upstream_from_earlier_batch() {
+        let mut proj = crate::project::Project::new("Cross-Batch Chain");
+        let mut img = WorkItem::new_image("img-1", "Base");
+        img.output_path = "outputs/base.png".to_owned();
+        let mut vid = WorkItem::new_video("vid-1", "Clip");
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        vid.output_path = "outputs/clip.mp4".to_owned();
+        proj.work_items = vec![img.clone(), vid];
+
+        let q_img = proj.enqueue_work_item("img-1").unwrap();
+        let q_vid = proj.enqueue_work_item("vid-1").unwrap();
+
+        // Simulate Batch 1 finishing q_img and recording its output.
+        let rec = proj.record_output("outputs/base_r1.png".to_owned(), 100, img, Vec::new());
+        let mut completed = BTreeMap::new();
+        completed.insert(q_img.id.clone(), rec.id.clone());
+
+        // Batch 2 plans only q_vid: should link directly to outputs/base_r1.png without re-running img-1!
+        let steps = plan_queued_items_with_history(
+            std::slice::from_ref(&q_vid),
+            &proj.output_history,
+            &completed,
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].item.id, q_vid.id);
+        assert_eq!(steps[0].resolved_inputs.len(), 1);
+        assert_eq!(steps[0].resolved_inputs[0].path, "outputs/base_r1.png");
+        assert_eq!(steps[0].resolved_inputs[0].from_work_item, None);
     }
 }

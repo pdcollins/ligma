@@ -18,7 +18,7 @@ use crate::network::{self, JobPhase, LanSetupReport, QueuedJobSummary, ServerInf
 use crate::project::{InputRole, OffloadMode, Project, ProjectHandle, WorkInput, WorkItem};
 use crate::queue::WorkItemRunState;
 use crate::workspace::{ExecutionReport, PreviewContent, ProjectFilesSnapshot, TreeSelection};
-use crate::{MenuTab, PreflightPromptState, RemoteServerState, State};
+use crate::{MenuTab, PreflightPromptState, PreflightRunTarget, RemoteServerState, State};
 
 pub(crate) type SceneEntry = (&'static str, fn(&mut State));
 
@@ -322,7 +322,12 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.status_text = "Light theme enabled".to_owned();
     }),
     ("tuning", |s| {
-        let proj = demo_orange_cat_project();
+        let mut proj = demo_orange_cat_project();
+        proj.enqueue_work_item("img-001");
+        if let Some(img) = proj.work_items.first_mut() {
+            img.tuning.seed = 108;
+        }
+        proj.enqueue_work_item("vid-001");
         s.hf_cached_models = vec![
             CachedModel {
                 repo_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
@@ -551,8 +556,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             }],
         };
         s.preflight_modal = Some(PreflightPromptState {
-            target_ids: vec!["img-001".to_owned()],
-            variation_spec: None,
+            target: PreflightRunTarget::WorkItemIds(vec!["img-001".to_owned()]),
             missing_deps: true,
             auto_adjust_preview: vec!["Offload Mode -> Group Leaf Offload".to_owned()],
             has_unadjustable_critical: true,

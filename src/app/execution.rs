@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::hardware::{self, PreflightWarning, WarningSeverity};
 use crate::hf::{self, auth};
 use crate::network;
-use crate::project::{self, ModelAdapter, ProjectHandle, WorkItem, WorkItemKind};
+use crate::project::{self, ModelAdapter, ProjectHandle, QueuedWorkItem, WorkItem, WorkItemKind};
 use crate::queue::{self, PlannedStep, WorkItemRunState};
 use crate::workspace::TreeSelection;
 use crate::{
-    ActiveVariationRun, AppEvent, GenerateVariationsModalState, PreflightPromptState, State,
-    VariationRunSpec,
+    ActiveVariationRun, AppEvent, GenerateVariationsModalState, PreflightPromptState,
+    PreflightRunTarget, State, VariationRunSpec,
 };
 
 impl State {
@@ -381,14 +381,13 @@ impl State {
             self.status_text = "Open a project with work items first".to_owned();
             return;
         };
-        let queued_ids: Vec<String> = handle
-            .project
-            .work_items
-            .iter()
-            .filter(|w| w.queued)
-            .map(|w| w.id.clone())
-            .collect();
-        self.spawn_run_work_items(queued_ids);
+        if handle.project.queued_items.is_empty() {
+            self.status_text =
+                "Queue is empty — click + on a work item to add it to the queue".to_owned();
+            return;
+        }
+        let queued = handle.project.queued_items.clone();
+        self.spawn_run_target(PreflightRunTarget::PendingQueue(queued));
     }
 
     pub(crate) fn spawn_retry_failed_work_items(&mut self) {
@@ -396,6 +395,12 @@ impl State {
             self.status_text =
                 "Another GPU task is currently running — wait for it to finish or cancel it first."
                     .to_owned();
+            return;
+        }
+        if !self.failed_queue_snapshots.is_empty() {
+            let snapshots: Vec<QueuedWorkItem> =
+                self.failed_queue_snapshots.values().cloned().collect();
+            self.spawn_run_target(PreflightRunTarget::RetrySnapshots(snapshots));
             return;
         }
         let Some(handle) = self.active_project.as_ref() else {
@@ -421,6 +426,12 @@ impl State {
     }
 
     pub(crate) fn spawn_run_single_work_item(&mut self, work_item_id: String) {
+        if self.queue_running {
+            self.status_text =
+                "Queue is currently running — click + on the work item to add it to the queue instead."
+                    .to_owned();
+            return;
+        }
         if self.is_gpu_busy() {
             self.status_text =
                 "Another GPU task is currently running — wait for it to finish or cancel it first."
@@ -534,24 +545,17 @@ impl State {
                 "Video concatenation is deterministic and does not use a seed.".to_owned();
             return;
         }
-        self.spawn_run_work_items_inner(
-            vec![base_work_item_id.clone()],
-            Some(VariationRunSpec {
-                base_work_item_id,
-                count,
-            }),
-        );
+        self.spawn_run_target(PreflightRunTarget::Variations(VariationRunSpec {
+            base_work_item_id,
+            count,
+        }));
     }
 
     pub(crate) fn spawn_run_work_items(&mut self, target_ids: Vec<String>) {
-        self.spawn_run_work_items_inner(target_ids, None);
+        self.spawn_run_target(PreflightRunTarget::WorkItemIds(target_ids));
     }
 
-    fn spawn_run_work_items_inner(
-        &mut self,
-        target_ids: Vec<String>,
-        variation_spec: Option<VariationRunSpec>,
-    ) {
+    fn spawn_run_target(&mut self, target: PreflightRunTarget) {
         if self.is_gpu_busy() {
             self.status_text = "Another GPU task is already running".to_owned();
             return;
@@ -561,17 +565,44 @@ impl State {
             return;
         };
 
-        let mut steps = match queue::plan_execution_with_history(
-            &handle.project.work_items,
-            &handle.project.output_history,
-            &target_ids,
-            true,
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                self.status_text = format!("Queue error: {err}");
-                return;
+        let mut steps = match &target {
+            PreflightRunTarget::PendingQueue(items) | PreflightRunTarget::RetrySnapshots(items) => {
+                match queue::plan_queued_items_with_history(
+                    items,
+                    &handle.project.output_history,
+                    &self.completed_queue_outputs,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.status_text = format!("Queue error: {err}");
+                        return;
+                    }
+                }
             }
+            PreflightRunTarget::WorkItemIds(ids) => match queue::plan_execution_with_history(
+                &handle.project.work_items,
+                &handle.project.output_history,
+                ids,
+                true,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.status_text = format!("Queue error: {err}");
+                    return;
+                }
+            },
+            PreflightRunTarget::Variations(spec) => match queue::plan_execution_with_history(
+                &handle.project.work_items,
+                &handle.project.output_history,
+                std::slice::from_ref(&spec.base_work_item_id),
+                true,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.status_text = format!("Queue error: {err}");
+                    return;
+                }
+            },
         };
         queue::annotate_unchanged_steps(
             &handle.root,
@@ -901,34 +932,94 @@ impl State {
 
         if !warnings.is_empty() {
             let eff_hw = self.effective_hardware().cloned();
+            let completed_outputs = &self.completed_queue_outputs;
             let (auto_adjust_preview, post_adjust_critical) = self
                 .active_project
                 .as_ref()
                 .zip(eff_hw.as_ref())
-                .map(|(h, hw)| {
-                    let mut preview_proj = h.project.clone();
-                    let changes = hardware::auto_adjust_project_for_preflight(
-                        hw,
-                        &mut preview_proj,
-                        &target_ids,
-                    );
-                    let remaining_crit = if changes.is_empty() {
-                        warnings
+                .map(|(h, hw)| match &target {
+                    PreflightRunTarget::PendingQueue(items)
+                    | PreflightRunTarget::RetrySnapshots(items) => {
+                        let mut sim_sys = h.project.system.clone();
+                        let mut sim_items = items.clone();
+                        let changes = hardware::auto_adjust_queued_items_for_preflight(
+                            hw,
+                            &mut sim_sys,
+                            &mut sim_items,
+                        );
+                        let remaining_crit = if changes.is_empty() {
+                            warnings
+                                .iter()
+                                .any(|w| w.severity == WarningSeverity::Critical)
+                        } else {
+                            let sim_steps = queue::plan_queued_items_with_history(
+                                &sim_items,
+                                &h.project.output_history,
+                                completed_outputs,
+                            )
+                            .unwrap_or_default();
+                            hardware::evaluate_queue_compatibility(hw, &sim_sys, &sim_steps)
+                                .iter()
+                                .any(|w| w.severity == WarningSeverity::Critical)
+                        };
+                        (changes, remaining_crit)
+                    }
+                    PreflightRunTarget::WorkItemIds(ids) => {
+                        let mut preview_proj = h.project.clone();
+                        let changes =
+                            hardware::auto_adjust_project_for_preflight(hw, &mut preview_proj, ids);
+                        let remaining_crit = if changes.is_empty() {
+                            warnings
+                                .iter()
+                                .any(|w| w.severity == WarningSeverity::Critical)
+                        } else {
+                            let sim_steps = queue::plan_execution_with_history(
+                                &preview_proj.work_items,
+                                &preview_proj.output_history,
+                                ids,
+                                true,
+                            )
+                            .unwrap_or_default();
+                            hardware::evaluate_queue_compatibility(
+                                hw,
+                                &preview_proj.system,
+                                &sim_steps,
+                            )
                             .iter()
                             .any(|w| w.severity == WarningSeverity::Critical)
-                    } else {
-                        let sim_steps = queue::plan_execution_with_history(
-                            &preview_proj.work_items,
-                            &preview_proj.output_history,
-                            &target_ids,
-                            true,
-                        )
-                        .unwrap_or_default();
-                        hardware::evaluate_queue_compatibility(hw, &preview_proj.system, &sim_steps)
+                        };
+                        (changes, remaining_crit)
+                    }
+                    PreflightRunTarget::Variations(spec) => {
+                        let mut preview_proj = h.project.clone();
+                        let ids = vec![spec.base_work_item_id.clone()];
+                        let changes = hardware::auto_adjust_project_for_preflight(
+                            hw,
+                            &mut preview_proj,
+                            &ids,
+                        );
+                        let remaining_crit = if changes.is_empty() {
+                            warnings
+                                .iter()
+                                .any(|w| w.severity == WarningSeverity::Critical)
+                        } else {
+                            let sim_steps = queue::plan_execution_with_history(
+                                &preview_proj.work_items,
+                                &preview_proj.output_history,
+                                &ids,
+                                true,
+                            )
+                            .unwrap_or_default();
+                            hardware::evaluate_queue_compatibility(
+                                hw,
+                                &preview_proj.system,
+                                &sim_steps,
+                            )
                             .iter()
                             .any(|w| w.severity == WarningSeverity::Critical)
-                    };
-                    (changes, remaining_crit)
+                        };
+                        (changes, remaining_crit)
+                    }
                 })
                 .unwrap_or_else(|| {
                     (
@@ -941,8 +1032,7 @@ impl State {
             let has_unadjustable_critical =
                 missing_deps || (targeting_remote && !remote_connected) || post_adjust_critical;
             self.preflight_modal = Some(PreflightPromptState {
-                target_ids,
-                variation_spec,
+                target,
                 warnings,
                 missing_deps,
                 auto_adjust_preview,
@@ -952,10 +1042,15 @@ impl State {
             return;
         }
 
-        if let Some(spec) = variation_spec {
-            self.execute_planned_variations(spec);
-        } else {
-            self.execute_planned_queue(target_ids);
+        self.execute_run_target(target);
+    }
+
+    fn execute_run_target(&mut self, target: PreflightRunTarget) {
+        match target {
+            PreflightRunTarget::PendingQueue(items) => self.execute_queued_items(items, true),
+            PreflightRunTarget::RetrySnapshots(items) => self.execute_queued_items(items, false),
+            PreflightRunTarget::WorkItemIds(ids) => self.execute_planned_queue(ids),
+            PreflightRunTarget::Variations(spec) => self.execute_planned_variations(spec),
         }
     }
 
@@ -963,35 +1058,76 @@ impl State {
         let Some(pf) = self.preflight_modal.take() else {
             return;
         };
-        if let Some(spec) = pf.variation_spec {
-            self.execute_planned_variations(spec);
-        } else {
-            self.execute_planned_queue(pf.target_ids);
-        }
+        self.execute_run_target(pf.target);
     }
 
     pub(crate) fn auto_adjust_and_run_queue(&mut self) {
         let Some(pf) = self.preflight_modal.take() else {
             return;
         };
-        let target_ids = pf.target_ids;
-        let variation_spec = pf.variation_spec;
         let eff_hw = self.effective_hardware().cloned();
-        if let (Some(hw), Some(handle)) = (eff_hw, self.active_project.as_mut()) {
-            let changes =
-                hardware::auto_adjust_project_for_preflight(&hw, &mut handle.project, &target_ids);
-            if !changes.is_empty() {
-                self.status_text = format!("Auto-adjusted: {}", changes.join("; "));
-                self.sync_json_editor_from_selection();
-                self.mark_project_dirty();
-                self.spawn_save_project();
+        let target = match pf.target {
+            PreflightRunTarget::PendingQueue(mut items) => {
+                if let (Some(hw), Some(handle)) = (eff_hw, self.active_project.as_mut()) {
+                    let changes = hardware::auto_adjust_queued_items_for_preflight(
+                        &hw,
+                        &mut handle.project.system,
+                        &mut items,
+                    );
+                    if !changes.is_empty() {
+                        self.status_text = format!("Auto-adjusted: {}", changes.join("; "));
+                        self.sync_json_editor_from_selection();
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                    }
+                }
+                PreflightRunTarget::PendingQueue(items)
             }
-        }
-        if let Some(spec) = variation_spec {
-            self.execute_planned_variations(spec);
-        } else {
-            self.execute_planned_queue(target_ids);
-        }
+            PreflightRunTarget::RetrySnapshots(mut items) => {
+                if let (Some(hw), Some(handle)) = (eff_hw, self.active_project.as_mut()) {
+                    let changes = hardware::auto_adjust_queued_items_for_preflight(
+                        &hw,
+                        &mut handle.project.system,
+                        &mut items,
+                    );
+                    if !changes.is_empty() {
+                        self.status_text = format!("Auto-adjusted: {}", changes.join("; "));
+                        self.sync_json_editor_from_selection();
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                    }
+                }
+                PreflightRunTarget::RetrySnapshots(items)
+            }
+            PreflightRunTarget::WorkItemIds(ids) => {
+                if let (Some(hw), Some(handle)) = (eff_hw, self.active_project.as_mut()) {
+                    let changes =
+                        hardware::auto_adjust_project_for_preflight(&hw, &mut handle.project, &ids);
+                    if !changes.is_empty() {
+                        self.status_text = format!("Auto-adjusted: {}", changes.join("; "));
+                        self.sync_json_editor_from_selection();
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                    }
+                }
+                PreflightRunTarget::WorkItemIds(ids)
+            }
+            PreflightRunTarget::Variations(spec) => {
+                if let (Some(hw), Some(handle)) = (eff_hw, self.active_project.as_mut()) {
+                    let ids = vec![spec.base_work_item_id.clone()];
+                    let changes =
+                        hardware::auto_adjust_project_for_preflight(&hw, &mut handle.project, &ids);
+                    if !changes.is_empty() {
+                        self.status_text = format!("Auto-adjusted: {}", changes.join("; "));
+                        self.sync_json_editor_from_selection();
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                    }
+                }
+                PreflightRunTarget::Variations(spec)
+            }
+        };
+        self.execute_run_target(target);
     }
 
     /// Mutates a work item in-place and immediately syncs & autosaves `project.json` (#2, #3, #4, #34).
@@ -1053,6 +1189,75 @@ impl State {
         }
     }
 
+    pub(crate) fn execute_queued_items(
+        &mut self,
+        items: Vec<QueuedWorkItem>,
+        drain_from_pending: bool,
+    ) {
+        self.preflight_modal = None;
+        if self.queue_running {
+            self.status_text = "Queue is already running".to_owned();
+            return;
+        }
+        let Some(handle) = self.active_project.clone() else {
+            self.status_text = "Open a project with work items first".to_owned();
+            return;
+        };
+
+        let mut steps = match queue::plan_queued_items_with_history(
+            &items,
+            &handle.project.output_history,
+            &self.completed_queue_outputs,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                self.status_text = format!("Queue error: {err}");
+                return;
+            }
+        };
+        queue::annotate_unchanged_steps(
+            &handle.root,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps,
+        );
+
+        let launched_ids: std::collections::BTreeSet<String> =
+            items.iter().map(|q| q.id.clone()).collect();
+        if drain_from_pending && let Some(active) = self.active_project.as_mut() {
+            active
+                .project
+                .queued_items
+                .retain(|q| !launched_ids.contains(&q.id));
+            self.mark_project_dirty();
+        }
+        if self.project_dirty {
+            self.spawn_save_project_inner(true);
+        }
+
+        self.active_queue_source_map.clear();
+        self.active_queue_snapshots.clear();
+        for q in items {
+            self.failed_queue_snapshots.remove(&q.id);
+            self.work_item_reports.remove(&q.id);
+            self.active_queue_snapshots.insert(q.id.clone(), q);
+        }
+        for step in &steps {
+            let source_id = step
+                .source_work_item_id
+                .clone()
+                .unwrap_or_else(|| step.item.id.clone());
+            self.active_queue_source_map
+                .insert(step.item.id.clone(), source_id.clone());
+            self.work_item_states
+                .insert(source_id.clone(), WorkItemRunState::Queued);
+            self.work_item_reports.remove(&source_id);
+        }
+
+        let updated_handle = self.active_project.clone().unwrap_or(handle);
+        self.execute_planned_steps(updated_handle, steps, None);
+    }
+
     pub(crate) fn execute_planned_queue(&mut self, target_ids: Vec<String>) {
         self.preflight_modal = None;
         if self.queue_running {
@@ -1086,6 +1291,8 @@ impl State {
             &mut steps,
         );
 
+        self.active_queue_source_map.clear();
+        self.active_queue_snapshots.clear();
         for step in &steps {
             self.work_item_states
                 .insert(step.item.id.clone(), WorkItemRunState::Queued);
@@ -1393,6 +1600,8 @@ impl State {
                 self.queue_cancel = None;
                 self.active_local_job_id = None;
                 self.active_variation_run = None;
+                self.active_queue_source_map.clear();
+                self.active_queue_snapshots.clear();
                 if let Some(job) = self
                     .remote_queue
                     .iter_mut()
@@ -1426,6 +1635,10 @@ impl State {
             self.work_item_states.clear();
             self.work_item_reports.clear();
             self.active_variation_run = None;
+            self.active_queue_source_map.clear();
+            self.active_queue_snapshots.clear();
+            self.failed_queue_snapshots.clear();
+            self.completed_queue_outputs.clear();
             self.variations_modal = None;
             self.tree_selection = TreeSelection::None;
             self.tree_nav_focus = None;

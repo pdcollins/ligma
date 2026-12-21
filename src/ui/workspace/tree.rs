@@ -291,7 +291,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let expanded = s.expanded_items.contains(&item.id);
                 let is_renaming = s.renaming_work_item_id.as_deref() == Some(item.id.as_str());
                 let run_state = s.work_item_states.get(&item.id);
-                let has_report = s.work_item_reports.contains_key(&item.id);
+                let report_key = s.report_key_for_work_item(&item.id);
+                let has_report = report_key.is_some();
+                let pending_q_count = handle.project.queued_count_for_work_item(&item.id);
                 let status_tag = if let Some(var_run) = s
                     .active_variation_run
                     .as_ref()
@@ -331,7 +333,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let item_id_select = item.id.clone();
                 let item_id_rename = item.id.clone();
                 let item_id_ctx = item.id.clone();
-                let item_id_report = item.id.clone();
+                let item_id_report = report_key.unwrap_or_else(|| item.id.clone());
                 let item_id_drop_in = item.id.clone();
                 let item_id_drop_os = item.id.clone();
                 let drop_key = format!("wi-drop-{}", item.id);
@@ -584,33 +586,46 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     }
                 }
 
+                let enqueue_tip = if pending_q_count > 0 {
+                    format!(
+                        "Add an immutable snapshot of '{}' to the queue ({pending_q_count} currently queued — safe to edit afterwards)",
+                        item.name
+                    )
+                } else {
+                    format!(
+                        "Add an immutable snapshot of '{}' to the queue (safe to edit afterwards)",
+                        item.name
+                    )
+                };
+                if pending_q_count > 0 {
+                    actions = actions.child(
+                        el().px(4.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(accent.alpha(0.16))
+                            .child(
+                                text(format!("×{pending_q_count}"))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                    );
+                }
                 actions = actions.child(tip(
-                    el().key(format!("wi-toggle-queue-{idx}"))
+                    el().key(format!("wi-enqueue-{idx}"))
                         .role("button")
-                        .label(format!("Toggle queue for {}", item.name))
+                        .label(format!("Add {} to queue", item.name))
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .px(6.0)
                         .py(2.0)
                         .radius(4.0)
-                        .fill(if item.queued { accent } else { t.control_track })
-                        .hover_fill(if item.queued {
-                            accent.mix(Color::WHITE, 0.14)
-                        } else {
-                            t.hover
-                        })
-                        .on_press(move |s: &mut State| s.toggle_work_item_queued(idx))
-                        .child(text("Q").font(type_::MONO_CAPTION).color(if item.queued {
-                            t.knob
-                        } else {
-                            t.text_secondary
-                        })),
+                        .fill(accent.alpha(0.18))
+                        .hover_fill(accent.alpha(0.32))
+                        .press_fill(accent.alpha(0.45))
+                        .on_press(move |s: &mut State| s.enqueue_work_item(idx))
+                        .child(text("+").font(type_::MONO_CAPTION).color(accent)),
                     tips,
-                    if item.queued {
-                        "Queued for batch run — click to exclude"
-                    } else {
-                        "Not queued — click to include in batch run"
-                    },
+                    enqueue_tip,
                 ));
 
                 if idx > 0 {

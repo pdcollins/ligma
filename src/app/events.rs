@@ -1,6 +1,6 @@
 use rune::TextEdit;
 
-use crate::config::RememberedServer;
+use crate::config::{QueueBehavior, RememberedServer};
 use crate::deps::DepInstallEvent;
 use crate::hf::auth::HfAuthState;
 use crate::hf::hub::{DownloadEvent, DownloadState};
@@ -166,6 +166,10 @@ impl State {
                             self.preview = PreviewContent::Empty;
                             self.work_item_states.clear();
                             self.work_item_reports.clear();
+                            self.active_queue_source_map.clear();
+                            self.active_queue_snapshots.clear();
+                            self.failed_queue_snapshots.clear();
+                            self.completed_queue_outputs.clear();
                             self.expanded_audio_sections.clear();
                             self.cancel_active_rename();
                             self.project_dirty = false;
@@ -449,6 +453,9 @@ impl State {
                                 run.base_work_item_name, run.total
                             ));
                         }
+                        if let Some(snap) = self.active_queue_snapshots.get(wi_id) {
+                            return Some(snap.item.name.clone());
+                        }
                         if !is_active_project {
                             return None;
                         }
@@ -564,6 +571,8 @@ impl State {
                             self.queue_cancel = None;
                             self.active_local_job_id = None;
                             self.active_variation_run = None;
+                            self.active_queue_source_map.clear();
+                            self.active_queue_snapshots.clear();
                             self.status_text = format!(
                                 "Background queue finished: {completed} done, {failed} failed"
                             );
@@ -573,6 +582,8 @@ impl State {
                             self.queue_cancel = None;
                             self.active_local_job_id = None;
                             self.active_variation_run = None;
+                            self.active_queue_source_map.clear();
+                            self.active_queue_snapshots.clear();
                             self.status_text = "Background queue cancelled".to_owned();
                         }
                         _ => {}
@@ -602,16 +613,27 @@ impl State {
                             self.status_text =
                                 format!("Running {base_name} variation {var_idx}/{var_total}...");
                         } else {
+                            let display_id = self
+                                .active_queue_source_map
+                                .get(&work_item_id)
+                                .cloned()
+                                .unwrap_or_else(|| work_item_id.clone());
+                            let display_name = self
+                                .active_queue_snapshots
+                                .get(&work_item_id)
+                                .map(|q| q.item.name.clone())
+                                .unwrap_or_else(|| display_id.clone());
                             self.work_item_reports.remove(&work_item_id);
+                            self.work_item_reports.remove(&display_id);
                             self.work_item_states.insert(
-                                work_item_id.clone(),
+                                display_id,
                                 WorkItemRunState::Running {
                                     step: 0,
                                     total: 0,
                                     message: "Starting...".to_owned(),
                                 },
                             );
-                            self.status_text = format!("Running {work_item_id}...");
+                            self.status_text = format!("Running {display_name}...");
                         }
                         true
                     }
@@ -636,8 +658,13 @@ impl State {
                             );
                             self.status_text = labeled;
                         } else {
+                            let display_id = self
+                                .active_queue_source_map
+                                .get(&work_item_id)
+                                .cloned()
+                                .unwrap_or(work_item_id);
                             self.work_item_states.insert(
-                                work_item_id,
+                                display_id,
                                 WorkItemRunState::Running {
                                     step: 0,
                                     total: 0,
@@ -654,11 +681,13 @@ impl State {
                         description,
                         source_hash,
                     } => {
+                        let queued_snap = self.active_queue_snapshots.get(&work_item_id).cloned();
                         let target_id = self
                             .active_variation_run
                             .as_ref()
                             .filter(|r| r.step_indices.contains_key(&work_item_id))
                             .map(|r| r.base_work_item_id.clone())
+                            .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
                             .unwrap_or(work_item_id);
                         if let Some(handle) = self.active_project.as_mut()
                             && let Some(item) = handle
@@ -667,21 +696,33 @@ impl State {
                                 .iter_mut()
                                 .find(|w| w.id == target_id)
                         {
-                            if let Some(hash) = source_hash {
-                                item.set_input_description_with_hash(input_idx, description, hash);
-                            } else {
-                                item.set_input_description(input_idx, description);
+                            // Only write back into the live work item if its input still matches the
+                            // frozen queued snapshot so post-enqueue edits are never overwritten.
+                            let input_still_matches = queued_snap.as_ref().is_none_or(|snap| {
+                                item.inputs.get(input_idx) == snap.item.inputs.get(input_idx)
+                                    && item.adapter == snap.item.adapter
+                            });
+                            if input_still_matches {
+                                if let Some(hash) = source_hash {
+                                    item.set_input_description_with_hash(
+                                        input_idx,
+                                        description,
+                                        hash,
+                                    );
+                                } else {
+                                    item.set_input_description(input_idx, description);
+                                }
+                                if self.tree_selection
+                                    == (TreeSelection::WorkItemInput {
+                                        work_item_id: target_id.clone(),
+                                        input_idx,
+                                    })
+                                {
+                                    self.sync_json_editor_from_selection();
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
                             }
-                            if self.tree_selection
-                                == (TreeSelection::WorkItemInput {
-                                    work_item_id: target_id.clone(),
-                                    input_idx,
-                                })
-                            {
-                                self.sync_json_editor_from_selection();
-                            }
-                            self.mark_project_dirty();
-                            self.spawn_save_project_inner(true);
                         }
                         self.status_text = format!(
                             "Reference #{} description generated for {target_id}",
@@ -694,11 +735,13 @@ impl State {
                         expanded_prompt,
                         expanded_negative_prompt,
                     } => {
+                        let queued_snap = self.active_queue_snapshots.get(&work_item_id).cloned();
                         let target_id = self
                             .active_variation_run
                             .as_ref()
                             .filter(|r| r.step_indices.contains_key(&work_item_id))
                             .map(|r| r.base_work_item_id.clone())
+                            .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
                             .unwrap_or(work_item_id);
                         if let Some(handle) = self.active_project.as_mut() {
                             let llm_model = handle.project.system.local_llm.model_id.clone();
@@ -708,21 +751,26 @@ impl State {
                                 .iter_mut()
                                 .find(|w| w.id == target_id)
                             {
-                                item.expanded_prompt = Some(expanded_prompt);
-                                item.expanded_negative_prompt = expanded_negative_prompt;
-                                item.expanded_source_hash =
-                                    Some(item.expansion_fingerprint(&llm_model));
-                                if self.tree_selection
-                                    == TreeSelection::WorkItemExpandedPrompt(target_id.clone())
-                                    || self.tree_selection
-                                        == TreeSelection::WorkItemExpandedNegativePrompt(
-                                            target_id.clone(),
-                                        )
-                                {
-                                    self.sync_json_editor_from_selection();
+                                let live_fp = item.expansion_fingerprint(&llm_model);
+                                let still_matches = queued_snap.as_ref().is_none_or(|snap| {
+                                    snap.item.expansion_fingerprint(&llm_model) == live_fp
+                                });
+                                if still_matches {
+                                    item.expanded_prompt = Some(expanded_prompt);
+                                    item.expanded_negative_prompt = expanded_negative_prompt;
+                                    item.expanded_source_hash = Some(live_fp);
+                                    if self.tree_selection
+                                        == TreeSelection::WorkItemExpandedPrompt(target_id.clone())
+                                        || self.tree_selection
+                                            == TreeSelection::WorkItemExpandedNegativePrompt(
+                                                target_id.clone(),
+                                            )
+                                    {
+                                        self.sync_json_editor_from_selection();
+                                    }
+                                    self.mark_project_dirty();
+                                    self.spawn_save_project_inner(true);
                                 }
-                                self.mark_project_dirty();
-                                self.spawn_save_project_inner(true);
                             }
                         }
                         self.status_text = format!("Expanded prompt saved for {target_id}");
@@ -733,11 +781,13 @@ impl State {
                         expanded_prompt,
                         expanded_negative_prompt,
                     } => {
+                        let queued_snap = self.active_queue_snapshots.get(&work_item_id).cloned();
                         let target_id = self
                             .active_variation_run
                             .as_ref()
                             .filter(|r| r.step_indices.contains_key(&work_item_id))
                             .map(|r| r.base_work_item_id.clone())
+                            .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
                             .unwrap_or(work_item_id);
                         if let Some(handle) = self.active_project.as_mut() {
                             let llm_model = handle.project.system.local_llm.model_id.clone();
@@ -748,21 +798,31 @@ impl State {
                                 .find(|w| w.id == target_id)
                             {
                                 let video_ctx = item.composite_prompt();
-                                item.audio.expanded_prompt = Some(expanded_prompt);
-                                item.audio.expanded_negative_prompt = expanded_negative_prompt;
-                                item.audio.expanded_source_hash =
-                                    Some(item.audio.expansion_fingerprint(&video_ctx, &llm_model));
-                                if self.tree_selection
-                                    == TreeSelection::WorkItemAudioExpandedPrompt(target_id.clone())
-                                    || self.tree_selection
-                                        == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                let live_fp =
+                                    item.audio.expansion_fingerprint(&video_ctx, &llm_model);
+                                let still_matches = queued_snap.as_ref().is_none_or(|snap| {
+                                    let snap_ctx = snap.item.composite_prompt();
+                                    snap.item.audio.expansion_fingerprint(&snap_ctx, &llm_model)
+                                        == live_fp
+                                });
+                                if still_matches {
+                                    item.audio.expanded_prompt = Some(expanded_prompt);
+                                    item.audio.expanded_negative_prompt = expanded_negative_prompt;
+                                    item.audio.expanded_source_hash = Some(live_fp);
+                                    if self.tree_selection
+                                        == TreeSelection::WorkItemAudioExpandedPrompt(
                                             target_id.clone(),
                                         )
-                                {
-                                    self.sync_json_editor_from_selection();
+                                        || self.tree_selection
+                                            == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                                target_id.clone(),
+                                            )
+                                    {
+                                        self.sync_json_editor_from_selection();
+                                    }
+                                    self.mark_project_dirty();
+                                    self.spawn_save_project_inner(true);
                                 }
-                                self.mark_project_dirty();
-                                self.spawn_save_project_inner(true);
                             }
                         }
                         self.status_text = format!("Expanded audio prompt saved for {target_id}");
@@ -791,8 +851,13 @@ impl State {
                             );
                             self.status_text = labeled;
                         } else {
+                            let display_id = self
+                                .active_queue_source_map
+                                .get(&work_item_id)
+                                .cloned()
+                                .unwrap_or(work_item_id);
                             self.work_item_states.insert(
-                                work_item_id,
+                                display_id,
                                 WorkItemRunState::Running {
                                     step,
                                     total,
@@ -809,17 +874,29 @@ impl State {
                         size_bytes,
                         skipped,
                         elapsed_ms,
-                        produced_item,
+                        mut produced_item,
                         upstream_items,
                         provenance_blobs,
                     } => {
+                        let source_id = self
+                            .active_queue_source_map
+                            .get(&work_item_id)
+                            .cloned()
+                            .unwrap_or_else(|| work_item_id.clone());
+                        let display_name = self
+                            .active_queue_snapshots
+                            .get(&work_item_id)
+                            .map(|q| q.item.name.clone())
+                            .unwrap_or_else(|| source_id.clone());
                         let already_counted = matches!(
                             self.work_item_states.get(&work_item_id),
                             Some(WorkItemRunState::Completed | WorkItemRunState::Skipped)
                         );
                         self.work_item_reports.remove(&work_item_id);
+                        self.work_item_reports.remove(&source_id);
+                        self.failed_queue_snapshots.remove(&work_item_id);
                         self.work_item_states.insert(
-                            work_item_id.clone(),
+                            source_id.clone(),
                             if skipped {
                                 WorkItemRunState::Skipped
                             } else {
@@ -827,13 +904,20 @@ impl State {
                             },
                         );
                         if !skipped && let Some(handle) = self.active_project.as_mut() {
-                            handle.project.record_output_with_provenance(
+                            if self.active_queue_source_map.contains_key(&work_item_id) {
+                                produced_item.id = source_id.clone();
+                            }
+                            let rec = handle.project.record_output_with_provenance(
                                 output_path.clone(),
                                 size_bytes,
                                 *produced_item,
                                 upstream_items,
                                 provenance_blobs,
                             );
+                            if self.active_queue_source_map.contains_key(&work_item_id) {
+                                self.completed_queue_outputs
+                                    .insert(work_item_id.clone(), rec.id);
+                            }
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
@@ -851,10 +935,10 @@ impl State {
                             );
                         } else {
                             self.status_text = if skipped {
-                                format!("Skipped {work_item_id} (output exists)")
+                                format!("Skipped {display_name} (output exists)")
                             } else {
                                 format!(
-                                    "Completed {work_item_id} -> {output_path} ({:.1}s)",
+                                    "Completed {display_name} -> {output_path} ({:.1}s)",
                                     elapsed_ms as f64 / 1000.0
                                 )
                             };
@@ -889,15 +973,24 @@ impl State {
                                 "{base_name} variation {var_idx}/{var_total} failed: {message}"
                             );
                         } else {
+                            let source_id = self
+                                .active_queue_source_map
+                                .get(&work_item_id)
+                                .cloned()
+                                .unwrap_or_else(|| work_item_id.clone());
+                            if let Some(snap) = self.active_queue_snapshots.get(&work_item_id) {
+                                self.failed_queue_snapshots
+                                    .insert(work_item_id.clone(), snap.clone());
+                            }
                             self.work_item_states.insert(
-                                work_item_id.clone(),
+                                source_id.clone(),
                                 WorkItemRunState::Failed {
                                     message: message.clone(),
                                 },
                             );
                             self.work_item_reports
                                 .insert(work_item_id.clone(), report.clone());
-                            if self.tree_selection.work_item_id() == Some(work_item_id.as_str())
+                            if self.tree_selection.work_item_id() == Some(source_id.as_str())
                                 || matches!(
                                     self.preview,
                                     PreviewContent::Empty | PreviewContent::Missing(_)
@@ -906,7 +999,7 @@ impl State {
                                 self.preview = PreviewContent::Report(report);
                             }
                             self.status_text =
-                                format!("Work item `{work_item_id}` failed: {message}");
+                                format!("Work item `{}` failed: {message}", source_id);
                         }
                         true
                     }
@@ -914,6 +1007,8 @@ impl State {
                         self.queue_running = false;
                         self.queue_cancel = None;
                         self.active_local_job_id = None;
+                        self.active_queue_source_map.clear();
+                        self.active_queue_snapshots.clear();
                         if let Some(run) = self.active_variation_run.take() {
                             for step_id in run.step_indices.keys() {
                                 self.work_item_states.remove(step_id);
@@ -939,8 +1034,23 @@ impl State {
                             );
                         } else {
                             self.reset_active_work_item_states();
-                            self.status_text =
-                                format!("Queue finished: {completed} done, {failed} failed");
+                            let pending_count = self
+                                .active_project
+                                .as_ref()
+                                .map(|h| h.project.queued_items.len())
+                                .unwrap_or(0);
+                            if pending_count > 0
+                                && self.config.queue_behavior == QueueBehavior::Continuous
+                            {
+                                self.spawn_run_queue();
+                            } else if pending_count > 0 {
+                                self.status_text = format!(
+                                    "Queue finished: {completed} done, {failed} failed · {pending_count} item(s) waiting in queue"
+                                );
+                            } else {
+                                self.status_text =
+                                    format!("Queue finished: {completed} done, {failed} failed");
+                            }
                         }
                         true
                     }
@@ -948,6 +1058,8 @@ impl State {
                         self.queue_running = false;
                         self.queue_cancel = None;
                         self.active_local_job_id = None;
+                        self.active_queue_source_map.clear();
+                        self.active_queue_snapshots.clear();
                         if let Some(run) = self.active_variation_run.take() {
                             for step_id in run.step_indices.keys() {
                                 self.work_item_states.remove(step_id);
@@ -959,7 +1071,16 @@ impl State {
                             );
                         } else {
                             self.reset_active_work_item_states();
-                            self.status_text = "Queue cancelled".to_owned();
+                            let pending_count = self
+                                .active_project
+                                .as_ref()
+                                .map(|h| h.project.queued_items.len())
+                                .unwrap_or(0);
+                            self.status_text = if pending_count > 0 {
+                                format!("Queue cancelled · {pending_count} item(s) remain in queue")
+                            } else {
+                                "Queue cancelled".to_owned()
+                            };
                         }
                         true
                     }

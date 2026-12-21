@@ -120,6 +120,10 @@ impl State {
         self.work_item_states.clear();
         self.work_item_reports.clear();
         self.active_variation_run = None;
+        self.active_queue_source_map.clear();
+        self.active_queue_snapshots.clear();
+        self.failed_queue_snapshots.clear();
+        self.completed_queue_outputs.clear();
         self.variations_modal = None;
         self.project_files = ProjectFilesSnapshot::default();
         self.cancel_active_rename();
@@ -2284,11 +2288,29 @@ impl State {
         self.coordinator_queue = self.job_coordinator.snapshot_queue();
         self.remote_queue.retain(|j| j.phase.is_active());
         self.work_item_reports.clear();
+        self.failed_queue_snapshots.clear();
         if matches!(self.preview, PreviewContent::Report(_)) {
             self.preview = PreviewContent::Empty;
             self.report_text_edit = TextEdit::default();
         }
         self.status_text = "Cleared finished queue entries and error reports".to_owned();
+    }
+
+    /// Resolves the report key in `work_item_reports` associated with a live project work item
+    /// (matching either the live `work_item_id` directly or a failed immutable queue snapshot
+    /// whose `source_work_item_id` matches).
+    pub(crate) fn report_key_for_work_item(&self, work_item_id: &str) -> Option<String> {
+        if self.work_item_reports.contains_key(work_item_id) {
+            return Some(work_item_id.to_owned());
+        }
+        self.failed_queue_snapshots
+            .iter()
+            .rev()
+            .find(|(q_id, snap)| {
+                snap.source_work_item_id == work_item_id
+                    && self.work_item_reports.contains_key(*q_id)
+            })
+            .map(|(q_id, _)| q_id.clone())
     }
 
     pub(crate) fn export_error_report(&mut self, report: ExecutionReport, tx: &mut Tx) {
@@ -2559,14 +2581,50 @@ impl State {
         self.spawn_save_project();
     }
 
-    pub(crate) fn toggle_work_item_queued(&mut self, idx: usize) {
+    pub(crate) fn enqueue_work_item(&mut self, idx: usize) {
+        // Flush any unapplied prompt or tuning edits so the frozen snapshot matches what the user sees.
+        self.flush_active_editor_into_project();
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
-        if let Some(item) = handle.project.work_items.get_mut(idx) {
-            item.queued = !item.queued;
-            let state_word = if item.queued { "Queued" } else { "Unqueued" };
-            self.status_text = format!("{state_word}: {}", item.name);
+        let Some((work_item_id, name)) = handle
+            .project
+            .work_items
+            .get(idx)
+            .map(|w| (w.id.clone(), w.name.clone()))
+        else {
+            return;
+        };
+        if handle.project.enqueue_work_item(&work_item_id).is_some() {
+            let pending = handle.project.queued_items.len();
+            self.status_text = if self.queue_running {
+                match self.config.queue_behavior {
+                    crate::config::QueueBehavior::Continuous => format!(
+                        "Added '{name}' to queue ({pending} pending — will auto-start when current run finishes)"
+                    ),
+                    crate::config::QueueBehavior::Batching => format!(
+                        "Added '{name}' to queue ({pending} pending — click Run Queue after current run finishes)"
+                    ),
+                }
+            } else {
+                format!("Added '{name}' to queue ({pending} queued)")
+            };
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
+    }
+
+    pub(crate) fn remove_queued_item(&mut self, queue_entry_id: &str) {
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        if let Some(removed) = handle.project.remove_queued_item(queue_entry_id) {
+            let remaining = handle.project.queued_items.len();
+            self.status_text = format!(
+                "Removed '{}' from queue ({remaining} remaining)",
+                removed.item.name
+            );
+            self.mark_project_dirty();
             self.spawn_save_project();
         }
     }

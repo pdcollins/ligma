@@ -271,13 +271,13 @@ impl State {
                     wi.adapter =
                         crate::project::ModelAdapter::infer_for_model(wi.kind, &wi.model_id);
                     wi.expand_prompt = false;
-                    wi.queued = true;
                     wi.prompt = "A cozy orange tabby cat curled up peacefully asleep on a soft woven rug in front of a crackling stone fireplace, warm golden firelight reflecting on its fur, shallow depth of field, photorealistic, high detail".to_owned();
                     wi.tuning.steps = 4;
                     wi.tuning.width = 1024;
                     wi.tuning.height = 1024;
                     wi.tuning.seed = 42;
                     handle.project.work_items.push(wi);
+                    handle.project.enqueue_work_item("wi-cat-1");
                     handle.project.save(&handle.root)?;
                     Ok(handle)
                 })

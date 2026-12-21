@@ -4,7 +4,7 @@
 use rune::tok::{self, Theme, radius, type_};
 use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, hairline, row, text, text_input};
 
-use crate::config::RestoreBehavior;
+use crate::config::{QueueBehavior, RestoreBehavior};
 use crate::ui::widgets::{
     field_input, mode_segmented_toggle, primary_button, secondary_button, secondary_button_tx,
     section_header_with_help, simple_field_row, simple_toggle_row, tip, toggle_switch,
@@ -329,6 +329,48 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                     )
                     .child(hairline(t.separator))
                     .child(
+                        col()
+                            .w_full()
+                            .gap(4.0)
+                            .child(text("Queue Behavior").font(type_::LABEL).color(t.text))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap(4.0)
+                                    .child(queue_behavior_pill(
+                                        "settings-queue-batching",
+                                        QueueBehavior::Batching,
+                                        s.config.queue_behavior == QueueBehavior::Batching,
+                                        tips,
+                                        t,
+                                        accent,
+                                    ))
+                                    .child(queue_behavior_pill(
+                                        "settings-queue-continuous",
+                                        QueueBehavior::Continuous,
+                                        s.config.queue_behavior == QueueBehavior::Continuous,
+                                        tips,
+                                        t,
+                                        accent,
+                                    )),
+                            )
+                            .child(
+                                text(match s.config.queue_behavior {
+                                    QueueBehavior::Batching => {
+                                        "Items added while running wait for the next Run Queue (better pipeline loading & reuse)."
+                                    }
+                                    QueueBehavior::Continuous => {
+                                        "Items added after starting auto-run next (trade-off: pipelines are not reused across runs)."
+                                    }
+                                })
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary)
+                                .wrap(),
+                            ),
+                    )
+                    .child(hairline(t.separator))
+                    .child(
                         row()
                             .w_full()
                             .justify_between()
@@ -479,6 +521,52 @@ fn restore_behavior_pill(
                     serde_json::to_string_pretty(&s.config).unwrap_or_default(),
                 );
                 s.status_text = format!("Restore default: {}", behavior.label());
+                s.spawn_save_config();
+            })
+            .child(
+                text(behavior.label())
+                    .font(type_::MONO_CAPTION)
+                    .color(if active { Color::WHITE } else { t.text }),
+            ),
+        tips,
+        help,
+    )
+}
+
+fn queue_behavior_pill(
+    key: &'static str,
+    behavior: QueueBehavior,
+    active: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let help = match behavior {
+        QueueBehavior::Batching => {
+            "Default: items added while a queue is running stay queued until you click Run Queue again. More efficient because ligma can group items by model to reuse loaded pipelines and run Vision/LLM expansion once per batch."
+        }
+        QueueBehavior::Continuous => {
+            "Continuous: items added after the queue was started are automatically picked up and begin generating as soon as the active batch finishes. Trade-off: pipelines are not reused across the boundary between runs (models may reload) and newly added items cannot be grouped with already-running items."
+        }
+    };
+    tip(
+        el().key(key)
+            .role("radio")
+            .checked(active)
+            .label(behavior.label())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(7.0)
+            .py(3.0)
+            .radius(4.0)
+            .fill(if active { accent } else { t.control_track })
+            .hover_fill(if active { accent } else { t.hover })
+            .on_press(move |s: &mut State| {
+                s.config.queue_behavior = behavior;
+                s.settings_json_edit = rune::TextEdit::new(
+                    serde_json::to_string_pretty(&s.config).unwrap_or_default(),
+                );
+                s.status_text = format!("Queue behavior: {}", behavior.label());
                 s.spawn_save_config();
             })
             .child(

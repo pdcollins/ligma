@@ -1674,24 +1674,51 @@ pub fn auto_adjust_project_for_preflight(
     project: &mut crate::project::Project,
     target_ids: &[String],
 ) -> Vec<String> {
+    let targets: std::collections::HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+    let mut selected: Vec<&mut crate::project::WorkItem> = project
+        .work_items
+        .iter_mut()
+        .filter(|w| targets.is_empty() || targets.contains(w.id.as_str()))
+        .collect();
+    auto_adjust_system_and_items(hw, &mut project.system, &mut selected)
+}
+
+/// Automatically adjusts fixable `SystemConfig` and immutable `QueuedWorkItem` snapshot settings
+/// flagged by `evaluate_queue_compatibility`, without mutating live project work items.
+pub fn auto_adjust_queued_items_for_preflight(
+    hw: &HardwareProfile,
+    system: &mut SystemConfig,
+    queued_items: &mut [crate::project::QueuedWorkItem],
+) -> Vec<String> {
+    let mut refs: Vec<&mut crate::project::WorkItem> = Vec::new();
+    for q in queued_items.iter_mut() {
+        refs.push(&mut q.item);
+        for up in q.upstream_snapshots.iter_mut() {
+            refs.push(up);
+        }
+    }
+    auto_adjust_system_and_items(hw, system, &mut refs)
+}
+
+fn auto_adjust_system_and_items(
+    hw: &HardwareProfile,
+    system: &mut SystemConfig,
+    items: &mut [&mut crate::project::WorkItem],
+) -> Vec<String> {
     let mut changes = Vec::new();
     let vram_gb = hw.vram_mb as f32 / 1024.0;
 
-    if hw.backend != GpuBackend::CpuOnly
-        && project.system.dtype == DTypeMode::Bfloat16
-        && !hw.supports_bf16
+    if hw.backend != GpuBackend::CpuOnly && system.dtype == DTypeMode::Bfloat16 && !hw.supports_bf16
     {
-        project.system.dtype = DTypeMode::Float16;
+        system.dtype = DTypeMode::Float16;
         changes.push("Precision: bfloat16 -> float16".to_owned());
     }
 
-    let targets: std::collections::HashSet<&str> = target_ids.iter().map(String::as_str).collect();
-    let any_expand = project.work_items.iter().any(|w| {
-        (targets.is_empty() || targets.contains(w.id.as_str()))
-            && (w.expand_prompt || (w.audio.enabled && w.audio.expand_prompt))
-    });
-    if any_expand && project.system.local_llm.enabled {
-        let llm_lower = project.system.local_llm.model_id.to_ascii_lowercase();
+    let any_expand = items
+        .iter()
+        .any(|w| w.expand_prompt || (w.audio.enabled && w.audio.expand_prompt));
+    if any_expand && system.local_llm.enabled {
+        let llm_lower = system.local_llm.model_id.to_ascii_lowercase();
         let is_large_llm = llm_lower.contains("35b")
             || llm_lower.contains("32b")
             || llm_lower.contains("70b")
@@ -1699,14 +1726,13 @@ pub fn auto_adjust_project_for_preflight(
         if is_large_llm
             && vram_gb < 20.0
             && !hw.unified_memory
-            && project
-                .system
+            && system
                 .local_llm
                 .gpu_layers
                 .trim()
                 .eq_ignore_ascii_case("all")
         {
-            project.system.local_llm.gpu_layers = "24".to_owned();
+            system.local_llm.gpu_layers = "24".to_owned();
             changes.push("Local LLM GPU Layers: all -> 24".to_owned());
         }
     }
@@ -1714,10 +1740,7 @@ pub fn auto_adjust_project_for_preflight(
     let mut need_offload_upgrade = false;
     let mut need_vae_opts = false;
 
-    for item in &mut project.work_items {
-        if !targets.is_empty() && !targets.contains(item.id.as_str()) {
-            continue;
-        }
+    for item in items.iter_mut() {
         match item.adapter {
             ModelAdapter::Flux2KleinKv
             | ModelAdapter::Flux1
@@ -1921,16 +1944,16 @@ pub fn auto_adjust_project_for_preflight(
 
     if need_offload_upgrade
         && matches!(
-            project.system.offload_mode,
+            system.offload_mode,
             OffloadMode::None | OffloadMode::ModelCpu
         )
     {
-        project.system.offload_mode = OffloadMode::GroupLeaf;
+        system.offload_mode = OffloadMode::GroupLeaf;
         changes.push("Offload Mode -> Group Leaf Offload".to_owned());
     }
-    if need_vae_opts && (!project.system.vae_tiling || !project.system.vae_slicing) {
-        project.system.vae_tiling = true;
-        project.system.vae_slicing = true;
+    if need_vae_opts && (!system.vae_tiling || !system.vae_slicing) {
+        system.vae_tiling = true;
+        system.vae_slicing = true;
         changes.push("Enabled VAE Tiling & Slicing".to_owned());
     }
 
@@ -2144,6 +2167,7 @@ mod tests {
             audio_resolved_inputs: Vec::new(),
             skip_unchanged_output: None,
             variation_of: None,
+            source_work_item_id: None,
         };
         assert!(evaluate_queue_compatibility(&hw, &sys, &[step_ok]).is_empty());
 
@@ -2162,6 +2186,7 @@ mod tests {
                 audio_resolved_inputs: Vec::new(),
                 skip_unchanged_output: None,
                 variation_of: None,
+                source_work_item_id: None,
             }],
         );
         assert!(
@@ -2205,6 +2230,7 @@ mod tests {
                 audio_resolved_inputs: Vec::new(),
                 skip_unchanged_output: None,
                 variation_of: None,
+                source_work_item_id: None,
             }],
         );
         assert!(warnings.iter().any(|w| w.scope.contains("Audio")));
@@ -2232,6 +2258,7 @@ mod tests {
                 audio_resolved_inputs: Vec::new(),
                 skip_unchanged_output: None,
                 variation_of: None,
+                source_work_item_id: None,
             }],
         );
         assert!(warnings.iter().any(|w| w.title.contains("8n+1")));

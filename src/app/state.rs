@@ -18,7 +18,7 @@ use crate::network::{
     DiscoveredServer, JobCoordinator, LanServerHandle, LanSetupReport, LocalNodeSnapshot,
     QueuedJobSummary, ServerInfo,
 };
-use crate::project::{ProjectHandle, SystemConfig, WorkItem};
+use crate::project::{ProjectHandle, QueuedWorkItem, SystemConfig, WorkItem};
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
 use crate::workspace::{
@@ -174,9 +174,20 @@ pub(crate) struct VariationRunSpec {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum PreflightRunTarget {
+    /// Immutable snapshots waiting in `project.queued_items` (drained when execution begins).
+    PendingQueue(Vec<QueuedWorkItem>),
+    /// Retrying failed immutable snapshots (already removed from `project.queued_items`).
+    RetrySnapshots(Vec<QueuedWorkItem>),
+    /// Direct live work items (e.g. right-click `Run This Item` or fallback retry).
+    WorkItemIds(Vec<String>),
+    /// Ephemeral random-seed variations for a single live work item.
+    Variations(VariationRunSpec),
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct PreflightPromptState {
-    pub(crate) target_ids: Vec<String>,
-    pub(crate) variation_spec: Option<VariationRunSpec>,
+    pub(crate) target: PreflightRunTarget,
     pub(crate) warnings: Vec<PreflightWarning>,
     pub(crate) missing_deps: bool,
     pub(crate) auto_adjust_preview: Vec<String>,
@@ -541,6 +552,16 @@ pub(crate) struct State {
     pub(crate) queue_running: bool,
     pub(crate) queue_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_variation_run: Option<ActiveVariationRun>,
+    /// Maps active execution step IDs (`QueuedWorkItem::id` or `::dep::`) back to their
+    /// original project `WorkItem::id` for output history attribution and tree status badges.
+    pub(crate) active_queue_source_map: BTreeMap<String, String>,
+    /// Frozen `QueuedWorkItem` snapshots currently executing in the active batch.
+    pub(crate) active_queue_snapshots: BTreeMap<String, QueuedWorkItem>,
+    /// Failed `QueuedWorkItem` snapshots preserved for `Retry Failed` until retried or cleared.
+    pub(crate) failed_queue_snapshots: BTreeMap<String, QueuedWorkItem>,
+    /// Maps completed `QueuedWorkItem::id` -> `OutputRecord::id` within the active project so
+    /// downstream queued items running in a subsequent batch can reuse earlier outputs.
+    pub(crate) completed_queue_outputs: BTreeMap<String, String>,
     pub(crate) on_demand_gpu_task: Option<String>,
     pub(crate) on_demand_gpu_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_local_job_id: Option<String>,
@@ -694,6 +715,10 @@ impl Default for State {
             queue_running: false,
             queue_cancel: None,
             active_variation_run: None,
+            active_queue_source_map: BTreeMap::new(),
+            active_queue_snapshots: BTreeMap::new(),
+            failed_queue_snapshots: BTreeMap::new(),
+            completed_queue_outputs: BTreeMap::new(),
             on_demand_gpu_task: None,
             on_demand_gpu_cancel: None,
             active_local_job_id: None,

@@ -735,7 +735,9 @@ fn title_warnings_preflight_modal_adapter_hidden_and_knowledge_base_work() {
     let (_, help_y) = rt.find("menu-help").unwrap();
     assert!(help_y > hf_y + 100.0);
 
-    // Clicking Run Queue triggers the Queue Preflight Warnings modal instead of blindly running.
+    // Queue the work item with + then click Run Queue to trigger Preflight Warnings modal.
+    rt.click("wi-enqueue-0");
+    assert!(rt.find("queue-pending-item-0").is_some());
     rt.click("queue-run-btn");
     assert!(rt.find("preflight-modal").is_some());
     assert!(rt.find("preflight-install-deps").is_some());
@@ -3766,4 +3768,239 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
     assert!(dir.join("outputs/output1.png").is_file());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn immutable_queue_plus_minus_batching_and_continuous_modes_work() {
+    use crate::config::QueueBehavior;
+    use crate::worker::QueueRunEvent;
+
+    let root = PathBuf::from("/tmp/ligma-immutable-queue-ui-test");
+    let mut proj = Project::new("Immutable Queue UI");
+    let mut img = WorkItem::new_image("img-001", "Hero Shot");
+    img.adapter = ModelAdapter::Mock;
+    img.model_id = "mock/image".to_owned();
+    img.prompt = "first frozen prompt".to_owned();
+    img.tuning.seed = 11;
+    proj.work_items = vec![img];
+
+    let mut init_state = State::default();
+    init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+        root: root.clone(),
+        project: proj,
+    })));
+    init_state.deps = DependencyReport {
+        checked: true,
+        venv_exists: true,
+        python_bin_used: "python3".to_owned(),
+        items: Vec::new(),
+    };
+    init_state.hardware = Some(HardwareProfile::default());
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_state, view, (1200.0, 800.0), env);
+    rt.frame(0.016);
+
+    // 1. Click + to enqueue snapshot #1, then edit the live work item and click + for snapshot #2.
+    assert!(rt.find("wi-enqueue-0").is_some());
+    assert!(rt.find("wi-toggle-queue-0").is_none());
+    rt.click("wi-enqueue-0");
+    assert!(rt.find("queue-pending-item-0").is_some());
+    assert!(rt.find("queue-pending-remove-0").is_some());
+
+    // Simulate editing the prompt in the editor + changing seed in tuning, then click + for snapshot #2.
+    rt.state.editor_text = rune::TextEdit::new("second frozen prompt");
+    {
+        let wi = &mut rt.state.active_project.as_mut().unwrap().project.work_items[0];
+        wi.tuning.seed = 22;
+    }
+    rt.frame(0.016);
+    rt.click("wi-enqueue-0");
+
+    // Further edit live work item (prompt + seed) — queued snapshots must stay completely immutable.
+    rt.state.editor_text = rune::TextEdit::new("live edited prompt after queuing");
+    {
+        let wi = &mut rt.state.active_project.as_mut().unwrap().project.work_items[0];
+        wi.prompt = "live edited prompt after queuing".to_owned();
+        wi.tuning.seed = 33;
+    }
+    rt.frame(0.016);
+
+    {
+        let q = &rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items;
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].item.prompt, "first frozen prompt");
+        assert_eq!(q[0].item.tuning.seed, 11);
+        assert_eq!(q[1].item.prompt, "second frozen prompt");
+        assert_eq!(q[1].item.tuning.seed, 22);
+    }
+    assert!(rt.find("queue-pending-item-0").is_some());
+    assert!(rt.find("queue-pending-item-1").is_some());
+
+    // 2. Click minus (-) on snapshot #1 -> removes only snapshot #1.
+    rt.click("queue-pending-remove-0");
+    {
+        let q = &rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items;
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].item.prompt, "second frozen prompt");
+        assert_eq!(q[0].item.tuning.seed, 22);
+    }
+
+    // 3. Batching (Default): run batch 1, add another item while running, finish batch 1 ->
+    // newly added item stays queued and does NOT auto-start.
+    assert_eq!(rt.state.config.queue_behavior, QueueBehavior::Batching);
+    let first_batch_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items[0]
+        .id
+        .clone();
+    rt.click("queue-run-btn");
+    assert!(rt.state.queue_running);
+    assert!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .is_empty(),
+        "launched snapshots must drain out of pending queue"
+    );
+
+    // An ItemPromptExpanded event for the older frozen snapshot must NOT overwrite the newer live prompt!
+    rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: root.clone(),
+        event: QueueRunEvent::ItemPromptExpanded {
+            work_item_id: first_batch_id,
+            expanded_prompt: "expanded for stale second prompt".to_owned(),
+            expanded_negative_prompt: None,
+        },
+    });
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].expanded_prompt,
+        None
+    );
+
+    // Add a new item while batch 1 is running.
+    rt.click("wi-enqueue-0");
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        1
+    );
+
+    // Batch 1 finishes in Batching mode -> pending item waits for user to click Run Queue.
+    rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: root.clone(),
+        event: QueueRunEvent::QueueFinished {
+            completed: 1,
+            failed: 0,
+        },
+    });
+    assert!(!rt.state.queue_running);
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        1
+    );
+
+    // 4. Switch global Queue Behavior to Continuous in Settings.
+    rt.click("menu-settings");
+    assert!(rt.find("settings-queue-batching").is_some());
+    assert!(rt.find("settings-queue-continuous").is_some());
+    rt.click("settings-queue-continuous");
+    assert_eq!(rt.state.config.queue_behavior, QueueBehavior::Continuous);
+    rt.click("menu-settings"); // close Settings drawer
+
+    // Start the waiting item, enqueue another while running, then finish -> Continuous auto-starts!
+    rt.click("queue-run-btn");
+    assert!(rt.state.queue_running);
+    rt.click("wi-enqueue-0");
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        1
+    );
+    rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: root.clone(),
+        event: QueueRunEvent::QueueFinished {
+            completed: 1,
+            failed: 0,
+        },
+    });
+    assert!(
+        rt.state.queue_running,
+        "Continuous mode must auto-start newly queued items once the active run finishes"
+    );
+    assert!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .is_empty()
+    );
+
+    // 5. Explicit Cancel in Continuous mode must NOT auto-start pending items.
+    rt.click("wi-enqueue-0");
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        1
+    );
+    rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: root,
+        event: QueueRunEvent::QueueCancelled,
+    });
+    assert!(!rt.state.queue_running);
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        1
+    );
 }
