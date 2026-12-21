@@ -698,6 +698,8 @@ pub(crate) struct State {
     pub(crate) hf_lora_search_results: Vec<HubModelResult>,
     pub(crate) hf_lora_search_error: Option<String>,
     pub(crate) hf_lora_search_latest: Option<Latest<SearchReply>>,
+    /// When true, the Hugging Face drawer displays the dedicated LoRAs view instead of Models.
+    pub(crate) hf_loras_tab: bool,
     pub(crate) hf_suggested_filter: SuggestedTierFilter,
     pub(crate) hf_manifests: BTreeMap<String, RepoManifestState>,
     pub(crate) hf_expanded_repo: Option<String>,
@@ -886,6 +888,7 @@ impl Default for State {
             hf_lora_search_results: Vec::new(),
             hf_lora_search_error: None,
             hf_lora_search_latest: None,
+            hf_loras_tab: false,
             hf_suggested_filter: SuggestedTierFilter::None,
             hf_manifests: BTreeMap::new(),
             hf_expanded_repo: None,

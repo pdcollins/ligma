@@ -210,6 +210,7 @@ impl State {
     ) {
         let hint = crate::models::lora_search_hint_for_model(adapter, model_id);
         self.active_menu = Some(crate::MenuTab::HuggingFace);
+        self.hf_loras_tab = true;
         self.hf_lora_search_adapter = Some(adapter);
         self.hf_lora_search_input = rune::TextEdit::new(&hint);
         self.status_text = format!("Searching Hugging Face LoRAs for {hint}...");

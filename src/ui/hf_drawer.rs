@@ -417,11 +417,97 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         ));
     }
 
-    let search_section = hf_search_section(s, t, accent);
-    let suggested_section = hf_suggested_section(s, t, accent);
-    let loras_section = hf_loras_section(s, t, accent);
+    let model_count = s
+        .hf_cached_models
+        .iter()
+        .filter(|m| m.category != ModelCategory::Lora)
+        .count();
+    let lora_count = s
+        .hf_cached_models
+        .iter()
+        .filter(|m| m.category == ModelCategory::Lora)
+        .count();
 
-    col()
+    let tab_bar = row()
+        .key("hf-section-tabs")
+        .w_full()
+        .padding(3.0)
+        .gap(4.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(tip(
+            el().key("hf-tab-models")
+                .role("tab")
+                .label("Models section")
+                .a11y_selected(!s.hf_loras_tab)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .py(5.0)
+                .radius(radius::SM)
+                .center()
+                .fill(if !s.hf_loras_tab {
+                    accent
+                } else {
+                    t.bg.alpha(0.0)
+                })
+                .hover_fill(if !s.hf_loras_tab {
+                    accent.mix(Color::WHITE, 0.12)
+                } else {
+                    t.hover
+                })
+                .motion(motion::SNAPPY)
+                .on_press(|s: &mut State| s.hf_loras_tab = false)
+                .child(
+                    text(format!("Models ({model_count})"))
+                        .font(type_::LABEL)
+                        .color(if !s.hf_loras_tab {
+                            t.knob
+                        } else {
+                            t.text_secondary
+                        }),
+                ),
+            tips,
+            "Browse, download, and manage base diffusion, video, audio, and local LLM models",
+        ))
+        .child(tip(
+            el().key("hf-tab-loras")
+                .role("tab")
+                .label("LoRAs section")
+                .a11y_selected(s.hf_loras_tab)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .py(5.0)
+                .radius(radius::SM)
+                .center()
+                .fill(if s.hf_loras_tab {
+                    accent
+                } else {
+                    t.bg.alpha(0.0)
+                })
+                .hover_fill(if s.hf_loras_tab {
+                    accent.mix(Color::WHITE, 0.12)
+                } else {
+                    t.hover
+                })
+                .motion(motion::SNAPPY)
+                .on_press(|s: &mut State| s.hf_loras_tab = true)
+                .child(
+                    text(format!("LoRAs ({lora_count})"))
+                        .font(type_::LABEL)
+                        .color(if s.hf_loras_tab {
+                            t.knob
+                        } else {
+                            t.text_secondary
+                        }),
+                ),
+            tips,
+            "Search, inspect, download, and manage Hugging Face LoRA adapters with model compatibility badges",
+        ));
+
+    let mut drawer = col()
         .key("hf-drawer")
         .w_full()
         .gap(12.0)
@@ -431,10 +517,19 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                 .color(t.text_secondary),
         )
         .child(auth_card)
-        .child(search_section)
-        .child(suggested_section)
-        .child(cache_section)
-        .child(loras_section)
+        .child(tab_bar);
+
+    if s.hf_loras_tab {
+        drawer = drawer.child(hf_loras_section(s, t, accent));
+    } else {
+        let search_section = hf_search_section(s, t, accent);
+        let suggested_section = hf_suggested_section(s, t, accent);
+        drawer = drawer
+            .child(search_section)
+            .child(suggested_section)
+            .child(cache_section);
+    }
+    drawer
 }
 
 fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
@@ -2667,7 +2762,6 @@ fn hf_loras_section(s: &State, t: Theme, accent: Color) -> El {
         .key("hf-loras-section")
         .w_full()
         .gap(8.0)
-        .child(hairline(t.separator))
         .child(
             row()
                 .w_full()
@@ -2675,7 +2769,7 @@ fn hf_loras_section(s: &State, t: Theme, accent: Color) -> El {
                 .items_center()
                 .gap(8.0)
                 .child(
-                    text("LORAS")
+                    text("SEARCH & DOWNLOAD LORAS")
                         .shrink()
                         .font(type_::SECTION)
                         .color(t.text_secondary)
@@ -2933,6 +3027,55 @@ fn hf_loras_section(s: &State, t: Theme, accent: Color) -> El {
             .font(type_::MONO_CAPTION)
             .color(t.text_secondary)
             .wrap(),
+        );
+    }
+
+    // Inspected cached LoRA file browser card (when "+ Inspect files" is clicked on a cached LoRA).
+    if let Some(inspected_repo) = s.hf_inspected_cached_repo.as_deref()
+        && s.hf_expanded_repo.as_deref() == Some(inspected_repo)
+    {
+        section = section.child(
+            col()
+                .key("hf-inspected-cached-card")
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .radius(radius::MD)
+                .fill(t.bg)
+                .border(1.0, accent.alpha(0.55))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(format!("LoRA Files · {inspected_repo}"))
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            el().key("hf-inspected-cached-close")
+                                .role("button")
+                                .label("Close LoRA file inspector")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(22.0, 22.0)
+                                .radius(radius::SM)
+                                .center()
+                                .fill(t.control_track)
+                                .hover_fill(t.hover)
+                                .on_press(|s: &mut State| {
+                                    s.hf_inspected_cached_repo = None;
+                                    s.hf_expanded_repo = None;
+                                })
+                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                        ),
+                )
+                .child(hf_variant_inspector(s, inspected_repo, None, t, accent)),
         );
     }
 

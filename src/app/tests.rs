@@ -5844,6 +5844,7 @@ fn hf_loras_section_search_support_badges_and_cached_table_work() {
 
     let init_state = State {
         active_menu: Some(MenuTab::HuggingFace),
+        hf_loras_tab: true,
         drawer_width: 440.0,
         hf_cache_loaded: true,
         hf_cached_models: vec![
