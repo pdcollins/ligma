@@ -177,6 +177,46 @@ impl State {
         false
     }
 
+    pub(crate) fn sync_hf_lora_search(&mut self) -> bool {
+        if rune::is_headless() {
+            return false;
+        }
+        let Some(latest) = &self.hf_lora_search_latest else {
+            return false;
+        };
+        let query = self.hf_lora_search_input.text.trim().to_owned();
+        if query.len() < 2 {
+            let had_results =
+                !self.hf_lora_search_results.is_empty() || self.hf_lora_search_error.is_some();
+            latest.cancel();
+            self.hf_lora_search_results.clear();
+            self.hf_lora_search_error = None;
+            return had_results;
+        }
+        latest.request_if_changed(&query, |q: String| {
+            let store = rune::credentials::Credentials::system();
+            let token = auth::resolve_token(&store).map(|(t, _)| t);
+            hub::search_loras(&q, token.as_deref(), 40)
+                .map(|res| (q, res))
+                .map_err(|e| e.to_string())
+        });
+        false
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_hf_lora_browser_for_model(
+        &mut self,
+        adapter: crate::project::ModelAdapter,
+        model_id: &str,
+    ) {
+        let hint = crate::models::lora_search_hint_for_model(adapter, model_id);
+        self.active_menu = Some(crate::MenuTab::HuggingFace);
+        self.hf_lora_search_adapter = Some(adapter);
+        self.hf_lora_search_input = rune::TextEdit::new(&hint);
+        self.status_text = format!("Searching Hugging Face LoRAs for {hint}...");
+        self.sync_hf_lora_search();
+    }
+
     pub(crate) fn spawn_delete_hf_model(&mut self, model: CachedModel) {
         self.hf_confirm_delete = None;
         let repo_id = model.repo_id.clone();
@@ -212,8 +252,12 @@ impl State {
                 m.gguf_variants.retain(|v| v.label != variant_label);
                 m.gguf_files.retain(|f| !req.files.contains(f));
                 m.cached_weight_files.retain(|f| !req.files.contains(f));
+                if let Some(lora) = m.lora.as_mut() {
+                    lora.weight_files.retain(|f| !req.files.contains(&f.path));
+                }
                 m.size_bytes = m.size_bytes.saturating_sub(req.size_bytes);
-                if m.gguf_variants.is_empty() && m.gguf_files.is_empty() {
+                let has_lora_weights = m.lora.as_ref().is_some_and(|l| !l.weight_files.is_empty());
+                if m.gguf_variants.is_empty() && m.gguf_files.is_empty() && !has_lora_weights {
                     self.hf_cached_models.retain(|c| c.repo_id != repo_id);
                 }
             }
@@ -469,6 +513,19 @@ impl State {
         let Some(waker) = self.waker.clone() else {
             return;
         };
+        // Persist any known Hub LoRA metadata (base_model, trigger words) as a local sidecar
+        // so cache scanning still identifies compatibility even if the repo has no README.md.
+        let lora_sidecar: Option<cache::LoraMetaSidecar> = self
+            .hf_lora_search_results
+            .iter()
+            .chain(self.hf_search_results.iter())
+            .find(|r| r.repo_id.eq_ignore_ascii_case(&repo_id))
+            .and_then(|r| r.lora.as_ref())
+            .map(|l| cache::LoraMetaSidecar {
+                base_models: l.base_models.clone(),
+                tags: vec!["lora".to_owned()],
+                trigger_words: l.trigger_words.clone(),
+            });
         let tx = self.event_tx.clone();
         let override_dir = self.config.hf_cache_dir.clone();
         let _ = rune::task::spawn("hf-download", move || {
@@ -493,6 +550,13 @@ impl State {
                     progress_waker();
                 },
             );
+
+            if res.is_ok()
+                && let Some(sidecar) = lora_sidecar
+            {
+                let hf_home = hub::resolve_hf_home(override_dir.as_deref());
+                cache::save_lora_meta_sidecar(&hf_home, &repo_id, &sidecar);
+            }
 
             let ev = match res {
                 Ok(()) => DownloadEvent::Done { repo_id },

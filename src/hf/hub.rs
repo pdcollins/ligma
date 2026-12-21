@@ -289,7 +289,6 @@ pub fn build_search_url(query: &str, limit: usize) -> String {
     format!("{HF_API_MODELS}?search={encoded}&limit={limit}&sort=downloads&direction=-1")
 }
 
-#[allow(dead_code)]
 pub fn build_lora_search_url(query: &str, limit: usize) -> String {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -600,7 +599,6 @@ pub fn filter_search_results(
         .collect()
 }
 
-#[allow(dead_code)]
 pub fn filter_lora_results(
     results: &[HubModelResult],
     adapter_filter: Option<ModelAdapter>,
@@ -623,7 +621,6 @@ pub fn filter_lora_results(
 
 /// Queries Hugging Face Hub specifically for LoRA adapters (`filter=lora&cardData=true`),
 /// also accepting pasted HF URLs and exact `org/repo` lookups. Blocks; call off the UI thread.
-#[allow(dead_code)]
 pub fn search_loras(
     query: &str,
     token: Option<&str>,

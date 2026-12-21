@@ -1699,6 +1699,14 @@ impl State {
         self.hf_variant_bucket_filter = None;
     }
 
+    pub(crate) fn clear_hf_lora_search(&mut self) {
+        self.hf_lora_search_input = TextEdit::default();
+        self.hf_lora_search_results.clear();
+        self.hf_lora_search_error = None;
+        self.hf_lora_search_adapter = None;
+        self.hf_expanded_repo = None;
+    }
+
     pub(crate) fn open_url_in_browser(&mut self, url: &str, status: &str) {
         self.context_menu = None;
         let url_owned = url.to_owned();

@@ -5806,3 +5806,158 @@ fn video_preview_recovers_after_rename_toggle_and_retry_button() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hf_loras_section_search_support_badges_and_cached_table_work() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let klein_lora_meta = crate::hf::cache::LoraMetadata {
+        base_models: vec!["black-forest-labs/FLUX.2-klein-9B".to_owned()],
+        target_adapter: Some(ModelAdapter::Flux2KleinKv),
+        target_variant: Some("klein-9b".to_owned()),
+        target_label: "FLUX.2-klein 9B".to_owned(),
+        trigger_words: vec!["wtrclr style".to_owned()],
+        weight_files: vec![
+            crate::hf::cache::CachedFileEntry {
+                path: "watercolor_v1.safetensors".to_owned(),
+                size_bytes: 240_000_000,
+            },
+            crate::hf::cache::CachedFileEntry {
+                path: "watercolor_v2.safetensors".to_owned(),
+                size_bytes: 245_000_000,
+            },
+        ],
+    };
+    let unsupported_lora_meta = crate::hf::cache::LoraMetadata {
+        base_models: vec!["fal/AuraFlow-v0.3".to_owned()],
+        target_adapter: None,
+        target_variant: None,
+        target_label: "AuraFlow-v0.3".to_owned(),
+        trigger_words: Vec::new(),
+        weight_files: vec![crate::hf::cache::CachedFileEntry {
+            path: "auraflow.safetensors".to_owned(),
+            size_bytes: 180_000_000,
+        }],
+    };
+
+    let init_state = State {
+        active_menu: Some(MenuTab::HuggingFace),
+        drawer_width: 440.0,
+        hf_cache_loaded: true,
+        hf_cached_models: vec![
+            CachedModel {
+                repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 34_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux2-klein"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![ModelCategory::ImageGeneration],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            CachedModel {
+                repo_id: "studio/flux2-klein-watercolor-lora".to_owned(),
+                category: ModelCategory::Lora,
+                size_bytes: 485_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/klein-lora"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: vec![
+                    "watercolor_v1.safetensors".to_owned(),
+                    "watercolor_v2.safetensors".to_owned(),
+                ],
+                supported: true,
+                detected_adapter: Some(ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![ModelCategory::Lora],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: Some(klein_lora_meta.clone()),
+            },
+            CachedModel {
+                repo_id: "community/auraflow-sketch-lora".to_owned(),
+                category: ModelCategory::Lora,
+                size_bytes: 180_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/af-lora"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: vec!["auraflow.safetensors".to_owned()],
+                supported: false,
+                detected_adapter: None,
+                supported_categories: vec![ModelCategory::Lora],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: Some(unsupported_lora_meta.clone()),
+            },
+        ],
+        hf_lora_search_results: vec![
+            HubModelResult {
+                repo_id: "studio/flux2-klein-watercolor-lora".to_owned(),
+                pipeline_tag: Some("text-to-image".to_owned()),
+                category: ModelCategory::Lora,
+                downloads: 4200,
+                likes: 180,
+                gated: false,
+                supported: true,
+                supported_categories: vec![ModelCategory::Lora],
+                lora: Some(klein_lora_meta),
+            },
+            HubModelResult {
+                repo_id: "community/auraflow-sketch-lora".to_owned(),
+                pipeline_tag: Some("text-to-image".to_owned()),
+                category: ModelCategory::Lora,
+                downloads: 900,
+                likes: 45,
+                gated: false,
+                supported: false,
+                supported_categories: vec![ModelCategory::Lora],
+                lora: Some(unsupported_lora_meta),
+            },
+        ],
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 2200.0), env);
+    rt.frame(0.0);
+
+    // LoRAs section, supported search result, and Downloaded LoRAs table render cleanly.
+    assert!(rt.find("hf-loras-section").is_some());
+    assert!(rt.find("hf-lora-result-0").is_some());
+    assert!(
+        rt.find("hf-lora-result-1").is_none(),
+        "unsupported LoRA search result hidden when Supported only is active"
+    );
+    assert!(rt.find("hf-cat-lora").is_some());
+    assert!(rt.find("hf-lora-supported-0").is_some());
+    assert!(rt.find("hf-unsupported-hf-cat-lora-1").is_some());
+
+    // Toggling Supported only reveals the unsupported LoRA search result.
+    rt.click("hf-lora-filter-supported");
+    rt.frame(0.0);
+    assert!(!rt.state.hf_lora_search_supported_only);
+    assert!(rt.find("hf-lora-result-1").is_some());
+
+    // Expanding multi-file cached LoRA shows per-file delete buttons.
+    rt.click("hf-cached-toggle-hf-cat-lora-0");
+    rt.frame(0.0);
+    assert!(rt.find("hf-cached-lora-file-del-0-0").is_some());
+    assert!(rt.find("hf-cached-lora-file-del-0-1").is_some());
+}

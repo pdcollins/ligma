@@ -754,7 +754,6 @@ fn detect_adapter_from_hint(text: &str) -> Option<(ModelAdapter, Option<&'static
 }
 
 /// Returns true when `lora` can be loaded onto `(adapter, model_id)` without architecture mismatch.
-#[allow(dead_code)]
 pub fn is_lora_compatible_with_model(
     lora: &LoraMetadata,
     adapter: ModelAdapter,
@@ -777,7 +776,6 @@ pub fn is_lora_compatible_with_model(
 }
 
 /// Short Hub search prefix hint when clicking "Browse LoRAs" for a given adapter & model ID.
-#[allow(dead_code)]
 pub fn lora_search_hint_for_model(adapter: ModelAdapter, model_id: &str) -> String {
     match adapter {
         ModelAdapter::Flux2KleinKv => match model_architecture_variant(adapter, model_id) {

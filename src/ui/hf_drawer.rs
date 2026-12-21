@@ -419,6 +419,7 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
 
     let search_section = hf_search_section(s, t, accent);
     let suggested_section = hf_suggested_section(s, t, accent);
+    let loras_section = hf_loras_section(s, t, accent);
 
     col()
         .key("hf-drawer")
@@ -433,6 +434,7 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         .child(search_section)
         .child(suggested_section)
         .child(cache_section)
+        .child(loras_section)
 }
 
 fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
@@ -917,77 +919,29 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                 tips,
                 t,
                 accent,
+            ))
+            .child(hf_filter_pill(
+                "hf-filter-lora",
+                "LoRA",
+                Some(ModelCategory::Lora),
+                s.hf_search_filter == Some(ModelCategory::Lora),
+                tips,
+                t,
+                accent,
             ));
         section = section.child(filter_bar);
     }
 
-    if let DownloadState::Downloading {
-        detail, progress, ..
-    } = &s.hf_download
-    {
-        let frac = progress.unwrap_or(0.0).clamp(0.0, 1.0);
-        let pct_label = match progress {
-            Some(p) => format!("{}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32),
-            None => "...".to_owned(),
-        };
-        let fill_grow = frac.max(0.001);
-        let rem_grow = (1.0 - frac).max(0.001);
-
-        section = section.child(
-            col()
-                .key("hf-download-banner")
-                .w_full()
-                .gap(6.0)
-                .padding(8.0)
-                .radius(radius::SM)
-                .fill(t.bg)
-                .border(1.0, accent)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap(8.0)
-                        .child(
-                            text(detail.clone())
-                                .shrink()
-                                .min_w(0.0)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text)
-                                .truncate(),
-                        )
-                        .child(
-                            text(pct_label)
-                                .key("hf-download-pct")
-                                .font(type_::MONO_CAPTION)
-                                .color(accent),
-                        )
-                        .child(secondary_button(
-                            "hf-download-cancel",
-                            "Cancel",
-                            t,
-                            accent,
-                            |s: &mut State| s.cancel_hf_download(),
-                        )),
-                )
-                .child(
-                    row()
-                        .key("hf-download-progress-bar")
-                        .w_full()
-                        .h(6.0)
-                        .radius(3.0)
-                        .clip_rounded(3.0)
-                        .fill(t.control_track)
-                        .child(
-                            el().key("hf-download-progress-fill")
-                                .h_full()
-                                .grow(fill_grow)
-                                .fill(accent)
-                                .motion(motion::SNAPPY),
-                        )
-                        .child(el().h_full().grow(rem_grow)),
-                ),
-        );
+    let is_downloading_lora = s.hf_download.active_repo().is_some_and(|active| {
+        s.hf_lora_search_results
+            .iter()
+            .any(|r| r.repo_id.eq_ignore_ascii_case(active))
+            || s.hf_cached_models.iter().any(|m| {
+                m.category == ModelCategory::Lora && m.repo_id.eq_ignore_ascii_case(active)
+            })
+    });
+    if !is_downloading_lora && let Some(banner) = hf_download_banner(s, t, accent) {
+        section = section.child(banner);
     }
 
     if let Some(err) = &s.hf_search_error {
@@ -1035,7 +989,9 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                 && s.hf_inspected_cached_repo.as_deref() != Some(item.repo_id.as_str());
             let repo_for_toggle = item.repo_id.clone();
 
-            let mut meta_text = if item.supported_categories.len() > 1 {
+            let mut meta_text = if let Some(ref lora) = item.lora {
+                format!("LoRA · {}", lora.target_label)
+            } else if item.supported_categories.len() > 1 {
                 item.supported_categories
                     .iter()
                     .map(|c| match c {
@@ -1326,7 +1282,7 @@ fn hf_variant_inspector_ready(
         None
     };
     let extra_mmproj_bytes = selected_mmproj.map(|m| m.size_bytes).unwrap_or(0);
-    let meta_bytes = if manifest.is_gguf_repo {
+    let meta_bytes = if manifest.is_gguf_repo || manifest.is_lora_repo {
         manifest.metadata_bytes()
     } else {
         0
@@ -1336,6 +1292,16 @@ fn hf_variant_inspector_ready(
         format!(
             "{} variant(s) · {} full repo",
             manifest.variants.len(),
+            cache::format_bytes(manifest.total_repo_bytes)
+        )
+    } else if manifest.is_lora_repo {
+        let lora_count = manifest
+            .variants
+            .iter()
+            .filter(|v| v.kind == variants::RepoVariantKind::LoraFile)
+            .count();
+        format!(
+            "{lora_count} LoRA file(s) · {} total",
             cache::format_bytes(manifest.total_repo_bytes)
         )
     } else if manifest.variants.len() > 1 {
@@ -1499,8 +1465,8 @@ fn hf_variant_inspector_ready(
         panel = panel.child(mm_bar);
     }
 
-    // Recommended variant callout for multi-variant repos.
-    let rec_idx = if manifest.variants.len() > 1 {
+    // Recommended variant callout for multi-variant GGUF/Diffusers repos (skip for LoRA file lists).
+    let rec_idx = if manifest.variants.len() > 1 && !manifest.is_lora_repo {
         variants::recommend_variant(manifest, local_hw, extra_mmproj_bytes, preferred_quant)
     } else {
         None
@@ -1626,10 +1592,14 @@ fn hf_variant_inspector_ready(
             .size_bytes
             .saturating_add(extra_mmproj_bytes)
             .saturating_add(meta_bytes);
-        let fit = variants::estimate_hardware_fit(
-            var.size_bytes.saturating_add(extra_mmproj_bytes),
-            local_hw,
-        );
+        let fit = if manifest.is_lora_repo {
+            HardwareFit::Unknown
+        } else {
+            variants::estimate_hardware_fit(
+                var.size_bytes.saturating_add(extra_mmproj_bytes),
+                local_hw,
+            )
+        };
         let is_rec = rec_idx == Some(*v_idx);
 
         let mut title_line = row().w_full().items_center().gap(5.0).child(
@@ -2480,4 +2450,986 @@ fn hf_category_group(
     }
 
     card
+}
+
+fn hf_loras_section(s: &State, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
+    let dark = s.config.dark_mode;
+    let ok_color = tok::accent(4, dark);
+    let warn_color = tok::accent(3, dark);
+    let danger = tok::accent(2, dark);
+    let supported_only = s.hf_lora_search_supported_only;
+
+    let supported_toggle = tip(
+        el().key("hf-lora-filter-supported")
+            .role("switch")
+            .label("Supported LoRAs only")
+            .checked(supported_only)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(7.0)
+            .py(2.0)
+            .radius(radius::SM)
+            .fill(if supported_only {
+                accent.alpha(0.2)
+            } else {
+                t.bg
+            })
+            .hover_fill(if supported_only {
+                accent.alpha(0.3)
+            } else {
+                t.hover
+            })
+            .border(
+                1.0,
+                if supported_only {
+                    accent.alpha(0.6)
+                } else {
+                    t.card_border
+                },
+            )
+            .on_press(|s: &mut State| {
+                s.hf_lora_search_supported_only = !s.hf_lora_search_supported_only;
+            })
+            .child(
+                text(if supported_only {
+                    "Supported only"
+                } else {
+                    "All Hub LoRAs"
+                })
+                .font(type_::MONO_CAPTION)
+                .color(if supported_only {
+                    accent
+                } else {
+                    t.text_secondary
+                }),
+            ),
+        tips,
+        "Filter LoRA search results to adapters targeting a model supported by ligma. Toggle off to browse all Hugging Face LoRAs (unsupported ones are clearly marked).",
+    );
+
+    let mut search_row = row().w_full().items_center().gap(4.0).child(
+        field_input(
+            "hf-lora-search-input",
+            &s.hf_lora_search_input,
+            "Search HF LoRAs or paste org/repo...",
+            t,
+        )
+        .grow(1.0)
+        .min_w(0.0)
+        .on_edit(|s: &mut State| &mut s.hf_lora_search_input)
+        .on_submit(|s: &mut State, _tx| {
+            s.sync_hf_lora_search();
+        }),
+    );
+    if !s.hf_lora_search_input.text.is_empty() {
+        search_row = search_row.child(tip(
+            el().key("hf-lora-search-clear")
+                .role("button")
+                .label("Clear LoRA search")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(24.0, 24.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.control_track)
+                .hover_fill(t.hover)
+                .on_press(|s: &mut State| s.clear_hf_lora_search())
+                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+            tips,
+            "Clear the LoRA search query and results",
+        ));
+    }
+
+    // Build quick model-family filter pills from cached LoRA-capable base models + current results
+    // (always offering FLUX.2-klein as a quick starter pill if no base models are cached yet).
+    let mut quick_adapters: Vec<(crate::project::ModelAdapter, String)> = Vec::new();
+    for m in &s.hf_cached_models {
+        if m.category != ModelCategory::Lora
+            && m.supported
+            && let Some(adapter) = m.detected_adapter
+            && crate::models::adapter_supports_lora(adapter, &m.repo_id)
+            && !quick_adapters.iter().any(|(a, _)| *a == adapter)
+        {
+            let hint = crate::models::lora_search_hint_for_model(adapter, &m.repo_id);
+            quick_adapters.push((adapter, hint));
+        }
+    }
+    if quick_adapters.is_empty() {
+        quick_adapters.push((
+            crate::project::ModelAdapter::Flux2KleinKv,
+            "FLUX.2-klein-9B".to_owned(),
+        ));
+    }
+    for r in &s.hf_lora_search_results {
+        if let Some(adapter) = r.lora.as_ref().and_then(|l| l.target_adapter)
+            && !quick_adapters.iter().any(|(a, _)| *a == adapter)
+        {
+            let hint = crate::models::lora_search_hint_for_model(adapter, "");
+            quick_adapters.push((adapter, hint));
+        }
+    }
+    if let Some(active_a) = s.hf_lora_search_adapter
+        && !quick_adapters.iter().any(|(a, _)| *a == active_a)
+    {
+        let hint = crate::models::lora_search_hint_for_model(active_a, "");
+        quick_adapters.push((active_a, hint));
+    }
+
+    let mut adapter_bar = row()
+        .key("hf-lora-adapter-bar")
+        .w_full()
+        .flex_wrap()
+        .gap(4.0)
+        .child(tip(
+            el().key("hf-lora-adapter-all")
+                .role("tab")
+                .label("All LoRA models")
+                .a11y_selected(s.hf_lora_search_adapter.is_none())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(7.0)
+                .py(3.0)
+                .radius(radius::SM)
+                .fill(if s.hf_lora_search_adapter.is_none() {
+                    accent
+                } else {
+                    t.bg
+                })
+                .hover_fill(if s.hf_lora_search_adapter.is_none() {
+                    accent.mix(Color::WHITE, 0.14)
+                } else {
+                    t.hover
+                })
+                .border(
+                    1.0,
+                    if s.hf_lora_search_adapter.is_none() {
+                        accent
+                    } else {
+                        t.card_border
+                    },
+                )
+                .on_press(|s: &mut State| s.hf_lora_search_adapter = None)
+                .child(text("All").font(type_::MONO_CAPTION).color(
+                    if s.hf_lora_search_adapter.is_none() {
+                        t.knob
+                    } else {
+                        t.text_secondary
+                    },
+                )),
+            tips,
+            "Show LoRAs for all supported models",
+        ));
+
+    for (adapter, hint) in quick_adapters {
+        let selected = s.hf_lora_search_adapter == Some(adapter);
+        let hint_for_cb = hint.clone();
+        adapter_bar = adapter_bar.child(tip(
+            el().key(format!("hf-lora-adapter-{}", adapter.id()))
+                .role("tab")
+                .label(format!("Filter {} LoRAs", adapter.label()))
+                .a11y_selected(selected)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(7.0)
+                .py(3.0)
+                .radius(radius::SM)
+                .fill(if selected { accent } else { t.bg })
+                .hover_fill(if selected {
+                    accent.mix(Color::WHITE, 0.14)
+                } else {
+                    t.hover
+                })
+                .border(1.0, if selected { accent } else { t.card_border })
+                .on_press(move |s: &mut State| {
+                    if s.hf_lora_search_adapter == Some(adapter) {
+                        s.hf_lora_search_adapter = None;
+                    } else {
+                        s.hf_lora_search_adapter = Some(adapter);
+                        if s.hf_lora_search_input.text.trim().is_empty() {
+                            s.hf_lora_search_input = rune::TextEdit::new(&hint_for_cb);
+                            s.sync_hf_lora_search();
+                        }
+                    }
+                })
+                .child(text(adapter.label()).font(type_::MONO_CAPTION).color(
+                    if selected { t.knob } else { t.text_secondary },
+                )),
+            tips,
+            format!(
+                "Filter LoRAs compatible with {} (if search is empty, searches `{hint}` on Hugging Face)",
+                adapter.label()
+            ),
+        ));
+    }
+
+    let mut section = col()
+        .key("hf-loras-section")
+        .w_full()
+        .gap(8.0)
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("LORAS")
+                        .shrink()
+                        .font(type_::SECTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(supported_toggle),
+        )
+        .child(search_row)
+        .child(adapter_bar);
+
+    let is_downloading_lora = s.hf_download.active_repo().is_some_and(|active| {
+        s.hf_lora_search_results
+            .iter()
+            .any(|r| r.repo_id.eq_ignore_ascii_case(active))
+            || s.hf_cached_models.iter().any(|m| {
+                m.category == ModelCategory::Lora && m.repo_id.eq_ignore_ascii_case(active)
+            })
+    });
+    if is_downloading_lora && let Some(banner) = hf_download_banner(s, t, accent) {
+        section = section.child(banner);
+    }
+
+    if let Some(err) = &s.hf_lora_search_error {
+        section = section.child(
+            text(err.clone())
+                .font(type_::MONO_CAPTION)
+                .color(danger)
+                .wrap(),
+        );
+    }
+
+    let visible = hub::filter_lora_results(
+        &s.hf_lora_search_results,
+        s.hf_lora_search_adapter,
+        s.hf_lora_search_supported_only,
+    );
+    let hidden_unsupported = if s.hf_lora_search_supported_only {
+        s.hf_lora_search_results
+            .iter()
+            .filter(|r| !r.supported)
+            .count()
+    } else {
+        0
+    };
+
+    if !visible.is_empty() {
+        let shown = visible.len().min(20);
+        let summary_text = if visible.len() > shown {
+            format!(
+                "Showing {shown} of {} LoRAs · click to inspect files",
+                visible.len()
+            )
+        } else {
+            format!("{shown} LoRA(s) · click any LoRA to inspect .safetensors files & download")
+        };
+        let mut results_col = col().key("hf-lora-search-results").w_full().gap(6.0).child(
+            text(summary_text)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        );
+
+        for (idx, item) in visible.iter().take(20).enumerate() {
+            let cached_model = s.cached_model_for(&item.repo_id);
+            let cached = cached_model.is_some_and(|m| !m.incomplete);
+            let incomplete = cached_model.is_some_and(|m| m.incomplete);
+            let downloading_this = s.hf_download.active_repo() == Some(item.repo_id.as_str());
+            let expanded = s.hf_expanded_repo.as_deref() == Some(item.repo_id.as_str())
+                && s.hf_inspected_cached_repo.as_deref() != Some(item.repo_id.as_str());
+            let repo_for_toggle = item.repo_id.clone();
+            let repo_for_ctx = item.repo_id.clone();
+
+            let target_lbl = item
+                .lora
+                .as_ref()
+                .map(|l| l.target_label.as_str())
+                .unwrap_or("Unknown base");
+
+            let support_badge = if item.supported {
+                el().px(5.0)
+                    .py(1.0)
+                    .radius(3.0)
+                    .fill(ok_color.alpha(0.18))
+                    .child(
+                        text(format!("Supported · {target_lbl}"))
+                            .font(type_::MONO_CAPTION)
+                            .color(ok_color),
+                    )
+            } else {
+                el().px(5.0)
+                    .py(1.0)
+                    .radius(3.0)
+                    .fill(t.control_track)
+                    .child(
+                        text(format!("Not supported · {target_lbl}"))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    )
+            };
+
+            let mut meta_parts: Vec<String> = Vec::new();
+            if item.downloads > 0 {
+                meta_parts.push(format!("↓ {}", format_compact_count(item.downloads)));
+            }
+            if item.gated {
+                meta_parts.push("gated".to_owned());
+            }
+            if let Some(trig) = item.lora.as_ref().and_then(|l| l.trigger_words.first()) {
+                meta_parts.push(format!("trigger: \"{trig}\""));
+            }
+            let meta_line = meta_parts.join(" · ");
+
+            let right_control = if downloading_this {
+                text("Active").font(type_::MONO_CAPTION).color(accent)
+            } else if cached {
+                text("Cached").font(type_::MONO_CAPTION).color(ok_color)
+            } else if incomplete {
+                text("Incomplete")
+                    .font(type_::MONO_CAPTION)
+                    .color(warn_color)
+            } else {
+                text(if expanded { "Hide" } else { "Files" })
+                    .font(type_::MONO_CAPTION)
+                    .color(if item.supported {
+                        accent
+                    } else {
+                        t.text_secondary
+                    })
+            };
+
+            let row_tip = if item.supported {
+                format!(
+                    "`{}` — Supported LoRA for {target_lbl}. Click to inspect .safetensors files and download. Right-click to open on Hugging Face.",
+                    item.repo_id
+                )
+            } else {
+                format!(
+                    "`{}` targets {target_lbl}, which is not supported for LoRA inference in ligma. Click to inspect files or right-click to open on Hugging Face.",
+                    item.repo_id
+                )
+            };
+
+            let mut info_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(item.repo_id.clone())
+                        .font(type_::MONO_CAPTION)
+                        .color(if item.supported {
+                            t.text
+                        } else {
+                            t.text_secondary
+                        })
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(5.0)
+                        .child(support_badge),
+                );
+            if !meta_line.is_empty() {
+                info_col = info_col.child(
+                    text(meta_line)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                );
+            }
+
+            let header = row()
+                .key(format!("hf-lora-result-toggle-{idx}"))
+                .role("button")
+                .label(format!("Inspect LoRA files for {}", item.repo_id))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .padding(8.0)
+                .radius(radius::SM)
+                .hover_fill(t.hover.alpha(0.65))
+                .on_press(move |s: &mut State| {
+                    s.hf_inspected_cached_repo = None;
+                    s.toggle_expand_hf_repo(repo_for_toggle.clone());
+                })
+                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                    s.open_dropdown = None;
+                    s.context_menu = Some(ContextMenuState {
+                        target: ContextMenuTarget::HfModel {
+                            repo_id: repo_for_ctx.clone(),
+                            cached_model: None,
+                        },
+                        x: pos.x,
+                        y: pos.y,
+                    });
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(if expanded { "▾" } else { "▸" })
+                                .font(type_::MONO_CAPTION)
+                                .color(if expanded { accent } else { t.text_secondary }),
+                        )
+                        .child(info_col),
+                )
+                .child(right_control);
+
+            let mut card = col()
+                .key(format!("hf-lora-result-{idx}"))
+                .w_full()
+                .radius(radius::SM)
+                .fill(t.bg)
+                .border(
+                    1.0,
+                    if expanded {
+                        accent.alpha(0.55)
+                    } else {
+                        t.card_border
+                    },
+                )
+                .opacity(if item.supported { 1.0 } else { 0.72 })
+                .child(tip(header, tips, row_tip));
+
+            if expanded {
+                card = card.child(hairline(t.separator)).child(
+                    col().w_full().padding(8.0).child(hf_variant_inspector(
+                        s,
+                        &item.repo_id,
+                        None,
+                        t,
+                        accent,
+                    )),
+                );
+            }
+
+            results_col = results_col.child(card);
+        }
+
+        section = section.child(results_col);
+    } else if hidden_unsupported > 0 {
+        section = section.child(
+            text(format!(
+                "No supported LoRAs matched ({hidden_unsupported} unsupported hidden — click 'Supported only' to view all)."
+            ))
+            .key("hf-lora-search-hidden-note")
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary)
+            .wrap(),
+        );
+    }
+
+    // Downloaded LoRAs table card.
+    let cached_loras: Vec<&CachedModel> = s
+        .hf_cached_models
+        .iter()
+        .filter(|m| m.category == ModelCategory::Lora)
+        .collect();
+
+    let mut lora_card = col()
+        .key("hf-cat-lora")
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(text("Downloaded LoRAs").font(type_::LABEL).color(t.text))
+                .child(
+                    text(cached_loras.len().to_string())
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+        );
+
+    if cached_loras.is_empty() {
+        lora_card = lora_card.child(
+            text("No cached LoRAs — search above to download LoRA adapters for supported models")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        let header_row = row()
+            .w_full()
+            .items_center()
+            .pb(4.0)
+            .child(
+                text("LoRA")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(el().w(8.0).h(1.0))
+            .child(
+                text("Size")
+                    .w(s.hf_size_col_w)
+                    .align(Align::End)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+            .child(el().w(DELETE_COL_W).h(1.0));
+
+        let mut table = col()
+            .w_full()
+            .gap(4.0)
+            .child(header_row)
+            .child(hairline(t.separator));
+
+        for (idx, model) in cached_loras.into_iter().enumerate() {
+            let model_for_del = model.clone();
+            let model_for_ctx = model.clone();
+            let repo_for_ctx = model.repo_id.clone();
+            let repo_for_resume = model.repo_id.clone();
+            let unsupported = !model.supported;
+            let incomplete = model.incomplete;
+            let lora_meta = model.lora.as_ref();
+            let weight_count = lora_meta.map(|l| l.weight_files.len()).unwrap_or(0);
+            let has_triggers = lora_meta.is_some_and(|l| !l.trigger_words.is_empty());
+            let has_details = weight_count > 1 || has_triggers || model.incomplete_bytes > 0;
+            let cached_expanded =
+                has_details && s.hf_expanded_cached_repos.contains(&model.repo_id);
+
+            let has_installed_base = lora_meta.is_some_and(|lm| {
+                s.hf_cached_models.iter().any(|base| {
+                    base.category != ModelCategory::Lora
+                        && base.supported
+                        && !base.incomplete
+                        && base.detected_adapter.is_some_and(|a| {
+                            crate::models::is_lora_compatible_with_model(lm, a, &base.repo_id)
+                        })
+                })
+            });
+
+            let target_label = lora_meta
+                .map(|l| l.target_label.as_str())
+                .unwrap_or("Unknown base");
+
+            let name_tip = if incomplete {
+                format!(
+                    "{} (Incomplete) · Download was interrupted. Click Resume or delete from cache.",
+                    model.repo_id
+                )
+            } else if unsupported {
+                format!(
+                    "{} (Not supported) · Targets `{target_label}`, which is not supported for LoRA inference in ligma. Kept here so you can inspect disk usage or delete it.",
+                    model.repo_id
+                )
+            } else if has_installed_base {
+                format!(
+                    "{} (Supported · {target_label}) · Compatible base model installed — selectable in Simple Tuning. Right-click for actions.",
+                    model.repo_id
+                )
+            } else {
+                format!(
+                    "{} (Supported · {target_label}) · Supported by ligma, but no matching cached {target_label} base model was found yet. Right-click for actions.",
+                    model.repo_id
+                )
+            };
+
+            let mut name_row = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(4.0)
+                .pr(4.0)
+                .opacity(if unsupported { 0.58 } else { 1.0 });
+
+            if has_details {
+                let repo_toggle = model.repo_id.clone();
+                name_row = name_row.child(
+                    el().key(format!("hf-cached-toggle-hf-cat-lora-{idx}"))
+                        .role("button")
+                        .label(format!("Toggle cached LoRA files for {}", model.repo_id))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(2.0)
+                        .on_press(move |s: &mut State| {
+                            if !s.hf_expanded_cached_repos.remove(&repo_toggle) {
+                                s.hf_expanded_cached_repos.insert(repo_toggle.clone());
+                            }
+                        })
+                        .child(
+                            text(if cached_expanded { "▾" } else { "▸" })
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                );
+            }
+
+            name_row = name_row.child(
+                text(model.repo_id.clone())
+                    .shrink()
+                    .min_w(0.0)
+                    .font(type_::MONO_CAPTION)
+                    .color(if unsupported {
+                        t.text_secondary
+                    } else {
+                        t.text
+                    })
+                    .truncate(),
+            );
+
+            if incomplete {
+                name_row = name_row.child(
+                    el().key(format!("hf-incomplete-hf-cat-lora-{idx}"))
+                        .role("button")
+                        .label(format!(
+                            "Resume incomplete LoRA download for {}",
+                            model.repo_id
+                        ))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(warn_color.alpha(0.22))
+                        .hover_fill(warn_color.alpha(0.35))
+                        .on_press(move |s: &mut State| {
+                            s.resume_hf_download(repo_for_resume.clone());
+                        })
+                        .child(
+                            text("Incomplete · Resume")
+                                .font(type_::MONO_CAPTION)
+                                .color(warn_color),
+                        ),
+                );
+            } else if unsupported {
+                name_row = name_row.child(
+                    el().key(format!("hf-unsupported-hf-cat-lora-{idx}"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(t.control_track)
+                        .child(
+                            text("Not supported")
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                );
+            } else if has_installed_base {
+                name_row = name_row.child(
+                    el().key(format!("hf-lora-supported-{idx}"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(ok_color.alpha(0.18))
+                        .child(
+                            text(format!("✓ {target_label}"))
+                                .font(type_::MONO_CAPTION)
+                                .color(ok_color),
+                        ),
+                );
+            } else {
+                name_row = name_row.child(
+                    el().key(format!("hf-lora-supported-{idx}"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(accent.alpha(0.14))
+                        .child(
+                            text(target_label.to_owned())
+                                .font(type_::MONO_CAPTION)
+                                .color(accent),
+                        ),
+                );
+            }
+
+            table = table.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .py(2.0)
+                    .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.open_dropdown = None;
+                        s.context_menu = Some(ContextMenuState {
+                            target: ContextMenuTarget::HfModel {
+                                repo_id: repo_for_ctx.clone(),
+                                cached_model: Some(Box::new(model_for_ctx.clone())),
+                            },
+                            x: pos.x,
+                            y: pos.y,
+                        });
+                    })
+                    .child(tip(name_row, tips, name_tip).grow(1.0).min_w(0.0))
+                    .child(
+                        el().w(8.0)
+                            .h(16.0)
+                            .center()
+                            .child(el().w(1.0).h_full().fill(t.separator.alpha(0.5))),
+                    )
+                    .child(
+                        text(cache::format_bytes(model.size_bytes))
+                            .w(s.hf_size_col_w)
+                            .align(Align::End)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .opacity(if unsupported { 0.58 } else { 1.0 }),
+                    )
+                    .child(
+                        row().w(DELETE_COL_W).h(20.0).center().child(tip(
+                            el().key(format!("hf-delete-hf-cat-lora-{idx}"))
+                                .role("button")
+                                .label(format!("Delete {}", model.repo_id))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(20.0, 20.0)
+                                .radius(radius::SM)
+                                .center()
+                                .hover_fill(danger.alpha(0.25))
+                                .press_fill(danger.alpha(0.45))
+                                .on_press(move |s: &mut State| {
+                                    s.hf_confirm_delete = Some(model_for_del.clone());
+                                })
+                                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                            tips,
+                            format!(
+                                "Delete LoRA `{}` from your local Hugging Face cache",
+                                model.repo_id
+                            ),
+                        )),
+                    ),
+            );
+
+            if cached_expanded {
+                let mut sub_col = col()
+                    .w_full()
+                    .pl(14.0)
+                    .pr(4.0)
+                    .py(4.0)
+                    .gap(4.0)
+                    .radius(radius::SM)
+                    .fill(t.card);
+
+                if let Some(lm) = lora_meta {
+                    if !lm.trigger_words.is_empty() {
+                        sub_col = sub_col.child(
+                            text(format!("Trigger: \"{}\"", lm.trigger_words.join("\", \"")))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary)
+                                .wrap(),
+                        );
+                    }
+                    for (f_idx, wf) in lm.weight_files.iter().enumerate() {
+                        let req = DeleteHfVariantConfirmState {
+                            model: model.clone(),
+                            variant_label: wf.path.clone(),
+                            files: vec![wf.path.clone()],
+                            size_bytes: wf.size_bytes,
+                        };
+                        sub_col = sub_col.child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(6.0)
+                                .child(
+                                    text(wf.path.clone())
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(cache::format_bytes(wf.size_bytes))
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                )
+                                .child(tip(
+                                    el().key(format!("hf-cached-lora-file-del-{idx}-{f_idx}"))
+                                        .role("button")
+                                        .label(format!("Delete {} {}", model.repo_id, wf.path))
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .size(18.0, 18.0)
+                                        .radius(radius::SM)
+                                        .center()
+                                        .hover_fill(danger.alpha(0.25))
+                                        .on_press(move |s: &mut State| {
+                                            s.hf_confirm_delete_variant = Some(req.clone());
+                                        })
+                                        .child(
+                                            text("x")
+                                                .font(type_::MONO_CAPTION)
+                                                .color(t.text_secondary),
+                                        ),
+                                    tips,
+                                    format!("Delete only `{}` from cache", wf.path),
+                                )),
+                        );
+                    }
+                }
+
+                if model.incomplete_bytes > 0 {
+                    let model_for_clean = model.clone();
+                    sub_col = sub_col.child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                text(format!(
+                                    "Partial downloads ({} file(s))",
+                                    model.incomplete_blob_count
+                                ))
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::MONO_CAPTION)
+                                .color(warn_color)
+                                .truncate(),
+                            )
+                            .child(
+                                el().key(format!("hf-cached-clean-lora-{idx}"))
+                                    .role("button")
+                                    .label(format!("Clean partial downloads for {}", model.repo_id))
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(6.0)
+                                    .py(1.0)
+                                    .radius(3.0)
+                                    .fill(danger.alpha(0.18))
+                                    .hover_fill(danger.alpha(0.32))
+                                    .on_press(move |s: &mut State| {
+                                        s.spawn_clean_hf_incomplete_blobs(model_for_clean.clone());
+                                    })
+                                    .child(text("Clean").font(type_::MONO_CAPTION).color(danger)),
+                            ),
+                    );
+                }
+
+                let repo_add = model.repo_id.clone();
+                sub_col = sub_col.child(
+                    row().w_full().justify_end().pt(2.0).child(tip(
+                        el().key(format!("hf-cached-add-lora-files-{idx}"))
+                            .role("button")
+                            .label(format!("Inspect all files for {}", model.repo_id))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(radius::SM)
+                            .fill(accent.alpha(0.16))
+                            .hover_fill(accent.alpha(0.28))
+                            .on_press(move |s: &mut State| {
+                                s.inspect_cached_hf_repo_variants(repo_add.clone());
+                            })
+                            .child(
+                                text("+ Inspect files")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                        tips,
+                        format!(
+                            "Inspect all available .safetensors files for `{}` on Hugging Face",
+                            model.repo_id
+                        ),
+                    )),
+                );
+
+                table = table.child(sub_col);
+            }
+        }
+
+        lora_card = lora_card.child(table);
+    }
+
+    section.child(lora_card)
+}
+
+fn hf_download_banner(s: &State, t: Theme, accent: Color) -> Option<El> {
+    let DownloadState::Downloading {
+        detail, progress, ..
+    } = &s.hf_download
+    else {
+        return None;
+    };
+    let frac = progress.unwrap_or(0.0).clamp(0.0, 1.0);
+    let pct_label = match progress {
+        Some(p) => format!("{}%", (p.clamp(0.0, 1.0) * 100.0).round() as u32),
+        None => "...".to_owned(),
+    };
+    let fill_grow = frac.max(0.001);
+    let rem_grow = (1.0 - frac).max(0.001);
+
+    Some(
+        col()
+            .key("hf-download-banner")
+            .w_full()
+            .gap(6.0)
+            .padding(8.0)
+            .radius(radius::SM)
+            .fill(t.bg)
+            .border(1.0, accent)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(detail.clone())
+                            .shrink()
+                            .min_w(0.0)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(pct_label)
+                            .key("hf-download-pct")
+                            .font(type_::MONO_CAPTION)
+                            .color(accent),
+                    )
+                    .child(secondary_button(
+                        "hf-download-cancel",
+                        "Cancel",
+                        t,
+                        accent,
+                        |s: &mut State| s.cancel_hf_download(),
+                    )),
+            )
+            .child(
+                row()
+                    .key("hf-download-progress-bar")
+                    .w_full()
+                    .h(6.0)
+                    .radius(3.0)
+                    .clip_rounded(3.0)
+                    .fill(t.control_track)
+                    .child(
+                        el().key("hf-download-progress-fill")
+                            .h_full()
+                            .grow(fill_grow)
+                            .fill(accent)
+                            .motion(motion::SNAPPY),
+                    )
+                    .child(el().h_full().grow(rem_grow)),
+            ),
+    )
 }

@@ -165,6 +165,7 @@ pub(crate) fn slugify_folder_name(name: &str) -> String {
 fn setup(s: &mut State, waker: Waker) {
     s.image_cache = Some(ImageCache::new(waker.clone()));
     s.hf_search_latest = Some(Latest::new(waker.clone()).debounce(Duration::from_millis(250)));
+    s.hf_lora_search_latest = Some(Latest::new(waker.clone()).debounce(Duration::from_millis(250)));
     let coord_ref = Arc::clone(&s.job_coordinator);
     let tx_coord = s.event_tx.clone();
     let waker_coord = waker.clone();
@@ -198,8 +199,13 @@ fn poll(s: &mut State, dt: f64, _tx: &mut Tx) -> bool {
     if s.poll_media_player(dt) {
         changed = true;
     }
-    if s.active_menu == Some(MenuTab::HuggingFace) && s.sync_hf_search() {
-        changed = true;
+    if s.active_menu == Some(MenuTab::HuggingFace) {
+        if s.sync_hf_search() {
+            changed = true;
+        }
+        if s.sync_hf_lora_search() {
+            changed = true;
+        }
     }
     if let Some(reply) = s.hf_search_latest.as_ref().and_then(Latest::take) {
         match reply {
@@ -212,6 +218,21 @@ fn poll(s: &mut State, dt: f64, _tx: &mut Tx) -> bool {
             Err(err) => {
                 s.hf_search_error = Some(err.clone());
                 s.status_text = format!("HF search failed: {err}");
+            }
+        }
+        changed = true;
+    }
+    if let Some(reply) = s.hf_lora_search_latest.as_ref().and_then(Latest::take) {
+        match reply {
+            Ok((query, results)) => {
+                let count = results.len();
+                s.hf_lora_search_results = results;
+                s.hf_lora_search_error = None;
+                s.status_text = format!("HF LoRA search '{query}': {count} LoRA(s)");
+            }
+            Err(err) => {
+                s.hf_lora_search_error = Some(err.clone());
+                s.status_text = format!("HF LoRA search failed: {err}");
             }
         }
         changed = true;

@@ -81,7 +81,6 @@ pub struct LoraMetaSidecar {
     pub trigger_words: Vec<String>,
 }
 
-#[allow(dead_code)]
 pub fn save_lora_meta_sidecar(hf_home: &Path, repo_id: &str, sidecar: &LoraMetaSidecar) {
     let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
     let model_dir = hf_home.join("hub").join(cache_dir_name);
