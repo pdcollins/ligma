@@ -217,17 +217,25 @@ fn remote_expand_prompt_inner(
     }
 }
 
-/// Fetches full `ServerInfo` (hardware, dependencies, cached models, queue) from a LAN server.
-pub fn fetch_server_info(
+/// Fetches full `ServerInfo` (hardware, dependencies, cached models, queue) from a LAN server
+/// with configurable TCP connect and global timeouts.
+pub fn fetch_server_info_with_timeout(
     host: &str,
     port: u16,
     auth_token: Option<&str>,
+    connect_timeout: Duration,
+    total_timeout: Duration,
 ) -> Result<ServerInfo, String> {
     let url = format!(
         "http://{}/api/v1/info",
         format_host_port_for_url(host, port)
     );
-    let agent = short_http_agent(8);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(connect_timeout))
+        .timeout_global(Some(total_timeout))
+        .max_idle_connections(0)
+        .build()
+        .into();
     let mut req = agent.get(&url);
     if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header("Authorization", format!("Bearer {tok}"));
@@ -243,13 +251,32 @@ pub fn fetch_server_info(
         .map_err(|e| format!("Invalid server info JSON from {host}:{port}: {e}"))
 }
 
-/// Broadcasts UDP discovery packets on the LAN and probes responding `ligma` servers.
-pub fn discover_lan_servers(discovery_port: u16) -> Vec<DiscoveredServer> {
+/// Fetches full `ServerInfo` (hardware, dependencies, cached models, queue) from a LAN server.
+pub fn fetch_server_info(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+) -> Result<ServerInfo, String> {
+    fetch_server_info_with_timeout(
+        host,
+        port,
+        auth_token,
+        Duration::from_secs(3),
+        Duration::from_secs(8),
+    )
+}
+
+/// Broadcasts UDP discovery packets on the LAN and returns `(host, DiscoveryBeacon)` keyed by
+/// `server_id` without issuing follow-up HTTP requests.
+pub fn discover_lan_beacons(
+    discovery_port: u16,
+    listen_window: Duration,
+) -> HashMap<String, (String, DiscoveryBeacon)> {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return Vec::new();
+        return HashMap::new();
     };
     let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
 
     let mut targets = vec![
         format!("255.255.255.255:{discovery_port}"),
@@ -270,7 +297,7 @@ pub fn discover_lan_servers(discovery_port: u16) -> Vec<DiscoveredServer> {
         let _ = sock.send_to(DISCOVERY_MAGIC, target);
     }
 
-    let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+    let deadline = std::time::Instant::now() + listen_window;
     let mut by_id: HashMap<String, (String, DiscoveryBeacon)> = HashMap::new();
     let mut buf = [0u8; 2048];
 
@@ -290,6 +317,12 @@ pub fn discover_lan_servers(discovery_port: u16) -> Vec<DiscoveredServer> {
         }
     }
 
+    by_id
+}
+
+/// Broadcasts UDP discovery packets on the LAN and probes responding `ligma` servers.
+pub fn discover_lan_servers(discovery_port: u16) -> Vec<DiscoveredServer> {
+    let by_id = discover_lan_beacons(discovery_port, Duration::from_millis(1200));
     let mut out = Vec::with_capacity(by_id.len());
     for (_, (host, beacon)) in by_id {
         let port = beacon.port;

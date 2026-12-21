@@ -138,6 +138,7 @@ impl State {
         self.config.last_project_path = Some(root);
         self.sync_settings_edits();
         self.active_project = Some(handle);
+        self.sync_remote_monitor_targets();
         self.select_tree_node(first_sel);
         self.status_text = format!("{action} project: {name}");
         self.spawn_scan_project_files();

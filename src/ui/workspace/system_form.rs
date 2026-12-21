@@ -226,6 +226,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
             |s, val| {
                 if let Some(h) = s.active_project.as_mut() {
                     h.project.system.execution_server_id = if val.is_empty() { None } else { Some(val) };
+                    s.sync_remote_monitor_targets();
                     s.sync_json_editor_from_selection();
                     s.mark_project_dirty();
                 }

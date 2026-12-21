@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Automatic LAN Server Reconnect & Live Health Monitoring:**
+  - Added a background LAN server monitor (`spawn_remote_server_monitor`) that silently polls offline remembered servers every **2s** (active project target) or **5s** (other remembered servers) using fast 2s TCP connect timeouts so a client started before its GPU server automatically connects within ~2 seconds once the server comes online—without badge flicker, status-bar spam, or clobbering manual connection fields.
+  - Added automatic UDP beacon DHCP fallback (after 3 failed probes, follows a remembered server's new LAN IP/port by `server_id` using its stored Bearer token), quiet **15s** health checks for connected servers to detect shutdowns and refresh installed models/deps, and automatic `.ligma-remote-job.json` re-attachment whenever the active project's server transitions back online.
 - **Immutable Work-Item Queue (`+` / `-`) & Global Queue Behavior Setting (`Batching` vs. `Continuous`):**
   - Replaced the boolean `Q` work-item toggle with an immutable **`+`** enqueue action (on every work item row and **Right-click → Add to Queue**) that flushes active edits and appends a frozen `QueuedWorkItem` snapshot (including frozen transitive upstream dependencies) into `Project::queued_items`. Editing or deleting a live work item never mutates already-queued entries, enabling users to modify and queue multiple distinct snapshots from a single work item.
   - The bottom-right **Working Queue** panel now explicitly lists every pending queued work item (with index, kind badge, differentiating subtitle of model/seed/size/prompt snippet, full-parameter hover tooltip, and a **`-`** button to remove individual entries) both while idle and while another batch is actively running.

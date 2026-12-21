@@ -13,14 +13,15 @@ pub mod server;
 
 pub use crate::coordinator::JobCoordinator;
 pub use client::{
-    RemoteQueueRequest, attach_remote_job_blocking, discover_lan_servers, fetch_server_info,
-    parse_host_and_port, remote_describe_reference, remote_expand_audio_prompt,
-    remote_expand_prompt, run_remote_queue_blocking,
+    RemoteQueueRequest, attach_remote_job_blocking, discover_lan_beacons, discover_lan_servers,
+    fetch_server_info, fetch_server_info_with_timeout, parse_host_and_port,
+    remote_describe_reference, remote_expand_audio_prompt, remote_expand_prompt,
+    run_remote_queue_blocking,
 };
 pub use lan_diag::{LanSetupReport, check_lan_setup, initialize_lan_access};
 pub use protocol::{
-    DiscoveredServer, JobOwner, JobPhase, LocalNodeSnapshot, QueuedJobSummary, ServerInfo,
-    load_pending_remote_jobs,
+    DiscoveredServer, DiscoveryBeacon, JobOwner, JobPhase, LocalNodeSnapshot, QueuedJobSummary,
+    ServerInfo, load_pending_remote_jobs,
 };
 pub use server::LanServerHandle;
 
@@ -467,5 +468,134 @@ mod tests {
 
         server.stop();
         let _ = fs::remove_dir_all(&client_dir);
+    }
+
+    #[test]
+    fn monitor_auto_connects_after_delayed_server_start_and_detects_shutdown() {
+        use crate::app::{AppEvent, RemoteMonitorConfig, RemoteMonitorTargets};
+        use crate::config::RememberedServer;
+        use std::net::TcpListener;
+        use std::sync::{Condvar, Mutex, mpsc};
+
+        // Reserve an ephemeral port and immediately drop the listener so the server is offline first.
+        let probe_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let port = probe_listener.local_addr().unwrap().port();
+        drop(probe_listener);
+
+        let targets = Arc::new(RwLock::new(RemoteMonitorTargets {
+            remembered_servers: vec![RememberedServer {
+                id: "srv-auto-test".to_owned(),
+                name: "Auto LAN Box".to_owned(),
+                host: "127.0.0.1".to_owned(),
+                port,
+                last_gpu_summary: "RTX 4090".to_owned(),
+                auth_token: Some("auto-secret".to_owned()),
+            }],
+            selected_server_id: Some("srv-auto-test".to_owned()),
+            discovery_port: 0,
+        }));
+        let signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<AppEvent>();
+        let waker = || {};
+
+        let cfg = RemoteMonitorConfig {
+            initial_delay: Duration::ZERO,
+            offline_selected_interval: Duration::from_millis(120),
+            offline_other_interval: Duration::from_millis(250),
+            connected_interval: Duration::from_millis(150),
+            connect_timeout: Duration::from_millis(500),
+            total_timeout: Duration::from_secs(1),
+            beacon_after_failures: 100,
+            beacon_listen_window: Duration::from_millis(100),
+            beacon_cooldown: Duration::from_secs(60),
+        };
+
+        let targets_bg = Arc::clone(&targets);
+        let signal_bg = Arc::clone(&signal);
+        let stop_bg = Arc::clone(&stop);
+        let monitor_thread = std::thread::spawn(move || {
+            crate::app::run_remote_server_monitor_loop(
+                targets_bg, signal_bg, stop_bg, tx, waker, cfg,
+            );
+        });
+
+        // 1. Initial probe reports server offline.
+        let ev1 = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected initial offline event");
+        match ev1 {
+            AppEvent::RemoteServerProbed {
+                remembered_id,
+                silent,
+                result,
+                ..
+            } => {
+                assert_eq!(remembered_id.as_deref(), Some("srv-auto-test"));
+                assert!(silent);
+                assert!(result.is_err());
+            }
+            _ => panic!("unexpected event before server start"),
+        }
+
+        // 2. Start the LAN server on the remembered port; monitor should auto-connect promptly.
+        let snap = LocalNodeSnapshot {
+            server_id: "srv-auto-test".to_owned(),
+            server_name: "Auto LAN Box".to_owned(),
+            auth_token: Some("auto-secret".to_owned()),
+            ..LocalNodeSnapshot::default()
+        };
+        let node = Arc::new(RwLock::new(snap));
+        let coordinator = JobCoordinator::new(Arc::clone(&node));
+        let mut server =
+            LanServerHandle::start(port, 0, Arc::clone(&node), Arc::clone(&coordinator))
+                .expect("start delayed LAN server");
+
+        let ev2 = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected auto-connect event after server start");
+        match ev2 {
+            AppEvent::RemoteServerProbed {
+                remembered_id,
+                silent,
+                result,
+                ..
+            } => {
+                assert_eq!(remembered_id.as_deref(), Some("srv-auto-test"));
+                assert!(silent);
+                let info = result.expect("expected Ok(ServerInfo) on auto-connect");
+                assert_eq!(info.server_id, "srv-auto-test");
+                assert_eq!(info.server_name, "Auto LAN Box");
+            }
+            _ => panic!("unexpected event after server start"),
+        }
+
+        // 3. Stop the LAN server; monitor health check detects shutdown and transitions back offline.
+        server.stop();
+        let ev3 = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected offline event after server shutdown");
+        match ev3 {
+            AppEvent::RemoteServerProbed {
+                remembered_id,
+                silent,
+                result,
+                ..
+            } => {
+                assert_eq!(remembered_id.as_deref(), Some("srv-auto-test"));
+                assert!(silent);
+                assert!(result.is_err());
+            }
+            _ => panic!("unexpected event after server shutdown"),
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        if let Ok(mut seq) = signal.0.lock() {
+            *seq = seq.wrapping_add(1);
+            signal.1.notify_all();
+        }
+        monitor_thread
+            .join()
+            .expect("monitor thread joined cleanly");
     }
 }

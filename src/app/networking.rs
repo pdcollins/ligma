@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use rune::{FileDialogOptions, TextEdit, Tx};
 
@@ -11,11 +13,345 @@ use crate::deps::{self, DependencyReport};
 use crate::hardware::{self, HardwareProfile};
 use crate::hf::cache::CachedModel;
 use crate::hf::{auth, hub};
-use crate::network::{self, DiscoveredServer, LanServerHandle, ServerInfo};
+use crate::network::{self, DiscoveredServer, DiscoveryBeacon, LanServerHandle, ServerInfo};
 use crate::project::{Project, ProjectHandle};
 use crate::{
-    AppEvent, MenuTab, RemoteServerState, State, default_projects_parent_dir, slugify_folder_name,
+    AppEvent, MenuTab, RemoteMonitorTargets, RemoteServerState, State, default_projects_parent_dir,
+    slugify_folder_name,
 };
+
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteMonitorConfig {
+    pub(crate) initial_delay: Duration,
+    pub(crate) offline_selected_interval: Duration,
+    pub(crate) offline_other_interval: Duration,
+    pub(crate) connected_interval: Duration,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) total_timeout: Duration,
+    pub(crate) beacon_after_failures: u32,
+    pub(crate) beacon_listen_window: Duration,
+    pub(crate) beacon_cooldown: Duration,
+}
+
+impl Default for RemoteMonitorConfig {
+    fn default() -> Self {
+        Self {
+            initial_delay: Duration::from_secs(2),
+            offline_selected_interval: Duration::from_secs(2),
+            offline_other_interval: Duration::from_secs(5),
+            connected_interval: Duration::from_secs(15),
+            connect_timeout: Duration::from_secs(2),
+            total_timeout: Duration::from_secs(5),
+            beacon_after_failures: 3,
+            beacon_listen_window: Duration::from_millis(400),
+            beacon_cooldown: Duration::from_secs(15),
+        }
+    }
+}
+
+enum MonitorMsg {
+    Probe {
+        server_id: String,
+        host: String,
+        port: u16,
+        auth_token: Option<String>,
+        result: Result<Box<ServerInfo>, String>,
+    },
+    Beacons(HashMap<String, (String, DiscoveryBeacon)>),
+}
+
+struct ServerMonitorTrack {
+    next_probe_at: Instant,
+    last_connected: Option<bool>,
+    last_info: Option<ServerInfo>,
+    consecutive_failures: u32,
+    in_flight: bool,
+    last_host: String,
+    last_port: u16,
+    beacon_candidate: Option<(String, u16)>,
+}
+
+fn notify_monitor_signal(signal: &(Mutex<u64>, Condvar)) {
+    let (lock, cvar) = signal;
+    if let Ok(mut seq) = lock.lock() {
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+}
+
+pub(crate) fn run_remote_server_monitor_loop<W>(
+    targets: Arc<RwLock<RemoteMonitorTargets>>,
+    signal: Arc<(Mutex<u64>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    tx: Sender<AppEvent>,
+    waker: W,
+    cfg: RemoteMonitorConfig,
+) where
+    W: Fn() + Send + 'static,
+{
+    let (msg_tx, msg_rx) = mpsc::channel::<MonitorMsg>();
+    let mut tracks: HashMap<String, ServerMonitorTrack> = HashMap::new();
+    let mut prev_selected_id: Option<String> = None;
+    let mut beacon_in_flight = false;
+    let mut last_beacon_at: Option<Instant> = None;
+    let mut seen_seq: u64 = 0;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let snapshot = targets.read().map(|g| g.clone()).unwrap_or_default();
+        let now = Instant::now();
+
+        // 1. Drain completed probe and UDP beacon results.
+        let mut channel_closed = false;
+        while let Ok(msg) = msg_rx.try_recv() {
+            match msg {
+                MonitorMsg::Probe {
+                    server_id,
+                    host,
+                    port,
+                    auth_token,
+                    result,
+                } => {
+                    let is_selected =
+                        snapshot.selected_server_id.as_deref() == Some(server_id.as_str());
+                    if let Some(track) = tracks.get_mut(&server_id) {
+                        track.in_flight = false;
+                        match result {
+                            Ok(info_box) => {
+                                let info = *info_box;
+                                let changed = track.last_connected != Some(true)
+                                    || track.last_info.as_ref() != Some(&info)
+                                    || track.last_host != host
+                                    || track.last_port != port;
+                                track.last_connected = Some(true);
+                                track.last_info = Some(info.clone());
+                                track.consecutive_failures = 0;
+                                track.last_host = host.clone();
+                                track.last_port = port;
+                                track.beacon_candidate = None;
+                                track.next_probe_at = Instant::now() + cfg.connected_interval;
+                                if changed {
+                                    if tx
+                                        .send(AppEvent::RemoteServerProbed {
+                                            remembered_id: Some(server_id),
+                                            host,
+                                            port,
+                                            auth_token,
+                                            save_remembered: true,
+                                            silent: true,
+                                            result: Ok(info),
+                                        })
+                                        .is_err()
+                                    {
+                                        channel_closed = true;
+                                        break;
+                                    }
+                                    waker();
+                                }
+                            }
+                            Err(err) => {
+                                let transitioned_offline = track.last_connected == Some(true);
+                                let first_failure = track.last_connected.is_none();
+                                track.last_connected = Some(false);
+                                track.last_info = None;
+                                track.consecutive_failures =
+                                    track.consecutive_failures.saturating_add(1);
+                                let interval = if is_selected {
+                                    cfg.offline_selected_interval
+                                } else {
+                                    cfg.offline_other_interval
+                                };
+                                track.next_probe_at = Instant::now() + interval;
+                                if transitioned_offline || first_failure {
+                                    if tx
+                                        .send(AppEvent::RemoteServerProbed {
+                                            remembered_id: Some(server_id),
+                                            host,
+                                            port,
+                                            auth_token,
+                                            save_remembered: false,
+                                            silent: true,
+                                            result: Err(err),
+                                        })
+                                        .is_err()
+                                    {
+                                        channel_closed = true;
+                                        break;
+                                    }
+                                    waker();
+                                }
+                            }
+                        }
+                    }
+                }
+                MonitorMsg::Beacons(beacons) => {
+                    beacon_in_flight = false;
+                    last_beacon_at = Some(Instant::now());
+                    for srv in &snapshot.remembered_servers {
+                        if let Some((b_host, beacon)) = beacons.get(&srv.id)
+                            && let Some(track) = tracks.get_mut(&srv.id)
+                            && track.last_connected != Some(true)
+                            && (*b_host != srv.host || beacon.port != srv.port)
+                        {
+                            track.beacon_candidate = Some((b_host.clone(), beacon.port));
+                            if !track.in_flight {
+                                track.next_probe_at = Instant::now();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if channel_closed || stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // 2. Reconcile tracked servers with current RememberedServer list.
+        let active_ids: HashSet<&str> = snapshot
+            .remembered_servers
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        tracks.retain(|id, _| active_ids.contains(id.as_str()));
+
+        let selection_changed = snapshot.selected_server_id != prev_selected_id;
+        for srv in &snapshot.remembered_servers {
+            let entry = tracks
+                .entry(srv.id.clone())
+                .or_insert_with(|| ServerMonitorTrack {
+                    next_probe_at: now + cfg.initial_delay,
+                    last_connected: None,
+                    last_info: None,
+                    consecutive_failures: 0,
+                    in_flight: false,
+                    last_host: srv.host.clone(),
+                    last_port: srv.port,
+                    beacon_candidate: None,
+                });
+            if entry.last_host != srv.host || entry.last_port != srv.port {
+                entry.last_host = srv.host.clone();
+                entry.last_port = srv.port;
+                entry.consecutive_failures = 0;
+                entry.beacon_candidate = None;
+                if !entry.in_flight {
+                    entry.next_probe_at = now;
+                }
+            } else if selection_changed
+                && snapshot.selected_server_id.as_deref() == Some(srv.id.as_str())
+                && entry.last_connected != Some(true)
+                && !entry.in_flight
+            {
+                entry.next_probe_at = now;
+            }
+        }
+        prev_selected_id = snapshot.selected_server_id.clone();
+
+        // 3. Trigger non-blocking UDP beacon fallback when offline servers may have changed LAN IP.
+        let need_beacon = !beacon_in_flight
+            && snapshot.discovery_port > 0
+            && last_beacon_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= cfg.beacon_cooldown)
+            && snapshot.remembered_servers.iter().any(|srv| {
+                tracks.get(&srv.id).is_some_and(|t| {
+                    !t.in_flight
+                        && t.last_connected == Some(false)
+                        && t.consecutive_failures >= cfg.beacon_after_failures
+                })
+            });
+        if need_beacon {
+            beacon_in_flight = true;
+            let disc_port = snapshot.discovery_port;
+            let listen_win = cfg.beacon_listen_window;
+            let msg_tx_b = msg_tx.clone();
+            let sig_b = Arc::clone(&signal);
+            let _ = std::thread::Builder::new()
+                .name("lan-auto-beacon".to_owned())
+                .spawn(move || {
+                    let found = network::discover_lan_beacons(disc_port, listen_win);
+                    let _ = msg_tx_b.send(MonitorMsg::Beacons(found));
+                    notify_monitor_signal(&sig_b);
+                });
+        }
+
+        // 4. Spawn per-server probes for every due remembered server (parallel so sleeping hosts
+        //    never stall reconnecting to a live server).
+        let mut earliest_next: Option<Instant> = None;
+        for srv in &snapshot.remembered_servers {
+            if let Some(track) = tracks.get_mut(&srv.id) {
+                if track.in_flight {
+                    continue;
+                }
+                if now >= track.next_probe_at {
+                    track.in_flight = true;
+                    let (probe_host, probe_port) = track
+                        .beacon_candidate
+                        .take()
+                        .unwrap_or_else(|| (srv.host.clone(), srv.port));
+                    let server_id = srv.id.clone();
+                    let auth_token = srv.auth_token.clone();
+                    let connect_timeout = cfg.connect_timeout;
+                    let total_timeout = cfg.total_timeout;
+                    let msg_tx_p = msg_tx.clone();
+                    let sig_p = Arc::clone(&signal);
+                    let _ = std::thread::Builder::new()
+                        .name("lan-auto-probe".to_owned())
+                        .spawn(move || {
+                            let res = network::fetch_server_info_with_timeout(
+                                &probe_host,
+                                probe_port,
+                                auth_token.as_deref(),
+                                connect_timeout,
+                                total_timeout,
+                            );
+                            let _ = msg_tx_p.send(MonitorMsg::Probe {
+                                server_id,
+                                host: probe_host,
+                                port: probe_port,
+                                auth_token,
+                                result: res.map(Box::new),
+                            });
+                            notify_monitor_signal(&sig_p);
+                        });
+                } else {
+                    earliest_next = Some(match earliest_next {
+                        Some(cur) => cur.min(track.next_probe_at),
+                        None => track.next_probe_at,
+                    });
+                }
+            }
+        }
+
+        // 5. Sleep cleanly on the condition variable until next deadline, target update, or probe reply.
+        let (lock, cvar) = &*signal;
+        let Ok(guard) = lock.lock() else {
+            break;
+        };
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if *guard != seen_seq {
+            seen_seq = *guard;
+            continue;
+        }
+        if let Some(next_at) = earliest_next {
+            let wait_dur = next_at
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(10));
+            if let Ok((new_guard, _)) = cvar.wait_timeout(guard, wait_dur) {
+                seen_seq = *new_guard;
+            }
+        } else {
+            // Either no remembered servers yet or all servers currently have probes in flight.
+            // Wait until a probe completes, targets change, or stop is signalled.
+            if let Ok(new_guard) = cvar.wait(guard) {
+                seen_seq = *new_guard;
+            }
+        }
+    }
+}
 
 impl State {
     pub(crate) fn toggle_menu(&mut self, tab: MenuTab) {
@@ -46,6 +382,52 @@ impl State {
         if self.drawer_width < 380.0 {
             self.drawer_width = 410.0;
         }
+    }
+
+    pub(crate) fn sync_remote_monitor_targets(&self) {
+        let next = RemoteMonitorTargets {
+            remembered_servers: self.config.remembered_servers.clone(),
+            selected_server_id: self
+                .active_project
+                .as_ref()
+                .and_then(|h| h.project.system.execution_server_id.clone()),
+            discovery_port: self.config.server.discovery_port,
+        };
+        let changed = match self.remote_monitor_targets.write() {
+            Ok(mut guard) => {
+                if *guard != next {
+                    *guard = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if changed {
+            notify_monitor_signal(&self.remote_monitor.signal);
+        }
+    }
+
+    pub(crate) fn spawn_remote_server_monitor(&mut self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        self.sync_remote_monitor_targets();
+        let targets = Arc::clone(&self.remote_monitor_targets);
+        let signal = Arc::clone(&self.remote_monitor.signal);
+        let stop = Arc::clone(&self.remote_monitor.stop);
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("lan-server-monitor", move || {
+            run_remote_server_monitor_loop(
+                targets,
+                signal,
+                stop,
+                tx,
+                move || waker(),
+                RemoteMonitorConfig::default(),
+            );
+        });
     }
 
     pub(crate) fn spawn_resource_monitor(&mut self) {
@@ -561,6 +943,7 @@ impl State {
                 port: srv.port,
                 auth_token: srv.auth_token,
                 save_remembered: true,
+                silent: false,
                 result: res,
             });
             waker();
@@ -598,6 +981,7 @@ impl State {
                 port,
                 auth_token: manual_token,
                 save_remembered: true,
+                silent: false,
                 result: res,
             });
             waker();
@@ -628,6 +1012,7 @@ impl State {
                 remembered.id.clone(),
                 RemoteServerState::Connected(Box::new(info)),
             );
+            self.sync_remote_monitor_targets();
             self.sync_settings_edits();
             self.spawn_save_config();
             self.status_text = format!("Connected and saved server: {}", remembered.display_name());
@@ -647,6 +1032,7 @@ impl State {
                     port,
                     auth_token: existing_token,
                     save_remembered: true,
+                    silent: false,
                     result: res,
                 });
                 waker();
@@ -664,6 +1050,7 @@ impl State {
             self.sync_json_editor_from_selection();
             self.mark_project_dirty();
         }
+        self.sync_remote_monitor_targets();
         self.sync_settings_edits();
         self.spawn_save_config();
         self.status_text = "Removed remembered server".to_owned();
@@ -877,6 +1264,7 @@ impl State {
                     self.stop_lan_server();
                 }
                 self.status_text = "Applied application config JSON".to_owned();
+                self.sync_remote_monitor_targets();
                 self.spawn_save_config();
                 self.spawn_scan_hf_cache();
                 self.spawn_probe_all_remembered_servers();

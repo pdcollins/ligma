@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use rune::{Icon, Image, ImageCache, Latest, Player, SecretInput, TextEdit, Waker};
 
-use crate::config::{self, AppConfig};
+use crate::config::{self, AppConfig, RememberedServer};
 use crate::deps::{DepInstallEvent, DependencyReport};
 use crate::hardware::{HardwareProfile, PreflightWarning, SystemUsageSnapshot};
 use crate::hf::auth::HfAuthState;
@@ -158,6 +158,9 @@ pub(crate) enum AppEvent {
         port: u16,
         auth_token: Option<String>,
         save_remembered: bool,
+        /// `true` for periodic background auto-reconnect / health checks (no badge flicker,
+        /// no manual-input clearing, and status updates only on actual state transitions).
+        silent: bool,
         result: Result<ServerInfo, String>,
     },
     QueueCoordinatorUpdated(Vec<QueuedJobSummary>),
@@ -170,6 +173,30 @@ pub(crate) enum RemoteServerState {
     Connecting,
     Connected(Box<ServerInfo>),
     Offline(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemoteMonitorTargets {
+    pub(crate) remembered_servers: Vec<RememberedServer>,
+    pub(crate) selected_server_id: Option<String>,
+    pub(crate) discovery_port: u16,
+}
+
+/// Signals the background LAN server monitor thread to exit cleanly when dropped.
+pub(crate) struct RemoteMonitorHandle {
+    pub(crate) signal: Arc<(Mutex<u64>, Condvar)>,
+    pub(crate) stop: Arc<AtomicBool>,
+}
+
+impl Drop for RemoteMonitorHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.signal;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -599,6 +626,8 @@ pub(crate) struct State {
     pub(crate) lan_scanning: bool,
     pub(crate) discovered_servers: Vec<DiscoveredServer>,
     pub(crate) remote_server_states: BTreeMap<String, RemoteServerState>,
+    pub(crate) remote_monitor_targets: Arc<RwLock<RemoteMonitorTargets>>,
+    pub(crate) remote_monitor: RemoteMonitorHandle,
     pub(crate) image_cache: Option<ImageCache>,
     pub(crate) preview_image_lru: VecDeque<PreviewCacheEntry>,
     pub(crate) preview: PreviewContent,
@@ -759,6 +788,15 @@ impl Default for State {
             lan_scanning: false,
             discovered_servers: Vec::new(),
             remote_server_states: BTreeMap::new(),
+            remote_monitor_targets: Arc::new(RwLock::new(RemoteMonitorTargets {
+                remembered_servers: Vec::new(),
+                selected_server_id: None,
+                discovery_port: config::DEFAULT_DISCOVERY_PORT,
+            })),
+            remote_monitor: RemoteMonitorHandle {
+                signal: Arc::new((Mutex::new(0), Condvar::new())),
+                stop: Arc::new(AtomicBool::new(false)),
+            },
             image_cache: None,
             preview_image_lru: VecDeque::new(),
             preview: PreviewContent::Empty,

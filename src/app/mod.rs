@@ -10,4 +10,6 @@ mod state;
 mod tests;
 mod workspace;
 
+#[cfg(test)]
+pub(crate) use networking::{RemoteMonitorConfig, run_remote_server_monitor_loop};
 pub(crate) use state::*;

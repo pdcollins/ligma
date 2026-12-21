@@ -11,7 +11,7 @@ use crate::project::{WorkInput, WorkItem};
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
 use crate::workspace::{self, PreviewContent, ProjectFilesSnapshot, TreeNavNode, TreeSelection};
-use crate::{AppEvent, PreviewMediaKind, RemoteServerState, State};
+use crate::{AppEvent, MenuTab, PreviewMediaKind, RemoteServerState, State};
 
 /// Normalizes ephemeral immutable-queue step IDs (`QueuedWorkItem::id` / `::dep::`) inside
 /// `item.id` and its `WorkInput::WorkItemOutput` references back to canonical project
@@ -127,6 +127,7 @@ impl State {
                 self.config = cfg;
                 self.sync_settings_edits();
                 self.sync_node_snapshot();
+                self.sync_remote_monitor_targets();
                 self.status_text = "Ready".to_owned();
                 if !rune::is_headless() {
                     if !self.config.has_completed_tour {
@@ -825,15 +826,20 @@ impl State {
                 port,
                 auth_token,
                 save_remembered,
+                silent,
                 result,
             } => match result {
                 Ok(info) => {
                     let srv_id = info.server_id.clone();
+                    let existing_remembered = self
+                        .config
+                        .remembered_servers
+                        .iter()
+                        .find(|s| s.id == srv_id)
+                        .cloned();
                     let preserved_token = auth_token.or_else(|| {
-                        self.config
-                            .remembered_servers
-                            .iter()
-                            .find(|s| s.id == srv_id)
+                        existing_remembered
+                            .as_ref()
                             .and_then(|s| s.auth_token.clone())
                     });
                     let remembered = RememberedServer {
@@ -844,26 +850,77 @@ impl State {
                         last_gpu_summary: info.hardware.summary(),
                         auth_token: preserved_token,
                     };
-                    if save_remembered {
+                    let remembered_changed = existing_remembered.as_ref() != Some(&remembered);
+                    let prev_state = self.remote_server_states.get(&srv_id);
+                    let was_connected = matches!(prev_state, Some(RemoteServerState::Connected(_)));
+                    let info_unchanged = matches!(
+                        prev_state,
+                        Some(RemoteServerState::Connected(prev)) if prev.as_ref() == &info
+                    );
+                    if silent && info_unchanged && !remembered_changed {
+                        return false;
+                    }
+                    if save_remembered && (!silent || remembered_changed) {
                         self.config.upsert_remembered_server(remembered.clone());
-                        self.sync_settings_edits();
+                        self.sync_remote_monitor_targets();
+                        if !silent || self.active_menu != Some(MenuTab::Settings) {
+                            self.sync_settings_edits();
+                        }
                         self.spawn_save_config();
                     }
                     self.remote_server_states
-                        .insert(srv_id, RemoteServerState::Connected(Box::new(info)));
-                    self.client_manual_addr_edit = TextEdit::default();
-                    self.client_manual_token_edit = TextEdit::default();
-                    self.status_text =
-                        format!("Connected to LAN server: {}", remembered.display_name());
+                        .insert(srv_id.clone(), RemoteServerState::Connected(Box::new(info)));
+                    if !silent && remembered_id.is_none() {
+                        self.client_manual_addr_edit = TextEdit::default();
+                        self.client_manual_token_edit = TextEdit::default();
+                    }
+                    if !silent || !was_connected {
+                        self.status_text =
+                            format!("Connected to LAN server: {}", remembered.display_name());
+                    }
+                    if !was_connected
+                        && self
+                            .active_project
+                            .as_ref()
+                            .and_then(|h| h.project.system.execution_server_id.as_deref())
+                            == Some(srv_id.as_str())
+                    {
+                        self.maybe_reattach_pending_remote_job();
+                    }
                     true
                 }
                 Err(err) => {
                     if let Some(id) = remembered_id {
+                        let was_connected = matches!(
+                            self.remote_server_states.get(&id),
+                            Some(RemoteServerState::Connected(_))
+                        );
+                        let already_same_offline = matches!(
+                            self.remote_server_states.get(&id),
+                            Some(RemoteServerState::Offline(prev)) if prev == &err
+                        );
+                        if silent && already_same_offline {
+                            return false;
+                        }
                         self.remote_server_states
-                            .insert(id, RemoteServerState::Offline(err.clone()));
+                            .insert(id.clone(), RemoteServerState::Offline(err.clone()));
+                        if !silent {
+                            self.status_text = format!("Server {host}:{port} unreachable: {err}");
+                        } else if was_connected {
+                            let display = self
+                                .config
+                                .remembered_servers
+                                .iter()
+                                .find(|s| s.id == id)
+                                .map(|s| s.display_name())
+                                .unwrap_or_else(|| format!("{host}:{port}"));
+                            self.status_text = format!("LAN server {display} went offline");
+                        }
+                        true
+                    } else {
+                        self.status_text = format!("Server {host}:{port} unreachable: {err}");
+                        true
                     }
-                    self.status_text = format!("Server {host}:{port} unreachable: {err}");
-                    true
                 }
             },
             AppEvent::QueueCoordinatorUpdated(snapshot) => {

@@ -181,6 +181,7 @@ fn setup(s: &mut State, waker: Waker) {
         s.spawn_detect_hardware();
         s.spawn_check_dependencies();
         s.spawn_resource_monitor();
+        s.spawn_remote_server_monitor();
     }
 }
 

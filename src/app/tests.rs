@@ -973,6 +973,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
         port: 47820,
         auth_token: None,
         save_remembered: true,
+        silent: false,
         result: Ok(desktop_info),
     });
     init_state.select_tree_node(TreeSelection::SystemConfig);
@@ -4458,4 +4459,124 @@ fn lan_pipelining_option1_continuous_normalization_and_vision_sync_work() {
             .queued_items
             .is_empty()
     );
+}
+
+#[test]
+fn silent_remote_server_auto_reconnect_avoids_flicker_and_clobber() {
+    use crate::config::RememberedServer;
+    use crate::deps::DependencyReport;
+    use crate::hardware::HardwareProfile;
+    use crate::network::ServerInfo;
+
+    let root = PathBuf::from("/tmp/ligma-silent-lan-reconnect-test");
+    let mut proj = Project::new("LAN Reconnect Test");
+    proj.system.execution_server_id = Some("srv-lan".to_owned());
+
+    let mut init_state = State::default();
+    init_state.config.remembered_servers.push(RememberedServer {
+        id: "srv-lan".to_owned(),
+        name: "Desktop RTX".to_owned(),
+        host: "192.168.1.50".to_owned(),
+        port: 47820,
+        last_gpu_summary: "RTX 4090".to_owned(),
+        auth_token: Some("secret-token".to_owned()),
+    });
+    init_state.remote_server_states.insert(
+        "srv-lan".to_owned(),
+        crate::RemoteServerState::Offline("Could not reach 192.168.1.50:47820".to_owned()),
+    );
+    init_state.status_text = "Ready".to_owned();
+    init_state.client_manual_addr_edit = rune::TextEdit::new("10.0.0.9:47820");
+    init_state.client_manual_token_edit = rune::TextEdit::new("in-progress-token");
+    init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+        root: root.clone(),
+        project: proj,
+    })));
+    init_state.status_text = "Working".to_owned();
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_state, view, (1200.0, 800.0), env);
+    rt.frame(0.016);
+    assert!(rt.find("title-remote-offline-warning").is_some());
+
+    // 1. Repeat silent offline probe with same error is idle-quiet and preserves status_text.
+    let changed = rt.state.apply_event(AppEvent::RemoteServerProbed {
+        remembered_id: Some("srv-lan".to_owned()),
+        host: "192.168.1.50".to_owned(),
+        port: 47820,
+        auth_token: Some("secret-token".to_owned()),
+        save_remembered: false,
+        silent: true,
+        result: Err("Could not reach 192.168.1.50:47820".to_owned()),
+    });
+    assert!(!changed);
+    assert_eq!(rt.state.status_text, "Working");
+
+    // 2. Server starts up (even on a new DHCP IP): silent probe transitions Offline -> Connected,
+    //    updates remembered host, preserves user's manual inputs, and swaps title badge to Online.
+    let info = ServerInfo {
+        server_id: "srv-lan".to_owned(),
+        server_name: "Desktop RTX".to_owned(),
+        hostname: "desktop".to_owned(),
+        app_version: "0.1.0".to_owned(),
+        port: 47820,
+        hardware: HardwareProfile::default(),
+        deps: DependencyReport {
+            checked: true,
+            venv_exists: true,
+            python_bin_used: "python3".to_owned(),
+            items: Vec::new(),
+        },
+        cached_models: Vec::new(),
+        queue: Vec::new(),
+    };
+    let changed = rt.state.apply_event(AppEvent::RemoteServerProbed {
+        remembered_id: Some("srv-lan".to_owned()),
+        host: "192.168.1.64".to_owned(),
+        port: 47820,
+        auth_token: Some("secret-token".to_owned()),
+        save_remembered: true,
+        silent: true,
+        result: Ok(info.clone()),
+    });
+    assert!(changed);
+    assert_eq!(rt.state.config.remembered_servers[0].host, "192.168.1.64");
+    assert_eq!(rt.state.client_manual_addr_edit.text, "10.0.0.9:47820");
+    assert_eq!(rt.state.client_manual_token_edit.text, "in-progress-token");
+    assert_eq!(rt.state.status_text, "Connected to LAN server: Desktop RTX");
+    rt.click("tree-system-config"); // rebuild view to reflect updated title bar badge
+    assert!(rt.find("title-remote-target-badge").is_some());
+    assert!(rt.find("title-remote-offline-warning").is_none());
+
+    // 3. Repeat silent connected probe with identical ServerInfo is completely idle-quiet.
+    rt.state.status_text = "Idle".to_owned();
+    let changed = rt.state.apply_event(AppEvent::RemoteServerProbed {
+        remembered_id: Some("srv-lan".to_owned()),
+        host: "192.168.1.64".to_owned(),
+        port: 47820,
+        auth_token: Some("secret-token".to_owned()),
+        save_remembered: true,
+        silent: true,
+        result: Ok(info),
+    });
+    assert!(!changed);
+    assert_eq!(rt.state.status_text, "Idle");
+
+    // 4. Server shuts down: silent probe transitions Connected -> Offline with clean status notice.
+    let changed = rt.state.apply_event(AppEvent::RemoteServerProbed {
+        remembered_id: Some("srv-lan".to_owned()),
+        host: "192.168.1.64".to_owned(),
+        port: 47820,
+        auth_token: Some("secret-token".to_owned()),
+        save_remembered: false,
+        silent: true,
+        result: Err("connection refused".to_owned()),
+    });
+    assert!(changed);
+    assert_eq!(rt.state.status_text, "LAN server Desktop RTX went offline");
+    rt.click("tree-system-config"); // rebuild view to reflect updated title bar badge
+    assert!(rt.find("title-remote-offline-warning").is_some());
 }

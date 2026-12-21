@@ -351,7 +351,8 @@ Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **
 • **On your GPU Desktop**: Open **Settings -> Client / Server Networking** -> toggle **Enable LAN Server** ON (default TCP port `47820`, UDP discovery port `47821`). ligma automatically generates a 256-bit **Access Token** (copyable or regenerable in Settings) required via `Authorization: Bearer <token>` on all `/api/v1/*` routes, and ignores any client-supplied executable paths or extra CLI args.\n\
 • Click **Initialize LAN** on the desktop to verify your LAN IP, test port binding, and check OS firewall rules (`ufw` / `firewalld` on Linux, macOS Application Firewall, or Windows Firewall).\n\
 • **On your Laptop Client**: Open **Settings -> Client / Server Networking** -> click **Scan Local Network** (or enter `<desktop-ip>:47820` manually), paste the server's **Access Token**, and click **Connect**.\n\
-• **In your Project's System Config**: Set **Execution Target (`Run On`)** to your connected server.",
+• **In your Project's System Config**: Set **Execution Target (`Run On`)** to your connected server.\n\
+• **Automatic Reconnect & Live Health Checks**: If your client opens before the server is running (or the server restarts or changes LAN IP), a silent background monitor probes offline remembered servers every **2s** (active project target) / **5s** (other saved servers), follows DHCP IP changes by `server_id` via UDP discovery fallback, quietly refreshes connected servers every **15s**, and automatically re-attaches any pending `.ligma-remote-job.json` as soon as the server comes back online.",
             },
             KbSection {
                 heading: "Server-Driven Status, Warnings & Models",
