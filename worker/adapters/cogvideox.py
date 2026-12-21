@@ -37,9 +37,9 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     else:
         pipe = CogVideoXPipeline.from_pretrained(model_id, torch_dtype=dtype)
 
+    maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)
-    maybe_load_lora(pipe, tuning)
     return pipe
 
 

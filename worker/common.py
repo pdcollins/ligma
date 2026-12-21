@@ -400,10 +400,182 @@ def maybe_resize_output(img: Any, tuning: dict[str, Any]) -> Any:
     return img
 
 
-def maybe_load_lora(pipe: Any, tuning: dict[str, Any]) -> None:
-    lora_weights = tuning.get("lora_weights")
-    if lora_weights:
-        pipe.load_lora_weights(str(lora_weights))
+def normalize_lora_configs(tuning: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalizes structured `tuning['loras']` (with fallback to legacy `tuning['lora_weights']`)
+    into a clean list of `{repo_id, weight_name, scale, target}` dicts."""
+    raw_list = tuning.get("loras")
+    out: list[dict[str, Any]] = []
+    if isinstance(raw_list, list):
+        for entry in raw_list:
+            if isinstance(entry, str):
+                repo = entry.strip()
+                if repo:
+                    out.append({"repo_id": repo, "weight_name": None, "scale": 1.0, "target": None})
+            elif isinstance(entry, dict):
+                repo = str(entry.get("repo_id") or "").strip()
+                if not repo:
+                    continue
+                wn = entry.get("weight_name")
+                weight_name = str(wn).strip() if isinstance(wn, str) and wn.strip() else None
+                raw_scale = entry.get("scale")
+                scale = 1.0 if raw_scale is None else float(raw_scale)
+                tgt = entry.get("target")
+                target = str(tgt).strip() if isinstance(tgt, str) and tgt.strip() else None
+                out.append(
+                    {
+                        "repo_id": repo,
+                        "weight_name": weight_name,
+                        "scale": scale,
+                        "target": target,
+                    }
+                )
+    if out:
+        return out
+    legacy = tuning.get("lora_weights")
+    if isinstance(legacy, str) and legacy.strip():
+        return [{"repo_id": legacy.strip(), "weight_name": None, "scale": 1.0, "target": None}]
+    return []
+
+
+def _find_lora_snapshot_dir(repo_id: str) -> Path | None:
+    """Locates the newest local HF hub snapshot directory for `repo_id`, if cached."""
+    if "/" not in repo_id:
+        return None
+    hf_home_env = os.environ.get("HF_HOME")
+    if hf_home_env:
+        hub_dir = Path(hf_home_env) / "hub"
+    else:
+        hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
+    snaps_dir = hub_dir / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+    if not snaps_dir.is_dir():
+        return None
+    candidates = [p for p in snaps_dir.iterdir() if p.is_dir()]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+def _pick_weight_file_in_dir(root: Path, requested: str | None) -> str | None:
+    if requested:
+        if (root / requested).exists():
+            return requested
+        return requested
+    default_name = "pytorch_lora_weights.safetensors"
+    if (root / default_name).exists():
+        return default_name
+    safetensors: list[str] = []
+    bins: list[str] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = str(p.relative_to(root)).replace("\\", "/")
+        low = rel.lower()
+        if low.endswith(".safetensors"):
+            safetensors.append(rel)
+        elif low.endswith(".bin") or low.endswith(".pt"):
+            bins.append(rel)
+    if safetensors:
+        return safetensors[0]
+    if bins:
+        return bins[0]
+    return None
+
+
+def resolve_lora_source(repo_id: str, weight_name: str | None = None) -> tuple[str, str | None]:
+    """Resolves a LoRA repo ID or local path into `(source_dir_or_repo, weight_name)`.
+    Auto-detects non-default `.safetensors` filenames inside cached HF snapshots so
+    `diffusers.load_lora_weights` never fails when a repo omits `pytorch_lora_weights.safetensors`."""
+    direct = Path(repo_id)
+    if direct.is_file():
+        return str(direct.parent), direct.name
+    if direct.is_dir():
+        picked = _pick_weight_file_in_dir(direct, weight_name)
+        return str(direct), picked
+    snap = _find_lora_snapshot_dir(repo_id)
+    if snap is not None:
+        picked = _pick_weight_file_in_dir(snap, weight_name)
+        return str(snap), picked
+    return repo_id, weight_name
+
+
+def maybe_load_lora(
+    pipe: Any,
+    tuning: dict[str, Any],
+    system: dict[str, Any] | None = None,
+    *,
+    fuse_if_unquantized: bool = False,
+) -> None:
+    """Loads one or more LoRA adapters onto `pipe` (supporting multi-LoRA stacking,
+    custom `.safetensors` `weight_name`, per-LoRA `scale`, and Wan 2.2 dual-transformer routing).
+    Call BEFORE `apply_offload` so PEFT layers receive proper offload hooks."""
+    loras = normalize_lora_configs(tuning)
+    if not loras:
+        return
+    if not hasattr(pipe, "load_lora_weights"):
+        raise RuntimeError(
+            f"Pipeline `{type(pipe).__name__}` does not support Diffusers LoRA loading."
+        )
+
+    adapter_names: list[str] = []
+    adapter_scales: list[float] = []
+    has_transformer_2 = hasattr(pipe, "transformer_2")
+    used_transformer_2 = False
+
+    for idx, entry in enumerate(loras):
+        repo_id = entry["repo_id"]
+        source, weight_name = resolve_lora_source(repo_id, entry.get("weight_name"))
+        adapter_name = f"ligma_lora_{idx}"
+        load_kwargs: dict[str, Any] = {"adapter_name": adapter_name}
+        if weight_name:
+            load_kwargs["weight_name"] = weight_name
+
+        if has_transformer_2:
+            target = (entry.get("target") or "").lower()
+            hint = (weight_name or repo_id).lower()
+            if target == "transformer_2" or (
+                not target and ("low_noise" in hint or "low-noise" in hint)
+            ):
+                load_kwargs["load_into_transformer_2"] = True
+                used_transformer_2 = True
+
+        try:
+            pipe.load_lora_weights(source, **load_kwargs)
+        except TypeError:
+            # Fallback for custom pipelines whose `load_lora_weights` doesn't accept `adapter_name`.
+            load_kwargs.pop("adapter_name", None)
+            pipe.load_lora_weights(source, **load_kwargs)
+        except Exception as exc:
+            msg = str(exc)
+            if "peft" in msg.lower():
+                raise RuntimeError(
+                    "Loading LoRA adapters requires the `peft` package. "
+                    "Open Settings -> Runtime Dependencies and click 'Install Required Dependencies'."
+                ) from exc
+            raise
+
+        adapter_names.append(adapter_name)
+        adapter_scales.append(float(entry.get("scale", 1.0)))
+
+    quant = str((system or {}).get("quantization", "none")).lower()
+    if (
+        fuse_if_unquantized
+        and len(adapter_names) == 1
+        and quant == "none"
+        and not used_transformer_2
+        and hasattr(pipe, "fuse_lora")
+    ):
+        try:
+            pipe.fuse_lora(components=["transformer"], lora_scale=adapter_scales[0])
+        except TypeError:
+            pipe.fuse_lora(lora_scale=adapter_scales[0])
+        return
+
+    if hasattr(pipe, "set_adapters") and adapter_names:
+        try:
+            pipe.set_adapters(adapter_names, adapter_weights=adapter_scales)
+        except Exception as exc:
+            sys.stderr.write(f"[ligma-worker] set_adapters note: {exc}\n")
 
 
 def apply_classic_scheduler(pipe: Any, scheduler_name: str | None) -> None:

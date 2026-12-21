@@ -13,6 +13,7 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_image,
+    maybe_load_lora,
     opt_float,
     opt_int,
     pick_device,
@@ -52,16 +53,12 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         }
 
     pipe = Ideogram46Pipeline.from_pretrained(model_id, **load_kwargs)
+    maybe_load_lora(pipe, tuning, system, fuse_if_unquantized=True)
     if quant == "bnb_nf4" and device == "cuda":
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)
-
-    lora_weights = tuning.get("lora_weights")
-    if lora_weights:
-        pipe.load_lora_weights(str(lora_weights))
-        pipe.fuse_lora(components=["transformer"])
 
     return pipe
 
@@ -108,7 +105,7 @@ def run_item(
         call_kwargs["height"] = opt_int(tuning, "height", 1024)
         call_kwargs["width"] = opt_int(tuning, "width", 1024)
 
-    if tuning.get("lora_weights") or tuning.get("guidance_scale") is not None:
+    if tuning.get("lora_weights") or tuning.get("loras") or tuning.get("guidance_scale") is not None:
         call_kwargs["guidance_scale"] = opt_float(tuning, "guidance_scale", 1.0)
 
     if is_cancelled():

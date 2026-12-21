@@ -12,6 +12,8 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_image,
+    maybe_load_lora,
+    opt_float,
     opt_int,
     pick_device,
     pick_dtype,
@@ -38,6 +40,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             pipe = Flux2KleinPipeline.from_pretrained(model_id, torch_dtype=dtype)
         except Exception:
             pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+    maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)
     return pipe
@@ -74,18 +77,24 @@ def run_item(
         return cb_kwargs
 
     gen = torch.Generator("cpu").manual_seed(seed)
+    call_kwargs: dict[str, Any] = {
+        "prompt": prompt,
+        "image": references if references else None,
+        "height": height,
+        "width": width,
+        "num_inference_steps": steps,
+        "num_images_per_prompt": num_images,
+        "generator": gen,
+        "callback_on_step_end": step_cb,
+        "callback_on_step_end_tensor_inputs": ["latents"],
+    }
+    model_lower = str(item.get("model_id", "")).lower()
+    if "base" in model_lower and "kv" not in model_lower:
+        if tuning.get("guidance_scale") is not None:
+            call_kwargs["guidance_scale"] = opt_float(tuning, "guidance_scale", 4.0)
+
     with torch.inference_mode():
-        result = pipe(
-            prompt=prompt,
-            image=references if references else None,
-            height=height,
-            width=width,
-            num_inference_steps=steps,
-            num_images_per_prompt=num_images,
-            generator=gen,
-            callback_on_step_end=step_cb,
-            callback_on_step_end_tensor_inputs=["latents"],
-        )
+        result = pipe(**call_kwargs)
 
     out_path = project_root / str(item["output_path"])
     saved = save_generated_images(list(result.images), out_path, tuning)

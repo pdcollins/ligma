@@ -91,9 +91,9 @@ class _MiniMaxH3Handle:
 
         pipe = ModularPipeline.from_pretrained(self.model_id, **load_kwargs)
         pipe.load_components(dtype=dtype)
+        maybe_load_lora(pipe, self.tuning, self.system)
         if not use_auto_offload and hasattr(pipe, "to"):
             pipe.to(device)
-        maybe_load_lora(pipe, self.tuning)
         self.pipe = pipe
         self.workflow = workflow
         return pipe

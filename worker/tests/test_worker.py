@@ -555,6 +555,130 @@ class WorkerProtocolTests(unittest.TestCase):
             leftovers = [p for p in out.parent.iterdir() if p.name.startswith(".clip.vidtmp.")]
             self.assertEqual(leftovers, [])
 
+    def test_multi_lora_resolution_scales_fusing_and_wan_dual_transformer(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import maybe_load_lora, normalize_lora_configs, resolve_lora_source
+        from worker.main import PipelineManager
+
+        # 1. Normalization handles structured `loras` and falls back to legacy `lora_weights`.
+        self.assertEqual(
+            normalize_lora_configs({"lora_weights": "org/legacy-lora"}),
+            [{"repo_id": "org/legacy-lora", "weight_name": None, "scale": 1.0, "target": None}],
+        )
+        self.assertEqual(
+            normalize_lora_configs(
+                {
+                    "lora_weights": "ignored/legacy",
+                    "loras": [
+                        {"repo_id": "org/lora-a", "weight_name": "a.safetensors", "scale": 0.75},
+                        {"repo_id": "org/lora-b", "scale": 0.4},
+                    ],
+                }
+            ),
+            [
+                {"repo_id": "org/lora-a", "weight_name": "a.safetensors", "scale": 0.75, "target": None},
+                {"repo_id": "org/lora-b", "weight_name": None, "scale": 0.4, "target": None},
+            ],
+        )
+
+        # 2. Local HF cache auto-detects non-default `.safetensors` filenames.
+        with tempfile.TemporaryDirectory() as tmp:
+            hf_home = Path(tmp)
+            snap = (
+                hf_home
+                / "hub"
+                / "models--studio--flux2-klein-watercolor"
+                / "snapshots"
+                / "rev1"
+            )
+            snap.mkdir(parents=True)
+            (snap / "watercolor_v1.safetensors").write_bytes(b"ST")
+            with patch.dict(os.environ, {"HF_HOME": str(hf_home)}):
+                src, wn = resolve_lora_source("studio/flux2-klein-watercolor", None)
+            self.assertEqual(Path(src), snap)
+            self.assertEqual(wn, "watercolor_v1.safetensors")
+
+        # 3. Multi-LoRA loading calls `load_lora_weights` + `set_adapters` with scales & Wan target.
+        class FakeDualPipe:
+            def __init__(self) -> None:
+                self.transformer_2 = object()
+                self.loads: list[tuple[str, dict]] = []
+                self.set_calls: list[tuple[list[str], list[float]]] = []
+                self.fused: list[dict] = []
+
+            def load_lora_weights(self, source: str, **kwargs: object) -> None:
+                self.loads.append((source, kwargs))
+
+            def set_adapters(self, names: list[str], adapter_weights: list[float]) -> None:
+                self.set_calls.append((list(names), list(adapter_weights)))
+
+            def fuse_lora(self, **kwargs: object) -> None:
+                self.fused.append(kwargs)
+
+        pipe = FakeDualPipe()
+        maybe_load_lora(
+            pipe,
+            {
+                "loras": [
+                    {"repo_id": "studio/high-lora", "weight_name": "high.safetensors", "scale": 0.8},
+                    {
+                        "repo_id": "studio/low-lora",
+                        "weight_name": "wan_low_noise.safetensors",
+                        "scale": 0.6,
+                    },
+                ]
+            },
+            {"quantization": "none"},
+        )
+        self.assertEqual(len(pipe.loads), 2)
+        self.assertEqual(pipe.loads[0][1]["adapter_name"], "ligma_lora_0")
+        self.assertNotIn("load_into_transformer_2", pipe.loads[0][1])
+        self.assertEqual(pipe.loads[1][1]["adapter_name"], "ligma_lora_1")
+        self.assertTrue(pipe.loads[1][1].get("load_into_transformer_2"))
+        self.assertEqual(pipe.set_calls, [(["ligma_lora_0", "ligma_lora_1"], [0.8, 0.6])])
+        self.assertEqual(pipe.fused, [])
+
+        # 4. Single LoRA with `fuse_if_unquantized=True` fuses on BF16, skips fuse on BnB NF4!
+        class FakeSinglePipe(FakeDualPipe):
+            def __init__(self) -> None:
+                super().__init__()
+                del self.transformer_2
+
+        p_bf16 = FakeSinglePipe()
+        maybe_load_lora(
+            p_bf16,
+            {"loras": [{"repo_id": "ideogram-ai/TurboTime", "scale": 0.9}]},
+            {"quantization": "none"},
+            fuse_if_unquantized=True,
+        )
+        self.assertEqual(len(p_bf16.fused), 1)
+        self.assertEqual(p_bf16.fused[0]["lora_scale"], 0.9)
+
+        p_nf4 = FakeSinglePipe()
+        maybe_load_lora(
+            p_nf4,
+            {"loras": [{"repo_id": "ideogram-ai/TurboTime", "scale": 0.9}]},
+            {"quantization": "bnb_nf4"},
+            fuse_if_unquantized=True,
+        )
+        self.assertEqual(p_nf4.fused, [])
+        self.assertEqual(p_nf4.set_calls, [(["ligma_lora_0"], [0.9])])
+
+        # 5. PipelineManager signature invalidates whenever LoRA repo/file/scale changes.
+        sig_a = PipelineManager._system_signature(
+            {"device": "cuda"},
+            {"loras": [{"repo_id": "a/b", "scale": 0.8}]},
+        )
+        sig_b = PipelineManager._system_signature(
+            {"device": "cuda"},
+            {"loras": [{"repo_id": "a/b", "scale": 0.5}]},
+        )
+        self.assertNotEqual(sig_a, sig_b)
+
 
 if __name__ == "__main__":
     unittest.main()

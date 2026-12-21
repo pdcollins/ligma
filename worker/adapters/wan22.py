@@ -12,6 +12,7 @@ from ..common import (
     export_to_video_atomic,
     inputs_by_role,
     load_image_or_video_frame,
+    maybe_load_lora,
     opt_float,
     opt_int,
     pick_device,
@@ -68,6 +69,8 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         pipe.scheduler = UniPCMultistepScheduler.from_config(
             pipe.scheduler.config, flow_shift=flow_shift
         )
+
+    maybe_load_lora(pipe, tuning, system)
 
     offload_mode = str(system.get("offload_mode", "group_leaf")).lower()
     if device == "cuda" and offload_mode in ("group_leaf", "sequential_cpu"):

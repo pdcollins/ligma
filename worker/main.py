@@ -59,6 +59,7 @@ class PipelineManager:
             "bnb_skip_modules": system.get("bnb_skip_modules"),
             "gguf_file": tuning.get("gguf_file"),
             "lora_weights": tuning.get("lora_weights"),
+            "loras": tuning.get("loras"),
             "scheduler": tuning.get("scheduler"),
             "flow_shift": tuning.get("flow_shift"),
         }

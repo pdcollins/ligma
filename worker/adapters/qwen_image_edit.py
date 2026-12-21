@@ -12,6 +12,7 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_image,
+    maybe_load_lora,
     opt_float,
     opt_int,
     pick_device,
@@ -51,12 +52,9 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     else:
         pipe = QwenImageEditPlusPipeline.from_pretrained(model_id, torch_dtype=dtype)
 
+    maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)
-
-    lora_weights = tuning.get("lora_weights")
-    if lora_weights:
-        pipe.load_lora_weights(str(lora_weights))
 
     return pipe
 

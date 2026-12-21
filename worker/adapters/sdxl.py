@@ -43,9 +43,9 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         pipe = StableDiffusionXLPipeline.from_pretrained(model_id, **load_kwargs)
 
     apply_classic_scheduler(pipe, tuning.get("scheduler"))
+    maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)
-    maybe_load_lora(pipe, tuning)
     return pipe
 
 
