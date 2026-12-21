@@ -697,7 +697,7 @@ impl State {
 
     pub(crate) fn collect_inflight_provenance_blobs(&self) -> std::collections::HashSet<String> {
         let mut live = std::collections::HashSet::new();
-        for snap in self.active_queue_snapshots.values() {
+        let mut collect_queued = |snap: &QueuedWorkItem| {
             for wi in std::iter::once(&snap.item).chain(snap.upstream_snapshots.iter()) {
                 if let Some(pf) = &wi.prompt_file
                     && project::is_preserved_input_path(pf)
@@ -711,6 +711,26 @@ impl State {
                         live.insert(path.clone());
                     }
                 }
+            }
+        };
+        for snap in self.active_queue_snapshots.values() {
+            collect_queued(snap);
+        }
+        for snap in self.failed_queue_snapshots.values() {
+            collect_queued(snap);
+        }
+        if let Some(pf) = &self.preflight_modal {
+            match &pf.target {
+                PreflightRunTarget::PendingQueue(items)
+                | PreflightRunTarget::RetrySnapshots(items) => {
+                    for snap in items {
+                        collect_queued(snap);
+                    }
+                }
+                PreflightRunTarget::Variations(spec) => {
+                    live.extend(project::collect_provenance_blobs_from_steps(&spec.steps));
+                }
+                PreflightRunTarget::WorkItemIds(_) => {}
             }
         }
         live.extend(project::collect_provenance_blobs_from_steps(

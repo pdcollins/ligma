@@ -523,11 +523,13 @@ impl State {
             return;
         };
         let extra_live = self.collect_inflight_provenance_blobs();
+        let expected_epoch = project::current_provenance_epoch();
         let Some(waker) = self.waker.clone() else {
             let _ = project::prune_project_provenance_blobs_with_extra(
                 &handle.root,
                 &handle.project,
                 &extra_live,
+                Some(expected_epoch),
             );
             let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
             self.apply_event(AppEvent::ProjectFilesScanned(snap));
@@ -539,6 +541,7 @@ impl State {
                 &handle.root,
                 &handle.project,
                 &extra_live,
+                Some(expected_epoch),
             );
             let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
             let _ = tx.send(AppEvent::ProjectFilesScanned(snap));

@@ -24,6 +24,10 @@ pub struct PlannedStep {
     /// upstream dependencies) matches the latest recorded output file still present on disk.
     #[serde(default)]
     pub skip_unchanged_output: Option<String>,
+    /// Optional `.provenance/` backup copy of `skip_unchanged_output` so deleting or clearing
+    /// `outputs/` mid-bundle never fails remote job bundling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_unchanged_backup: Option<String>,
     /// When this step is an ephemeral seed variation of an existing project work item,
     /// holds the base work item's ID so prompt expansion / Vision I2T deduplication and
     /// live UI progress tracking can group variations without adding items to the project.
@@ -313,6 +317,7 @@ pub fn plan_execution_with_history(
             resolved_inputs,
             audio_resolved_inputs,
             skip_unchanged_output: None,
+            skip_unchanged_backup: None,
             variation_of: None,
             source_work_item_id: None,
         });

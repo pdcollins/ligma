@@ -642,6 +642,7 @@ mod tests {
             &client_dir,
             &handle.project,
             &inflight_blobs,
+            None,
         );
         assert_eq!(pruned, 0);
         assert!(client_dir.join(&blob_rel).is_file());

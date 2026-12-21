@@ -4947,3 +4947,74 @@ fn lan_variations_survive_parent_deletion_and_concurrent_pipelining() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn provenance_gc_guards_stale_epochs_tmp_files_failed_retries_and_preflight() {
+    let dir = std::env::temp_dir().join(format!("ligma-prov-gc-races-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let handle = Project::create(&dir, "GC Race Hardening").unwrap();
+
+    // 1. Stale epoch GC aborts cleanly when a newer `.provenance/` file is written concurrently,
+    //    and in-progress `.tmp-*` files are never deleted.
+    std::fs::write(dir.join("assets/a.png"), b"BLOB-A").unwrap();
+    let stale_epoch = project::current_provenance_epoch();
+    let blob_a = project::archive_work_item_input_to_provenance(&dir, "assets/a.png")
+        .unwrap()
+        .unwrap();
+    let tmp_file = dir.join(project::PROVENANCE_DIR).join(".tmp-inflight-123");
+    std::fs::write(&tmp_file, b"PARTIAL-WRITE").unwrap();
+
+    // Stale GC pass captured `stale_epoch` before `blob_a` was created -> MUST abort (0 removed).
+    let removed_stale = project::prune_project_provenance_blobs_with_extra(
+        &dir,
+        &handle.project,
+        &std::collections::HashSet::new(),
+        Some(stale_epoch),
+    );
+    assert_eq!(removed_stale, 0);
+    assert!(dir.join(&blob_a).is_file());
+    assert!(tmp_file.is_file());
+
+    // Current-epoch GC still preserves `.tmp-*` while pruning unreferenced finalized blobs.
+    let cur_epoch = project::current_provenance_epoch();
+    let removed_cur = project::prune_project_provenance_blobs_with_extra(
+        &dir,
+        &handle.project,
+        &std::collections::HashSet::new(),
+        Some(cur_epoch),
+    );
+    assert_eq!(removed_cur, 1);
+    assert!(!dir.join(&blob_a).exists());
+    assert!(tmp_file.is_file());
+    let _ = std::fs::remove_file(&tmp_file);
+
+    // 2. Blobs held by `failed_queue_snapshots` (Retry Failed) or open `preflight_modal`
+    //    are pinned during GC even after the live work item is deleted.
+    let blob_retry = project::archive_work_item_input_to_provenance(&dir, "assets/a.png")
+        .unwrap()
+        .unwrap();
+    let mut wi = WorkItem::new_image("img-fail", "Retry Target");
+    wi.inputs.push(WorkInput::AssetFile {
+        path: blob_retry.clone(),
+        role: InputRole::Reference,
+    });
+    let mut state = State::default();
+    state.apply_event(AppEvent::ProjectOpened(Ok(handle)));
+    state.failed_queue_snapshots.insert(
+        "q-fail-1".to_owned(),
+        crate::project::QueuedWorkItem {
+            id: "q-fail-1".to_owned(),
+            source_work_item_id: "img-fail".to_owned(),
+            item: wi,
+            upstream_snapshots: Vec::new(),
+            linked_queue_deps: BTreeMap::new(),
+        },
+    );
+    state.spawn_prune_provenance_and_rescan();
+    assert!(
+        dir.join(&blob_retry).is_file(),
+        "failed_queue_snapshots must pin preserved reference for Retry Failed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -10,6 +10,7 @@ use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROJECT_FILE: &str = "project.json";
@@ -17,6 +18,18 @@ pub const PROJECT_SCHEMA_VERSION: u32 = 5;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static PROVENANCE_LOCK: Mutex<()> = Mutex::new(());
+static PROVENANCE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the monotonic `.provenance/` mutation epoch used to abort stale background GC passes.
+pub fn current_provenance_epoch() -> u64 {
+    PROVENANCE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Advances the `.provenance/` epoch so any older in-flight background GC pass aborts cleanly.
+pub fn bump_provenance_epoch() {
+    PROVENANCE_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
 
 /// Generates an opaque, immutable RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`)
 /// without external crates or `unsafe` code.
@@ -3919,6 +3932,8 @@ pub fn archive_work_item_input_to_provenance(
     let safe_name = sanitize_preserved_filename(display_name_for_input_path(rel_path));
     let blob_rel = format!("{PROVENANCE_DIR}/{short_hex}__{safe_name}");
     let blob_abs = project_root.join(&blob_rel);
+    let _guard = PROVENANCE_LOCK.lock().ok();
+    PROVENANCE_EPOCH.fetch_add(1, Ordering::SeqCst);
     if !blob_abs.is_file() {
         let prov_dir = project_root.join(PROVENANCE_DIR);
         fs::create_dir_all(&prov_dir)?;
@@ -3955,6 +3970,7 @@ pub fn archive_file_to_provenance(
     // If the input already resides in `.provenance/`, reuse it directly without duplicating bytes.
     if is_preserved_input_path(rel_path) {
         let size_bytes = fs::metadata(&abs)?.len();
+        PROVENANCE_EPOCH.fetch_add(1, Ordering::SeqCst);
         return Ok(Some(ProvenanceBlob {
             original_path: rel_path.to_owned(),
             output_record_id,
@@ -3979,6 +3995,8 @@ pub fn archive_file_to_provenance(
         format!("{PROVENANCE_DIR}/{hex}.{ext}")
     };
     let blob_abs = project_root.join(&blob_rel);
+    let _guard = PROVENANCE_LOCK.lock().ok();
+    PROVENANCE_EPOCH.fetch_add(1, Ordering::SeqCst);
     if !blob_abs.is_file() {
         let prov_dir = project_root.join(PROVENANCE_DIR);
         fs::create_dir_all(&prov_dir)?;
@@ -4023,8 +4041,20 @@ pub fn archive_provenance_inputs(
 }
 
 /// Deletes any files in `<project_root>/.provenance/` that are not in `live_blobs`,
-/// removing `.provenance/` itself when empty.
-pub fn prune_provenance_blobs_except(project_root: &Path, live_blobs: &HashSet<String>) -> usize {
+/// removing `.provenance/` itself when empty. Serialized against concurrent archive writes and
+/// skips in-progress `.tmp-*` files. When `expected_epoch` is `Some(e)` and the provenance epoch
+/// has advanced since the GC pass was scheduled, aborts cleanly without deleting anything.
+pub fn prune_provenance_blobs_except_with_epoch(
+    project_root: &Path,
+    live_blobs: &HashSet<String>,
+    expected_epoch: Option<u64>,
+) -> usize {
+    let _guard = PROVENANCE_LOCK.lock().ok();
+    if let Some(expected) = expected_epoch
+        && PROVENANCE_EPOCH.load(Ordering::SeqCst) != expected
+    {
+        return 0;
+    }
     let prov_dir = project_root.join(PROVENANCE_DIR);
     if !prov_dir.is_dir() {
         return 0;
@@ -4039,6 +4069,10 @@ pub fn prune_provenance_blobs_except(project_root: &Path, live_blobs: &HashSet<S
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if fname.starts_with(".tmp-") {
+            remaining += 1;
+            continue;
+        }
         let rel = format!("{PROVENANCE_DIR}/{fname}");
         if path.is_file() && !live_blobs.contains(&rel) {
             if fs::remove_file(&path).is_ok() {
@@ -4056,8 +4090,15 @@ pub fn prune_provenance_blobs_except(project_root: &Path, live_blobs: &HashSet<S
     removed
 }
 
+/// Deletes any files in `<project_root>/.provenance/` that are not in `live_blobs`,
+/// removing `.provenance/` itself when empty.
+#[cfg(test)]
+pub fn prune_provenance_blobs_except(project_root: &Path, live_blobs: &HashSet<String>) -> usize {
+    prune_provenance_blobs_except_with_epoch(project_root, live_blobs, None)
+}
+
 /// Collects every `.provenance/...` relative blob path referenced by a slice of `PlannedStep`s
-/// (including `item` inputs/prompt_file and `resolved_inputs`).
+/// (including `item` inputs/prompt_file, `resolved_inputs`, and `skip_unchanged_backup`).
 pub fn collect_provenance_blobs_from_steps(steps: &[crate::queue::PlannedStep]) -> HashSet<String> {
     let mut live = HashSet::new();
     for step in steps {
@@ -4065,6 +4106,11 @@ pub fn collect_provenance_blobs_from_steps(steps: &[crate::queue::PlannedStep]) 
             && is_preserved_input_path(pf)
         {
             live.insert(pf.clone());
+        }
+        if let Some(backup) = &step.skip_unchanged_backup
+            && is_preserved_input_path(backup)
+        {
+            live.insert(backup.clone());
         }
         for inp in step.item.inputs.iter().chain(step.item.audio.inputs.iter()) {
             if let WorkInput::AssetFile { path, .. } = inp
@@ -4087,9 +4133,9 @@ pub fn collect_provenance_blobs_from_steps(steps: &[crate::queue::PlannedStep]) 
 }
 
 /// Snapshots any non-`.provenance/` static input files referenced by `steps` (direct assets,
-/// `OutputRef` files, external prompt files, or already-existing upstream outputs not being
-/// regenerated in this batch) into `.provenance/` so deleting work items, assets, or outputs
-/// immediately after queuing can never race with bundling or execution.
+/// `OutputRef` files, external prompt files, `skip_unchanged_output` backups, or already-existing
+/// upstream outputs not being regenerated in this batch) into `.provenance/` so deleting work
+/// items, assets, or outputs immediately after queuing can never race with bundling or execution.
 pub fn freeze_step_static_inputs_to_provenance(
     project_root: &Path,
     steps: &mut [crate::queue::PlannedStep],
@@ -4122,6 +4168,11 @@ pub fn freeze_step_static_inputs_to_provenance(
         {
             step.item.prompt_file = Some(blob);
         }
+        if let Some(existing) = step.skip_unchanged_output.clone()
+            && let Some(blob) = archive_cached(&existing)
+        {
+            step.skip_unchanged_backup = Some(blob);
+        }
         for (inp, res) in step
             .item
             .inputs
@@ -4150,6 +4201,9 @@ pub fn freeze_step_static_inputs_to_provenance(
             }
         }
     }
+    // Always advance the epoch so any older background GC thread scheduled before this batch
+    // aborts cleanly instead of pruning reused `.provenance/` inputs.
+    bump_provenance_epoch();
 }
 
 /// Deletes any files in `<project_root>/.provenance/` no longer referenced by any `OutputRecord`,
@@ -4159,13 +4213,14 @@ pub fn prune_project_provenance_blobs_with_extra(
     project_root: &Path,
     project: &Project,
     extra_live: &HashSet<String>,
+    expected_epoch: Option<u64>,
 ) -> usize {
     let mut live = project.collect_live_provenance_blobs();
     live.extend(extra_live.iter().cloned());
     for pending in crate::network::load_pending_remote_jobs(project_root) {
         live.extend(collect_provenance_blobs_from_steps(&pending.steps));
     }
-    prune_provenance_blobs_except(project_root, &live)
+    prune_provenance_blobs_except_with_epoch(project_root, &live, expected_epoch)
 }
 
 /// Deletes any files in `<project_root>/.provenance/` that are no longer referenced by any

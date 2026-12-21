@@ -450,6 +450,8 @@ pub fn pack_job_bundle_to_writer<W: Write>(
     writer: W,
 ) -> Result<BundleSummary, BundleError> {
     let mut rel_paths = BTreeSet::new();
+    let mut skip_backups: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let planned_ids: BTreeSet<&str> = spec.steps.iter().map(|s| s.item.id.as_str()).collect();
 
     for step in &spec.steps {
@@ -461,7 +463,13 @@ pub fn pack_job_bundle_to_writer<W: Write>(
         if let Some(existing) = &step.skip_unchanged_output
             && !existing.trim().is_empty()
         {
-            rel_paths.insert(existing.trim().to_owned());
+            let existing_rel = existing.trim().to_owned();
+            if let Some(backup) = &step.skip_unchanged_backup
+                && !backup.trim().is_empty()
+            {
+                skip_backups.insert(existing_rel.clone(), backup.trim().to_owned());
+            }
+            rel_paths.insert(existing_rel);
         }
         for inp in step
             .resolved_inputs
@@ -484,13 +492,20 @@ pub fn pack_job_bundle_to_writer<W: Write>(
     let mut sources = Vec::with_capacity(rel_paths.len());
     for rel in rel_paths {
         let safe = validate_bundle_rel_path(&rel)?;
-        let abs = project_root.join(&safe);
-        if !abs.is_file() {
+        let primary_abs = project_root.join(&safe);
+        let abs = if primary_abs.is_file() {
+            primary_abs
+        } else if let Some(backup_rel) = skip_backups.get(&rel)
+            && let Ok(safe_backup) = validate_bundle_rel_path(backup_rel)
+            && project_root.join(&safe_backup).is_file()
+        {
+            project_root.join(&safe_backup)
+        } else {
             return Err(BundleError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("missing required job bundle input file `{rel}`"),
             )));
-        }
+        };
         let (size_bytes, fnv1a_64) = hash_and_size_file(&abs)?;
         entries.push(BundleFileEntry {
             rel_path: rel,
@@ -788,6 +803,72 @@ mod tests {
         assert_eq!(
             fs::read(imported.root.join(&blob_rel)).unwrap(),
             b"CAT-REF-DATA"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn job_bundle_uses_skip_unchanged_backup_when_output_deleted_mid_bundle() {
+        let src = temp_dir("skip-backup-src");
+        let dst = temp_dir("skip-backup-dst");
+
+        let mut handle = Project::create(&src.join("proj"), "Skip Backup").unwrap();
+        handle.project.system.skip_existing_outputs = true;
+        fs::write(handle.root.join("outputs/base_r2.png"), b"BASE-R2-BYTES").unwrap();
+
+        let mut wi1 = crate::project::WorkItem::new_image("img-1", "Base");
+        wi1.output_path = "outputs/base.png".to_owned();
+        let mut wi2 = crate::project::WorkItem::new_video("vid-1", "Clip");
+        wi2.inputs.push(crate::project::WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: crate::project::InputRole::FirstFrame,
+        });
+        let mut produced_wi1 = wi1.clone();
+        produced_wi1.output_path = "outputs/base_r2.png".to_owned();
+        handle.project.record_output(
+            "outputs/base_r2.png".to_owned(),
+            13,
+            produced_wi1,
+            Vec::new(),
+        );
+        handle.project.work_items = vec![wi1, wi2];
+
+        let mut steps = crate::queue::plan_execution_with_history(
+            &handle.project.work_items,
+            &handle.project.output_history,
+            &["vid-1".to_owned()],
+            true,
+        )
+        .unwrap();
+        crate::queue::annotate_unchanged_steps(
+            &handle.root,
+            &handle.project.output_history,
+            &handle.project.system,
+            &mut steps,
+        );
+        crate::project::freeze_step_static_inputs_to_provenance(&handle.root, &mut steps);
+        assert!(steps[0].skip_unchanged_backup.is_some());
+
+        // Delete `outputs/base_r2.png` BEFORE packing the bundle -> must succeed via backup!
+        fs::remove_file(handle.root.join("outputs/base_r2.png")).unwrap();
+
+        let spec = JobBundleSpec {
+            project_name: handle.project.name.clone(),
+            client_name: "laptop".to_owned(),
+            system: handle.project.system.clone(),
+            steps,
+        };
+        let bundle_path = src.join("job.ligma-bundle");
+        pack_job_bundle_to_file(&handle.root, &spec, &bundle_path).unwrap();
+
+        let unpacked =
+            unpack_job_bundle_from_reader(File::open(&bundle_path).unwrap(), &dst).unwrap();
+        assert_eq!(unpacked.steps.len(), 2);
+        assert_eq!(
+            fs::read(dst.join("outputs/base_r2.png")).unwrap(),
+            b"BASE-R2-BYTES"
         );
 
         let _ = fs::remove_dir_all(&src);
