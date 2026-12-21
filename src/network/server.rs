@@ -511,18 +511,6 @@ fn handle_http_connection(
             write_json_response(&mut writer_stream, "200 OK", &queue);
         }
         ("POST", "/api/v1/vision-describe") => {
-            let _gpu_guard = match coordinator.try_lock_llm_gpu() {
-                Ok(g) => g,
-                Err(msg) => {
-                    let _ = write_http_response(
-                        &mut writer_stream,
-                        "409 Conflict",
-                        "text/plain",
-                        msg.as_bytes(),
-                    );
-                    return;
-                }
-            };
             let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(300)));
             let max_bytes: u64 = 32 * 1024 * 1024;
             let mut body_bytes = Vec::new();
@@ -565,6 +553,39 @@ fn handle_http_connection(
                 );
                 return;
             };
+            let item_label = if req.work_item_name.trim().is_empty() {
+                format!("Reference #{} ({})", req.ref_idx + 1, req.role_label)
+            } else {
+                format!("{} (ref #{})", req.work_item_name.trim(), req.ref_idx + 1)
+            };
+            let model_short = req
+                .vision_llm
+                .model_id
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Vision LLM")
+                .to_owned();
+            let llm_guard = match coordinator.begin_remote_llm_task(
+                req.client_name.clone(),
+                peer.ip().to_string(),
+                req.project_name.clone(),
+                item_label,
+                "VLM",
+                model_short,
+                format!("Describing reference #{}...", req.ref_idx + 1),
+            ) {
+                Ok(g) => g,
+                Err(msg) => {
+                    let _ = write_http_response(
+                        &mut writer_stream,
+                        "409 Conflict",
+                        "text/plain",
+                        msg.as_bytes(),
+                    );
+                    return;
+                }
+            };
             let ext = match req.image_ext.to_ascii_lowercase().as_str() {
                 "jpg" | "jpeg" => "jpg",
                 "webp" => "webp",
@@ -576,10 +597,12 @@ fn handle_http_connection(
                 crate::project::new_uuid_v4()
             ));
             if let Err(e) = fs::write(&tmp_img, &img_bytes) {
+                let msg = format!("Server failed to stage reference image: {e}");
+                llm_guard.finish_err(msg.clone());
                 let resp = RemoteVisionDescribeResponse {
                     ok: false,
                     description: None,
-                    summary: Some(format!("Server failed to stage reference image: {e}")),
+                    summary: Some(msg),
                     details: None,
                 };
                 write_json_response(&mut writer_stream, "500 Internal Server Error", &resp);
@@ -587,7 +610,7 @@ fn handle_http_connection(
             }
             let snap = node.read().map(|g| g.clone()).unwrap_or_default();
             let hub_dir = crate::hf::cache::resolve_hf_hub_dir(snap.hf_home.as_deref());
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = llm_guard.cancel_flag();
             let res = crate::prompt_expand::describe_single_reference_image(
                 &req.vision_llm,
                 &hub_dir,
@@ -601,6 +624,7 @@ fn handle_http_connection(
             let _ = fs::remove_file(&tmp_img);
             match res {
                 Ok(desc) => {
+                    llm_guard.finish_ok(format!("Described reference #{}", req.ref_idx + 1));
                     let resp = RemoteVisionDescribeResponse {
                         ok: true,
                         description: Some(desc),
@@ -610,6 +634,7 @@ fn handle_http_connection(
                     write_json_response(&mut writer_stream, "200 OK", &resp);
                 }
                 Err(fail) => {
+                    llm_guard.finish_err(fail.summary.clone());
                     let resp = RemoteVisionDescribeResponse {
                         ok: false,
                         description: None,
@@ -621,18 +646,6 @@ fn handle_http_connection(
             }
         }
         ("POST", "/api/v1/expand-prompt") => {
-            let _gpu_guard = match coordinator.try_lock_llm_gpu() {
-                Ok(g) => g,
-                Err(msg) => {
-                    let _ = write_http_response(
-                        &mut writer_stream,
-                        "409 Conflict",
-                        "text/plain",
-                        msg.as_bytes(),
-                    );
-                    return;
-                }
-            };
             let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(300)));
             let max_bytes: u64 = 4 * 1024 * 1024;
             let mut body_bytes = Vec::new();
@@ -666,9 +679,47 @@ fn handle_http_connection(
             // Prevent LAN RCE: never honor client-supplied executable paths or extra CLI flags.
             req.local_llm.server_bin = "llama-server".to_owned();
             req.local_llm.extra_args.clear();
+            let item_label = if req.item.name.trim().is_empty() {
+                "Work Item".to_owned()
+            } else {
+                req.item.name.clone()
+            };
+            let model_short = req
+                .local_llm
+                .model_id
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Local LLM")
+                .to_owned();
+            let status_msg = if req.is_audio {
+                "Expanding audio prompt...".to_owned()
+            } else {
+                "Expanding prompt...".to_owned()
+            };
+            let llm_guard = match coordinator.begin_remote_llm_task(
+                req.client_name.clone(),
+                peer.ip().to_string(),
+                req.project_name.clone(),
+                item_label,
+                "LLM",
+                model_short,
+                status_msg,
+            ) {
+                Ok(g) => g,
+                Err(msg) => {
+                    let _ = write_http_response(
+                        &mut writer_stream,
+                        "409 Conflict",
+                        "text/plain",
+                        msg.as_bytes(),
+                    );
+                    return;
+                }
+            };
             let snap = node.read().map(|g| g.clone()).unwrap_or_default();
             let hub_dir = crate::hf::cache::resolve_hf_hub_dir(snap.hf_home.as_deref());
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = llm_guard.cancel_flag();
             let res = if req.is_audio {
                 crate::prompt_expand::expand_single_audio_prompt(
                     &req.local_llm,
@@ -688,6 +739,11 @@ fn handle_http_connection(
             };
             match res {
                 Ok(exp) => {
+                    llm_guard.finish_ok(if req.is_audio {
+                        "Expanded audio prompt"
+                    } else {
+                        "Expanded prompt"
+                    });
                     let resp = RemoteExpandPromptResponse {
                         ok: true,
                         prompt: Some(exp.prompt),
@@ -698,6 +754,7 @@ fn handle_http_connection(
                     write_json_response(&mut writer_stream, "200 OK", &resp);
                 }
                 Err(fail) => {
+                    llm_guard.finish_err(fail.summary.clone());
                     let resp = RemoteExpandPromptResponse {
                         ok: false,
                         prompt: None,

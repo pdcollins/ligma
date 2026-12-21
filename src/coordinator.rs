@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use crate::bundle::JobBundleSpec;
 use crate::network::protocol::{
@@ -50,19 +51,111 @@ struct CoordinatorInner {
     order: Vec<String>,
     records: HashMap<String, JobRecord>,
     finish_seq: u64,
+    active_llm_task: bool,
     shutdown: bool,
 }
 
 type QueueNotifyFn = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
-/// Thread-safe unified execution queue that serializes BOTH local user jobs and incoming
-/// remote LAN client jobs onto one GPU execution loop so models never collide in VRAM.
+/// RAII handle for an active on-demand remote LLM / Vision task registered in `JobCoordinator`.
+/// Exposes a shared cancel flag wired to the server's Working Queue Cancel button, serializes
+/// GPU access against queued diffusion jobs, and guarantees clean finalization on drop.
+pub struct RemoteLlmJobGuard {
+    inner: Arc<(Mutex<CoordinatorInner>, Condvar)>,
+    notify: QueueNotifyFn,
+    job_id: String,
+    cancel: Arc<AtomicBool>,
+    started_at: Instant,
+    finished: bool,
+}
+
+impl RemoteLlmJobGuard {
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    pub fn finish_ok(mut self, message: impl Into<String>) {
+        self.finalize(
+            JobPhase::Completed,
+            WorkItemRunState::Completed,
+            message.into(),
+        );
+    }
+
+    pub fn finish_err(mut self, message: impl Into<String>) {
+        let msg = message.into();
+        if self.cancel.load(Ordering::Relaxed) {
+            self.finalize(
+                JobPhase::Cancelled,
+                WorkItemRunState::Cancelled,
+                "Cancelled".to_owned(),
+            );
+        } else {
+            self.finalize(
+                JobPhase::Failed,
+                WorkItemRunState::Failed {
+                    message: msg.clone(),
+                },
+                format!("Failed: {msg}"),
+            );
+        }
+    }
+
+    fn finalize(&mut self, phase: JobPhase, item_state: WorkItemRunState, message: String) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let (lock, cv) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            guard.active_llm_task = false;
+            guard.finish_seq += 1;
+            let seq = guard.finish_seq;
+            if let Some(rec) = guard.records.get_mut(&self.job_id) {
+                rec.summary.phase = phase;
+                rec.summary.active_item_name = None;
+                rec.summary.active_message = message;
+                rec.summary.active_step = 0;
+                rec.summary.active_total = 0;
+                match phase {
+                    JobPhase::Completed => rec.summary.completed_items = 1,
+                    JobPhase::Failed => rec.summary.failed_items = 1,
+                    _ => {}
+                }
+                for item in &mut rec.summary.items {
+                    item.state = item_state.clone();
+                    item.elapsed_ms = Some(elapsed_ms);
+                    item.finish_seq = seq;
+                }
+                for st in rec.item_states.values_mut() {
+                    *st = item_state.clone();
+                }
+            }
+            cv.notify_one();
+        }
+        JobCoordinator::fire_notify(&self.notify);
+    }
+}
+
+impl Drop for RemoteLlmJobGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finalize(
+                JobPhase::Cancelled,
+                WorkItemRunState::Cancelled,
+                "Cancelled".to_owned(),
+            );
+        }
+    }
+}
+
+/// Thread-safe unified execution queue that serializes BOTH local user jobs, incoming
+/// remote LAN client jobs, and remote on-demand LLM/Vision tasks onto one GPU loop so
+/// models never collide in VRAM.
 pub struct JobCoordinator {
     inner: Arc<(Mutex<CoordinatorInner>, Condvar)>,
     notify: QueueNotifyFn,
-    /// Serializes on-demand remote LLM calls (`/api/v1/vision-describe` & `/api/v1/expand-prompt`)
-    /// so concurrent LAN requests never collide in GPU VRAM.
-    llm_gpu_mutex: Arc<Mutex<()>>,
     _worker: Option<JoinHandle<()>>,
 }
 
@@ -74,6 +167,7 @@ impl JobCoordinator {
                 order: Vec::new(),
                 records: HashMap::new(),
                 finish_seq: 0,
+                active_llm_task: false,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -91,22 +185,113 @@ impl JobCoordinator {
         Arc::new(Self {
             inner,
             notify,
-            llm_gpu_mutex: Arc::new(Mutex::new(())),
             _worker: handle,
         })
     }
 
-    /// Acquires exclusive GPU access for an on-demand remote LLM call if no queued job is active.
-    pub fn try_lock_llm_gpu(&self) -> Result<std::sync::MutexGuard<'_, ()>, &'static str> {
-        let Ok(guard) = self.llm_gpu_mutex.try_lock() else {
-            return Err("Server GPU is busy running another LLM request; retry shortly.");
+    /// Acquires exclusive GPU access for an on-demand remote LLM / Vision request and registers
+    /// it in the server's Working Queue (`IN PROGRESS`) with a shared cancel flag so the server
+    /// UI displays live status, prevents VRAM collisions with queued jobs, and supports Cancel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_remote_llm_task(
+        &self,
+        client_name: String,
+        client_addr: String,
+        project_name: String,
+        item_name: String,
+        kind_badge: &str,
+        subtitle: String,
+        status_message: String,
+    ) -> Result<RemoteLlmJobGuard, &'static str> {
+        let job_id = Self::next_job_id("llm");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let display_client = if client_name.trim().is_empty() {
+            client_addr.clone()
+        } else {
+            client_name
         };
-        if self.has_active_job() {
-            return Err(
-                "Server GPU is busy running a queued job; wait for it to finish or cancel it first.",
+        let display_project = if project_name.trim().is_empty() {
+            "Remote LLM".to_owned()
+        } else {
+            project_name
+        };
+        let running_state = WorkItemRunState::Running {
+            step: 0,
+            total: 0,
+            message: status_message.clone(),
+        };
+        let item_id = format!("{job_id}::task");
+        let mut item_states = BTreeMap::new();
+        item_states.insert(item_id.clone(), running_state.clone());
+
+        let summary = QueuedJobSummary {
+            job_id: job_id.clone(),
+            owner: JobOwner::Remote {
+                client_name: display_client,
+                client_addr,
+            },
+            project_name: display_project,
+            phase: JobPhase::Running,
+            total_items: 1,
+            completed_items: 0,
+            failed_items: 0,
+            active_item_name: Some(item_name.clone()),
+            active_message: status_message,
+            active_step: 0,
+            active_total: 0,
+            items: vec![QueuedJobItemSummary {
+                item_id,
+                name: item_name,
+                kind_badge: kind_badge.to_owned(),
+                subtitle,
+                state: running_state,
+                output_path: None,
+                elapsed_ms: None,
+                finish_seq: 0,
+                dismissed: false,
+            }],
+        };
+
+        let (lock, _) = &*self.inner;
+        {
+            let Ok(mut guard) = lock.lock() else {
+                return Err("Server coordinator lock poisoned");
+            };
+            if guard.active_llm_task {
+                return Err("Server GPU is busy running another LLM request; retry shortly.");
+            }
+            if guard.records.values().any(|r| r.summary.phase.is_active()) {
+                return Err(
+                    "Server GPU is busy running a queued job; wait for it to finish or cancel it first.",
+                );
+            }
+            guard.active_llm_task = true;
+            guard.order.push(job_id.clone());
+            guard.records.insert(
+                job_id.clone(),
+                JobRecord {
+                    summary,
+                    item_states,
+                    reference_descriptions: Vec::new(),
+                    expanded_prompts: BTreeMap::new(),
+                    expanded_audio_prompts: BTreeMap::new(),
+                    reports: BTreeMap::new(),
+                    outputs: Vec::new(),
+                    cancel: Arc::clone(&cancel),
+                    staging_dir: None,
+                },
             );
         }
-        Ok(guard)
+        Self::fire_notify(&self.notify);
+
+        Ok(RemoteLlmJobGuard {
+            inner: Arc::clone(&self.inner),
+            notify: Arc::clone(&self.notify),
+            job_id,
+            cancel,
+            started_at: Instant::now(),
+            finished: false,
+        })
     }
 
     pub fn set_notifier<F: Fn() + Send + Sync + 'static>(&self, f: F) {
@@ -322,14 +507,6 @@ impl JobCoordinator {
             .collect()
     }
 
-    pub fn has_active_job(&self) -> bool {
-        let (lock, _) = &*self.inner;
-        let Ok(guard) = lock.lock() else {
-            return false;
-        };
-        guard.records.values().any(|r| r.summary.phase.is_active())
-    }
-
     pub fn clear_finished(&self) {
         let (lock, _) = &*self.inner;
         if let Ok(mut guard) = lock.lock() {
@@ -407,7 +584,7 @@ impl JobCoordinator {
                 let Ok(mut guard) = lock.lock() else {
                     return;
                 };
-                while guard.pending.is_empty() && !guard.shutdown {
+                while (guard.pending.is_empty() || guard.active_llm_task) && !guard.shutdown {
                     guard = match cv.wait(guard) {
                         Ok(g) => g,
                         Err(_) => return,
@@ -738,5 +915,103 @@ impl Drop for JobCoordinator {
         for dir in dirs_to_clean {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn remote_llm_task_registers_in_queue_blocks_concurrent_gpu_and_supports_cancel() {
+        let node = Arc::new(RwLock::new(LocalNodeSnapshot::default()));
+        let coord = JobCoordinator::new(node);
+        let notify_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&notify_hits);
+        coord.set_notifier(move || {
+            hits_cb.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let guard = coord
+            .begin_remote_llm_task(
+                "studio-laptop".to_owned(),
+                "192.168.1.44".to_owned(),
+                "Orange Cat".to_owned(),
+                "Sunset Portrait".to_owned(),
+                "LLM",
+                "Qwen3-4B.gguf".to_owned(),
+                "Expanding prompt...".to_owned(),
+            )
+            .expect("first remote LLM task should acquire GPU slot");
+
+        assert!(notify_hits.load(Ordering::Relaxed) >= 1);
+        let snap = coord.snapshot_queue();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].phase, JobPhase::Running);
+        assert_eq!(snap[0].owner.badge(false), "FROM: studio-laptop");
+        assert_eq!(snap[0].project_name, "Orange Cat");
+        assert_eq!(snap[0].items.len(), 1);
+        assert_eq!(snap[0].items[0].kind_badge, "LLM");
+        assert_eq!(snap[0].items[0].name, "Sunset Portrait");
+        assert!(matches!(
+            snap[0].items[0].state,
+            WorkItemRunState::Running { .. }
+        ));
+
+        // Second concurrent LLM task must be rejected while GPU is busy.
+        assert!(
+            coord
+                .begin_remote_llm_task(
+                    "other-laptop".to_owned(),
+                    "192.168.1.45".to_owned(),
+                    "Other".to_owned(),
+                    "Clip".to_owned(),
+                    "VLM",
+                    "Qwen2.5-VL".to_owned(),
+                    "Describing...".to_owned(),
+                )
+                .is_err()
+        );
+
+        // Server-side Cancel flips the shared cancel flag and transitions cleanly to Cancelled.
+        let job_id = snap[0].job_id.clone();
+        let cancel_flag = guard.cancel_flag();
+        assert!(!cancel_flag.load(Ordering::Relaxed));
+        assert!(coord.cancel_job(&job_id));
+        assert!(cancel_flag.load(Ordering::Relaxed));
+        guard.finish_err("cancelled");
+
+        let snap_after_cancel = coord.snapshot_queue();
+        assert_eq!(snap_after_cancel[0].phase, JobPhase::Cancelled);
+        assert_eq!(
+            snap_after_cancel[0].items[0].state,
+            WorkItemRunState::Cancelled
+        );
+        assert!(snap_after_cancel[0].items[0].finish_seq > 0);
+
+        // Next remote LLM task can run immediately and completes into COMPLETED.
+        let guard2 = coord
+            .begin_remote_llm_task(
+                "studio-laptop".to_owned(),
+                "192.168.1.44".to_owned(),
+                "Orange Cat".to_owned(),
+                "Warm Clip (ref #1)".to_owned(),
+                "VLM",
+                "Qwen2.5-VL-7B".to_owned(),
+                "Describing reference #1...".to_owned(),
+            )
+            .expect("GPU slot should be free after previous LLM task finished");
+        guard2.finish_ok("Described reference #1");
+
+        let snap_done = coord.snapshot_queue();
+        assert_eq!(snap_done.len(), 2);
+        assert_eq!(snap_done[1].phase, JobPhase::Completed);
+        assert_eq!(snap_done[1].completed_items, 1);
+        assert_eq!(snap_done[1].items[0].state, WorkItemRunState::Completed);
+        assert!(snap_done[1].items[0].elapsed_ms.is_some());
+
+        coord.clear_finished();
+        assert!(coord.snapshot_queue().is_empty());
     }
 }

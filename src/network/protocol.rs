@@ -254,6 +254,12 @@ pub(crate) struct RemoteVisionDescribeRequest {
     pub(crate) role_label: String,
     pub(crate) image_ext: String,
     pub(crate) image_b64: String,
+    #[serde(default)]
+    pub(crate) client_name: String,
+    #[serde(default)]
+    pub(crate) project_name: String,
+    #[serde(default)]
+    pub(crate) work_item_name: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -270,6 +276,10 @@ pub(crate) struct RemoteExpandPromptRequest {
     pub(crate) item: crate::project::WorkItem,
     #[serde(default)]
     pub(crate) is_audio: bool,
+    #[serde(default)]
+    pub(crate) client_name: String,
+    #[serde(default)]
+    pub(crate) project_name: String,
 }
 
 #[derive(Serialize, Deserialize)]

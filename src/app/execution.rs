@@ -218,6 +218,8 @@ impl State {
             input_idx + 1
         );
         let project_root = handle.root.clone();
+        let project_name = handle.project.name.clone();
+        let work_item_name = wi.name.clone();
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("vision-describe-ref", move || {
@@ -239,6 +241,8 @@ impl State {
                     adapter,
                     input_idx,
                     &role_label,
+                    &project_name,
+                    &work_item_name,
                 )
             } else {
                 let store = rune::credentials::Credentials::system();
@@ -324,12 +328,20 @@ impl State {
             wi.name
         );
         let project_root = handle.root.clone();
+        let project_name = handle.project.name.clone();
         let source_hash = wi.expansion_fingerprint(&llm_cfg.model_id);
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("llm-expand-single", move || {
             let result = if let Some((host, port, _, token)) = remote_target {
-                network::remote_expand_prompt(&host, port, token.as_deref(), &llm_cfg, &wi)
+                network::remote_expand_prompt(
+                    &host,
+                    port,
+                    token.as_deref(),
+                    &llm_cfg,
+                    &wi,
+                    &project_name,
+                )
             } else {
                 let store = rune::credentials::Credentials::system();
                 let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
@@ -410,6 +422,7 @@ impl State {
             wi.name
         );
         let project_root = handle.root.clone();
+        let project_name = handle.project.name.clone();
         let source_hash = wi
             .audio
             .expansion_fingerprint(&wi.composite_prompt(), &llm_cfg.model_id);
@@ -417,7 +430,14 @@ impl State {
 
         let _ = rune::task::spawn("llm-expand-single-audio", move || {
             let result = if let Some((host, port, _, token)) = remote_target {
-                network::remote_expand_audio_prompt(&host, port, token.as_deref(), &llm_cfg, &wi)
+                network::remote_expand_audio_prompt(
+                    &host,
+                    port,
+                    token.as_deref(),
+                    &llm_cfg,
+                    &wi,
+                    &project_name,
+                )
             } else {
                 let store = rune::credentials::Credentials::system();
                 let hf_token = auth::resolve_token(&store).map(|(t, _)| t);

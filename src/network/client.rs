@@ -48,6 +48,8 @@ pub fn remote_describe_reference(
     adapter: crate::project::ModelAdapter,
     ref_idx: usize,
     role_label: &str,
+    project_name: &str,
+    work_item_name: &str,
 ) -> Result<String, crate::prompt_expand::ExpansionFailure> {
     let bytes = fs::read(image_path).map_err(|e| crate::prompt_expand::ExpansionFailure {
         summary: format!("Failed to read reference image: {e}"),
@@ -66,6 +68,9 @@ pub fn remote_describe_reference(
         role_label: role_label.to_owned(),
         image_ext,
         image_b64: crate::prompt_expand::encode_base64(&bytes),
+        client_name: local_hostname(),
+        project_name: project_name.to_owned(),
+        work_item_name: work_item_name.to_owned(),
     };
     let req_json =
         serde_json::to_string(&req).map_err(|e| crate::prompt_expand::ExpansionFailure {
@@ -133,8 +138,9 @@ pub fn remote_expand_prompt(
     auth_token: Option<&str>,
     local_llm: &crate::project::LocalLlmConfig,
     item: &crate::project::WorkItem,
+    project_name: &str,
 ) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
-    remote_expand_prompt_inner(host, port, auth_token, local_llm, item, false)
+    remote_expand_prompt_inner(host, port, auth_token, local_llm, item, project_name, false)
 }
 
 pub fn remote_expand_audio_prompt(
@@ -143,8 +149,9 @@ pub fn remote_expand_audio_prompt(
     auth_token: Option<&str>,
     local_llm: &crate::project::LocalLlmConfig,
     item: &crate::project::WorkItem,
+    project_name: &str,
 ) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
-    remote_expand_prompt_inner(host, port, auth_token, local_llm, item, true)
+    remote_expand_prompt_inner(host, port, auth_token, local_llm, item, project_name, true)
 }
 
 fn remote_expand_prompt_inner(
@@ -153,12 +160,15 @@ fn remote_expand_prompt_inner(
     auth_token: Option<&str>,
     local_llm: &crate::project::LocalLlmConfig,
     item: &crate::project::WorkItem,
+    project_name: &str,
     is_audio: bool,
 ) -> Result<crate::prompt_expand::ExpandedPromptResult, crate::prompt_expand::ExpansionFailure> {
     let req = RemoteExpandPromptRequest {
         local_llm: local_llm.clone(),
         item: item.clone(),
         is_audio,
+        client_name: local_hostname(),
+        project_name: project_name.to_owned(),
     };
     let req_json =
         serde_json::to_string(&req).map_err(|e| crate::prompt_expand::ExpansionFailure {
