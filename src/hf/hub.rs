@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -651,6 +651,167 @@ pub fn resolve_hf_home(override_dir: Option<&Path>) -> PathBuf {
     default_hf_home()
 }
 
+/// Strips ANSI escape sequences (such as tqdm's `\x1b[A` cursor moves) from CLI output.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else {
+                let _ = chars.next();
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Parses a human-readable tqdm byte quantity (e.g. `"4.21GB"`, `"512MB"`, `"14.8G"`, `"750B"`)
+/// into bytes. Returns `None` for transfer rates (ending in `"/s"`) or non-byte tokens.
+pub fn parse_human_bytes(token: &str) -> Option<u64> {
+    let trimmed = token
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | ',' | '(' | ')'));
+    if trimmed.is_empty() || trimmed.ends_with("/s") {
+        return None;
+    }
+    let num_end = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(trimmed.len());
+    if num_end == 0 {
+        return None;
+    }
+    let value: f64 = trimmed[..num_end].parse().ok()?;
+    let unit = trimmed[num_end..].trim();
+    let mult: f64 = match unit {
+        "B" => 1.0,
+        "k" | "K" | "kB" | "KB" => 1_000.0,
+        "Ki" | "KiB" => 1_024.0,
+        "M" | "MB" => 1_000_000.0,
+        "Mi" | "MiB" => 1_024.0 * 1_024.0,
+        "G" | "GB" => 1_000_000_000.0,
+        "Gi" | "GiB" => 1_024.0 * 1_024.0 * 1_024.0,
+        "T" | "TB" => 1_000_000_000_000.0,
+        "Ti" | "TiB" => 1_024.0 * 1_024.0 * 1_024.0 * 1_024.0,
+        _ => return None,
+    };
+    Some((value * mult).max(0.0).round() as u64)
+}
+
+/// Stateful parser for `hf download` stderr progress streams (covering `huggingface_hub` 2.x
+/// Xet `Downloading bytes` + `Reconstructing` dual bars, standard `hf_hub_download` byte bars,
+/// and `Fetching N files` file-count fallback bars).
+struct CliProgressTracker {
+    display: String,
+    expected_total_bytes: Option<u64>,
+    saw_byte_progress: bool,
+    best_reconstruct_frac: f32,
+    best_transfer_frac: f32,
+}
+
+impl CliProgressTracker {
+    fn new(display: String, expected_total_bytes: Option<u64>) -> Self {
+        Self {
+            display,
+            expected_total_bytes: expected_total_bytes.filter(|&b| b > 0),
+            saw_byte_progress: false,
+            best_reconstruct_frac: 0.0,
+            best_transfer_frac: 0.0,
+        }
+    }
+
+    fn feed_line(&mut self, raw_line: &str) -> Option<(String, f32)> {
+        let clean = strip_ansi_escapes(raw_line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        let is_file_count = trimmed.starts_with("Fetching ") && trimmed.contains(" files");
+        let is_xet_transfer = trimmed.starts_with("Downloading bytes:");
+        let is_xet_reconstruct = trimmed.starts_with("Reconstructing");
+
+        if is_xet_transfer {
+            self.saw_byte_progress = true;
+            let tail = trimmed.split('|').nth(1)?.trim();
+            let tokens: Vec<&str> = tail.split_whitespace().collect();
+            let transferred = tokens.iter().find_map(|tok| parse_human_bytes(tok))?;
+            if transferred == 0 {
+                return None;
+            }
+            if let Some(total) = self.expected_total_bytes {
+                let approx = (transferred as f32 / total as f32).clamp(0.0, 0.99);
+                self.best_transfer_frac = self.best_transfer_frac.max(approx);
+            }
+            let frac = self.best_reconstruct_frac.max(self.best_transfer_frac);
+            let bytes_lbl = tokens
+                .iter()
+                .find(|tok| parse_human_bytes(tok).is_some())
+                .copied()
+                .unwrap_or("");
+            let speed_lbl = tokens
+                .iter()
+                .find(|tok| tok.ends_with("/s") && !tok.contains('?'))
+                .copied();
+            let stats = match (bytes_lbl.is_empty(), speed_lbl) {
+                (false, Some(spd)) => format!("{bytes_lbl} · {spd}"),
+                (false, None) => bytes_lbl.to_owned(),
+                (true, Some(spd)) => spd.to_owned(),
+                (true, None) => format!("{}%", (frac * 100.0).round() as u32),
+            };
+            return Some((format!("Downloading {} ({stats})", self.display), frac));
+        }
+
+        if let Some(frac) = parse_cli_progress_percent(trimmed) {
+            if is_file_count {
+                // Ignore file-count bars once byte progress exists or when we have a known-size
+                // targeted download (avoids jumping to 50%/67% when tiny metadata files finish).
+                if self.saw_byte_progress || self.expected_total_bytes.is_some() {
+                    return None;
+                }
+                let pct = (frac * 100.0).round() as u32;
+                return Some((format!("Downloading {} ({pct}%)", self.display), frac));
+            }
+
+            self.saw_byte_progress = true;
+            self.best_reconstruct_frac = self.best_reconstruct_frac.max(frac);
+            let effective_frac = if is_xet_reconstruct {
+                frac.max(self.best_transfer_frac)
+            } else {
+                frac
+            };
+
+            let compact_tail = trimmed
+                .rsplit_once('|')
+                .map(|(_, rest)| rest.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty() && !s.starts_with("0.00B / 0.00B"));
+
+            let detail = match compact_tail {
+                Some(stats)
+                    if !(is_xet_reconstruct && frac == 0.0 && self.best_transfer_frac > 0.0) =>
+                {
+                    format!("Downloading {} ({stats})", self.display)
+                }
+                _ => {
+                    let pct = (effective_frac * 100.0).round() as u32;
+                    format!("Downloading {} ({pct}%)", self.display)
+                }
+            };
+            return Some((detail, effective_frac));
+        }
+
+        None
+    }
+}
+
 /// Extracts a `0.0..=1.0` completion fraction from `hf` / `tqdm` progress lines (e.g. `"42%|..."`).
 pub fn parse_cli_progress_percent(line: &str) -> Option<f32> {
     let pct_idx = line.find('%')?;
@@ -783,6 +944,11 @@ where
         }
     }
     cmd.env("HF_HOME", hf_home)
+        // Force huggingface_hub/tqdm byte progress bars on even when stderr is piped (non-TTY)
+        // or when agent-harness auto-detection would otherwise disable them.
+        .env("TQDM_POSITION", "-1")
+        .env("HF_HUB_DISABLE_PROGRESS_BARS", "0")
+        .env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -792,35 +958,69 @@ where
     }
 
     let display = selection.display_title(repo_id);
+    let expected_total_bytes = selection.total_bytes();
     let mut child = cmd.spawn()?;
-    let stderr_handle = child.stderr.take().map(|pipe| {
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(pipe);
+            let mut tracker = CliProgressTracker::new(display, expected_total_bytes);
             let mut last_line = String::new();
             let mut saw_auth_err = false;
-            let mut raw = Vec::new();
+            let mut pending = String::new();
+            let mut last_live_probe = String::new();
+            let mut last_emit_at: Option<Instant> = None;
+            let mut last_emit_pct: Option<u32> = None;
+            let mut buf = [0u8; 4096];
+
+            let mut handle_line = |line: &str, record_last: bool| {
+                let clean = strip_ansi_escapes(line);
+                let trimmed = clean.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if trimmed.contains("401") || trimmed.contains("403") || trimmed.contains("Gated") {
+                    saw_auth_err = true;
+                }
+                if let Some((msg, frac)) = tracker.feed_line(trimmed) {
+                    let pct = (frac * 100.0).round() as u32;
+                    let should_emit = last_emit_pct != Some(pct)
+                        || last_emit_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(120));
+                    if should_emit {
+                        last_emit_pct = Some(pct);
+                        last_emit_at = Some(Instant::now());
+                        on_progress(msg, Some(frac));
+                    }
+                }
+                if record_last {
+                    last_line = trimmed.to_owned();
+                }
+            };
+
             loop {
-                raw.clear();
-                match reader.read_until(b'\r', &mut raw) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let text = String::from_utf8_lossy(&raw);
-                        for segment in text.split('\n') {
-                            let trimmed = segment.trim();
-                            if trimmed.is_empty() {
-                                continue;
+                match pipe.read(&mut buf) {
+                    Ok(0) => {
+                        if !pending.is_empty() {
+                            handle_line(&pending, true);
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        pending.push_str(&chunk);
+                        while let Some(pos) = pending.find(['\r', '\n']) {
+                            let line: String = pending.drain(..pos).collect();
+                            pending.drain(..1);
+                            if !line.is_empty() {
+                                handle_line(&line, true);
                             }
-                            if trimmed.contains("401")
-                                || trimmed.contains("403")
-                                || trimmed.contains("Gated")
-                            {
-                                saw_auth_err = true;
-                            }
-                            if let Some(frac) = parse_cli_progress_percent(trimmed) {
-                                let pct = (frac * 100.0).round() as u32;
-                                on_progress(format!("Downloading {display} ({pct}%)"), Some(frac));
-                            }
-                            last_line = trimmed.to_owned();
+                        }
+                        // tqdm writes `\r<bar>` without a trailing `\r`/`\n` until the next tick;
+                        // parse the live buffered fragment immediately so progress never lags.
+                        if pending.contains('|') && pending != last_live_probe {
+                            last_live_probe.clone_from(&pending);
+                            handle_line(&pending, false);
+                        }
+                        if pending.len() > 8192 {
+                            pending.clear();
                         }
                     }
                     Err(_) => break,
@@ -1167,6 +1367,49 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(parse_cli_progress_percent("no percent here"), None);
+    }
+
+    #[test]
+    fn cli_progress_tracker_handles_xet_dual_bars_ansi_and_ignores_file_count_jumps() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b[AReconstructing:  12%|█▏  | 4.21GB / 35.2GB"),
+            "Reconstructing:  12%|█▏  | 4.21GB / 35.2GB"
+        );
+        assert_eq!(parse_human_bytes("4.21GB"), Some(4_210_000_000));
+        assert_eq!(parse_human_bytes("512MB"), Some(512_000_000));
+        assert_eq!(parse_human_bytes("125MB/s"), None);
+
+        let mut tracker = CliProgressTracker::new(
+            "Huihui-Qwen4-35B-A3B-abliterated-GGUF · UD-Q4_K_M".to_owned(),
+            Some(35_200_000_000),
+        );
+
+        // File-count bar (50% after 2 KB config.json finishes) must NOT jump the bar prematurely!
+        assert_eq!(
+            tracker.feed_line("Fetching 2 files:  50%|█████     | 1/2 [00:00<00:00, 39.35it/s]"),
+            None
+        );
+
+        // Xet `Downloading bytes` transfer bar (no `%`) estimates live progress & shows bytes + speed.
+        let (msg1, frac1) = tracker
+            .feed_line("\x1b[ADownloading bytes: ██████▌   | 5.10GB   125MB/s")
+            .unwrap();
+        assert!(msg1.contains("5.10GB"));
+        assert!(msg1.contains("125MB/s"));
+        assert!((frac1 - (5.10 / 35.2)).abs() < 0.01);
+
+        // Initial `Reconstructing: 0%` must NOT regress the bar back to 0% behind transfer progress.
+        let (_, frac2) = tracker
+            .feed_line("Reconstructing:   0%|          | 0.00B / 35.2GB")
+            .unwrap();
+        assert!((frac2 - frac1).abs() < 0.001);
+
+        // Once `Reconstructing` advances past transfer estimate, its exact % & stats take over.
+        let (msg3, frac3) = tracker
+            .feed_line("Reconstructing:  42%|████▏     | 14.8GB / 35.2GB   132MB/s")
+            .unwrap();
+        assert!(msg3.contains("14.8GB / 35.2GB"));
+        assert_eq!(frac3, 0.42);
     }
 
     #[test]
