@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Self-Contained Output Provenance Vault (`.provenance/`) & Asset Recovery on Restore:**
+  - Every generated output now archives deduplicated SHA-256 backups of all contributing reference assets, upstream outputs, and external prompt files inside `<project>/.provenance/` (off the UI thread during local and LAN execution) and records them on `OutputRecord::provenance_blobs`.
+  - Restoring a work item (**Restore Single Work Item** or **Restore Entire Chain**) automatically recovers deleted reference assets, upstream outputs (restored into `assets/` if deleted from `outputs/`), and prompt files—reusing identical files when present and allocating a non-colliding `*_restored` copy if a different file now occupies the original name.
+  - Deleting an output or clearing outputs automatically prunes unreferenced `.provenance/` blobs to reclaim disk space, and `.ligma-bundle` project exports include live provenance blobs so imported bundles remain 100% restorable across machines.
 - **Workspace Tree Keyboard Navigation (`Up` / `Down` / `Left` / `Right` / `Home` / `End`):**
   - Added full arrow-key navigation across `System Config`, `WORK ITEMS` (headers, work items, prompts, collapsible Prompt Expansion, tuning, references, collapsible Audio sub-sections, and work-item outputs), `PROMPTS`, `ASSETS`, and `OUTPUTS`, with automatic scroll-into-view and distinct focus highlights.
   - Collapsed sections and work items stay collapsed on `Up`/`Down` (expand with `Right`, collapse or jump to parent with `Left`), stepping onto a work item header or output previews it while respecting the global **Preview: On/Off** toggle (and discarding stale out-of-order async preview loads), and arrow keys never hijack focused text editors, inline renames, dropdowns, modals, or sidebar drawers.

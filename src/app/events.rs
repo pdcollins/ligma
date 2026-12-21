@@ -812,6 +812,7 @@ impl State {
                         elapsed_ms,
                         produced_item,
                         upstream_items,
+                        provenance_blobs,
                     } => {
                         let already_counted = matches!(
                             self.work_item_states.get(&work_item_id),
@@ -827,11 +828,12 @@ impl State {
                             },
                         );
                         if !skipped && let Some(handle) = self.active_project.as_mut() {
-                            handle.project.record_output(
+                            handle.project.record_output_with_provenance(
                                 output_path.clone(),
                                 size_bytes,
                                 *produced_item,
                                 upstream_items,
+                                provenance_blobs,
                             );
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);

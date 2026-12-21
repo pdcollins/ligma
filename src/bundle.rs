@@ -334,6 +334,17 @@ pub fn pack_project_bundle(
     collect_relative_files_in_dir(project_root, &project.prompts_dir, &mut rel_paths);
     if include_outputs {
         collect_relative_files_in_dir(project_root, &project.output_dir, &mut rel_paths);
+        // Include live content-addressed provenance blobs so restored outputs remain
+        // 100% self-contained on any machine even if source assets were deleted before export.
+        for rec in &project.output_history {
+            for blob in &rec.provenance_blobs {
+                if validate_bundle_rel_path(&blob.blob_path).is_ok()
+                    && project_root.join(&blob.blob_path).is_file()
+                {
+                    rel_paths.insert(blob.blob_path.clone());
+                }
+            }
+        }
     }
 
     let mut entries = Vec::with_capacity(rel_paths.len());
@@ -681,6 +692,58 @@ mod tests {
 
         let err = unpack_project_bundle(&bundle_path, &dst).unwrap_err();
         assert!(matches!(err, BundleError::ChecksumMismatch { .. }));
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn project_bundle_preserves_provenance_blobs_for_restore_after_asset_delete() {
+        let src = temp_dir("prov-bundle-src");
+        let dst = temp_dir("prov-bundle-dst");
+
+        let mut handle = Project::create(&src.join("proj"), "Portable Restore".to_owned()).unwrap();
+        fs::write(handle.root.join("assets/ref.png"), b"SAVED-REF-BYTES").unwrap();
+        fs::write(handle.root.join("outputs/out.png"), b"OUT-BYTES").unwrap();
+
+        let mut wi = crate::project::WorkItem::new_image("img-1", "Styled Shot");
+        wi.output_path = "outputs/out.png".to_owned();
+        wi.inputs.push(crate::project::WorkInput::AssetFile {
+            path: "assets/ref.png".to_owned(),
+            role: crate::project::InputRole::Reference,
+        });
+        let blobs = crate::project::archive_provenance_inputs(
+            &handle.root,
+            &[("assets/ref.png".to_owned(), None)],
+        );
+        let rec = handle.project.record_output_with_provenance(
+            "outputs/out.png".to_owned(),
+            9,
+            wi,
+            Vec::new(),
+            blobs,
+        );
+
+        // Delete the asset & work item BEFORE exporting the bundle.
+        fs::remove_file(handle.root.join("assets/ref.png")).unwrap();
+        handle.project.work_items.clear();
+        handle.project.save(&handle.root).unwrap();
+
+        let bundle_path = src.join("portable.ligma-bundle");
+        pack_project_bundle(&handle.root, &handle.project, &bundle_path, true).unwrap();
+
+        let mut imported = unpack_project_bundle(&bundle_path, &dst).unwrap();
+        assert!(!imported.root.join("assets/ref.png").exists());
+
+        let outcome = imported
+            .project
+            .restore_single_work_item_from_record(&rec.id, Some(&imported.root))
+            .unwrap();
+        assert_eq!(outcome.restored_files, vec!["assets/ref.png".to_owned()]);
+        assert_eq!(
+            fs::read(imported.root.join("assets/ref.png")).unwrap(),
+            b"SAVED-REF-BYTES"
+        );
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);

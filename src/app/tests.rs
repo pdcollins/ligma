@@ -3153,6 +3153,7 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
                 elapsed_ms: 500,
                 produced_item: Box::new(produced),
                 upstream_items: Vec::new(),
+                provenance_blobs: Vec::new(),
             },
         });
     }

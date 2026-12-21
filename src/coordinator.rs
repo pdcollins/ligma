@@ -534,6 +534,7 @@ impl JobCoordinator {
                                 elapsed_ms,
                                 produced_item,
                                 upstream_items,
+                                ..
                             } => {
                                 rec.item_states.insert(
                                     work_item_id.clone(),

@@ -850,28 +850,42 @@ impl State {
             handle
                 .project
                 .restore_single_work_item_from_record(&record_id, Some(&root))
-                .map(|id| vec![id])
         } else {
-            handle.project.restore_from_output_record(&record_id)
+            handle
+                .project
+                .restore_from_output_record(&record_id, Some(&root))
         };
         match res {
-            Ok(restored_ids) => {
-                let count = restored_ids.len();
-                for id in &restored_ids {
+            Ok(outcome) => {
+                let count = outcome.restored_work_item_ids.len();
+                for id in &outcome.restored_work_item_ids {
                     self.expanded_items.insert(id.clone());
                 }
-                if let Some(target_id) = restored_ids.last().cloned() {
+                if let Some(target_id) = outcome.restored_work_item_ids.last().cloned() {
                     self.select_tree_node(TreeSelection::WorkItemConfig(target_id));
                 }
-                self.status_text = if single_item {
+                let restored_assets = outcome.restored_files.len();
+                let mut status = if single_item {
                     "Restored single work item with original input references".to_owned()
                 } else if count == 1 {
                     "Restored 1 work item from output snapshot".to_owned()
                 } else {
                     format!("Restored {count} chained work items from output snapshot")
                 };
+                if restored_assets > 0 {
+                    status.push_str(&format!(
+                        " (recovered {restored_assets} deleted reference file(s))"
+                    ));
+                }
+                if !outcome.missing_files.is_empty() {
+                    status.push_str(&format!(" — missing: {}", outcome.missing_files.join(", ")));
+                }
+                self.status_text = status;
                 self.mark_project_dirty();
                 self.spawn_save_project();
+                if restored_assets > 0 {
+                    self.spawn_scan_project_files();
+                }
             }
             Err(err) => {
                 self.status_text = format!("Restore failed: {err}");
@@ -1069,9 +1083,14 @@ impl State {
             self.status_text = format!("Failed to delete output {rel_path}: {err}");
             return;
         }
-        // Remove matching OutputRecord(s) from history.
+        // Remove matching OutputRecord(s) from history and prune unreferenced provenance blobs.
         handle.project.output_history.retain(|r| {
             r.path != rel_path && output_record_id.as_deref().is_none_or(|oid| r.id != oid)
+        });
+        let prune_root = handle.root.clone();
+        let prune_history = handle.project.output_history.clone();
+        let _ = rune::task::spawn("prune-provenance-blobs", move || {
+            let _ = project::prune_unreferenced_provenance_blobs(&prune_root, &prune_history);
         });
         self.preview_image_lru.retain(|e| e.abs_path != abs);
         if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {

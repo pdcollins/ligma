@@ -2065,6 +2065,29 @@ pub fn variation_output_path(base_output_path: &str, seed: u64) -> String {
     }
 }
 
+pub const PROVENANCE_DIR: &str = ".provenance";
+
+/// Content-addressed backup of an input file (reference asset, upstream output, or prompt file)
+/// captured when an output was produced so restoring from that output always recovers all
+/// inputs even if the original asset or upstream output was later deleted or replaced.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProvenanceBlob {
+    pub original_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_record_id: Option<String>,
+    pub blob_path: String,
+    pub size_bytes: u64,
+}
+
+/// Summary returned when restoring work item(s) from an `OutputRecord`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    pub restored_work_item_ids: Vec<String>,
+    pub restored_files: Vec<String>,
+    pub missing_files: Vec<String>,
+}
+
 /// Immutable provenance bundle recorded alongside every generated output file.
 /// Anchored by immutable UUIDs (`id`, `work_item_id`) so the user can freely rename
 /// the output file (`path`) or modify/delete the original work item without losing
@@ -2081,6 +2104,8 @@ pub struct OutputRecord {
     pub work_item_snapshot: WorkItem,
     pub upstream_snapshots: Vec<WorkItem>,
     pub system_snapshot: Option<SystemConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance_blobs: Vec<ProvenanceBlob>,
 }
 
 impl Default for OutputRecord {
@@ -2095,6 +2120,7 @@ impl Default for OutputRecord {
             work_item_snapshot: WorkItem::default(),
             upstream_snapshots: Vec::new(),
             system_snapshot: None,
+            provenance_blobs: Vec::new(),
         }
     }
 }
@@ -2361,14 +2387,14 @@ impl Project {
     }
 
     /// Restores ONLY the target work item from `record_id` (without recreating upstream work
-    /// items). Any `WorkInput::WorkItemOutput` references are resolved to the concrete
-    /// `OutputRef` (if a matching historical output record exists) or `AssetFile` path from
-    /// when the item was generated.
+    /// items). Any `WorkInput::WorkItemOutput` or `WorkInput::OutputRef` references whose files
+    /// are still retained stay linked as `OutputRef`; any deleted/replaced assets, upstream
+    /// outputs, or prompt files are recovered from `record.provenance_blobs` into the project.
     pub fn restore_single_work_item_from_record(
         &mut self,
         record_id: &str,
         project_root: Option<&Path>,
-    ) -> Result<String, String> {
+    ) -> Result<RestoreOutcome, String> {
         let record = self
             .output_history
             .iter()
@@ -2376,7 +2402,7 @@ impl Project {
             .cloned()
             .ok_or_else(|| format!("Output record `{record_id}` not found"))?;
 
-        let mut item = record.work_item_snapshot;
+        let mut item = record.work_item_snapshot.clone();
         let final_id = self.next_work_item_id("wi");
         let ext = Path::new(&item.output_path)
             .extension()
@@ -2425,17 +2451,42 @@ impl Project {
         item.name = unique_name;
         item.output_path = unique_path;
 
-        // Resolve upstream WorkItemOutput inputs (video/image and audio) to concrete files/outputs.
-        let resolve_inputs_for_single = |inputs: Vec<WorkInput>| -> Vec<WorkInput> {
+        let mut outcome = RestoreOutcome {
+            restored_work_item_ids: vec![final_id],
+            restored_files: Vec::new(),
+            missing_files: Vec::new(),
+        };
+
+        let resolve_inputs_for_single = |inputs: Vec<WorkInput>,
+                                         output_history: &[OutputRecord],
+                                         work_items: &[WorkItem],
+                                         assets_dir: &str,
+                                         outcome: &mut RestoreOutcome|
+         -> Vec<WorkInput> {
             let mut out = Vec::with_capacity(inputs.len());
             for inp in inputs {
                 match inp {
                     WorkInput::WorkItemOutput { work_item_id, role } => {
-                        if let Some(up_rec) = self
-                            .output_history
+                        let existing_rec = output_history
                             .iter()
-                            .find(|r| r.work_item_id == work_item_id)
-                        {
+                            .find(|r| {
+                                r.work_item_id == work_item_id
+                                    && project_root.is_none_or(|root| root.join(&r.path).is_file())
+                            })
+                            .or_else(|| {
+                                record
+                                    .upstream_snapshots
+                                    .iter()
+                                    .find(|u| u.id == work_item_id)
+                                    .and_then(|up_snap| {
+                                        output_history.iter().find(|r| {
+                                            r.path == up_snap.output_path
+                                                && project_root
+                                                    .is_none_or(|root| root.join(&r.path).is_file())
+                                        })
+                                    })
+                            });
+                        if let Some(up_rec) = existing_rec {
                             out.push(WorkInput::OutputRef {
                                 output_id: up_rec.id.clone(),
                                 role,
@@ -2445,35 +2496,104 @@ impl Project {
                             .iter()
                             .find(|u| u.id == work_item_id)
                         {
-                            if let Some(up_rec) = self
-                                .output_history
-                                .iter()
-                                .find(|r| r.path == up_snap.output_path)
-                            {
-                                out.push(WorkInput::OutputRef {
-                                    output_id: up_rec.id.clone(),
-                                    role,
-                                });
-                            } else {
-                                out.push(WorkInput::AssetFile {
-                                    path: up_snap.output_path.clone(),
-                                    role,
-                                });
-                            }
-                        } else if self.work_items.iter().any(|w| w.id == work_item_id) {
+                            let restored_path = recover_input_path_from_provenance(
+                                project_root,
+                                assets_dir,
+                                &record.provenance_blobs,
+                                &up_snap.output_path,
+                                None,
+                                true,
+                                outcome,
+                            );
+                            out.push(WorkInput::AssetFile {
+                                path: restored_path,
+                                role,
+                            });
+                        } else if work_items.iter().any(|w| w.id == work_item_id) {
                             out.push(WorkInput::WorkItemOutput { work_item_id, role });
                         }
                     }
-                    other => out.push(other),
+                    WorkInput::OutputRef { output_id, role } => {
+                        let still_present = output_history
+                            .iter()
+                            .find(|r| r.id == output_id)
+                            .is_some_and(|r| {
+                                project_root.is_none_or(|root| root.join(&r.path).is_file())
+                            });
+                        if still_present {
+                            out.push(WorkInput::OutputRef { output_id, role });
+                        } else if let Some(blob) = record
+                            .provenance_blobs
+                            .iter()
+                            .find(|b| b.output_record_id.as_deref() == Some(output_id.as_str()))
+                        {
+                            let restored_path = recover_input_path_from_provenance(
+                                project_root,
+                                assets_dir,
+                                &record.provenance_blobs,
+                                &blob.original_path,
+                                Some(output_id.as_str()),
+                                true,
+                                outcome,
+                            );
+                            out.push(WorkInput::AssetFile {
+                                path: restored_path,
+                                role,
+                            });
+                        } else {
+                            outcome.missing_files.push(format!("output ({output_id})"));
+                            out.push(WorkInput::OutputRef { output_id, role });
+                        }
+                    }
+                    WorkInput::AssetFile { path, role } => {
+                        let restored_path = recover_input_path_from_provenance(
+                            project_root,
+                            assets_dir,
+                            &record.provenance_blobs,
+                            &path,
+                            None,
+                            false,
+                            outcome,
+                        );
+                        out.push(WorkInput::AssetFile {
+                            path: restored_path,
+                            role,
+                        });
+                    }
                 }
             }
             out
         };
-        item.inputs = resolve_inputs_for_single(item.inputs);
-        item.audio.inputs = resolve_inputs_for_single(item.audio.inputs);
+
+        item.inputs = resolve_inputs_for_single(
+            item.inputs,
+            &self.output_history,
+            &self.work_items,
+            &self.assets_dir,
+            &mut outcome,
+        );
+        item.audio.inputs = resolve_inputs_for_single(
+            item.audio.inputs,
+            &self.output_history,
+            &self.work_items,
+            &self.assets_dir,
+            &mut outcome,
+        );
+        if let Some(pf) = item.prompt_file.clone() {
+            let restored_pf = recover_input_path_from_provenance(
+                project_root,
+                &self.assets_dir,
+                &record.provenance_blobs,
+                &pf,
+                None,
+                false,
+                &mut outcome,
+            );
+            item.prompt_file = Some(restored_pf);
+        }
 
         self.work_items.push(item);
-        Ok(final_id)
+        Ok(outcome)
     }
 
     pub fn next_output_record_id(&self) -> String {
@@ -2494,6 +2614,25 @@ impl Project {
         produced_item: WorkItem,
         upstream_items: Vec<WorkItem>,
     ) -> OutputRecord {
+        self.record_output_with_provenance(
+            output_path,
+            size_bytes,
+            produced_item,
+            upstream_items,
+            Vec::new(),
+        )
+    }
+
+    /// Appends an immutable `OutputRecord` provenance bundle alongside content-addressed
+    /// `ProvenanceBlob` backups of every input file used to generate the output.
+    pub fn record_output_with_provenance(
+        &mut self,
+        output_path: String,
+        size_bytes: u64,
+        produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+        provenance_blobs: Vec<ProvenanceBlob>,
+    ) -> OutputRecord {
         let created_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -2508,6 +2647,7 @@ impl Project {
             work_item_snapshot: produced_item,
             upstream_snapshots: upstream_items,
             system_snapshot: Some(self.system.clone()),
+            provenance_blobs,
         };
         // Keep newest first in `output_history` so the Outputs list shows latest creations at top.
         self.output_history.insert(0, record.clone());
@@ -2529,10 +2669,14 @@ impl Project {
     }
 
     /// Restores the work item (and any upstream work items in its immutable provenance bundle)
-    /// as brand-new work items with fresh UUIDs, remapping internal `WorkItemOutput` links so
-    /// the restored chain stays cleanly wired without mutating existing work items.
-    /// Returns the UUIDs of the newly created work items (target item last).
-    pub fn restore_from_output_record(&mut self, record_id: &str) -> Result<Vec<String>, String> {
+    /// as brand-new work items with fresh UUIDs, remapping internal `WorkItemOutput` links and
+    /// recovering any deleted/replaced assets, external `OutputRef` inputs, or prompt files
+    /// from `record.provenance_blobs`.
+    pub fn restore_from_output_record(
+        &mut self,
+        record_id: &str,
+        project_root: Option<&Path>,
+    ) -> Result<RestoreOutcome, String> {
         let record = self
             .output_history
             .iter()
@@ -2540,11 +2684,15 @@ impl Project {
             .cloned()
             .ok_or_else(|| format!("Output record `{record_id}` not found"))?;
 
-        let mut snapshots = record.upstream_snapshots;
-        snapshots.push(record.work_item_snapshot);
+        let mut snapshots = record.upstream_snapshots.clone();
+        snapshots.push(record.work_item_snapshot.clone());
 
         let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
-        let mut restored_ids = Vec::with_capacity(snapshots.len());
+        let mut outcome = RestoreOutcome {
+            restored_work_item_ids: Vec::with_capacity(snapshots.len()),
+            restored_files: Vec::new(),
+            missing_files: Vec::new(),
+        };
 
         for mut item in snapshots {
             let old_id = item.id.clone();
@@ -2572,7 +2720,7 @@ impl Project {
                 .iter()
                 .any(|w| w.name.eq_ignore_ascii_case(&base_name))
             {
-                self.next_unique_work_item_name_and_path(None, &base_name, &ext)
+                self.next_unique_work_item_name_and_path(project_root, &base_name, &ext)
             } else {
                 let slug = sanitize_name_for_output(&base_name, &final_id);
                 let desired = format!("{}/{slug}.{ext}", self.output_dir);
@@ -2584,8 +2732,10 @@ impl Project {
                         .work_items
                         .iter()
                         .any(|w| w.output_path.eq_ignore_ascii_case(&desired))
+                    || project_root.is_some_and(|root| root.join(&desired).exists())
                 {
-                    let (_, p) = self.next_unique_work_item_name_and_path(None, &base_name, &ext);
+                    let (_, p) =
+                        self.next_unique_work_item_name_and_path(project_root, &base_name, &ext);
                     p
                 } else {
                     desired
@@ -2598,20 +2748,110 @@ impl Project {
             item.name = unique_name;
             item.output_path = unique_path;
 
-            // Remap upstream WorkItemOutput references (primary & audio) to newly restored UUIDs.
-            for inp in item.inputs.iter_mut().chain(item.audio.inputs.iter_mut()) {
-                if let WorkInput::WorkItemOutput { work_item_id, .. } = inp
-                    && let Some(mapped) = id_remap.get(work_item_id.as_str())
-                {
-                    *work_item_id = mapped.clone();
+            // Remap upstream WorkItemOutput links and restore any deleted assets / OutputRef files.
+            let remap_inputs = |inputs: Vec<WorkInput>,
+                                id_remap: &BTreeMap<String, String>,
+                                output_history: &[OutputRecord],
+                                assets_dir: &str,
+                                outcome: &mut RestoreOutcome|
+             -> Vec<WorkInput> {
+                let mut out = Vec::with_capacity(inputs.len());
+                for inp in inputs {
+                    match inp {
+                        WorkInput::WorkItemOutput { work_item_id, role } => {
+                            let mapped = id_remap
+                                .get(work_item_id.as_str())
+                                .cloned()
+                                .unwrap_or(work_item_id);
+                            out.push(WorkInput::WorkItemOutput {
+                                work_item_id: mapped,
+                                role,
+                            });
+                        }
+                        WorkInput::AssetFile { path, role } => {
+                            let restored_path = recover_input_path_from_provenance(
+                                project_root,
+                                assets_dir,
+                                &record.provenance_blobs,
+                                &path,
+                                None,
+                                false,
+                                outcome,
+                            );
+                            out.push(WorkInput::AssetFile {
+                                path: restored_path,
+                                role,
+                            });
+                        }
+                        WorkInput::OutputRef { output_id, role } => {
+                            let still_present = output_history
+                                .iter()
+                                .find(|r| r.id == output_id)
+                                .is_some_and(|r| {
+                                    project_root.is_none_or(|root| root.join(&r.path).is_file())
+                                });
+                            if still_present {
+                                out.push(WorkInput::OutputRef { output_id, role });
+                            } else if let Some(blob) = record
+                                .provenance_blobs
+                                .iter()
+                                .find(|b| b.output_record_id.as_deref() == Some(output_id.as_str()))
+                            {
+                                let restored_path = recover_input_path_from_provenance(
+                                    project_root,
+                                    assets_dir,
+                                    &record.provenance_blobs,
+                                    &blob.original_path,
+                                    Some(output_id.as_str()),
+                                    true,
+                                    outcome,
+                                );
+                                out.push(WorkInput::AssetFile {
+                                    path: restored_path,
+                                    role,
+                                });
+                            } else {
+                                outcome.missing_files.push(format!("output ({output_id})"));
+                                out.push(WorkInput::OutputRef { output_id, role });
+                            }
+                        }
+                    }
                 }
+                out
+            };
+
+            item.inputs = remap_inputs(
+                item.inputs,
+                &id_remap,
+                &self.output_history,
+                &self.assets_dir,
+                &mut outcome,
+            );
+            item.audio.inputs = remap_inputs(
+                item.audio.inputs,
+                &id_remap,
+                &self.output_history,
+                &self.assets_dir,
+                &mut outcome,
+            );
+            if let Some(pf) = item.prompt_file.clone() {
+                let restored_pf = recover_input_path_from_provenance(
+                    project_root,
+                    &self.assets_dir,
+                    &record.provenance_blobs,
+                    &pf,
+                    None,
+                    false,
+                    &mut outcome,
+                );
+                item.prompt_file = Some(restored_pf);
             }
 
             self.work_items.push(item);
-            restored_ids.push(final_id);
+            outcome.restored_work_item_ids.push(final_id);
         }
 
-        Ok(restored_ids)
+        Ok(outcome)
     }
 
     /// Renames an output file on disk (keeping it in the same directory and preserving its
@@ -2712,6 +2952,16 @@ impl Project {
         }
         for rec in &self.output_history {
             validate_relative_path("output_history.path", &rec.path)?;
+            for blob in &rec.provenance_blobs {
+                validate_relative_path(
+                    "output_history.provenance_blobs.original_path",
+                    &blob.original_path,
+                )?;
+                validate_relative_path(
+                    "output_history.provenance_blobs.blob_path",
+                    &blob.blob_path,
+                )?;
+            }
         }
         let mut seen_ids = HashSet::new();
         for item in &self.work_items {
@@ -2965,27 +3215,269 @@ pub fn import_asset_file(
     Ok(format!("{assets_dir}/{dest_name}"))
 }
 
-/// Removes all files and subdirectories inside `<project_root>/<output_dir>/` while keeping
-/// the `output_dir` folder itself intact. Returns the number of deleted files.
+/// Removes all files and subdirectories inside `<project_root>/<output_dir>/` (as well as
+/// `<project_root>/.provenance/` since all output history is cleared) while keeping the
+/// `output_dir` folder itself intact. Returns the number of deleted output files.
 pub fn clear_outputs_on_disk(project_root: &Path, output_dir: &str) -> Result<usize, io::Error> {
     let base = project_root.join(output_dir);
-    if !base.exists() {
-        return Ok(0);
-    }
     let mut removed = 0usize;
-    for entry in fs::read_dir(&base)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_dir() {
-            removed += count_files_recursive(&p);
-            fs::remove_dir_all(&p)?;
-        } else if p.is_file() || fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            fs::remove_file(&p)?;
-            removed += 1;
+    if base.exists() {
+        for entry in fs::read_dir(&base)? {
+            let entry = entry?;
+            let p = entry.path();
+            if p.is_dir() {
+                removed += count_files_recursive(&p);
+                fs::remove_dir_all(&p)?;
+            } else if p.is_file()
+                || fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                fs::remove_file(&p)?;
+                removed += 1;
+            }
         }
     }
+    let prov_dir = project_root.join(PROVENANCE_DIR);
+    if prov_dir.is_dir() {
+        let _ = fs::remove_dir_all(&prov_dir);
+    }
     Ok(removed)
+}
+
+/// Copies a single project-relative file into the content-addressed `<project_root>/.provenance/`
+/// vault (keyed by SHA-256 + extension) if not already archived, returning its `ProvenanceBlob`.
+pub fn archive_file_to_provenance(
+    project_root: &Path,
+    rel_path: &str,
+    output_record_id: Option<String>,
+) -> io::Result<Option<ProvenanceBlob>> {
+    if validate_relative_path("provenance_source", rel_path).is_err() {
+        return Ok(None);
+    }
+    let abs = project_root.join(rel_path);
+    if !abs.is_file() {
+        return Ok(None);
+    }
+    let (hex, size_bytes) = crate::hf::auth::sha256_file_hex(&abs)?;
+    let ext: String = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let blob_rel = if ext.is_empty() {
+        format!("{PROVENANCE_DIR}/{hex}")
+    } else {
+        format!("{PROVENANCE_DIR}/{hex}.{ext}")
+    };
+    let blob_abs = project_root.join(&blob_rel);
+    if !blob_abs.is_file() {
+        let prov_dir = project_root.join(PROVENANCE_DIR);
+        fs::create_dir_all(&prov_dir)?;
+        let tmp_abs = prov_dir.join(format!(".tmp-{}-{hex}", std::process::id()));
+        if let Err(err) = fs::copy(&abs, &tmp_abs) {
+            let _ = fs::remove_file(&tmp_abs);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_abs, &blob_abs) {
+            let _ = fs::remove_file(&tmp_abs);
+            if !blob_abs.is_file() {
+                return Err(err);
+            }
+        }
+    }
+    Ok(Some(ProvenanceBlob {
+        original_path: rel_path.to_owned(),
+        output_record_id,
+        blob_path: blob_rel,
+        size_bytes,
+    }))
+}
+
+/// Archives all unique `(rel_path, optional_output_record_id)` input files into `.provenance/`.
+/// Safe to call on a background worker thread; unreadable or missing files are skipped gracefully.
+pub fn archive_provenance_inputs(
+    project_root: &Path,
+    sources: &[(String, Option<String>)],
+) -> Vec<ProvenanceBlob> {
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+    let mut blobs = Vec::new();
+    for (rel, rec_id) in sources {
+        if rel.trim().is_empty() || !seen.insert((rel.clone(), rec_id.clone())) {
+            continue;
+        }
+        if let Ok(Some(blob)) = archive_file_to_provenance(project_root, rel, rec_id.clone()) {
+            blobs.push(blob);
+        }
+    }
+    blobs
+}
+
+/// Deletes any files in `<project_root>/.provenance/` that are no longer referenced by any
+/// `OutputRecord` in `output_history`, removing `.provenance/` itself when empty.
+pub fn prune_unreferenced_provenance_blobs(
+    project_root: &Path,
+    output_history: &[OutputRecord],
+) -> usize {
+    let prov_dir = project_root.join(PROVENANCE_DIR);
+    if !prov_dir.is_dir() {
+        return 0;
+    }
+    let live: HashSet<&str> = output_history
+        .iter()
+        .flat_map(|r| r.provenance_blobs.iter().map(|b| b.blob_path.as_str()))
+        .collect();
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(&prov_dir) else {
+        return 0;
+    };
+    let mut remaining = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let rel = format!("{PROVENANCE_DIR}/{fname}");
+        if path.is_file() && !live.contains(rel.as_str()) {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            } else {
+                remaining += 1;
+            }
+        } else {
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
+        let _ = fs::remove_dir(&prov_dir);
+    }
+    removed
+}
+
+fn recover_input_path_from_provenance(
+    project_root: Option<&Path>,
+    assets_dir: &str,
+    blobs: &[ProvenanceBlob],
+    original_path: &str,
+    output_record_id: Option<&str>,
+    place_in_assets: bool,
+    outcome: &mut RestoreOutcome,
+) -> String {
+    let Some(root) = project_root else {
+        return original_path.to_owned();
+    };
+    let matching_blob = output_record_id
+        .and_then(|oid| {
+            blobs
+                .iter()
+                .find(|b| b.output_record_id.as_deref() == Some(oid))
+        })
+        .or_else(|| blobs.iter().find(|b| b.original_path == original_path));
+
+    let desired_rel = if place_in_assets {
+        let fname = Path::new(original_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("restored_input");
+        format!("{assets_dir}/{fname}")
+    } else {
+        original_path.to_owned()
+    };
+
+    let Some(blob) = matching_blob else {
+        if !root.join(&desired_rel).is_file() && !root.join(original_path).is_file() {
+            outcome.missing_files.push(original_path.to_owned());
+        }
+        return original_path.to_owned();
+    };
+
+    let blob_abs = root.join(&blob.blob_path);
+    if !blob_abs.is_file() {
+        if !root.join(&desired_rel).is_file() && !root.join(original_path).is_file() {
+            outcome.missing_files.push(original_path.to_owned());
+        }
+        return original_path.to_owned();
+    }
+
+    let blob_hash = crate::hf::auth::sha256_file_hex(&blob_abs)
+        .ok()
+        .map(|(h, _)| h);
+
+    let dest_abs = root.join(&desired_rel);
+    if !dest_abs.exists() {
+        if let Some(parent) = dest_abs.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::copy(&blob_abs, &dest_abs).is_ok() {
+            outcome.restored_files.push(desired_rel.clone());
+            return desired_rel;
+        }
+        outcome.missing_files.push(original_path.to_owned());
+        return desired_rel;
+    }
+
+    // Destination path already exists: reuse it when content matches, or allocate a
+    // non-colliding `*_restored` sibling when the user replaced that filename with new content.
+    if let Some(ref expected_hex) = blob_hash
+        && crate::hf::auth::sha256_file_hex(&dest_abs)
+            .ok()
+            .is_some_and(|(h, _)| &h == expected_hex)
+    {
+        return desired_rel;
+    }
+
+    let rel_p = Path::new(&desired_rel);
+    let parent = rel_p
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let stem = rel_p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("restored");
+    let ext = rel_p.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    for n in 1..100_000 {
+        let suffix = if n == 1 {
+            "_restored".to_owned()
+        } else {
+            format!("_restored_{n}")
+        };
+        let fname = if ext.is_empty() {
+            format!("{stem}{suffix}")
+        } else {
+            format!("{stem}{suffix}.{ext}")
+        };
+        let cand_rel = if parent.is_empty() {
+            fname
+        } else {
+            format!("{parent}/{fname}")
+        };
+        let cand_abs = root.join(&cand_rel);
+        if !cand_abs.exists() {
+            if let Some(p) = cand_abs.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            if fs::copy(&blob_abs, &cand_abs).is_ok() {
+                outcome.restored_files.push(cand_rel.clone());
+                return cand_rel;
+            }
+            break;
+        }
+        if let Some(ref expected_hex) = blob_hash
+            && crate::hf::auth::sha256_file_hex(&cand_abs)
+                .ok()
+                .is_some_and(|(h, _)| &h == expected_hex)
+        {
+            return cand_rel;
+        }
+    }
+
+    outcome.missing_files.push(original_path.to_owned());
+    desired_rel
 }
 
 fn count_files_recursive(dir: &Path) -> usize {
@@ -3175,19 +3667,22 @@ mod tests {
 
         // Mutate original work item, then restore from OutputRecord -> gets fresh IDs & remapped chain.
         handle.project.work_items[0].prompt = "Modified prompt".to_owned();
-        let restored = handle.project.restore_from_output_record(&rec.id).unwrap();
-        assert_eq!(restored.len(), 2);
+        let restored = handle
+            .project
+            .restore_from_output_record(&rec.id, Some(&dir))
+            .unwrap();
+        assert_eq!(restored.restored_work_item_ids.len(), 2);
         let restored_img = handle
             .project
             .work_items
             .iter()
-            .find(|w| w.id == restored[0])
+            .find(|w| w.id == restored.restored_work_item_ids[0])
             .unwrap();
         let restored_vid = handle
             .project
             .work_items
             .iter()
-            .find(|w| w.id == restored[1])
+            .find(|w| w.id == restored.restored_work_item_ids[1])
             .unwrap();
         assert_eq!(restored_img.prompt, "Original hero prompt");
         assert_eq!(
@@ -3268,6 +3763,7 @@ mod tests {
         assert!(handle.project.dependent_work_items("cat-1").is_empty());
 
         // Record outputs and test single-item restore (resolves upstream to OutputRef).
+        fs::write(dir.join("outputs/hero.png"), b"hero-bytes").unwrap();
         let img_rec = handle.project.record_output(
             "outputs/hero.png".to_owned(),
             100,
@@ -3282,13 +3778,13 @@ mod tests {
         );
         handle.project.work_items.clear();
 
-        let single_id = handle
+        let outcome = handle
             .project
             .restore_single_work_item_from_record(&vid_rec.id, Some(&dir))
             .unwrap();
         assert_eq!(handle.project.work_items.len(), 1);
         let restored = &handle.project.work_items[0];
-        assert_eq!(restored.id, single_id);
+        assert_eq!(restored.id, outcome.restored_work_item_ids[0]);
         assert_eq!(
             restored.inputs,
             vec![WorkInput::OutputRef {
@@ -3296,6 +3792,160 @@ mod tests {
                 role: InputRole::FirstFrame,
             }]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provenance_vault_restores_deleted_assets_replaced_assets_deleted_upstream_outputs_and_prunes()
+     {
+        let dir = unique_temp_dir("provenance-vault");
+        let mut handle = Project::create(&dir, "Provenance Demo").unwrap();
+
+        fs::write(dir.join("assets/portrait.png"), b"ORIGINAL-PORTRAIT").unwrap();
+        fs::write(dir.join("prompts/scene.txt"), b"original prompt file").unwrap();
+        fs::write(dir.join("outputs/hero.png"), b"HERO-IMAGE-BYTES").unwrap();
+        fs::write(dir.join("outputs/clip.mp4"), b"CLIP-VIDEO-BYTES").unwrap();
+
+        let mut img = WorkItem::new_image("img-1", "Portrait Base");
+        img.output_path = "outputs/hero.png".to_owned();
+        img.prompt_file = Some("prompts/scene.txt".to_owned());
+        img.inputs.push(WorkInput::AssetFile {
+            path: "assets/portrait.png".to_owned(),
+            role: InputRole::Reference,
+        });
+
+        let mut vid = WorkItem::new_video("vid-1", "Portrait Motion");
+        vid.output_path = "outputs/clip.mp4".to_owned();
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+
+        let img_blobs = archive_provenance_inputs(
+            &dir,
+            &[
+                ("assets/portrait.png".to_owned(), None),
+                ("prompts/scene.txt".to_owned(), None),
+            ],
+        );
+        let vid_blobs = archive_provenance_inputs(
+            &dir,
+            &[
+                ("outputs/hero.png".to_owned(), None),
+                ("assets/portrait.png".to_owned(), None),
+                ("prompts/scene.txt".to_owned(), None),
+            ],
+        );
+        assert_eq!(img_blobs.len(), 2);
+        assert_eq!(vid_blobs.len(), 3);
+        // Content-addressed deduplication: identical portrait bytes share the exact same blob path.
+        assert_eq!(img_blobs[0].blob_path, vid_blobs[1].blob_path);
+
+        let img_rec = handle.project.record_output_with_provenance(
+            "outputs/hero.png".to_owned(),
+            16,
+            img.clone(),
+            Vec::new(),
+            img_blobs,
+        );
+        let vid_rec = handle.project.record_output_with_provenance(
+            "outputs/clip.mp4".to_owned(),
+            16,
+            vid.clone(),
+            vec![img.clone()],
+            vid_blobs,
+        );
+        handle
+            .project
+            .validate()
+            .expect("provenance blobs must pass validation");
+
+        // User deletes all work items, deletes the reference asset, deletes the prompt file,
+        // and deletes the upstream output + OutputRecord.
+        handle.project.work_items.clear();
+        fs::remove_file(dir.join("assets/portrait.png")).unwrap();
+        fs::remove_file(dir.join("prompts/scene.txt")).unwrap();
+        fs::remove_file(dir.join("outputs/hero.png")).unwrap();
+        handle.project.output_history.retain(|r| r.id != img_rec.id);
+
+        // 1. Single-item restore of vid_rec recovers deleted upstream output into assets/.
+        let single = handle
+            .project
+            .restore_single_work_item_from_record(&vid_rec.id, Some(&dir))
+            .unwrap();
+        assert_eq!(single.restored_work_item_ids.len(), 1);
+        assert!(single.missing_files.is_empty());
+        assert_eq!(single.restored_files, vec!["assets/hero.png".to_owned()]);
+        assert_eq!(
+            fs::read(dir.join("assets/hero.png")).unwrap(),
+            b"HERO-IMAGE-BYTES"
+        );
+        assert_eq!(
+            handle.project.work_items[0].inputs,
+            vec![WorkInput::AssetFile {
+                path: "assets/hero.png".to_owned(),
+                role: InputRole::FirstFrame,
+            }]
+        );
+
+        // 2. Full-chain restore of vid_rec recovers deleted portrait asset and prompt file.
+        let chain = handle
+            .project
+            .restore_from_output_record(&vid_rec.id, Some(&dir))
+            .unwrap();
+        assert_eq!(chain.restored_work_item_ids.len(), 2);
+        assert!(chain.missing_files.is_empty());
+        assert_eq!(
+            fs::read(dir.join("assets/portrait.png")).unwrap(),
+            b"ORIGINAL-PORTRAIT"
+        );
+        assert_eq!(
+            fs::read(dir.join("prompts/scene.txt")).unwrap(),
+            b"original prompt file"
+        );
+
+        // 3. Restoring again when identical files already exist reuses them without duplicating.
+        let chain_again = handle
+            .project
+            .restore_from_output_record(&vid_rec.id, Some(&dir))
+            .unwrap();
+        assert!(chain_again.restored_files.is_empty());
+
+        // 4. If the user replaces assets/portrait.png with different bytes, restore preserves the
+        // newer file and recovers the original bytes under a non-colliding `*_restored` filename.
+        fs::write(dir.join("assets/portrait.png"), b"DIFFERENT-NEW-PORTRAIT").unwrap();
+        let chain_conflict = handle
+            .project
+            .restore_from_output_record(&vid_rec.id, Some(&dir))
+            .unwrap();
+        assert_eq!(
+            fs::read(dir.join("assets/portrait.png")).unwrap(),
+            b"DIFFERENT-NEW-PORTRAIT"
+        );
+        assert_eq!(
+            fs::read(dir.join("assets/portrait_restored.png")).unwrap(),
+            b"ORIGINAL-PORTRAIT"
+        );
+        let restored_img = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == chain_conflict.restored_work_item_ids[0])
+            .unwrap();
+        assert_eq!(
+            restored_img.inputs,
+            vec![WorkInput::AssetFile {
+                path: "assets/portrait_restored.png".to_owned(),
+                role: InputRole::Reference,
+            }]
+        );
+
+        // 5. Deleting the final OutputRecord and pruning reclaims all .provenance/ blobs.
+        handle.project.output_history.clear();
+        let pruned = prune_unreferenced_provenance_blobs(&dir, &handle.project.output_history);
+        assert_eq!(pruned, 3);
+        assert!(!dir.join(PROVENANCE_DIR).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

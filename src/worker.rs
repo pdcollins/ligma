@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::hf::cache::resolve_hf_hub_dir;
-use crate::project::{self, SystemConfig, WorkItem};
+use crate::project::{self, ProvenanceBlob, SystemConfig, WorkInput, WorkItem};
 use crate::prompt_expand::{self, ExpansionEvent, VisionDescribeEvent};
 use crate::queue::{PlannedStep, ResolvedInput};
 use crate::workspace::ExecutionReport;
@@ -58,6 +58,7 @@ pub enum QueueRunEvent {
         elapsed_ms: u64,
         produced_item: Box<WorkItem>,
         upstream_items: Vec<WorkItem>,
+        provenance_blobs: Vec<ProvenanceBlob>,
     },
     ItemFailed {
         work_item_id: String,
@@ -552,6 +553,7 @@ pub fn run_queue_blocking<F>(
     let mut produced_outputs: HashMap<String, String> = HashMap::new();
     let mut produced_snapshots: HashMap<String, WorkItem> = HashMap::new();
     let mut produced_upstreams: HashMap<String, Vec<WorkItem>> = HashMap::new();
+    let mut produced_prov_sources: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
 
     for (idx, step) in working_steps.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -651,6 +653,45 @@ pub fn run_queue_blocking<F>(
             }
         }
 
+        // Collect every concrete input file (primary + audio + prompt_file + transitive upstream
+        // sources and outputs) so `.provenance/` retains immutable copies for Restore.
+        let mut item_prov_sources: Vec<(String, Option<String>)> = Vec::new();
+        for (inp, res) in step.item.inputs.iter().zip(effective_inputs.iter()).chain(
+            step.item
+                .audio
+                .inputs
+                .iter()
+                .zip(effective_audio_inputs.iter()),
+        ) {
+            match inp {
+                WorkInput::OutputRef { output_id, .. } => {
+                    item_prov_sources.push((res.path.clone(), Some(output_id.clone())));
+                }
+                WorkInput::AssetFile { .. } | WorkInput::WorkItemOutput { .. } => {
+                    item_prov_sources.push((res.path.clone(), None));
+                }
+            }
+            if let Some(up_id) = &res.from_work_item
+                && let Some(up_sources) = produced_prov_sources.get(up_id)
+            {
+                item_prov_sources.extend(up_sources.iter().cloned());
+            }
+        }
+        if let Some(pf) = &step.item.prompt_file {
+            item_prov_sources.push((pf.clone(), None));
+        }
+        for up in &upstream_items {
+            item_prov_sources.push((up.output_path.clone(), None));
+            if let Some(pf) = &up.prompt_file {
+                item_prov_sources.push((pf.clone(), None));
+            }
+            for inp in up.inputs.iter().chain(up.audio.inputs.iter()) {
+                if let WorkInput::AssetFile { path, .. } = inp {
+                    item_prov_sources.push((path.clone(), None));
+                }
+            }
+        }
+
         // If `skip_existing_outputs` is enabled AND Rust verified this work item (plus all
         // upstream inputs) is identical to a prior recorded run whose output file still exists
         // on disk, skip it cleanly without touching the Python worker.
@@ -663,6 +704,7 @@ pub fn run_queue_blocking<F>(
             produced_outputs.insert(item_id.clone(), existing_path.clone());
             produced_snapshots.insert(item_id.clone(), skipped_item.clone());
             produced_upstreams.insert(item_id.clone(), upstream_items.clone());
+            produced_prov_sources.insert(item_id.clone(), item_prov_sources);
             completed += 1;
             on_event(QueueRunEvent::ItemDone {
                 work_item_id: item_id,
@@ -672,6 +714,7 @@ pub fn run_queue_blocking<F>(
                 elapsed_ms: 0,
                 produced_item: Box::new(skipped_item),
                 upstream_items,
+                provenance_blobs: Vec::new(),
             });
             continue;
         }
@@ -946,6 +989,11 @@ pub fn run_queue_blocking<F>(
                             snapshot_item.output_path = output_path.clone();
                             produced_snapshots.insert(item_id.clone(), snapshot_item.clone());
                             produced_upstreams.insert(item_id.clone(), upstream_items.clone());
+                            let provenance_blobs = project::archive_provenance_inputs(
+                                project_root,
+                                &item_prov_sources,
+                            );
+                            produced_prov_sources.insert(item_id.clone(), item_prov_sources);
                             completed += 1;
                             on_event(QueueRunEvent::ItemDone {
                                 work_item_id: item_id.clone(),
@@ -955,6 +1003,7 @@ pub fn run_queue_blocking<F>(
                                 elapsed_ms,
                                 produced_item: Box::new(snapshot_item),
                                 upstream_items: upstream_items.clone(),
+                                provenance_blobs: provenance_blobs.clone(),
                             });
                             // Record additional batch images (`Num Images > 1`) in output history.
                             for extra_path in extra_paths {
@@ -971,6 +1020,7 @@ pub fn run_queue_blocking<F>(
                                     elapsed_ms,
                                     produced_item: Box::new(extra_snap),
                                     upstream_items: upstream_items.clone(),
+                                    provenance_blobs: provenance_blobs.clone(),
                                 });
                             }
                             break;
@@ -1426,5 +1476,90 @@ mod tests {
         let lines = buf.lock().unwrap().clone();
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("Simulated fatal worker crash"));
+    }
+
+    #[test]
+    fn worker_archives_asset_provenance_so_deleted_asset_restores_from_output() {
+        let dir = std::env::temp_dir().join(format!("ligma-worker-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut handle = crate::project::Project::create(&dir, "Worker Provenance").unwrap();
+        handle.project.system.python_bin = "python3".to_owned();
+        handle.project.system.skip_existing_outputs = false;
+
+        std::fs::write(dir.join("assets/char_ref.png"), b"CHARACTER-REF-PNG").unwrap();
+        let mut wi = WorkItem::new_image("img-1", "Character Shot");
+        wi.adapter = crate::project::ModelAdapter::Mock;
+        wi.model_id = "mock/image".to_owned();
+        wi.output_path = "outputs/char_shot.png".to_owned();
+        wi.inputs.push(WorkInput::AssetFile {
+            path: "assets/char_ref.png".to_owned(),
+            role: crate::project::InputRole::Reference,
+        });
+        handle.project.work_items = vec![wi];
+
+        let steps =
+            crate::queue::plan_execution(&handle.project.work_items, &["img-1".to_owned()], true)
+                .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut events = Vec::new();
+        run_queue_blocking(
+            &dir,
+            &handle.project.system,
+            &steps,
+            None,
+            None,
+            &cancel,
+            |ev| events.push(ev),
+        );
+
+        let (out_path, sz, produced, upstreams, blobs) = events
+            .into_iter()
+            .find_map(|ev| match ev {
+                QueueRunEvent::ItemDone {
+                    output_path,
+                    size_bytes,
+                    produced_item,
+                    upstream_items,
+                    provenance_blobs,
+                    ..
+                } => Some((
+                    output_path,
+                    size_bytes,
+                    *produced_item,
+                    upstream_items,
+                    provenance_blobs,
+                )),
+                _ => None,
+            })
+            .expect("worker should emit ItemDone");
+
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].original_path, "assets/char_ref.png");
+        assert!(dir.join(&blobs[0].blob_path).is_file());
+
+        let rec = handle
+            .project
+            .record_output_with_provenance(out_path, sz, produced, upstreams, blobs);
+
+        // Delete both the work item and its reference asset on disk.
+        handle.project.work_items.clear();
+        std::fs::remove_file(dir.join("assets/char_ref.png")).unwrap();
+        assert!(!dir.join("assets/char_ref.png").exists());
+
+        // Restoring from the output brings the deleted asset copy right back!
+        let outcome = handle
+            .project
+            .restore_single_work_item_from_record(&rec.id, Some(&dir))
+            .unwrap();
+        assert_eq!(
+            outcome.restored_files,
+            vec!["assets/char_ref.png".to_owned()]
+        );
+        assert_eq!(
+            std::fs::read(dir.join("assets/char_ref.png")).unwrap(),
+            b"CHARACTER-REF-PNG"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

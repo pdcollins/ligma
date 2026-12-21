@@ -959,6 +959,7 @@ pub fn attach_remote_job_blocking<F>(
                     elapsed_ms: out_meta.elapsed_ms,
                     produced_item: Box::new(out_meta.produced_item.clone()),
                     upstream_items: out_meta.upstream_items.clone(),
+                    provenance_blobs: Vec::new(),
                 });
                 continue;
             }
@@ -985,6 +986,12 @@ pub fn attach_remote_job_blocking<F>(
                     let _ = save_pending_remote_job(project_root, &pending);
                     let mut produced_item = out_meta.produced_item.clone();
                     produced_item.output_path = local_rel.clone();
+                    let provenance_blobs = collect_remote_item_provenance(
+                        project_root,
+                        &pending.steps,
+                        &out_meta.work_item_id,
+                        &out_meta.upstream_items,
+                    );
                     completed_count += 1;
                     on_event(QueueRunEvent::ItemDone {
                         work_item_id: out_meta.work_item_id.clone(),
@@ -994,6 +1001,7 @@ pub fn attach_remote_job_blocking<F>(
                         elapsed_ms: out_meta.elapsed_ms,
                         produced_item: Box::new(produced_item),
                         upstream_items: out_meta.upstream_items.clone(),
+                        provenance_blobs,
                     });
                 }
                 Err(err) => {
@@ -1042,4 +1050,51 @@ pub fn attach_remote_job_blocking<F>(
 
         sleep_cancelable(Duration::from_millis(750), cancel);
     }
+}
+
+fn collect_remote_item_provenance(
+    project_root: &Path,
+    steps: &[PlannedStep],
+    work_item_id: &str,
+    upstream_items: &[crate::project::WorkItem],
+) -> Vec<crate::project::ProvenanceBlob> {
+    let mut sources: Vec<(String, Option<String>)> = Vec::new();
+    let collect_from_step = |step: &PlannedStep, out: &mut Vec<(String, Option<String>)>| {
+        for (inp, res) in step
+            .item
+            .inputs
+            .iter()
+            .zip(step.resolved_inputs.iter())
+            .chain(
+                step.item
+                    .audio
+                    .inputs
+                    .iter()
+                    .zip(step.audio_resolved_inputs.iter()),
+            )
+        {
+            match inp {
+                crate::project::WorkInput::OutputRef { output_id, .. } => {
+                    out.push((res.path.clone(), Some(output_id.clone())));
+                }
+                crate::project::WorkInput::AssetFile { .. }
+                | crate::project::WorkInput::WorkItemOutput { .. } => {
+                    out.push((res.path.clone(), None));
+                }
+            }
+        }
+        if let Some(pf) = &step.item.prompt_file {
+            out.push((pf.clone(), None));
+        }
+    };
+    if let Some(step) = steps.iter().find(|s| s.item.id == work_item_id) {
+        collect_from_step(step, &mut sources);
+    }
+    for up in upstream_items {
+        sources.push((up.output_path.clone(), None));
+        if let Some(up_step) = steps.iter().find(|s| s.item.id == up.id) {
+            collect_from_step(up_step, &mut sources);
+        }
+    }
+    project::archive_provenance_inputs(project_root, &sources)
 }
