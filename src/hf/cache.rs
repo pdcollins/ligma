@@ -82,7 +82,24 @@ pub struct LoraMetaSidecar {
 }
 
 pub fn save_lora_meta_sidecar(hf_home: &Path, repo_id: &str, sidecar: &LoraMetaSidecar) {
-    let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
+    let trimmed = repo_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+    {
+        return;
+    }
+    let cache_dir_name = format!("models--{}", trimmed.replace('/', "--"));
+    let mut comps = Path::new(&cache_dir_name).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return;
+    }
     let model_dir = hf_home.join("hub").join(cache_dir_name);
     if fs::create_dir_all(&model_dir).is_err() {
         return;

@@ -507,16 +507,33 @@ def normalize_lora_configs(tuning: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _is_safe_rel_subpath(rel: str) -> bool:
+    if not rel or "\x00" in rel or "\\" in rel:
+        return False
+    p = Path(rel)
+    if p.is_absolute():
+        return False
+    return all(part not in ("..", "") for part in p.parts)
+
+
 def _find_lora_snapshot_dir(repo_id: str) -> Path | None:
     """Locates the newest local HF hub snapshot directory for `repo_id`, if cached."""
-    if "/" not in repo_id:
+    trimmed = repo_id.strip()
+    if (
+        "/" not in trimmed
+        or trimmed.startswith("/")
+        or trimmed.endswith("/")
+        or ".." in trimmed
+        or "\\" in trimmed
+        or "\x00" in trimmed
+    ):
         return None
     hf_home_env = os.environ.get("HF_HOME")
     if hf_home_env:
         hub_dir = Path(hf_home_env) / "hub"
     else:
         hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
-    snaps_dir = hub_dir / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+    snaps_dir = hub_dir / f"models--{trimmed.replace('/', '--')}" / "snapshots"
     if not snaps_dir.is_dir():
         return None
     candidates = [p for p in snaps_dir.iterdir() if p.is_dir()]
@@ -528,6 +545,8 @@ def _find_lora_snapshot_dir(repo_id: str) -> Path | None:
 
 def _pick_weight_file_in_dir(root: Path, requested: str | None) -> str | None:
     if requested:
+        if not _is_safe_rel_subpath(requested):
+            raise ValueError(f"Unsafe LoRA weight_name path: `{requested}`")
         if (root / requested).exists():
             return requested
         return requested
@@ -579,7 +598,7 @@ def _is_lokr_safetensors(source: str, weight_name: str | None) -> bool:
     if src_path.is_file():
         candidate = src_path
     elif src_path.is_dir():
-        if weight_name and (src_path / weight_name).is_file():
+        if weight_name and _is_safe_rel_subpath(weight_name) and (src_path / weight_name).is_file():
             candidate = src_path / weight_name
         elif (src_path / "pytorch_lora_weights.safetensors").is_file():
             candidate = src_path / "pytorch_lora_weights.safetensors"

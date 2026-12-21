@@ -572,6 +572,22 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
         {
             validate_bundle_rel_path(&inp.path)?;
         }
+        for lora in step.item.tuning.effective_loras() {
+            let repo = lora.repo_id.trim();
+            if Path::new(repo).is_absolute()
+                || repo.starts_with('~')
+                || repo.contains("..")
+                || repo.contains('\\')
+                || repo.contains('\0')
+            {
+                return Err(BundleError::UnsafePath(lora.repo_id));
+            }
+            if let Some(wn) = lora.weight_name.as_deref()
+                && !wn.trim().is_empty()
+            {
+                validate_bundle_rel_path(wn)?;
+            }
+        }
     }
     job.system.sanitize_untrusted_binaries();
 
