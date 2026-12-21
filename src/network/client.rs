@@ -691,6 +691,12 @@ pub fn run_remote_queue_blocking<F>(
     };
     let _ = upsert_pending_remote_job(project_root, &pending);
 
+    // Transition uploaded batch from temporary "Uploading..." status into `Queued` until the
+    // server starts running its first item (prevents pipelined Batch 2 from appearing stuck).
+    on_event(QueueRunEvent::BatchQueued {
+        message: format!("Queued on {server_display_name}"),
+    });
+
     attach_remote_job_blocking(pending, project_root, cancel, on_event);
 }
 
@@ -730,6 +736,7 @@ pub fn attach_remote_job_blocking<F>(
         .iter()
         .filter_map(|k| k.split_once("::").map(|(id, _)| id.to_owned()))
         .collect();
+    let mut emitted_queued = false;
     let mut cancel_sent = false;
     let mut completed_count = completed_step_ids.len();
     let mut failed_count = 0usize;
@@ -921,6 +928,20 @@ pub fn attach_remote_job_blocking<F>(
                     expanded_negative_prompt: exp_neg.clone(),
                 });
             }
+        }
+
+        // If the server still has this batch waiting behind an earlier job, emit `BatchQueued`
+        // once so a re-attached or newly uploaded batch cleanly shows `Queued` instead of
+        // remaining stuck in a temporary "Re-attaching..." / "Uploading..." state.
+        if status.summary.phase == JobPhase::Queued {
+            if !emitted_queued {
+                emitted_queued = true;
+                on_event(QueueRunEvent::BatchQueued {
+                    message: format!("Queued on {server_display_name}"),
+                });
+            }
+        } else {
+            emitted_queued = false;
         }
 
         // Emit state transitions & live step progress.

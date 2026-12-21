@@ -610,6 +610,8 @@ pub(crate) struct State {
     /// Tracks active pipelined remote LAN job runners (each with its own cancel flag & step set).
     pub(crate) active_remote_jobs: Vec<ActiveRemoteJob>,
     pub(crate) remote_runner_seq: u64,
+    /// Monotonic counter stamping completion order on client-side `remote_queue` items.
+    pub(crate) queue_finish_seq: u64,
     /// Pending `QueuedWorkItem::id`s waiting for an in-flight LAN upstream step to finish &
     /// download before auto-streaming to the remote server (Option 1).
     pub(crate) deferred_lan_queue_ids: BTreeSet<String>,
@@ -776,6 +778,7 @@ impl Default for State {
             completed_queue_outputs: BTreeMap::new(),
             active_remote_jobs: Vec::new(),
             remote_runner_seq: 0,
+            queue_finish_seq: 0,
             deferred_lan_queue_ids: BTreeSet::new(),
             on_demand_gpu_task: None,
             on_demand_gpu_cancel: None,

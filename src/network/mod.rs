@@ -20,8 +20,8 @@ pub use client::{
 };
 pub use lan_diag::{LanSetupReport, check_lan_setup, initialize_lan_access};
 pub use protocol::{
-    DiscoveredServer, DiscoveryBeacon, JobOwner, JobPhase, LocalNodeSnapshot, QueuedJobSummary,
-    ServerInfo, load_pending_remote_jobs,
+    DiscoveredServer, DiscoveryBeacon, JobOwner, JobPhase, LocalNodeSnapshot, QueuedJobItemSummary,
+    QueuedJobSummary, ServerInfo, load_pending_remote_jobs,
 };
 pub use server::LanServerHandle;
 

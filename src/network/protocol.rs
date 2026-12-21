@@ -61,18 +61,73 @@ pub enum JobPhase {
 }
 
 impl JobPhase {
-    pub fn label(self) -> &'static str {
-        match self {
-            JobPhase::Queued => "Queued",
-            JobPhase::Running => "Running",
-            JobPhase::Completed => "Done",
-            JobPhase::Failed => "Failed",
-            JobPhase::Cancelled => "Cancelled",
-        }
-    }
-
     pub fn is_active(self) -> bool {
         matches!(self, JobPhase::Queued | JobPhase::Running)
+    }
+}
+
+/// Per-work-item execution state preserved inside a `QueuedJobSummary` so the Working Queue
+/// displays every individual item across `In Progress`, `Queued`, and `Completed` instead of
+/// collapsing an entire batch into a single summary card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedJobItemSummary {
+    pub item_id: String,
+    pub name: String,
+    pub kind_badge: String,
+    pub subtitle: String,
+    pub state: WorkItemRunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub finish_seq: u64,
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
+impl QueuedJobItemSummary {
+    /// Builds initial `Queued` item summaries in execution order from planned steps,
+    /// formatting multi-variation steps as `"<name> (var k/n)"` and auto-planned upstream
+    /// dependency steps as `"<name> (upstream)"`.
+    pub fn from_planned_steps(steps: &[PlannedStep]) -> Vec<Self> {
+        let mut var_totals: BTreeMap<&str, usize> = BTreeMap::new();
+        for step in steps {
+            if let Some(base_id) = step.variation_of.as_deref() {
+                *var_totals.entry(base_id).or_insert(0) += 1;
+            }
+        }
+        let mut var_seen: BTreeMap<&str, usize> = BTreeMap::new();
+        steps
+            .iter()
+            .map(|step| {
+                let name = if let Some(base_id) = step.variation_of.as_deref() {
+                    let idx = var_seen.entry(base_id).or_insert(0);
+                    *idx += 1;
+                    let total = var_totals.get(base_id).copied().unwrap_or(1);
+                    if total > 1 {
+                        format!("{} (var {idx}/{total})", step.item.name)
+                    } else {
+                        step.item.name.clone()
+                    }
+                } else if step.item.id.contains("::dep::") {
+                    format!("{} (upstream)", step.item.name)
+                } else {
+                    step.item.name.clone()
+                };
+                Self {
+                    item_id: step.item.id.clone(),
+                    name,
+                    kind_badge: step.item.kind.badge().to_owned(),
+                    subtitle: step.item.queue_summary_subtitle(),
+                    state: WorkItemRunState::Queued,
+                    output_path: None,
+                    elapsed_ms: None,
+                    finish_seq: 0,
+                    dismissed: false,
+                }
+            })
+            .collect()
     }
 }
 
@@ -89,6 +144,8 @@ pub struct QueuedJobSummary {
     pub active_message: String,
     pub active_step: u32,
     pub active_total: u32,
+    #[serde(default)]
+    pub items: Vec<QueuedJobItemSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

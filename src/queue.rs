@@ -55,9 +55,20 @@ pub enum WorkItemRunState {
     Failed {
         message: String,
     },
+    Cancelled,
 }
 
 impl WorkItemRunState {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            WorkItemRunState::Completed
+                | WorkItemRunState::Skipped
+                | WorkItemRunState::Failed { .. }
+                | WorkItemRunState::Cancelled
+        )
+    }
+
     pub fn short_label(&self) -> String {
         match self {
             WorkItemRunState::Idle => String::new(),
@@ -69,6 +80,7 @@ impl WorkItemRunState {
             WorkItemRunState::Completed => "done".to_owned(),
             WorkItemRunState::Skipped => "skipped".to_owned(),
             WorkItemRunState::Failed { .. } => "failed".to_owned(),
+            WorkItemRunState::Cancelled => "cancelled".to_owned(),
         }
     }
 }
@@ -736,6 +748,7 @@ mod tests {
             WorkItemRunState::Failed {
                 message: "CUDA out of memory".to_owned(),
             },
+            WorkItemRunState::Cancelled,
         ];
         for v in variants {
             let json = serde_json::to_string(&v).expect("WorkItemRunState must serialize to JSON");

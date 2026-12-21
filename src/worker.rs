@@ -21,6 +21,11 @@ use crate::workspace::ExecutionReport;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueRunEvent {
+    /// Emitted by LAN clients once a submitted batch is accepted by the server and queued
+    /// behind earlier active jobs (so temporary upload status transitions cleanly to `Queued`).
+    BatchQueued {
+        message: String,
+    },
     ItemStarted {
         work_item_id: String,
     },

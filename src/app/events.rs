@@ -1136,52 +1136,135 @@ impl State {
                     | QueueRunEvent::ItemProgress { work_item_id, .. } => lookup_name(work_item_id),
                     _ => None,
                 };
+                let finish_seq = &mut self.queue_finish_seq;
                 let job = &mut self.remote_queue[ridx];
                 match &ev {
-                    QueueRunEvent::ItemStarted { .. } => {
+                    QueueRunEvent::BatchQueued { message } => {
+                        job.phase = crate::network::JobPhase::Queued;
+                        job.active_item_name = None;
+                        job.active_message = message.clone();
+                        job.active_step = 0;
+                        job.active_total = 0;
+                        for item in &mut job.items {
+                            if matches!(item.state, WorkItemRunState::Running { .. }) {
+                                item.state = WorkItemRunState::Queued;
+                            }
+                        }
+                    }
+                    QueueRunEvent::ItemStarted { work_item_id } => {
+                        job.phase = crate::network::JobPhase::Running;
                         job.active_item_name = active_name;
                         job.active_message = "Starting...".to_owned();
                         job.active_step = 0;
                         job.active_total = 0;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                        {
+                            item.state = WorkItemRunState::Running {
+                                step: 0,
+                                total: 0,
+                                message: "Starting...".to_owned(),
+                            };
+                        }
                     }
-                    QueueRunEvent::ItemStatus { message, .. } => {
+                    QueueRunEvent::ItemStatus {
+                        work_item_id,
+                        message,
+                    } => {
+                        job.phase = crate::network::JobPhase::Running;
                         job.active_item_name = active_name;
                         job.active_message = message.clone();
                         job.active_step = 0;
                         job.active_total = 0;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                        {
+                            item.state = WorkItemRunState::Running {
+                                step: 0,
+                                total: 0,
+                                message: message.clone(),
+                            };
+                        }
                     }
-                    QueueRunEvent::ItemReferenceDescribed { input_idx, .. } => {
+                    QueueRunEvent::ItemReferenceDescribed {
+                        work_item_id,
+                        input_idx,
+                        ..
+                    } => {
+                        let msg = format!("Described reference #{}", input_idx + 1);
+                        job.phase = crate::network::JobPhase::Running;
                         job.active_item_name = active_name;
-                        job.active_message = format!("Described reference #{}", input_idx + 1);
+                        job.active_message = msg.clone();
                         job.active_step = 0;
                         job.active_total = 0;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                        {
+                            item.state = WorkItemRunState::Running {
+                                step: 0,
+                                total: 0,
+                                message: msg,
+                            };
+                        }
                     }
-                    QueueRunEvent::ItemPromptExpanded { .. } => {
+                    QueueRunEvent::ItemPromptExpanded { work_item_id, .. } => {
+                        job.phase = crate::network::JobPhase::Running;
                         job.active_item_name = active_name;
                         job.active_message = "Expanded prompt".to_owned();
                         job.active_step = 0;
                         job.active_total = 0;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                        {
+                            item.state = WorkItemRunState::Running {
+                                step: 0,
+                                total: 0,
+                                message: "Expanded prompt".to_owned(),
+                            };
+                        }
                     }
-                    QueueRunEvent::ItemAudioPromptExpanded { .. } => {
+                    QueueRunEvent::ItemAudioPromptExpanded { work_item_id, .. } => {
+                        job.phase = crate::network::JobPhase::Running;
                         job.active_item_name = active_name;
                         job.active_message = "Expanded audio prompt".to_owned();
                         job.active_step = 0;
                         job.active_total = 0;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                        {
+                            item.state = WorkItemRunState::Running {
+                                step: 0,
+                                total: 0,
+                                message: "Expanded audio prompt".to_owned(),
+                            };
+                        }
                     }
                     QueueRunEvent::ItemProgress {
+                        work_item_id,
                         step,
                         total,
                         message,
-                        ..
                     } => {
+                        job.phase = crate::network::JobPhase::Running;
                         job.active_item_name = active_name;
                         job.active_message = message.clone();
                         job.active_step = *step;
                         job.active_total = *total;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                        {
+                            item.state = WorkItemRunState::Running {
+                                step: *step,
+                                total: *total,
+                                message: message.clone(),
+                            };
+                        }
                     }
                     QueueRunEvent::ItemDone {
+                        work_item_id,
                         output_path,
                         skipped,
+                        elapsed_ms,
                         ..
                     } => {
                         if step_newly_completed {
@@ -1194,12 +1277,38 @@ impl State {
                         };
                         job.active_step = 0;
                         job.active_total = 0;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                        {
+                            *finish_seq += 1;
+                            item.state = if *skipped {
+                                WorkItemRunState::Skipped
+                            } else {
+                                WorkItemRunState::Completed
+                            };
+                            item.output_path = Some(output_path.clone());
+                            item.elapsed_ms = Some(*elapsed_ms);
+                            item.finish_seq = *finish_seq;
+                        }
                     }
-                    QueueRunEvent::ItemFailed { message, .. } => {
+                    QueueRunEvent::ItemFailed {
+                        work_item_id,
+                        message,
+                        ..
+                    } => {
                         job.failed_items += 1;
                         job.active_message = format!("Failed: {message}");
                         job.active_step = 0;
                         job.active_total = 0;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                        {
+                            *finish_seq += 1;
+                            item.state = WorkItemRunState::Failed {
+                                message: message.clone(),
+                            };
+                            item.finish_seq = *finish_seq;
+                        }
                     }
                     QueueRunEvent::QueueFinished { completed, failed } => {
                         job.completed_items = *completed;
@@ -1220,6 +1329,13 @@ impl State {
                         job.active_message = "Cancelled".to_owned();
                         job.active_step = 0;
                         job.active_total = 0;
+                        for item in &mut job.items {
+                            if !item.state.is_terminal() {
+                                *finish_seq += 1;
+                                item.state = WorkItemRunState::Cancelled;
+                                item.finish_seq = *finish_seq;
+                            }
+                        }
                     }
                 }
             }
@@ -1249,6 +1365,33 @@ impl State {
         };
 
         match ev {
+            QueueRunEvent::BatchQueued { message } => {
+                if let Some(rid) = runner_id.as_deref()
+                    && let Some(rj) = self.active_remote_jobs.iter().find(|j| j.runner_id == rid)
+                {
+                    let step_ids: Vec<String> = rj.step_ids.iter().cloned().collect();
+                    for step_id in step_ids {
+                        let source_id = self
+                            .active_queue_source_map
+                            .get(&step_id)
+                            .cloned()
+                            .unwrap_or(step_id);
+                        if matches!(
+                            self.work_item_states.get(&source_id),
+                            Some(WorkItemRunState::Running {
+                                step: 0,
+                                total: 0,
+                                ..
+                            })
+                        ) {
+                            self.work_item_states
+                                .insert(source_id, WorkItemRunState::Queued);
+                        }
+                    }
+                }
+                self.status_text = message;
+                true
+            }
             QueueRunEvent::ItemStarted { work_item_id } => {
                 let var_info = self
                     .variation_run_for_runner_mut(runner_id.as_deref())

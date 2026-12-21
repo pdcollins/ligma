@@ -2,6 +2,7 @@
 //! Error Reports) on top, separated by a draggable horizontal splitter from the relocated
 //! Working Queue & Run Queue monitor on the bottom.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use rune::tok::{self, Theme, motion, radius, type_};
@@ -16,7 +17,7 @@ use crate::icons::{
     ICON_EYE, ICON_EYE_OFF, ICON_LOOP, ICON_MUSIC, ICON_PAUSE, ICON_PLAY, ICON_REFRESH,
     ICON_VOLUME, ICON_VOLUME_LOW, ICON_VOLUME_MUTE, ICON_ZOOM_IN, ICON_ZOOM_OUT,
 };
-use crate::network::JobPhase;
+use crate::network::{JobPhase, QueuedJobItemSummary, QueuedJobSummary};
 use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{secondary_button, tip};
 use crate::workspace::PreviewContent;
@@ -1223,52 +1224,301 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
         .child(preview_footer)
 }
 
+fn format_elapsed_short(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        let secs = ms / 1000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn synthetic_fallback_item(job: &QueuedJobSummary) -> QueuedJobItemSummary {
+    let state = match job.phase {
+        JobPhase::Queued => WorkItemRunState::Queued,
+        JobPhase::Running => WorkItemRunState::Running {
+            step: job.active_step,
+            total: job.active_total,
+            message: job.active_message.clone(),
+        },
+        JobPhase::Completed => WorkItemRunState::Completed,
+        JobPhase::Failed => WorkItemRunState::Failed {
+            message: job.active_message.clone(),
+        },
+        JobPhase::Cancelled => WorkItemRunState::Cancelled,
+    };
+    let name = job
+        .active_item_name
+        .clone()
+        .unwrap_or_else(|| job.project_name.clone());
+    let subtitle = if job.phase.is_active() {
+        format!(
+            "{} · {}/{} items",
+            job.project_name, job.completed_items, job.total_items
+        )
+    } else if job.phase == JobPhase::Completed && job.failed_items > 0 {
+        format!(
+            "Partial · {}/{} ({} failed)",
+            job.completed_items, job.total_items, job.failed_items
+        )
+    } else {
+        format!(
+            "{} · {}/{} items",
+            job.project_name, job.completed_items, job.total_items
+        )
+    };
+    QueuedJobItemSummary {
+        item_id: job.job_id.clone(),
+        name,
+        kind_badge: "JOB".to_owned(),
+        subtitle,
+        state,
+        output_path: None,
+        elapsed_ms: None,
+        finish_seq: 0,
+        dismissed: false,
+    }
+}
+
 fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
     let ok_color = tok::accent(4, s.config.dark_mode);
     let warn_color = tok::accent(3, s.config.dark_mode);
     let danger_color = tok::accent(2, s.config.dark_mode);
 
+    let active_proj_name = s
+        .active_project
+        .as_ref()
+        .map(|h| h.project.name.as_str())
+        .unwrap_or("");
     let queued_items: &[crate::project::QueuedWorkItem] = s
         .active_project
         .as_ref()
         .map(|h| h.project.queued_items.as_slice())
         .unwrap_or(&[]);
-    let queued_count = queued_items.len();
+    let staged_count = queued_items.len();
 
-    let active_count = s
-        .coordinator_queue
+    struct ActiveRow {
+        is_client_remote: bool,
+        job_id: String,
+        owner_badge: String,
+        owner_color: Color,
+        project_name: String,
+        show_project_name: bool,
+        item: QueuedJobItemSummary,
+    }
+
+    struct SubmittedBatchGroup {
+        is_client_remote: bool,
+        job_id: String,
+        owner_badge: String,
+        owner_color: Color,
+        project_name: String,
+        show_project_name: bool,
+        has_running_item: bool,
+        items: Vec<QueuedJobItemSummary>,
+    }
+
+    struct CompletedRow {
+        owner_badge: String,
+        owner_color: Color,
+        project_name: String,
+        show_project_name: bool,
+        can_preview: bool,
+        report_key: Option<String>,
+        item: QueuedJobItemSummary,
+        order_idx: usize,
+    }
+
+    let mut in_progress_rows: Vec<ActiveRow> = Vec::new();
+    let mut submitted_groups: Vec<SubmittedBatchGroup> = Vec::new();
+    let mut completed_rows: Vec<CompletedRow> = Vec::new();
+    let mut covered_report_keys: BTreeSet<String> = BTreeSet::new();
+
+    let all_jobs: Vec<(bool, &QueuedJobSummary)> = s
+        .remote_queue
         .iter()
-        .chain(s.remote_queue.iter())
-        .filter(|j| j.phase.is_active())
-        .count()
-        + usize::from(s.on_demand_gpu_task.is_some());
-    let total_queue_jobs = s.coordinator_queue.len() + s.remote_queue.len();
+        .map(|j| (true, j))
+        .chain(s.coordinator_queue.iter().map(|j| (false, j)))
+        .collect();
+
+    for (is_client_remote, job) in all_jobs {
+        let owner_color = if job.owner.is_remote() {
+            warn_color
+        } else {
+            accent
+        };
+        let owner_badge = job.owner.badge(is_client_remote);
+        let is_incoming_remote = !is_client_remote && job.owner.is_remote();
+        let show_project_name = is_incoming_remote
+            || (!active_proj_name.is_empty() && job.project_name != active_proj_name);
+        let can_preview_job = !is_incoming_remote
+            && !active_proj_name.is_empty()
+            && job.project_name == active_proj_name;
+
+        let fallback_slice;
+        let items: &[QueuedJobItemSummary] = if job.items.is_empty() {
+            fallback_slice = [synthetic_fallback_item(job)];
+            &fallback_slice
+        } else {
+            &job.items
+        };
+
+        let mut job_has_running = false;
+        let mut job_queued_items: Vec<QueuedJobItemSummary> = Vec::new();
+
+        for item in items {
+            if item.dismissed {
+                continue;
+            }
+            match &item.state {
+                WorkItemRunState::Running { .. } => {
+                    job_has_running = true;
+                    in_progress_rows.push(ActiveRow {
+                        is_client_remote,
+                        job_id: job.job_id.clone(),
+                        owner_badge: owner_badge.clone(),
+                        owner_color,
+                        project_name: job.project_name.clone(),
+                        show_project_name,
+                        item: item.clone(),
+                    });
+                }
+                WorkItemRunState::Queued | WorkItemRunState::Idle => {
+                    job_queued_items.push(item.clone());
+                }
+                WorkItemRunState::Completed
+                | WorkItemRunState::Skipped
+                | WorkItemRunState::Failed { .. }
+                | WorkItemRunState::Cancelled => {
+                    let report_key = if matches!(item.state, WorkItemRunState::Failed { .. }) {
+                        if s.work_item_reports.contains_key(&item.item_id) {
+                            covered_report_keys.insert(item.item_id.clone());
+                            Some(item.item_id.clone())
+                        } else if let Some(src_id) = s.active_queue_source_map.get(&item.item_id)
+                            && s.work_item_reports.contains_key(src_id)
+                        {
+                            covered_report_keys.insert(src_id.clone());
+                            Some(src_id.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let order_idx = completed_rows.len();
+                    completed_rows.push(CompletedRow {
+                        owner_badge: owner_badge.clone(),
+                        owner_color,
+                        project_name: job.project_name.clone(),
+                        show_project_name,
+                        can_preview: can_preview_job
+                            && matches!(
+                                item.state,
+                                WorkItemRunState::Completed | WorkItemRunState::Skipped
+                            )
+                            && item.output_path.is_some(),
+                        report_key,
+                        item: item.clone(),
+                        order_idx,
+                    });
+                }
+            }
+        }
+
+        if !job_queued_items.is_empty() {
+            submitted_groups.push(SubmittedBatchGroup {
+                is_client_remote,
+                job_id: job.job_id.clone(),
+                owner_badge,
+                owner_color,
+                project_name: job.project_name.clone(),
+                show_project_name,
+                has_running_item: job_has_running,
+                items: job_queued_items,
+            });
+        }
+    }
+
+    // Any orphan error reports not represented by a failed row above still surface in COMPLETED
+    // so users can always View/Export them and Clear Done cleans them up (#33).
+    for (wi_id, report) in &s.work_item_reports {
+        if covered_report_keys.contains(wi_id) {
+            continue;
+        }
+        let order_idx = completed_rows.len();
+        completed_rows.push(CompletedRow {
+            owner_badge: "ERROR".to_owned(),
+            owner_color: danger_color,
+            project_name: active_proj_name.to_owned(),
+            show_project_name: false,
+            can_preview: false,
+            report_key: Some(wi_id.clone()),
+            item: QueuedJobItemSummary {
+                item_id: wi_id.clone(),
+                name: report.work_item_name.clone(),
+                kind_badge: "ERR".to_owned(),
+                subtitle: report.summary.clone(),
+                state: WorkItemRunState::Failed {
+                    message: report.summary.clone(),
+                },
+                output_path: None,
+                elapsed_ms: None,
+                finish_seq: u64::MAX.saturating_sub(order_idx as u64),
+                dismissed: false,
+            },
+            order_idx,
+        });
+    }
+
+    // Most recently completed items first at the top of the COMPLETED section.
+    completed_rows.sort_by(|a, b| {
+        b.item
+            .finish_seq
+            .cmp(&a.item.finish_seq)
+            .then_with(|| b.order_idx.cmp(&a.order_idx))
+    });
+
+    let active_count = in_progress_rows.len() + usize::from(s.on_demand_gpu_task.is_some());
+    let submitted_queued_count: usize = submitted_groups.iter().map(|g| g.items.len()).sum();
+    let total_queued_count = submitted_queued_count + staged_count;
+    let completed_count = completed_rows.len();
+
     let has_failed_items = !s.failed_queue_snapshots.is_empty()
         || s.work_item_states
             .values()
             .any(|st| matches!(st, WorkItemRunState::Failed { .. }));
-    let has_finished = s
-        .coordinator_queue
-        .iter()
-        .chain(s.remote_queue.iter())
-        .any(|j| !j.phase.is_active())
-        || !s.work_item_reports.is_empty();
+    let has_finished = completed_count > 0
+        || !s.work_item_reports.is_empty()
+        || s.coordinator_queue
+            .iter()
+            .chain(s.remote_queue.iter())
+            .any(|j| !j.phase.is_active());
 
-    let header_title = if active_count > 0 && queued_count > 0 {
-        format!("QUEUE ({active_count} active · {queued_count} queued)")
-    } else if active_count > 0 {
-        format!("QUEUE ({active_count} active)")
-    } else if let Some(srv) = &s.lan_server {
-        if queued_count > 0 {
-            format!("QUEUE ({queued_count} queued) · LAN :{}", srv.port)
+    let mut count_parts: Vec<String> = Vec::new();
+    if active_count > 0 {
+        count_parts.push(format!("{active_count} active"));
+    }
+    if total_queued_count > 0 {
+        count_parts.push(format!("{total_queued_count} queued"));
+    }
+    if completed_count > 0 {
+        count_parts.push(format!("{completed_count} done"));
+    }
+
+    let header_title = if !count_parts.is_empty() {
+        let joined = count_parts.join(" · ");
+        if let Some(srv) = &s.lan_server
+            && active_count == 0
+        {
+            format!("QUEUE ({joined}) · LAN :{}", srv.port)
         } else {
-            format!("QUEUE · LAN :{}", srv.port)
+            format!("QUEUE ({joined})")
         }
-    } else if queued_count > 0 {
-        format!("QUEUE ({queued_count} queued)")
-    } else if total_queue_jobs > 0 {
-        format!("QUEUE ({total_queue_jobs})")
+    } else if let Some(srv) = &s.lan_server {
+        format!("QUEUE · LAN :{}", srv.port)
     } else {
         "WORKING QUEUE".to_owned()
     };
@@ -1319,15 +1569,15 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 |s: &mut State| s.clear_finished_queue_and_reports(),
             ),
             tips,
-            "Clear completed, failed, or cancelled jobs and any error reports from the queue monitor",
+            "Clear completed, failed, or cancelled items and error reports from the queue monitor",
         ));
     }
     if s.queue_running {
         // When targeting a LAN server, allow streaming another prepared batch right behind
         // active remote jobs without waiting for Batch 1 to finish.
-        if s.can_submit_remote_batch() && queued_count > 0 {
+        if s.can_submit_remote_batch() && staged_count > 0 {
             header_actions = header_actions.child(run_btn(
-                format!("Run Queue ({queued_count})"),
+                format!("Run Queue ({staged_count})"),
                 "Stream the queued items to the connected LAN server right behind active remote job(s)",
             ));
         }
@@ -1351,8 +1601,8 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
             "Cancel the currently running Vision LLM / Prompt Expansion GPU task",
         ));
     } else {
-        let label = if queued_count > 0 {
-            format!("Run Queue ({queued_count})")
+        let label = if staged_count > 0 {
+            format!("Run Queue ({staged_count})")
         } else {
             "Run Queue".to_owned()
         };
@@ -1392,50 +1642,8 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         .py(8.0)
         .gap(6.0);
 
-    if let Some(task_label) = &s.on_demand_gpu_task {
-        list = list.child(
-            row()
-                .key("working-queue-ondemand-task")
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap(8.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(radius::SM)
-                .fill(t.card)
-                .border(1.0, accent.alpha(0.55))
-                .child(
-                    row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .items_center()
-                        .gap(6.0)
-                        .child(
-                            el().px(5.0)
-                                .py(1.0)
-                                .radius(3.0)
-                                .fill(accent.alpha(0.18))
-                                .child(text("LLM").font(type_::MONO_CAPTION).color(accent)),
-                        )
-                        .child(
-                            text(task_label.clone())
-                                .shrink()
-                                .min_w(0.0)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text)
-                                .truncate(),
-                        ),
-                ),
-        );
-    }
-
-    let has_jobs_or_reports = !s.coordinator_queue.is_empty()
-        || !s.remote_queue.is_empty()
-        || !s.work_item_reports.is_empty()
-        || s.on_demand_gpu_task.is_some();
-
-    if !has_jobs_or_reports && queued_items.is_empty() {
+    let has_any_section = active_count > 0 || total_queued_count > 0 || completed_count > 0;
+    if !has_any_section {
         let empty_msg = if let Some(srv) = &s.lan_server {
             format!(
                 "Listening for LAN clients on :{} — local runs, queued snapshots, and incoming remote jobs appear here.",
@@ -1451,38 +1659,75 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 .wrap(),
         );
     } else {
-        let all_jobs: Vec<(bool, &crate::network::QueuedJobSummary)> = s
-            .remote_queue
-            .iter()
-            .rev()
-            .map(|j| (true, j))
-            .chain(s.coordinator_queue.iter().rev().map(|j| (false, j)))
-            .collect();
+        let mut rendered_section = false;
 
-        for (idx, (is_client_remote, job)) in all_jobs.into_iter().enumerate() {
-            let owner_color = if job.owner.is_remote() {
-                warn_color
-            } else {
-                accent
-            };
-            let is_partial = job.phase == JobPhase::Completed && job.failed_items > 0;
-            let phase_color = match job.phase {
-                JobPhase::Running => accent,
-                JobPhase::Queued => t.text_secondary,
-                JobPhase::Completed if is_partial => warn_color,
-                JobPhase::Completed => ok_color,
-                JobPhase::Failed => danger_color,
-                JobPhase::Cancelled => warn_color,
-            };
-            let progress_str = if job.phase == JobPhase::Running {
-                let item_part = job
-                    .active_item_name
-                    .as_deref()
-                    .map(|n| format!("{n}: "))
-                    .unwrap_or_default();
-                let step_part = if job.active_total > 0 {
-                    let ratio = format!("{}/{}", job.active_step, job.active_total);
-                    if job.active_message.contains(&ratio) {
+        // ── SECTION 1: IN PROGRESS ───────────────────────────────────────────
+        if active_count > 0 {
+            rendered_section = true;
+            list = list.child(
+                row()
+                    .key("queue-section-active")
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(format!("IN PROGRESS ({active_count})"))
+                            .font(type_::SECTION)
+                            .color(accent),
+                    ),
+            );
+
+            if let Some(task_label) = &s.on_demand_gpu_task {
+                list = list.child(
+                    row()
+                        .key("working-queue-ondemand-task")
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, accent.alpha(0.55))
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    el().px(5.0)
+                                        .py(1.0)
+                                        .radius(3.0)
+                                        .fill(accent.alpha(0.18))
+                                        .child(text("LLM").font(type_::MONO_CAPTION).color(accent)),
+                                )
+                                .child(
+                                    text(task_label.clone())
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text)
+                                        .truncate(),
+                                ),
+                        ),
+                );
+            }
+
+            for (idx, active) in in_progress_rows.into_iter().enumerate() {
+                let (step, total, msg) = match &active.item.state {
+                    WorkItemRunState::Running {
+                        step,
+                        total,
+                        message,
+                    } => (*step, *total, message.clone()),
+                    _ => (0, 0, "Running...".to_owned()),
+                };
+                let step_part = if total > 0 {
+                    let ratio = format!("{step}/{total}");
+                    if msg.contains(&ratio) {
                         String::new()
                     } else {
                         format!(" ({ratio})")
@@ -1490,81 +1735,83 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 } else {
                     String::new()
                 };
-                format!("{item_part}{}{step_part}", job.active_message)
-            } else if is_partial {
-                format!(
-                    "Partial · {}/{} ({} failed)",
-                    job.completed_items, job.total_items, job.failed_items
-                )
-            } else {
-                format!(
-                    "{} · {}/{} items",
-                    job.phase.label(),
-                    job.completed_items,
-                    job.total_items
-                )
-            };
-            let owner_badge = job.owner.badge(is_client_remote);
+                let proj_prefix = if active.show_project_name {
+                    format!("{} · ", active.project_name)
+                } else {
+                    String::new()
+                };
+                let status_line = if active.item.subtitle.is_empty() {
+                    format!("{proj_prefix}{msg}{step_part}")
+                } else {
+                    format!("{proj_prefix}{msg}{step_part} · {}", active.item.subtitle)
+                };
 
-            let top_row = row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    el().px(5.0)
-                        .py(1.0)
-                        .radius(3.0)
-                        .fill(owner_color.alpha(0.18))
-                        .child(
-                            text(owner_badge)
-                                .font(type_::MONO_CAPTION)
-                                .color(owner_color),
-                        ),
-                )
-                .child(
-                    text(job.project_name.clone())
-                        .shrink()
-                        .font(type_::LABEL)
-                        .color(t.text)
+                let title_row = row()
+                    .w_full()
+                    .items_center()
+                    .gap(5.0)
+                    .child(
+                        el().px(4.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(t.control_track)
+                            .child(
+                                text(active.item.kind_badge.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                    )
+                    .child(
+                        text(active.item.name.clone())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(type_::LABEL)
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        el().px(5.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(active.owner_color.alpha(0.18))
+                            .child(
+                                text(active.owner_badge.clone())
+                                    .font(type_::MONO_CAPTION)
+                                    .color(active.owner_color),
+                            ),
+                    );
+
+                let mut info_col = col().grow(1.0).min_w(0.0).gap(3.0).child(title_row).child(
+                    text(status_line)
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(accent)
                         .truncate(),
                 );
 
-            let info_col = col().grow(1.0).min_w(0.0).gap(2.0).child(top_row).child(
-                text(progress_str)
-                    .w_full()
-                    .font(type_::MONO_CAPTION)
-                    .color(phase_color)
-                    .truncate(),
-            );
+                if total > 0 {
+                    let frac = (step as f32 / total as f32).clamp(0.0, 1.0);
+                    let mut bar = row()
+                        .w_full()
+                        .h(3.0)
+                        .radius(2.0)
+                        .clip_rounded(2.0)
+                        .fill(t.control_track);
+                    if frac > 0.001 {
+                        bar = bar.child(el().grow(frac).h_full().fill(active.owner_color));
+                    }
+                    if frac < 0.999 {
+                        bar = bar.child(el().grow(1.0 - frac).h_full());
+                    }
+                    info_col = info_col.child(bar);
+                }
 
-            let mut job_card = row()
-                .key(format!("working-queue-job-{idx}"))
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap(8.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(radius::SM)
-                .fill(t.card)
-                .border(
-                    1.0,
-                    if job.phase == JobPhase::Running {
-                        owner_color.alpha(0.55)
-                    } else if job.phase == JobPhase::Failed {
-                        danger_color.alpha(0.55)
-                    } else {
-                        t.card_border
-                    },
-                )
-                .child(info_col);
-
-            if job.phase.is_active() {
-                let job_id_cancel = job.job_id.clone();
-                job_card = job_card.child(tip(
-                    el().key(format!("working-queue-cancel-{idx}"))
+                let job_id_cancel = active.job_id.clone();
+                let is_client_remote = active.is_client_remote;
+                let cancel_btn = tip(
+                    el().key(format!("queue-active-cancel-{idx}"))
                         .role("button")
-                        .label(format!("Cancel job {}", job.job_id))
+                        .label(format!("Cancel job {}", active.job_id))
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .px(7.0)
@@ -1589,146 +1836,67 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         })
                         .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
                     tips,
-                    "Cancel this queued or running job",
-                ));
-            }
-            list = list.child(job_card);
-        }
+                    "Cancel this active batch run",
+                );
 
-        // Failed item error reports live inside the Working Queue so Clear Done cleans them up (#33).
-        for (ridx, (wi_id, report)) in s.work_item_reports.iter().enumerate() {
-            let id_view = wi_id.clone();
-            let id_ctx = wi_id.clone();
-            let rep_export = report.clone();
-            let is_viewing =
-                matches!(&s.preview, PreviewContent::Report(r) if r.work_item_id == *wi_id);
-
-            let report_card = col()
-                .key(format!("queue-error-report-{ridx}"))
-                .w_full()
-                .gap(4.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(radius::SM)
-                .fill(if is_viewing {
-                    danger_color.alpha(0.16)
-                } else {
-                    danger_color.alpha(0.08)
-                })
-                .border(1.0, danger_color.alpha(0.45))
-                .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                    s.open_dropdown = None;
-                    s.context_menu = Some(ContextMenuState {
-                        target: ContextMenuTarget::ErrorReport {
-                            work_item_id: id_ctx.clone(),
-                        },
-                        x: pos.x,
-                        y: pos.y,
-                    });
-                })
-                .child(
+                list = list.child(
                     row()
+                        .key(format!("queue-active-item-{idx}"))
                         .w_full()
                         .justify_between()
                         .items_center()
-                        .gap(6.0)
-                        .child(
-                            text(format!("Error Report · {}", report.work_item_name))
-                                .shrink()
-                                .font(type_::LABEL)
-                                .color(danger_color)
-                                .truncate(),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(4.0)
-                                .child(tip(
-                                    el().key(format!("queue-error-view-{ridx}"))
-                                        .role("button")
-                                        .label("View error report")
-                                        .focusable(true)
-                                        .cursor(Cursor::Pointer)
-                                        .px(6.0)
-                                        .py(2.0)
-                                        .radius(4.0)
-                                        .fill(t.card)
-                                        .hover_fill(t.hover)
-                                        .border(1.0, t.card_border)
-                                        .on_press(move |s: &mut State| {
-                                            s.show_work_item_report(&id_view);
-                                        })
-                                        .child(
-                                            text("View").font(type_::MONO_CAPTION).color(t.text),
-                                        ),
-                                    tips,
-                                    "Open this error report in the Preview pane to read, select, or copy logs",
-                                ))
-                                .child(tip(
-                                    el().key(format!("queue-error-export-{ridx}"))
-                                        .role("button")
-                                        .label("Export error report")
-                                        .focusable(true)
-                                        .cursor(Cursor::Pointer)
-                                        .px(6.0)
-                                        .py(2.0)
-                                        .radius(4.0)
-                                        .fill(t.card)
-                                        .hover_fill(t.hover)
-                                        .border(1.0, t.card_border)
-                                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                                            s.export_error_report(rep_export.clone(), tx);
-                                        })
-                                        .child(
-                                            text("Export").font(type_::MONO_CAPTION).color(accent),
-                                        ),
-                                    tips,
-                                    "Export this error report to a text file (cleared automatically on Clear Done)",
-                                )),
-                        ),
-                )
-                .child(
-                    text(report.summary.clone())
-                        .w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .truncate(),
+                        .gap(8.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, active.owner_color.alpha(0.60))
+                        .child(info_col)
+                        .child(cancel_btn),
                 );
-            list = list.child(report_card);
+            }
         }
 
-        if !queued_items.is_empty() {
+        // ── SECTION 2: QUEUED ────────────────────────────────────────────────
+        if total_queued_count > 0 {
+            if rendered_section {
+                list = list.child(el().w_full().py(2.0).child(hairline(t.separator)));
+            }
+            rendered_section = true;
+
             let mode_badge = if s.queue_running {
                 match s.config.queue_behavior {
                     QueueBehavior::Batching => Some((
                         "waits for Run Queue",
                         t.text_secondary,
-                        "Batching mode (default): these items wait until you click Run Queue again so models can be grouped for pipeline reuse. Change in Settings -> Queue Behavior.",
+                        "Batching mode (default): staged items wait until you click Run Queue again so models can be grouped for pipeline reuse. Change in Settings -> Queue Behavior.",
                     )),
                     QueueBehavior::Continuous => Some((
                         "auto-starts next",
                         accent,
-                        "Continuous mode: these items will automatically start generating as soon as the current run finishes. Note: pipelines are not reused across the boundary between runs.",
+                        "Continuous mode: staged items automatically start generating as soon as the current run finishes (or stream immediately to a LAN server). Note: pipelines are not reused across run boundaries.",
                     )),
                 }
             } else {
                 None
             };
 
-            let mut section_hdr = row()
-                .key("queue-pending-header")
+            let mut queued_hdr = row()
+                .key("queue-section-queued")
                 .w_full()
                 .justify_between()
                 .items_center()
                 .gap(6.0)
-                .pt(if has_jobs_or_reports { 4.0 } else { 0.0 })
                 .child(
-                    text(format!("QUEUED ITEMS ({queued_count})"))
+                    text(format!("QUEUED ({total_queued_count})"))
                         .font(type_::SECTION)
                         .color(t.text_secondary),
                 );
-            if let Some((badge_text, badge_col, badge_tip)) = mode_badge {
-                section_hdr = section_hdr.child(tip(
+            // If only staged items exist while running, attach the mode badge right on the section header.
+            if submitted_groups.is_empty()
+                && let Some((badge_text, badge_col, badge_tip)) = mode_badge
+            {
+                queued_hdr = queued_hdr.child(tip(
                     el().px(5.0)
                         .py(1.0)
                         .radius(3.0)
@@ -1738,92 +1906,469 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                     badge_tip,
                 ));
             }
-            list = list.child(section_hdr);
+            list = list.child(queued_hdr);
 
-            for (q_idx, q_item) in queued_items.iter().enumerate() {
-                let remove_id = q_item.id.clone();
-                let subtitle = q_item.summary_subtitle();
-                let detail_tip = q_item.detail_tooltip();
-                let waiting_upstream = s
-                    .deferred_lan_queue_ids
-                    .contains(&q_item.id)
-                    .then(|| s.in_flight_upstream_name(q_item))
-                    .flatten();
+            // Sub-group A: Already-submitted / in-flight items waiting inside active or queued batches.
+            let mut flat_sub_idx = 0usize;
+            for (g_idx, group) in submitted_groups.into_iter().enumerate() {
+                let remaining = group.items.len();
+                let group_label = if group.has_running_item {
+                    format!("Active Run · {remaining} remaining")
+                } else {
+                    format!("Submitted Batch · {remaining} waiting")
+                };
+                let mut sub_hdr = row()
+                    .key(format!("queue-submitted-group-{g_idx}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .items_center()
+                            .gap(5.0)
+                            .child(
+                                el().px(5.0)
+                                    .py(1.0)
+                                    .radius(3.0)
+                                    .fill(group.owner_color.alpha(0.16))
+                                    .child(
+                                        text(group.owner_badge.clone())
+                                            .font(type_::MONO_CAPTION)
+                                            .color(group.owner_color),
+                                    ),
+                            )
+                            .child(
+                                text(if group.show_project_name {
+                                    format!("{} · {group_label}", group.project_name)
+                                } else {
+                                    group_label
+                                })
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary)
+                                .truncate(),
+                            ),
+                    );
+                if !group.has_running_item {
+                    let cancel_job_id = group.job_id.clone();
+                    let is_client_remote = group.is_client_remote;
+                    sub_hdr = sub_hdr.child(tip(
+                        el().key(format!("queue-submitted-cancel-{g_idx}"))
+                            .role("button")
+                            .label(format!("Cancel queued batch {}", group.job_id))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(danger_color.alpha(0.14))
+                            .hover_fill(danger_color.alpha(0.28))
+                            .on_press(move |s: &mut State| {
+                                if is_client_remote {
+                                    if s.active_remote_jobs
+                                        .iter()
+                                        .any(|j| j.runner_id == cancel_job_id)
+                                    {
+                                        s.cancel_remote_job(&cancel_job_id);
+                                    } else {
+                                        s.cancel_queue_run();
+                                    }
+                                } else {
+                                    s.job_coordinator.cancel_job(&cancel_job_id);
+                                    s.coordinator_queue = s.job_coordinator.snapshot_queue();
+                                }
+                            })
+                            .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
+                        tips,
+                        "Cancel this submitted batch before it starts",
+                    ));
+                }
+                list = list.child(sub_hdr);
+
+                for item in group.items {
+                    let idx_now = flat_sub_idx;
+                    flat_sub_idx += 1;
+                    let tip_text = format!(
+                        "{} [{}]\n{}\nStatus: Waiting in submitted run ({})",
+                        item.name, item.kind_badge, item.subtitle, group.owner_badge
+                    );
+                    let info = col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(5.0)
+                                .child(
+                                    el().px(4.0)
+                                        .py(1.0)
+                                        .radius(3.0)
+                                        .fill(t.control_track)
+                                        .child(
+                                            text(item.kind_badge.clone())
+                                                .font(type_::MONO_CAPTION)
+                                                .color(accent),
+                                        ),
+                                )
+                                .child(
+                                    text(item.name.clone())
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .font(type_::LABEL)
+                                        .color(t.text)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            text(item.subtitle.clone())
+                                .w_full()
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary)
+                                .truncate(),
+                        );
+
+                    let waiting_pill = el()
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(t.control_track)
+                        .child(
+                            text("Waiting")
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        );
+
+                    list = list.child(
+                        row()
+                            .key(format!("queue-submitted-item-{idx_now}"))
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(8.0)
+                            .px(8.0)
+                            .py(5.0)
+                            .radius(radius::SM)
+                            .fill(t.card.alpha(0.85))
+                            .border(1.0, t.card_border)
+                            .child(tip(info, tips, tip_text))
+                            .child(waiting_pill),
+                    );
+                }
+            }
+
+            // Sub-group B: Staged next-batch items (`project.queued_items`, individually removable).
+            if !queued_items.is_empty() {
+                if submitted_queued_count > 0 {
+                    list = list.child(
+                        el().w_full()
+                            .py(1.0)
+                            .child(hairline(t.separator.alpha(0.6))),
+                    );
+                    let mut next_hdr = row()
+                        .key("queue-pending-header")
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(format!("Next Batch ({staged_count})"))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        );
+                    if let Some((badge_text, badge_col, badge_tip)) = mode_badge {
+                        next_hdr = next_hdr.child(tip(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .fill(badge_col.alpha(0.14))
+                                .child(text(badge_text).font(type_::MONO_CAPTION).color(badge_col)),
+                            tips,
+                            badge_tip,
+                        ));
+                    }
+                    list = list.child(next_hdr);
+                }
+
+                for (q_idx, q_item) in queued_items.iter().enumerate() {
+                    let remove_id = q_item.id.clone();
+                    let subtitle = q_item.summary_subtitle();
+                    let detail_tip = q_item.detail_tooltip();
+                    let waiting_upstream = s
+                        .deferred_lan_queue_ids
+                        .contains(&q_item.id)
+                        .then(|| s.in_flight_upstream_name(q_item))
+                        .flatten();
+
+                    let mut title_row = row()
+                        .w_full()
+                        .items_center()
+                        .gap(5.0)
+                        .child(
+                            text(format!("#{}", q_idx + 1))
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        )
+                        .child(
+                            el().px(4.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .fill(t.control_track)
+                                .child(
+                                    text(q_item.item.kind.badge())
+                                        .font(type_::MONO_CAPTION)
+                                        .color(accent),
+                                ),
+                        )
+                        .child(
+                            text(q_item.item.name.clone())
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                        );
+                    if let Some(up_name) = waiting_upstream {
+                        title_row = title_row.child(tip(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .fill(warn_color.alpha(0.16))
+                                .child(
+                                    text(format!("waiting for {up_name}"))
+                                        .font(type_::MONO_CAPTION)
+                                        .color(warn_color),
+                                ),
+                            tips,
+                            format!(
+                                "Chained to in-flight '{up_name}' — will automatically bundle and stream to the LAN server as soon as '{up_name}' finishes and downloads"
+                            ),
+                        ));
+                    }
+
+                    let info = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row).child(
+                        text(subtitle)
+                            .w_full()
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .truncate(),
+                    );
+
+                    let remove_btn = tip(
+                        el().key(format!("queue-pending-remove-{q_idx}"))
+                            .role("button")
+                            .label(format!("Remove {} from queue", q_item.item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .size(22.0, 22.0)
+                            .radius(4.0)
+                            .center()
+                            .fill(t.control_track)
+                            .hover_fill(danger_color.alpha(0.25))
+                            .press_fill(danger_color.alpha(0.45))
+                            .on_press(move |s: &mut State| s.remove_queued_item(&remove_id))
+                            .child(text("-").font(type_::LABEL).color(t.text_secondary)),
+                        tips,
+                        "Remove this immutable snapshot from the queue",
+                    );
+
+                    let pending_row = row()
+                        .key(format!("queue-pending-item-{q_idx}"))
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .child(tip(info, tips, detail_tip))
+                        .child(remove_btn);
+                    list = list.child(pending_row);
+                }
+            }
+        }
+
+        // ── SECTION 3: COMPLETED ─────────────────────────────────────────────
+        if completed_count > 0 {
+            if rendered_section {
+                list = list.child(el().w_full().py(2.0).child(hairline(t.separator)));
+            }
+
+            list = list.child(
+                row()
+                    .key("queue-section-completed")
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(format!("COMPLETED ({completed_count})"))
+                            .font(type_::SECTION)
+                            .color(t.text_secondary),
+                    ),
+            );
+
+            for (c_idx, done) in completed_rows.into_iter().enumerate() {
+                let (badge_label, badge_color, border_color) = match &done.item.state {
+                    WorkItemRunState::Completed => ("Done", ok_color, t.card_border.alpha(0.75)),
+                    WorkItemRunState::Skipped => {
+                        ("Skipped", t.text_secondary, t.card_border.alpha(0.75))
+                    }
+                    WorkItemRunState::Failed { .. } => {
+                        ("Failed", danger_color, danger_color.alpha(0.45))
+                    }
+                    WorkItemRunState::Cancelled => {
+                        ("Cancelled", warn_color, warn_color.alpha(0.40))
+                    }
+                    _ => ("Done", ok_color, t.card_border.alpha(0.75)),
+                };
+
+                let detail_base = match &done.item.state {
+                    WorkItemRunState::Failed { message } if !message.is_empty() => message.clone(),
+                    _ => {
+                        if let Some(ms) = done.item.elapsed_ms {
+                            let elapsed = format_elapsed_short(ms);
+                            if done.item.subtitle.is_empty() {
+                                elapsed
+                            } else {
+                                format!("{elapsed} · {}", done.item.subtitle)
+                            }
+                        } else {
+                            done.item.subtitle.clone()
+                        }
+                    }
+                };
+                let detail_line = if done.show_project_name {
+                    if detail_base.is_empty() {
+                        done.project_name.clone()
+                    } else {
+                        format!("{} · {detail_base}", done.project_name)
+                    }
+                } else {
+                    detail_base
+                };
 
                 let mut title_row = row()
                     .w_full()
                     .items_center()
                     .gap(5.0)
                     .child(
-                        text(format!("#{}", q_idx + 1))
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary),
-                    )
-                    .child(
                         el().px(4.0)
                             .py(1.0)
                             .radius(3.0)
                             .fill(t.control_track)
                             .child(
-                                text(q_item.item.kind.badge())
+                                text(done.item.kind_badge.clone())
                                     .font(type_::MONO_CAPTION)
-                                    .color(accent),
+                                    .color(badge_color),
                             ),
                     )
                     .child(
-                        text(q_item.item.name.clone())
-                            .shrink()
+                        text(done.item.name.clone())
+                            .grow(1.0)
                             .min_w(0.0)
                             .font(type_::LABEL)
-                            .color(t.text)
+                            .color(
+                                if matches!(done.item.state, WorkItemRunState::Failed { .. }) {
+                                    danger_color
+                                } else {
+                                    t.text
+                                },
+                            )
                             .truncate(),
                     );
-                if let Some(up_name) = waiting_upstream {
-                    title_row = title_row.child(tip(
-                        el().px(5.0)
+                if done.show_project_name {
+                    title_row = title_row.child(
+                        el().px(4.0)
                             .py(1.0)
                             .radius(3.0)
-                            .fill(warn_color.alpha(0.16))
+                            .fill(done.owner_color.alpha(0.14))
                             .child(
-                                text(format!("waiting for {up_name}"))
+                                text(done.owner_badge.clone())
                                     .font(type_::MONO_CAPTION)
-                                    .color(warn_color),
+                                    .color(done.owner_color),
                             ),
-                        tips,
-                        format!(
-                            "Chained to in-flight '{up_name}' — will automatically bundle and stream to the LAN server as soon as '{up_name}' finishes and downloads"
-                        ),
-                    ));
+                    );
                 }
 
-                let info = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row).child(
-                    text(subtitle)
+                let info_col = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row).child(
+                    text(detail_line)
                         .w_full()
                         .font(type_::MONO_CAPTION)
                         .color(t.text_secondary)
                         .truncate(),
                 );
 
-                let remove_btn = tip(
-                    el().key(format!("queue-pending-remove-{q_idx}"))
-                        .role("button")
-                        .label(format!("Remove {} from queue", q_item.item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .size(22.0, 22.0)
-                        .radius(4.0)
-                        .center()
-                        .fill(t.control_track)
-                        .hover_fill(danger_color.alpha(0.25))
-                        .press_fill(danger_color.alpha(0.45))
-                        .on_press(move |s: &mut State| s.remove_queued_item(&remove_id))
-                        .child(text("-").font(type_::LABEL).color(t.text_secondary)),
-                    tips,
-                    "Remove this immutable snapshot from the queue",
+                let mut right_actions = row().items_center().gap(4.0);
+                if let Some(rep_key) = &done.report_key
+                    && let Some(report) = s.work_item_reports.get(rep_key)
+                {
+                    let id_view = rep_key.clone();
+                    let rep_export = report.clone();
+                    right_actions = right_actions
+                        .child(tip(
+                            el().key(format!("queue-error-view-{c_idx}"))
+                                .role("button")
+                                .label("View error report")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.card)
+                                .hover_fill(t.hover)
+                                .border(1.0, t.card_border)
+                                .on_press(move |s: &mut State| {
+                                    s.show_work_item_report(&id_view);
+                                })
+                                .child(text("View").font(type_::MONO_CAPTION).color(t.text)),
+                            tips,
+                            "Open this error report in the Preview pane",
+                        ))
+                        .child(tip(
+                            el().key(format!("queue-error-export-{c_idx}"))
+                                .role("button")
+                                .label("Export error report")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.card)
+                                .hover_fill(t.hover)
+                                .border(1.0, t.card_border)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    s.export_error_report(rep_export.clone(), tx);
+                                })
+                                .child(text("Export").font(type_::MONO_CAPTION).color(accent)),
+                            tips,
+                            "Export this error report to a text file",
+                        ));
+                }
+                right_actions = right_actions.child(
+                    el().px(5.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(badge_color.alpha(0.14))
+                        .child(
+                            text(badge_label)
+                                .font(type_::MONO_CAPTION)
+                                .color(badge_color),
+                        ),
                 );
 
-                let pending_row = row()
-                    .key(format!("queue-pending-item-{q_idx}"))
+                let is_viewing_report = done.report_key.as_deref().is_some_and(
+                    |rk| matches!(&s.preview, PreviewContent::Report(r) if r.work_item_id == rk),
+                );
+                let mut completed_card = row()
+                    .key(format!("queue-completed-item-{c_idx}"))
                     .w_full()
                     .justify_between()
                     .items_center()
@@ -1831,11 +2376,44 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                     .px(8.0)
                     .py(5.0)
                     .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(tip(info, tips, detail_tip))
-                    .child(remove_btn);
-                list = list.child(pending_row);
+                    .fill(if is_viewing_report {
+                        danger_color.alpha(0.16)
+                    } else if matches!(done.item.state, WorkItemRunState::Failed { .. }) {
+                        danger_color.alpha(0.08)
+                    } else {
+                        t.card.alpha(0.60)
+                    })
+                    .border(1.0, border_color)
+                    .child(info_col)
+                    .child(right_actions);
+
+                if done.can_preview
+                    && let Some(out_path) = done.item.output_path.clone()
+                {
+                    let tip_msg = format!("Click to preview {out_path}");
+                    completed_card = tip(
+                        completed_card
+                            .cursor(Cursor::Pointer)
+                            .hover_fill(t.hover)
+                            .on_press(move |s: &mut State| s.spawn_load_preview(out_path.clone())),
+                        tips,
+                        tip_msg,
+                    );
+                } else if let Some(rep_key) = done.report_key {
+                    completed_card = completed_card.on_secondary_press(
+                        move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                            s.open_dropdown = None;
+                            s.context_menu = Some(ContextMenuState {
+                                target: ContextMenuTarget::ErrorReport {
+                                    work_item_id: rep_key.clone(),
+                                },
+                                x: pos.x,
+                                y: pos.y,
+                            });
+                        },
+                    );
+                }
+                list = list.child(completed_card);
             }
         }
     }

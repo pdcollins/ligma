@@ -10,8 +10,8 @@ use std::thread::JoinHandle;
 
 use crate::bundle::JobBundleSpec;
 use crate::network::protocol::{
-    JOB_SEQ, JobOwner, JobPhase, LocalNodeSnapshot, QueuedJobSummary, RemoteJobStatus,
-    RemoteOutputMeta, RemoteReferenceDescription,
+    JOB_SEQ, JobOwner, JobPhase, LocalNodeSnapshot, QueuedJobItemSummary, QueuedJobSummary,
+    RemoteJobStatus, RemoteOutputMeta, RemoteReferenceDescription,
 };
 use crate::project::SystemConfig;
 use crate::queue::{PlannedStep, WorkItemRunState};
@@ -49,6 +49,7 @@ struct CoordinatorInner {
     pending: VecDeque<PendingJobTask>,
     order: Vec<String>,
     records: HashMap<String, JobRecord>,
+    finish_seq: u64,
     shutdown: bool,
 }
 
@@ -72,6 +73,7 @@ impl JobCoordinator {
                 pending: VecDeque::new(),
                 order: Vec::new(),
                 records: HashMap::new(),
+                finish_seq: 0,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -157,6 +159,7 @@ impl JobCoordinator {
             active_message: "Waiting in queue...".to_owned(),
             active_step: 0,
             active_total: 0,
+            items: QueuedJobItemSummary::from_planned_steps(&steps),
         };
 
         let (lock, cv) = &*self.inner;
@@ -231,6 +234,7 @@ impl JobCoordinator {
             active_message: "Queued from LAN client...".to_owned(),
             active_step: 0,
             active_total: 0,
+            items: QueuedJobItemSummary::from_planned_steps(&spec.steps),
         };
 
         let (lock, cv) = &*self.inner;
@@ -268,16 +272,30 @@ impl JobCoordinator {
         let mut found = false;
         let (lock, _) = &*self.inner;
         if let Ok(mut guard) = lock.lock() {
+            let mut next_seq = guard.finish_seq;
             if let Some(rec) = guard.records.get_mut(job_id) {
                 found = true;
                 rec.cancel.store(true, Ordering::Relaxed);
                 if rec.summary.phase == JobPhase::Queued {
                     rec.summary.phase = JobPhase::Cancelled;
                     rec.summary.active_message = "Cancelled before start".to_owned();
+                    for item in &mut rec.summary.items {
+                        if !item.state.is_terminal() {
+                            next_seq += 1;
+                            item.state = WorkItemRunState::Cancelled;
+                            item.finish_seq = next_seq;
+                        }
+                    }
+                    for st in rec.item_states.values_mut() {
+                        if !st.is_terminal() {
+                            *st = WorkItemRunState::Cancelled;
+                        }
+                    }
                 } else if rec.summary.phase == JobPhase::Running {
                     rec.summary.active_message = "Cancelling...".to_owned();
                 }
             }
+            guard.finish_seq = next_seq;
             // If still waiting in pending queue, drop it immediately and notify local callback.
             if let Some(pos) = guard.pending.iter().position(|t| t.job_id == job_id)
                 && let Some(mut task) = guard.pending.remove(pos)
@@ -316,9 +334,15 @@ impl JobCoordinator {
         let (lock, _) = &*self.inner;
         if let Ok(mut guard) = lock.lock() {
             let mut to_remove = Vec::new();
-            for (id, rec) in &guard.records {
+            for (id, rec) in &mut guard.records {
                 if !rec.summary.phase.is_active() {
                     to_remove.push(id.clone());
+                } else {
+                    for item in &mut rec.summary.items {
+                        if item.state.is_terminal() {
+                            item.dismissed = true;
+                        }
+                    }
                 }
             }
             let removed_set: BTreeSet<String> = to_remove.into_iter().collect();
@@ -423,180 +447,268 @@ impl JobCoordinator {
                 hf_home.as_deref(),
                 &task.cancel,
                 |ev| {
-                    if let Ok(mut guard) = lock.lock()
-                        && let Some(rec) = guard.records.get_mut(&job_id)
-                    {
-                        match &ev {
-                            QueueRunEvent::ItemStarted { work_item_id } => {
-                                rec.item_states.insert(
-                                    work_item_id.clone(),
-                                    WorkItemRunState::Running {
+                    if let Ok(mut guard) = lock.lock() {
+                        let mut next_seq = guard.finish_seq;
+                        if let Some(rec) = guard.records.get_mut(&job_id) {
+                            match &ev {
+                                QueueRunEvent::BatchQueued { .. } => {}
+                                QueueRunEvent::ItemStarted { work_item_id } => {
+                                    let st = WorkItemRunState::Running {
                                         step: 0,
                                         total: 0,
                                         message: "Starting...".to_owned(),
-                                    },
-                                );
-                                rec.summary.active_item_name =
-                                    item_names.get(work_item_id).cloned();
-                                rec.summary.active_message = "Starting...".to_owned();
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
-                            }
-                            QueueRunEvent::ItemStatus {
-                                work_item_id,
-                                message,
-                            } => {
-                                rec.item_states.insert(
-                                    work_item_id.clone(),
-                                    WorkItemRunState::Running {
+                                    };
+                                    rec.item_states.insert(work_item_id.clone(), st.clone());
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                    {
+                                        item.state = st;
+                                    }
+                                    rec.summary.active_item_name =
+                                        item_names.get(work_item_id).cloned();
+                                    rec.summary.active_message = "Starting...".to_owned();
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                }
+                                QueueRunEvent::ItemStatus {
+                                    work_item_id,
+                                    message,
+                                } => {
+                                    let st = WorkItemRunState::Running {
                                         step: 0,
                                         total: 0,
                                         message: message.clone(),
-                                    },
-                                );
-                                rec.summary.active_item_name =
-                                    item_names.get(work_item_id).cloned();
-                                rec.summary.active_message = message.clone();
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
-                            }
-                            QueueRunEvent::ItemReferenceDescribed {
-                                work_item_id,
-                                input_idx,
-                                description,
-                                source_hash,
-                            } => {
-                                rec.reference_descriptions.retain(|r| {
-                                    !(r.work_item_id == *work_item_id && r.input_idx == *input_idx)
-                                });
-                                rec.reference_descriptions.push(RemoteReferenceDescription {
-                                    work_item_id: work_item_id.clone(),
-                                    input_idx: *input_idx,
-                                    description: description.clone(),
-                                    source_hash: source_hash.clone(),
-                                });
-                                rec.summary.active_item_name =
-                                    item_names.get(work_item_id).cloned();
-                                rec.summary.active_message =
-                                    format!("Described reference #{}", input_idx + 1);
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
-                            }
-                            QueueRunEvent::ItemPromptExpanded {
-                                work_item_id,
-                                expanded_prompt,
-                                expanded_negative_prompt,
-                            } => {
-                                rec.expanded_prompts.insert(
-                                    work_item_id.clone(),
-                                    (expanded_prompt.clone(), expanded_negative_prompt.clone()),
-                                );
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
-                            }
-                            QueueRunEvent::ItemAudioPromptExpanded {
-                                work_item_id,
-                                expanded_prompt,
-                                expanded_negative_prompt,
-                            } => {
-                                rec.expanded_audio_prompts.insert(
-                                    work_item_id.clone(),
-                                    (expanded_prompt.clone(), expanded_negative_prompt.clone()),
-                                );
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
-                            }
-                            QueueRunEvent::ItemProgress {
-                                work_item_id,
-                                step,
-                                total,
-                                message,
-                            } => {
-                                rec.item_states.insert(
-                                    work_item_id.clone(),
-                                    WorkItemRunState::Running {
+                                    };
+                                    rec.item_states.insert(work_item_id.clone(), st.clone());
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                    {
+                                        item.state = st;
+                                    }
+                                    rec.summary.active_item_name =
+                                        item_names.get(work_item_id).cloned();
+                                    rec.summary.active_message = message.clone();
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                }
+                                QueueRunEvent::ItemReferenceDescribed {
+                                    work_item_id,
+                                    input_idx,
+                                    description,
+                                    source_hash,
+                                } => {
+                                    rec.reference_descriptions.retain(|r| {
+                                        !(r.work_item_id == *work_item_id
+                                            && r.input_idx == *input_idx)
+                                    });
+                                    rec.reference_descriptions.push(RemoteReferenceDescription {
+                                        work_item_id: work_item_id.clone(),
+                                        input_idx: *input_idx,
+                                        description: description.clone(),
+                                        source_hash: source_hash.clone(),
+                                    });
+                                    let msg = format!("Described reference #{}", input_idx + 1);
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                    {
+                                        item.state = WorkItemRunState::Running {
+                                            step: 0,
+                                            total: 0,
+                                            message: msg.clone(),
+                                        };
+                                    }
+                                    rec.summary.active_item_name =
+                                        item_names.get(work_item_id).cloned();
+                                    rec.summary.active_message = msg;
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                }
+                                QueueRunEvent::ItemPromptExpanded {
+                                    work_item_id,
+                                    expanded_prompt,
+                                    expanded_negative_prompt,
+                                } => {
+                                    rec.expanded_prompts.insert(
+                                        work_item_id.clone(),
+                                        (expanded_prompt.clone(), expanded_negative_prompt.clone()),
+                                    );
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                    {
+                                        item.state = WorkItemRunState::Running {
+                                            step: 0,
+                                            total: 0,
+                                            message: "Expanded prompt".to_owned(),
+                                        };
+                                    }
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                }
+                                QueueRunEvent::ItemAudioPromptExpanded {
+                                    work_item_id,
+                                    expanded_prompt,
+                                    expanded_negative_prompt,
+                                } => {
+                                    rec.expanded_audio_prompts.insert(
+                                        work_item_id.clone(),
+                                        (expanded_prompt.clone(), expanded_negative_prompt.clone()),
+                                    );
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                    {
+                                        item.state = WorkItemRunState::Running {
+                                            step: 0,
+                                            total: 0,
+                                            message: "Expanded audio prompt".to_owned(),
+                                        };
+                                    }
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                }
+                                QueueRunEvent::ItemProgress {
+                                    work_item_id,
+                                    step,
+                                    total,
+                                    message,
+                                } => {
+                                    let st = WorkItemRunState::Running {
                                         step: *step,
                                         total: *total,
                                         message: message.clone(),
-                                    },
-                                );
-                                rec.summary.active_item_name =
-                                    item_names.get(work_item_id).cloned();
-                                rec.summary.active_message = message.clone();
-                                rec.summary.active_step = *step;
-                                rec.summary.active_total = *total;
-                            }
-                            QueueRunEvent::ItemDone {
-                                work_item_id,
-                                output_path,
-                                size_bytes,
-                                skipped,
-                                elapsed_ms,
-                                produced_item,
-                                upstream_items,
-                                ..
-                            } => {
-                                rec.item_states.insert(
-                                    work_item_id.clone(),
-                                    if *skipped {
+                                    };
+                                    rec.item_states.insert(work_item_id.clone(), st.clone());
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                    {
+                                        item.state = st;
+                                    }
+                                    rec.summary.active_item_name =
+                                        item_names.get(work_item_id).cloned();
+                                    rec.summary.active_message = message.clone();
+                                    rec.summary.active_step = *step;
+                                    rec.summary.active_total = *total;
+                                }
+                                QueueRunEvent::ItemDone {
+                                    work_item_id,
+                                    output_path,
+                                    size_bytes,
+                                    skipped,
+                                    elapsed_ms,
+                                    produced_item,
+                                    upstream_items,
+                                    ..
+                                } => {
+                                    let st = if *skipped {
                                         WorkItemRunState::Skipped
                                     } else {
                                         WorkItemRunState::Completed
-                                    },
-                                );
-                                rec.summary.completed_items += 1;
-                                rec.summary.active_message = format!("Completed {output_path}");
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
-                                rec.outputs.push(RemoteOutputMeta {
-                                    work_item_id: work_item_id.clone(),
-                                    rel_path: output_path.clone(),
-                                    size_bytes: *size_bytes,
-                                    skipped: *skipped,
-                                    elapsed_ms: *elapsed_ms,
-                                    produced_item: (**produced_item).clone(),
-                                    upstream_items: upstream_items.clone(),
-                                });
-                            }
-                            QueueRunEvent::ItemFailed {
-                                work_item_id,
-                                message,
-                                report,
-                            } => {
-                                rec.item_states.insert(
-                                    work_item_id.clone(),
-                                    WorkItemRunState::Failed {
+                                    };
+                                    rec.item_states.insert(work_item_id.clone(), st.clone());
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                    {
+                                        next_seq += 1;
+                                        item.state = st;
+                                        item.output_path = Some(output_path.clone());
+                                        item.elapsed_ms = Some(*elapsed_ms);
+                                        item.finish_seq = next_seq;
+                                    }
+                                    rec.summary.completed_items += 1;
+                                    rec.summary.active_message = format!("Completed {output_path}");
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                    rec.outputs.push(RemoteOutputMeta {
+                                        work_item_id: work_item_id.clone(),
+                                        rel_path: output_path.clone(),
+                                        size_bytes: *size_bytes,
+                                        skipped: *skipped,
+                                        elapsed_ms: *elapsed_ms,
+                                        produced_item: (**produced_item).clone(),
+                                        upstream_items: upstream_items.clone(),
+                                    });
+                                }
+                                QueueRunEvent::ItemFailed {
+                                    work_item_id,
+                                    message,
+                                    report,
+                                } => {
+                                    let st = WorkItemRunState::Failed {
                                         message: message.clone(),
-                                    },
-                                );
-                                rec.reports.insert(work_item_id.clone(), report.clone());
-                                rec.summary.failed_items += 1;
-                                rec.summary.active_message = format!("Failed: {message}");
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
-                            }
-                            QueueRunEvent::QueueFinished { completed, failed } => {
-                                rec.summary.completed_items = *completed;
-                                rec.summary.failed_items = *failed;
-                                rec.summary.phase = if *failed > 0 && *completed == 0 {
-                                    JobPhase::Failed
-                                } else {
-                                    JobPhase::Completed
-                                };
-                                rec.summary.active_item_name = None;
-                                rec.summary.active_message =
-                                    format!("{completed} done, {failed} failed");
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
-                            }
-                            QueueRunEvent::QueueCancelled => {
-                                rec.summary.phase = JobPhase::Cancelled;
-                                rec.summary.active_item_name = None;
-                                rec.summary.active_message = "Cancelled".to_owned();
-                                rec.summary.active_step = 0;
-                                rec.summary.active_total = 0;
+                                    };
+                                    rec.item_states.insert(work_item_id.clone(), st.clone());
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                    {
+                                        next_seq += 1;
+                                        item.state = st;
+                                        item.finish_seq = next_seq;
+                                    }
+                                    rec.reports.insert(work_item_id.clone(), report.clone());
+                                    rec.summary.failed_items += 1;
+                                    rec.summary.active_message = format!("Failed: {message}");
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                }
+                                QueueRunEvent::QueueFinished { completed, failed } => {
+                                    rec.summary.completed_items = *completed;
+                                    rec.summary.failed_items = *failed;
+                                    rec.summary.phase = if *failed > 0 && *completed == 0 {
+                                        JobPhase::Failed
+                                    } else {
+                                        JobPhase::Completed
+                                    };
+                                    rec.summary.active_item_name = None;
+                                    rec.summary.active_message =
+                                        format!("{completed} done, {failed} failed");
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                }
+                                QueueRunEvent::QueueCancelled => {
+                                    rec.summary.phase = JobPhase::Cancelled;
+                                    rec.summary.active_item_name = None;
+                                    rec.summary.active_message = "Cancelled".to_owned();
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                    for item in &mut rec.summary.items {
+                                        if !item.state.is_terminal() {
+                                            next_seq += 1;
+                                            item.state = WorkItemRunState::Cancelled;
+                                            item.finish_seq = next_seq;
+                                        }
+                                    }
+                                    for st in rec.item_states.values_mut() {
+                                        if !st.is_terminal() {
+                                            *st = WorkItemRunState::Cancelled;
+                                        }
+                                    }
+                                }
                             }
                         }
+                        guard.finish_seq = next_seq;
                     }
 
                     if let Some(cb) = task.local_cb.as_mut() {

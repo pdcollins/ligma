@@ -2479,6 +2479,13 @@ impl State {
         self.job_coordinator.clear_finished();
         self.coordinator_queue = self.job_coordinator.snapshot_queue();
         self.remote_queue.retain(|j| j.phase.is_active());
+        for job in &mut self.remote_queue {
+            for item in &mut job.items {
+                if item.state.is_terminal() {
+                    item.dismissed = true;
+                }
+            }
+        }
         self.work_item_reports.clear();
         self.failed_queue_snapshots.clear();
         if matches!(self.preview, PreviewContent::Report(_)) {

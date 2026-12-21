@@ -2180,54 +2180,45 @@ pub struct QueuedWorkItem {
     pub variation_batch_id: Option<String>,
 }
 
-impl QueuedWorkItem {
-    /// Concise single-line discriminator for the Working Queue list so multiple snapshots of
-    /// the same source work item are immediately distinguishable.
-    pub fn summary_subtitle(&self) -> String {
+impl WorkItem {
+    /// Concise single-line discriminator for the Working Queue list (shared by pre-run
+    /// `QueuedWorkItem` snapshots and live/completed `QueuedJobItemSummary` rows).
+    pub fn queue_summary_subtitle(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        if self.item.kind == WorkItemKind::VideoConcat {
-            parts.push(format!("{} clip(s)", self.item.inputs.len()));
+        if self.kind == WorkItemKind::VideoConcat {
+            parts.push(format!("{} clip(s)", self.inputs.len()));
         } else {
-            let model_short = if self.item.model_id.trim().is_empty() {
+            let model_short = if self.model_id.trim().is_empty() {
                 "no model"
             } else {
-                self.item
-                    .model_id
+                self.model_id
                     .rsplit('/')
                     .next()
-                    .unwrap_or(self.item.model_id.as_str())
+                    .unwrap_or(self.model_id.as_str())
             };
             parts.push(model_short.to_owned());
-            parts.push(format!("seed {}", self.item.tuning.seed));
-            match self.item.kind {
+            parts.push(format!("seed {}", self.tuning.seed));
+            match self.kind {
                 WorkItemKind::ImageGenerate => {
-                    parts.push(format!(
-                        "{}×{}",
-                        self.item.tuning.width, self.item.tuning.height
-                    ));
+                    parts.push(format!("{}×{}", self.tuning.width, self.tuning.height));
                 }
                 WorkItemKind::VideoGenerate => {
-                    if let Some(frames) = self.item.tuning.num_frames {
+                    if let Some(frames) = self.tuning.num_frames {
                         parts.push(format!("{frames}f"));
                     }
-                    if self.item.audio.enabled {
+                    if self.audio.enabled {
                         parts.push("+audio".to_owned());
                     }
                 }
                 WorkItemKind::AudioGenerate => {
-                    if let Some(dur) = self.item.tuning.duration_s {
+                    if let Some(dur) = self.tuning.duration_s {
                         parts.push(format!("{dur:.1}s"));
                     }
                 }
                 WorkItemKind::VideoConcat => {}
             }
         }
-        let prompt_clean: String = self
-            .item
-            .prompt
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let prompt_clean: String = self.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
         if !prompt_clean.is_empty() {
             let snippet = if prompt_clean.chars().count() > 42 {
                 let s: String = prompt_clean.chars().take(41).collect();
@@ -2238,6 +2229,14 @@ impl QueuedWorkItem {
             parts.push(snippet);
         }
         parts.join(" · ")
+    }
+}
+
+impl QueuedWorkItem {
+    /// Concise single-line discriminator for the Working Queue list so multiple snapshots of
+    /// the same source work item are immediately distinguishable.
+    pub fn summary_subtitle(&self) -> String {
+        self.item.queue_summary_subtitle()
     }
 
     /// Detailed multi-line hover tooltip exposing the frozen parameters of this queued snapshot.

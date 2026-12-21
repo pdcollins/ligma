@@ -1578,6 +1578,14 @@ impl State {
             self.queue_cancel = Some(cancel.clone());
             self.active_local_job_id = None;
             let srv_name = srv.display_name();
+            let mut summary_items = network::QueuedJobItemSummary::from_planned_steps(&steps);
+            if let Some(first) = summary_items.first_mut() {
+                first.state = WorkItemRunState::Running {
+                    step: 0,
+                    total: 0,
+                    message: format!("Submitting to {srv_name}..."),
+                };
+            }
             self.remote_queue.push(network::QueuedJobSummary {
                 job_id: runner_id.clone(),
                 owner: network::JobOwner::Remote {
@@ -1593,6 +1601,7 @@ impl State {
                 active_message: format!("Submitting to {srv_name}..."),
                 active_step: 0,
                 active_total: 0,
+                items: summary_items,
             });
             self.status_text = if let Some((count, base_name)) = variation_summary {
                 format!("Offloading {count} variation(s) of {base_name} to server {srv_name}...")
@@ -1778,6 +1787,16 @@ impl State {
             self.queue_running = true;
             self.queue_cancel = Some(cancel.clone());
             self.active_local_job_id = None;
+            let mut summary_items =
+                network::QueuedJobItemSummary::from_planned_steps(&pending.steps);
+            for item in &mut summary_items {
+                if completed_step_ids.contains(&item.item_id) {
+                    self.queue_finish_seq += 1;
+                    item.state = WorkItemRunState::Completed;
+                    item.output_path = pending.downloaded_local_paths.get(&item.item_id).cloned();
+                    item.finish_seq = self.queue_finish_seq;
+                }
+            }
             self.remote_queue.push(network::QueuedJobSummary {
                 job_id: runner_id.clone(),
                 owner: network::JobOwner::Remote {
@@ -1793,6 +1812,7 @@ impl State {
                 active_message: format!("Re-attaching to {}...", pending.server_name),
                 active_step: 0,
                 active_total: 0,
+                items: summary_items,
             });
             reattached_count += 1;
             let tx = self.event_tx.clone();
@@ -1865,6 +1885,13 @@ impl State {
                 summary.phase = network::JobPhase::Cancelled;
                 summary.active_item_name = None;
                 summary.active_message = "Cancelled".to_owned();
+                for item in &mut summary.items {
+                    if !item.state.is_terminal() {
+                        self.queue_finish_seq += 1;
+                        item.state = WorkItemRunState::Cancelled;
+                        item.finish_seq = self.queue_finish_seq;
+                    }
+                }
             }
             self.queue_running =
                 self.active_local_job_id.is_some() || !self.active_remote_jobs.is_empty();
@@ -1931,6 +1958,13 @@ impl State {
                         job.phase = network::JobPhase::Cancelled;
                         job.active_item_name = None;
                         job.active_message = "Cancelled".to_owned();
+                        for item in &mut job.items {
+                            if !item.state.is_terminal() {
+                                self.queue_finish_seq += 1;
+                                item.state = WorkItemRunState::Cancelled;
+                                item.finish_seq = self.queue_finish_seq;
+                            }
+                        }
                     }
                 }
                 self.status_text = "Queue cancelled".to_owned();

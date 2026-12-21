@@ -1054,11 +1054,12 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             active_message: "Denoising".to_owned(),
             active_step: 2,
             active_total: 8,
+            items: Vec::new(),
         }]));
     rt.click("menu-settings");
     assert!(rt.find("working-queue-bar").is_some());
-    assert!(rt.find("working-queue-job-0").is_some());
-    assert!(rt.find("working-queue-cancel-0").is_some());
+    assert!(rt.find("queue-active-item-0").is_some());
+    assert!(rt.find("queue-active-cancel-0").is_some());
 
     // Settings drawer shows Client / Server Networking controls & remembered server.
     assert!(rt.find("settings-server-card").is_some());
@@ -1247,6 +1248,21 @@ fn client_remote_queue_card_and_fixed_width_resource_meters_work() {
         active_message: "Wan 2.2 step 4/30".to_owned(),
         active_step: 4,
         active_total: 30,
+        items: vec![network::QueuedJobItemSummary {
+            item_id: "vid-1".to_owned(),
+            name: "Wan 2.2 Video".to_owned(),
+            kind_badge: "VID".to_owned(),
+            subtitle: "Wan2.2-TI2V-5B · seed 42".to_owned(),
+            state: crate::queue::WorkItemRunState::Running {
+                step: 4,
+                total: 30,
+                message: "Wan 2.2 step 4/30".to_owned(),
+            },
+            output_path: None,
+            elapsed_ms: None,
+            finish_seq: 0,
+            dismissed: false,
+        }],
     });
     init_state.system_usage = SystemUsageSnapshot {
         sampled: true,
@@ -1261,9 +1277,9 @@ fn client_remote_queue_card_and_fixed_width_resource_meters_work() {
     let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
     rt.frame(0.0);
 
-    // 1. Client-side remote job card and cancel button must be present.
-    assert!(rt.find("working-queue-job-0").is_some());
-    assert!(rt.find("working-queue-cancel-0").is_some());
+    // 1. Client-side remote job item and cancel button must be present.
+    assert!(rt.find("queue-active-item-0").is_some());
+    assert!(rt.find("queue-active-cancel-0").is_some());
 
     // Record resource meter centers at low digit counts (9%, 8.0/64G, 8%, 1.0/12G).
     let cpu_before = rt.find("res-cpu").expect("res-cpu pill");
@@ -1311,8 +1327,8 @@ fn client_remote_queue_card_and_fixed_width_resource_meters_work() {
     assert!((gpu_before.0 - gpu_after.0).abs() < 0.5);
     assert!((vram_before.0 - vram_after.0).abs() < 0.5);
 
-    // 3. Clicking Cancel on the remote queue card cancels the remote job!
-    let (cx, cy) = rt.find("working-queue-cancel-0").unwrap();
+    // 3. Clicking Cancel on the active remote item cancels the remote job!
+    let (cx, cy) = rt.find("queue-active-cancel-0").unwrap();
     rt.pointer_down(cx, cy);
     rt.pointer_up(cx, cy);
     rt.frame(0.032);
@@ -1870,6 +1886,21 @@ fn work_item_progress_resets_step_counters_on_status_transition() {
         active_message: "Wan 2.2 step 30/30".to_owned(),
         active_step: 30,
         active_total: 30,
+        items: vec![network::QueuedJobItemSummary {
+            item_id: wi_id.clone(),
+            name: "Video 1".to_owned(),
+            kind_badge: "VID".to_owned(),
+            subtitle: "Wan2.2-TI2V-5B · seed 42".to_owned(),
+            state: crate::queue::WorkItemRunState::Running {
+                step: 30,
+                total: 30,
+                message: "Wan 2.2 step 30/30".to_owned(),
+            },
+            output_path: None,
+            elapsed_ms: None,
+            finish_seq: 0,
+            dismissed: false,
+        }],
     });
 
     // Video finishes step 30/30, then audio loading emits ItemStatus with tqdm (20/24).
@@ -5084,6 +5115,239 @@ fn provenance_gc_guards_stale_epochs_tmp_files_failed_retries_and_preflight() {
         dir.join(&blob_retry).is_file(),
         "failed_queue_snapshots must pin preserved reference for Retry Failed"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn per_item_working_queue_separates_in_progress_queued_and_completed_for_lan_and_batching_vs_continuous()
+ {
+    use crate::RemoteServerState;
+    use crate::config::{QueueBehavior, RememberedServer};
+    use crate::hardware::{GpuBackend, HardwareProfile, HardwareTier};
+    use crate::network::{JobPhase, ServerInfo};
+    use crate::queue::WorkItemRunState;
+
+    let dir = std::env::temp_dir().join(format!("ligma-per-item-queue-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "Eleven Item Queue").unwrap();
+    let srv_id = "srv-per-item".to_owned();
+    handle.project.system.execution_server_id = Some(srv_id.clone());
+
+    let mut base = WorkItem::new_image("img-base", "Sunset Portrait");
+    base.model_id = "mock/image".to_owned();
+    base.adapter = project::ModelAdapter::Mock;
+    base.prompt = "a warm sunset portrait".to_owned();
+    base.output_path = "outputs/portrait.png".to_owned();
+    handle.project.work_items.push(base);
+
+    let mut init = State::default();
+    init.config.queue_behavior = QueueBehavior::Batching;
+    init.config.upsert_remembered_server(RememberedServer {
+        id: srv_id.clone(),
+        name: "Desktop RTX".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port: 47820,
+        last_gpu_summary: "RTX 4090".to_owned(),
+        auth_token: None,
+    });
+    init.remote_server_states.insert(
+        srv_id.clone(),
+        RemoteServerState::Connected(Box::new(ServerInfo {
+            server_id: srv_id,
+            server_name: "Desktop RTX".to_owned(),
+            hostname: "desktop".to_owned(),
+            app_version: "0.1.0".to_owned(),
+            port: 47820,
+            hardware: HardwareProfile {
+                backend: GpuBackend::Cuda,
+                gpu_name: Some("RTX 4090".to_owned()),
+                vram_mb: 24_576,
+                system_ram_mb: 65_536,
+                tier: HardwareTier::HighVram,
+                supports_bf16: true,
+                ..HardwareProfile::default()
+            },
+            deps: crate::deps::DependencyReport {
+                checked: true,
+                venv_exists: true,
+                python_bin_used: "python3".to_owned(),
+                items: Vec::new(),
+            },
+            cached_models: Vec::new(),
+            queue: Vec::new(),
+        })),
+    );
+    init.apply_event(AppEvent::ProjectOpened(Ok(handle)));
+
+    // 1. Enqueue 11 immutable snapshots and run them to the LAN server.
+    for i in 1..=11u64 {
+        init.active_project.as_mut().unwrap().project.work_items[0]
+            .tuning
+            .seed = 100 + i;
+        init.enqueue_work_item(0);
+    }
+    assert_eq!(
+        init.active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        11
+    );
+    init.spawn_run_queue();
+    assert_eq!(init.remote_queue.len(), 1);
+    assert_eq!(
+        init.remote_queue[0].items.len(),
+        11,
+        "all 11 items must be preserved individually instead of collapsing into 1 task"
+    );
+    let r1_id = init.remote_queue[0].job_id.clone();
+    let step_ids: Vec<String> = init.remote_queue[0]
+        .items
+        .iter()
+        .map(|i| i.item_id.clone())
+        .collect();
+
+    // 2. While item #1 is running, stage 2 items for the next batch (Batching mode).
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: r1_id.clone(),
+        event: QueueRunEvent::ItemProgress {
+            work_item_id: step_ids[0].clone(),
+            step: 10,
+            total: 20,
+            message: "Denoising".to_owned(),
+        },
+    });
+    for i in 12..=13u64 {
+        init.active_project.as_mut().unwrap().project.work_items[0]
+            .tuning
+            .seed = 100 + i;
+        init.enqueue_work_item(0);
+    }
+    assert_eq!(
+        init.active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        2
+    );
+
+    // 3. Complete item #1 -> it must move immediately into COMPLETED while item #2 starts
+    //    and items #3..#11 stay in QUEUED (submitted) above Next Batch (#12..#13).
+    let produced = init.active_project.as_ref().unwrap().project.work_items[0].clone();
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: r1_id.clone(),
+        event: QueueRunEvent::ItemDone {
+            work_item_id: step_ids[0].clone(),
+            output_path: "outputs/portrait.png".to_owned(),
+            size_bytes: 128,
+            skipped: false,
+            elapsed_ms: 4200,
+            produced_item: Box::new(produced),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: r1_id.clone(),
+        event: QueueRunEvent::ItemProgress {
+            work_item_id: step_ids[1].clone(),
+            step: 3,
+            total: 20,
+            message: "Denoising".to_owned(),
+        },
+    });
+
+    let mut rt = Runtime::new(
+        init,
+        view,
+        (1280.0, 960.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // Verify all 3 sections exist cleanly separated in vertical order:
+    // IN PROGRESS (top) < QUEUED (middle) < COMPLETED (bottom).
+    let (_, y_active) = rt
+        .find("queue-section-active")
+        .expect("IN PROGRESS section header");
+    let (_, y_queued) = rt
+        .find("queue-section-queued")
+        .expect("QUEUED section header");
+    let (_, y_completed) = rt
+        .find("queue-section-completed")
+        .expect("COMPLETED section header");
+    assert!(y_active < y_queued, "IN PROGRESS must render above QUEUED");
+    assert!(y_queued < y_completed, "QUEUED must render above COMPLETED");
+
+    assert!(rt.find("queue-active-item-0").is_some());
+    assert!(rt.find("queue-submitted-item-0").is_some());
+    assert!(rt.find("queue-submitted-item-8").is_some()); // 9 remaining submitted items (#3..#11)
+    assert!(rt.find("queue-pending-header").is_some());
+    assert!(rt.find("queue-pending-item-0").is_some());
+    assert!(rt.find("queue-pending-item-1").is_some());
+    assert!(rt.find("queue-completed-item-0").is_some());
+
+    let a11y_batch = rt.accessibility_json().to_string();
+    assert!(a11y_batch.contains("IN PROGRESS (1)"));
+    assert!(a11y_batch.contains("QUEUED (11)")); // 9 submitted + 2 staged next batch
+    assert!(a11y_batch.contains("COMPLETED (1)"));
+    assert!(a11y_batch.contains("waits for Run Queue"));
+
+    // 4. Mid-run `Clear Done` clears the completed item without touching active or queued items!
+    rt.click("working-queue-clear-btn");
+    assert!(rt.find("queue-section-completed").is_none());
+    assert!(rt.find("queue-active-item-0").is_some());
+    assert!(rt.find("queue-submitted-item-0").is_some());
+    assert!(rt.find("queue-pending-item-0").is_some());
+
+    // 5. Pipelining Batch 2 to LAN server and receiving `BatchQueued` puts Batch 2 cleanly in
+    //    QUEUED (not stuck in IN PROGRESS) with its own Cancel button!
+    rt.state.spawn_run_queue();
+    assert_eq!(rt.state.remote_queue.len(), 2);
+    let r2_id = rt.state.remote_queue[1].job_id.clone();
+    rt.state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: r2_id,
+        event: QueueRunEvent::BatchQueued {
+            message: "Queued on Desktop RTX".to_owned(),
+        },
+    });
+    assert_eq!(rt.state.remote_queue[1].phase, JobPhase::Queued);
+    assert!(
+        rt.state.remote_queue[1]
+            .items
+            .iter()
+            .all(|i| i.state == WorkItemRunState::Queued)
+    );
+    rt.click("tree-system-config"); // trigger view rebuild
+    assert!(rt.find("queue-active-item-0").is_some());
+    assert!(rt.find("queue-active-item-1").is_none());
+    assert!(rt.find("queue-submitted-cancel-1").is_some());
+
+    // 6. Continuous mode badge updates cleanly when staging an item locally while running.
+    rt.state.config.queue_behavior = QueueBehavior::Continuous;
+    rt.state
+        .active_project
+        .as_mut()
+        .unwrap()
+        .project
+        .system
+        .execution_server_id = None;
+    rt.state.enqueue_work_item(0);
+    rt.click("tree-system-config");
+    let a11y_cont = rt.accessibility_json().to_string();
+    assert!(a11y_cont.contains("auto-starts next"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
