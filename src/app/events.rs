@@ -434,6 +434,14 @@ impl State {
                         .find(|j| j.phase.is_active())
                 {
                     let lookup_name = |wi_id: &str| {
+                        if let Some(run) = self.active_variation_run.as_ref()
+                            && let Some(&var_idx) = run.step_indices.get(wi_id)
+                        {
+                            return Some(format!(
+                                "{} (var {var_idx}/{})",
+                                run.base_work_item_name, run.total
+                            ));
+                        }
                         if !is_active_project {
                             return None;
                         }
@@ -548,6 +556,7 @@ impl State {
                             self.queue_running = false;
                             self.queue_cancel = None;
                             self.active_local_job_id = None;
+                            self.active_variation_run = None;
                             self.status_text = format!(
                                 "Background queue finished: {completed} done, {failed} failed"
                             );
@@ -556,6 +565,7 @@ impl State {
                             self.queue_running = false;
                             self.queue_cancel = None;
                             self.active_local_job_id = None;
+                            self.active_variation_run = None;
                             self.status_text = "Background queue cancelled".to_owned();
                         }
                         _ => {}
@@ -564,31 +574,71 @@ impl State {
                 }
                 match ev {
                     QueueRunEvent::ItemStarted { work_item_id } => {
-                        self.work_item_reports.remove(&work_item_id);
-                        self.work_item_states.insert(
-                            work_item_id.clone(),
-                            WorkItemRunState::Running {
-                                step: 0,
-                                total: 0,
-                                message: "Starting...".to_owned(),
-                            },
-                        );
-                        self.status_text = format!("Running {work_item_id}...");
+                        if let Some(run) = self.active_variation_run.as_mut()
+                            && let Some(&var_idx) = run.step_indices.get(&work_item_id)
+                        {
+                            run.current_variation = Some(var_idx);
+                            let base_id = run.base_work_item_id.clone();
+                            let base_name = run.base_work_item_name.clone();
+                            let var_total = run.total;
+                            self.work_item_reports.remove(&base_id);
+                            self.work_item_states.insert(
+                                base_id,
+                                WorkItemRunState::Running {
+                                    step: 0,
+                                    total: 0,
+                                    message: format!(
+                                        "Variation {var_idx}/{var_total}: starting..."
+                                    ),
+                                },
+                            );
+                            self.status_text =
+                                format!("Running {base_name} variation {var_idx}/{var_total}...");
+                        } else {
+                            self.work_item_reports.remove(&work_item_id);
+                            self.work_item_states.insert(
+                                work_item_id.clone(),
+                                WorkItemRunState::Running {
+                                    step: 0,
+                                    total: 0,
+                                    message: "Starting...".to_owned(),
+                                },
+                            );
+                            self.status_text = format!("Running {work_item_id}...");
+                        }
                         true
                     }
                     QueueRunEvent::ItemStatus {
                         work_item_id,
                         message,
                     } => {
-                        self.work_item_states.insert(
-                            work_item_id,
-                            WorkItemRunState::Running {
-                                step: 0,
-                                total: 0,
-                                message: message.clone(),
-                            },
-                        );
-                        self.status_text = message;
+                        if let Some(run) = self.active_variation_run.as_mut()
+                            && let Some(&var_idx) = run.step_indices.get(&work_item_id)
+                        {
+                            run.current_variation = Some(var_idx);
+                            let base_id = run.base_work_item_id.clone();
+                            let var_total = run.total;
+                            let labeled = format!("var {var_idx}/{var_total} · {message}");
+                            self.work_item_states.insert(
+                                base_id,
+                                WorkItemRunState::Running {
+                                    step: 0,
+                                    total: 0,
+                                    message: labeled.clone(),
+                                },
+                            );
+                            self.status_text = labeled;
+                        } else {
+                            self.work_item_states.insert(
+                                work_item_id,
+                                WorkItemRunState::Running {
+                                    step: 0,
+                                    total: 0,
+                                    message: message.clone(),
+                                },
+                            );
+                            self.status_text = message;
+                        }
                         true
                     }
                     QueueRunEvent::ItemReferenceDescribed {
@@ -597,12 +647,18 @@ impl State {
                         description,
                         source_hash,
                     } => {
+                        let target_id = self
+                            .active_variation_run
+                            .as_ref()
+                            .filter(|r| r.step_indices.contains_key(&work_item_id))
+                            .map(|r| r.base_work_item_id.clone())
+                            .unwrap_or(work_item_id);
                         if let Some(handle) = self.active_project.as_mut()
                             && let Some(item) = handle
                                 .project
                                 .work_items
                                 .iter_mut()
-                                .find(|w| w.id == work_item_id)
+                                .find(|w| w.id == target_id)
                         {
                             if let Some(hash) = source_hash {
                                 item.set_input_description_with_hash(input_idx, description, hash);
@@ -611,7 +667,7 @@ impl State {
                             }
                             if self.tree_selection
                                 == (TreeSelection::WorkItemInput {
-                                    work_item_id: work_item_id.clone(),
+                                    work_item_id: target_id.clone(),
                                     input_idx,
                                 })
                             {
@@ -621,7 +677,7 @@ impl State {
                             self.spawn_save_project_inner(true);
                         }
                         self.status_text = format!(
-                            "Reference #{} description generated for {work_item_id}",
+                            "Reference #{} description generated for {target_id}",
                             input_idx + 1
                         );
                         true
@@ -631,23 +687,29 @@ impl State {
                         expanded_prompt,
                         expanded_negative_prompt,
                     } => {
+                        let target_id = self
+                            .active_variation_run
+                            .as_ref()
+                            .filter(|r| r.step_indices.contains_key(&work_item_id))
+                            .map(|r| r.base_work_item_id.clone())
+                            .unwrap_or(work_item_id);
                         if let Some(handle) = self.active_project.as_mut() {
                             let llm_model = handle.project.system.local_llm.model_id.clone();
                             if let Some(item) = handle
                                 .project
                                 .work_items
                                 .iter_mut()
-                                .find(|w| w.id == work_item_id)
+                                .find(|w| w.id == target_id)
                             {
                                 item.expanded_prompt = Some(expanded_prompt);
                                 item.expanded_negative_prompt = expanded_negative_prompt;
                                 item.expanded_source_hash =
                                     Some(item.expansion_fingerprint(&llm_model));
                                 if self.tree_selection
-                                    == TreeSelection::WorkItemExpandedPrompt(work_item_id.clone())
+                                    == TreeSelection::WorkItemExpandedPrompt(target_id.clone())
                                     || self.tree_selection
                                         == TreeSelection::WorkItemExpandedNegativePrompt(
-                                            work_item_id.clone(),
+                                            target_id.clone(),
                                         )
                                 {
                                     self.sync_json_editor_from_selection();
@@ -656,7 +718,7 @@ impl State {
                                 self.spawn_save_project_inner(true);
                             }
                         }
-                        self.status_text = format!("Expanded prompt saved for {work_item_id}");
+                        self.status_text = format!("Expanded prompt saved for {target_id}");
                         true
                     }
                     QueueRunEvent::ItemAudioPromptExpanded {
@@ -664,13 +726,19 @@ impl State {
                         expanded_prompt,
                         expanded_negative_prompt,
                     } => {
+                        let target_id = self
+                            .active_variation_run
+                            .as_ref()
+                            .filter(|r| r.step_indices.contains_key(&work_item_id))
+                            .map(|r| r.base_work_item_id.clone())
+                            .unwrap_or(work_item_id);
                         if let Some(handle) = self.active_project.as_mut() {
                             let llm_model = handle.project.system.local_llm.model_id.clone();
                             if let Some(item) = handle
                                 .project
                                 .work_items
                                 .iter_mut()
-                                .find(|w| w.id == work_item_id)
+                                .find(|w| w.id == target_id)
                             {
                                 let video_ctx = item.composite_prompt();
                                 item.audio.expanded_prompt = Some(expanded_prompt);
@@ -678,12 +746,10 @@ impl State {
                                 item.audio.expanded_source_hash =
                                     Some(item.audio.expansion_fingerprint(&video_ctx, &llm_model));
                                 if self.tree_selection
-                                    == TreeSelection::WorkItemAudioExpandedPrompt(
-                                        work_item_id.clone(),
-                                    )
+                                    == TreeSelection::WorkItemAudioExpandedPrompt(target_id.clone())
                                     || self.tree_selection
                                         == TreeSelection::WorkItemAudioExpandedNegativePrompt(
-                                            work_item_id.clone(),
+                                            target_id.clone(),
                                         )
                                 {
                                     self.sync_json_editor_from_selection();
@@ -692,8 +758,7 @@ impl State {
                                 self.spawn_save_project_inner(true);
                             }
                         }
-                        self.status_text =
-                            format!("Expanded audio prompt saved for {work_item_id}");
+                        self.status_text = format!("Expanded audio prompt saved for {target_id}");
                         true
                     }
                     QueueRunEvent::ItemProgress {
@@ -702,15 +767,33 @@ impl State {
                         total,
                         message,
                     } => {
-                        self.work_item_states.insert(
-                            work_item_id,
-                            WorkItemRunState::Running {
-                                step,
-                                total,
-                                message: message.clone(),
-                            },
-                        );
-                        self.status_text = message;
+                        if let Some(run) = self.active_variation_run.as_mut()
+                            && let Some(&var_idx) = run.step_indices.get(&work_item_id)
+                        {
+                            run.current_variation = Some(var_idx);
+                            let base_id = run.base_work_item_id.clone();
+                            let var_total = run.total;
+                            let labeled = format!("var {var_idx}/{var_total} · {message}");
+                            self.work_item_states.insert(
+                                base_id,
+                                WorkItemRunState::Running {
+                                    step,
+                                    total,
+                                    message: labeled.clone(),
+                                },
+                            );
+                            self.status_text = labeled;
+                        } else {
+                            self.work_item_states.insert(
+                                work_item_id,
+                                WorkItemRunState::Running {
+                                    step,
+                                    total,
+                                    message: message.clone(),
+                                },
+                            );
+                            self.status_text = message;
+                        }
                         true
                     }
                     QueueRunEvent::ItemDone {
@@ -722,6 +805,10 @@ impl State {
                         produced_item,
                         upstream_items,
                     } => {
+                        let already_counted = matches!(
+                            self.work_item_states.get(&work_item_id),
+                            Some(WorkItemRunState::Completed | WorkItemRunState::Skipped)
+                        );
                         self.work_item_reports.remove(&work_item_id);
                         self.work_item_states.insert(
                             work_item_id.clone(),
@@ -741,14 +828,28 @@ impl State {
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
-                        self.status_text = if skipped {
-                            format!("Skipped {work_item_id} (output exists)")
-                        } else {
-                            format!(
-                                "Completed {work_item_id} -> {output_path} ({:.1}s)",
+                        if let Some(run) = self.active_variation_run.as_mut()
+                            && let Some(&var_idx) = run.step_indices.get(&work_item_id)
+                        {
+                            if !already_counted {
+                                run.completed += 1;
+                            }
+                            self.status_text = format!(
+                                "Completed {} variation {var_idx}/{} -> {output_path} ({:.1}s)",
+                                run.base_work_item_name,
+                                run.total,
                                 elapsed_ms as f64 / 1000.0
-                            )
-                        };
+                            );
+                        } else {
+                            self.status_text = if skipped {
+                                format!("Skipped {work_item_id} (output exists)")
+                            } else {
+                                format!(
+                                    "Completed {work_item_id} -> {output_path} ({:.1}s)",
+                                    elapsed_ms as f64 / 1000.0
+                                )
+                            };
+                        }
                         self.spawn_scan_project_files();
                         self.spawn_load_preview(output_path);
                         true
@@ -758,40 +859,99 @@ impl State {
                         message,
                         report,
                     } => {
-                        self.work_item_states.insert(
-                            work_item_id.clone(),
-                            WorkItemRunState::Failed {
-                                message: message.clone(),
-                            },
-                        );
-                        self.work_item_reports
-                            .insert(work_item_id.clone(), report.clone());
-                        if self.tree_selection.work_item_id() == Some(work_item_id.as_str())
-                            || matches!(
-                                self.preview,
-                                PreviewContent::Empty | PreviewContent::Missing(_)
-                            )
+                        if let Some(run) = self.active_variation_run.as_mut()
+                            && let Some(&var_idx) = run.step_indices.get(&work_item_id)
                         {
-                            self.preview = PreviewContent::Report(report);
+                            run.failed += 1;
+                            let base_id = run.base_work_item_id.clone();
+                            let base_name = run.base_work_item_name.clone();
+                            let var_total = run.total;
+                            self.work_item_reports
+                                .insert(base_id.clone(), report.clone());
+                            if self.tree_selection.work_item_id() == Some(base_id.as_str())
+                                || matches!(
+                                    self.preview,
+                                    PreviewContent::Empty | PreviewContent::Missing(_)
+                                )
+                            {
+                                self.preview = PreviewContent::Report(report);
+                            }
+                            self.status_text = format!(
+                                "{base_name} variation {var_idx}/{var_total} failed: {message}"
+                            );
+                        } else {
+                            self.work_item_states.insert(
+                                work_item_id.clone(),
+                                WorkItemRunState::Failed {
+                                    message: message.clone(),
+                                },
+                            );
+                            self.work_item_reports
+                                .insert(work_item_id.clone(), report.clone());
+                            if self.tree_selection.work_item_id() == Some(work_item_id.as_str())
+                                || matches!(
+                                    self.preview,
+                                    PreviewContent::Empty | PreviewContent::Missing(_)
+                                )
+                            {
+                                self.preview = PreviewContent::Report(report);
+                            }
+                            self.status_text =
+                                format!("Work item `{work_item_id}` failed: {message}");
                         }
-                        self.status_text = format!("Work item `{work_item_id}` failed: {message}");
                         true
                     }
                     QueueRunEvent::QueueFinished { completed, failed } => {
                         self.queue_running = false;
                         self.queue_cancel = None;
                         self.active_local_job_id = None;
-                        self.reset_active_work_item_states();
-                        self.status_text =
-                            format!("Queue finished: {completed} done, {failed} failed");
+                        if let Some(run) = self.active_variation_run.take() {
+                            for step_id in run.step_indices.keys() {
+                                self.work_item_states.remove(step_id);
+                            }
+                            if run.failed > 0 {
+                                self.work_item_states.insert(
+                                    run.base_work_item_id,
+                                    WorkItemRunState::Failed {
+                                        message: format!(
+                                            "{} of {} variation(s) failed",
+                                            run.failed, run.total
+                                        ),
+                                    },
+                                );
+                            } else if run.completed > 0 {
+                                self.work_item_states
+                                    .insert(run.base_work_item_id, WorkItemRunState::Completed);
+                            }
+                            self.reset_active_work_item_states();
+                            self.status_text = format!(
+                                "Variations finished for {}: {} done, {} failed",
+                                run.base_work_item_name, run.completed, run.failed
+                            );
+                        } else {
+                            self.reset_active_work_item_states();
+                            self.status_text =
+                                format!("Queue finished: {completed} done, {failed} failed");
+                        }
                         true
                     }
                     QueueRunEvent::QueueCancelled => {
                         self.queue_running = false;
                         self.queue_cancel = None;
                         self.active_local_job_id = None;
-                        self.reset_active_work_item_states();
-                        self.status_text = "Queue cancelled".to_owned();
+                        if let Some(run) = self.active_variation_run.take() {
+                            for step_id in run.step_indices.keys() {
+                                self.work_item_states.remove(step_id);
+                            }
+                            self.reset_active_work_item_states();
+                            self.status_text = format!(
+                                "Variations cancelled ({}/{} completed)",
+                                run.completed, run.total
+                            );
+                        } else {
+                            self.reset_active_work_item_states();
+                            self.status_text = "Queue cancelled".to_owned();
+                        }
                         true
                     }
                 }

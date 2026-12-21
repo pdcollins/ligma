@@ -18,9 +18,9 @@ use crate::ui::widgets::{field_input, primary_button, secondary_button, secondar
 use crate::workspace::TreeSelection;
 use crate::{
     ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteOutputConfirmState,
-    DeleteProjectConfirmState, DeleteWorkItemConfirmState, ModelChangeConfirmState,
-    PreflightPromptState, RenameOutputSource, RestoreOutputModalState, State,
-    default_projects_parent_dir,
+    DeleteProjectConfirmState, DeleteWorkItemConfirmState, GenerateVariationsModalState,
+    ModelChangeConfirmState, PreflightPromptState, RenameOutputSource, RestoreOutputModalState,
+    State, default_projects_parent_dir,
 };
 
 pub(crate) fn delete_project_confirm_modal(
@@ -681,7 +681,7 @@ pub(crate) fn context_menu_overlay(
     accent: Color,
 ) -> El {
     let menu_w = 216.0;
-    let menu_h = 230.0;
+    let menu_h = 264.0;
     let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
     let top = menu.y.clamp(8.0, (s.window_size.1 - menu_h - 8.0).max(8.0));
     let danger = tok::accent(2, s.config.dark_mode);
@@ -701,8 +701,10 @@ pub(crate) fn context_menu_overlay(
                 return el();
             };
             let has_report = s.work_item_reports.contains_key(&item.id);
+            let supports_variations = item.kind != project::WorkItemKind::VideoConcat;
             let id_rename = item.id.clone();
             let id_run = item.id.clone();
+            let id_vars = item.id.clone();
             let id_tuning = item.id.clone();
             let id_browse = item.id.clone();
             let id_report = item.id.clone();
@@ -730,7 +732,17 @@ pub(crate) fn context_menu_overlay(
                     accent,
                     t.hover,
                     move |s| s.spawn_run_single_work_item(id_run.clone()),
-                ))
+                ));
+            if supports_variations {
+                c = c.child(context_menu_item(
+                    "ctx-generate-variations",
+                    "Generate Variations...",
+                    t.text,
+                    t.hover,
+                    move |s| s.open_variations_modal(id_vars.clone()),
+                ));
+            }
+            c = c
                 .child(context_menu_item(
                     "ctx-toggle-queue",
                     if item.queued {
@@ -1397,7 +1409,6 @@ pub(crate) fn preflight_warning_modal(
 ) -> El {
     let danger = tok::accent(2, dark);
     let warn_color = tok::accent(3, dark);
-    let ids_for_run = pf.target_ids.clone();
 
     let mut list = col()
         .w_full()
@@ -1509,7 +1520,7 @@ pub(crate) fn preflight_warning_modal(
                     warn_color
                 },
             )
-            .on_press(move |s: &mut State| s.execute_planned_queue(ids_for_run.clone()))
+            .on_press(|s: &mut State| s.run_preflight_anyway())
             .child(
                 text("Run Anyway")
                     .font(type_::LABEL)
@@ -1735,6 +1746,161 @@ pub(crate) fn new_project_modal(s: &State, t: Theme, accent: Color) -> El {
     );
 
     el().key("new-project-modal-backdrop")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 145))
+        .child(dialog)
+}
+
+pub(crate) fn generate_variations_modal(
+    s: &State,
+    modal: &GenerateVariationsModalState,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let parsed_count = s
+        .variations_count_edit
+        .text
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| (1..=100).contains(&n));
+
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(n) = parsed_count
+        && modal.num_images_per_prompt > 1
+    {
+        let total_outputs = n.saturating_mul(modal.num_images_per_prompt as usize);
+        notes.push(format!(
+            "{n} variations x {} images per prompt = {total_outputs} total outputs.",
+            modal.num_images_per_prompt
+        ));
+    }
+    if modal.output_uses_uuid {
+        notes.push("Each variation will be saved with a unique UUID output filename.".to_owned());
+    } else {
+        notes.push("Each variation output will be saved with a -{seed} suffix.".to_owned());
+    }
+    if modal.audio_enabled {
+        notes.push("Attached audio seeds will also be randomized per variation.".to_owned());
+    }
+
+    let mut dialog = col()
+        .key("variations-modal")
+        .w(430.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                    text("Generate Variations")
+                        .font(type_::TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    el().key("variations-modal-close")
+                        .role("button")
+                        .label("Close Generate Variations dialog")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(26.0, 26.0)
+                        .radius(radius::SM)
+                        .center()
+                        .hover_fill(t.hover)
+                        .press_fill(t.press)
+                        .on_press(|s: &mut State| s.close_variations_modal())
+                        .child(text("x").font(type_::LABEL).color(t.text_secondary)),
+                ),
+        )
+        .child(hairline(t.separator))
+        .child(
+            text(format!(
+                "Queue random seed variations of \"{}\". Only the base work item stays in the project; each completed variation is recorded in Outputs and can be restored anytime.",
+                modal.work_item_name
+            ))
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Number of variations (1-100)")
+                        .font(type_::LABEL)
+                        .color(t.text),
+                )
+                .child(
+                    field_input(
+                        "modal-variations-count",
+                        &s.variations_count_edit,
+                        "1-100",
+                        t,
+                    )
+                    .autofocus()
+                    .on_edit(|s: &mut State| &mut s.variations_count_edit)
+                    .on_submit(|s: &mut State, _tx| s.submit_variations_modal()),
+                ),
+        )
+        .child(
+            text(notes.join(" "))
+                .key("modal-variations-notes")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+
+    if let Some(err) = &modal.error {
+        dialog = dialog.child(
+            text(err.clone())
+                .key("modal-variations-error")
+                .font(type_::MONO_CAPTION)
+                .color(tok::accent(2, s.config.dark_mode))
+                .wrap(),
+        );
+    }
+
+    dialog = dialog.child(hairline(t.separator)).child(
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(
+                text("Esc to cancel")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(secondary_button(
+                        "modal-variations-cancel",
+                        "Cancel",
+                        t,
+                        accent,
+                        |s: &mut State| s.close_variations_modal(),
+                    ))
+                    .child(primary_button(
+                        "modal-variations-submit",
+                        "Generate",
+                        accent,
+                        t.knob,
+                        |s: &mut State| s.submit_variations_modal(),
+                    )),
+            ),
+    );
+
+    el().key("variations-modal-backdrop")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()

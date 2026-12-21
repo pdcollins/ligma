@@ -2011,6 +2011,60 @@ fn sanitize_id_for_path(id: &str) -> String {
     }
 }
 
+/// Returns `true` when `s` matches standard 36-character UUID syntax (`8-4-4-4-12` hex digits).
+pub fn is_uuid_v4_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the project-relative output path for a seed variation of `base_output_path`.
+/// - When the base output filename stem is already a UUID (default auto-generated path),
+///   allocates a fresh UUID filename so the variation keeps UUID naming.
+/// - Otherwise (user-named / sanitized work item output name), appends `-{seed}` before the extension.
+pub fn variation_output_path(base_output_path: &str, seed: u64) -> String {
+    let rel_path = Path::new(base_output_path);
+    let parent = rel_path
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let stem = rel_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = rel_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    let filename = if is_uuid_v4_str(stem) {
+        let next_uuid = new_uuid_v4();
+        if ext.is_empty() {
+            next_uuid
+        } else {
+            format!("{next_uuid}.{ext}")
+        }
+    } else if ext.is_empty() {
+        format!("{stem}-{seed}")
+    } else {
+        format!("{stem}-{seed}.{ext}")
+    };
+
+    if parent.is_empty() {
+        filename
+    } else {
+        format!("{parent}/{filename}")
+    }
+}
+
 /// Immutable provenance bundle recorded alongside every generated output file.
 /// Anchored by immutable UUIDs (`id`, `work_item_id`) so the user can freely rename
 /// the output file (`path`) or modify/delete the original work item without losing
@@ -3423,5 +3477,32 @@ mod tests {
             let parsed: ModelAdapter = serde_json::from_str(legacy).unwrap();
             assert_eq!(parsed, expected);
         }
+    }
+
+    #[test]
+    fn variation_output_path_appends_seed_only_for_non_uuid_names() {
+        assert!(is_uuid_v4_str("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_uuid_v4_str("orange-cat"));
+        assert!(!is_uuid_v4_str("550e8400-e29b-41d4-a716-44665544000"));
+
+        assert_eq!(
+            variation_output_path("outputs/hero.png", 847291),
+            "outputs/hero-847291.png"
+        );
+        assert_eq!(
+            variation_output_path("outputs/shots/cat_shot.mp4", 99),
+            "outputs/shots/cat_shot-99.mp4"
+        );
+
+        let uuid_base = "outputs/550e8400-e29b-41d4-a716-446655440000.png";
+        let uuid_var = variation_output_path(uuid_base, 847291);
+        assert_ne!(uuid_var, uuid_base);
+        assert!(uuid_var.starts_with("outputs/"));
+        assert!(uuid_var.ends_with(".png"));
+        let stem = Path::new(&uuid_var).file_stem().unwrap().to_str().unwrap();
+        assert!(
+            is_uuid_v4_str(stem),
+            "UUID base output should produce a fresh UUID stem without appending seed, got {uuid_var}"
+        );
     }
 }

@@ -579,12 +579,46 @@ where
         return failed_ids;
     }
 
+    // Cache generated descriptions by `(abs_path, role_label, adapter_id, source_hash)` so
+    // seed variations of the same work item only run Vision LLM once per reference image
+    // and share identical reference descriptions across the entire batch.
+    let mut desc_cache: std::collections::HashMap<(PathBuf, String, &'static str, String), String> =
+        std::collections::HashMap::new();
+    let mut failed_cache: std::collections::HashMap<
+        (PathBuf, String, &'static str, String),
+        ExpansionFailure,
+    > = std::collections::HashMap::new();
+
     for (s_idx, i_idx, abs_path, role_label, source_hash) in targets {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let item_id = steps[s_idx].item.id.clone();
         let adapter = steps[s_idx].item.adapter;
+        let cache_key = (
+            abs_path.clone(),
+            role_label.clone(),
+            adapter.id(),
+            source_hash.clone(),
+        );
+        if let Some(cached_desc) = desc_cache.get(&cache_key) {
+            steps[s_idx].item.set_input_description_with_hash(
+                i_idx,
+                cached_desc.clone(),
+                source_hash.clone(),
+            );
+            continue;
+        }
+        if let Some(cached_failure) = failed_cache.get(&cache_key) {
+            if !failed_ids.contains(&item_id) {
+                failed_ids.push(item_id.clone());
+                on_event(VisionDescribeEvent::Failed {
+                    work_item_id: item_id,
+                    failure: cached_failure.clone(),
+                });
+            }
+            continue;
+        }
         on_event(VisionDescribeEvent::Status {
             work_item_id: item_id.clone(),
             message: format!("Describing reference #{} with Vision LLM...", i_idx + 1),
@@ -592,6 +626,7 @@ where
         match request_vision_description(port, cfg, &abs_path, adapter, i_idx, &role_label, &server)
         {
             Ok(desc) => {
+                desc_cache.insert(cache_key, desc.clone());
                 steps[s_idx].item.set_input_description_with_hash(
                     i_idx,
                     desc.clone(),
@@ -605,6 +640,7 @@ where
                 });
             }
             Err(failure) => {
+                failed_cache.insert(cache_key, failure.clone());
                 if !failed_ids.contains(&item_id) {
                     failed_ids.push(item_id.clone());
                     on_event(VisionDescribeEvent::Failed {

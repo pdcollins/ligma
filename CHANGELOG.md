@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Ephemeral Seed Variations (`Generate Variations...`):**
+  - Added **Generate Variations...** to the work-item right-click context menu for all seeded Image, Video, and Audio work items (omitted for deterministic `VideoConcat`), opening a compact dialog to enter a variation count (`1–100`).
+  - Queues `N` ephemeral variations with unique random seeds (excluding the base item's current seed, and also randomizing attached audio seeds when enabled on video items) without adding duplicate work items to `project.json`; upstream dependencies run once, Vision I2T and Local LLM prompt expansion deduplicate across the batch so only seeds vary, named outputs append `-{seed}` while UUID outputs keep unique UUID filenames, and each completed variation is recorded in `Outputs` with full provenance for one-click **Restore**.
 - **Work Item & Audio Model Selection Flow + Reset Confirmation:**
   - Moved **Model** selection to the very first field inside every Image/Video/Audio work item and Video `Audio` sub-item, listing only available cached models for that category; **Tuning** stays disabled until a model is selected, and the Tuning / Audio Tuning forms are now locked to the chosen model (removing the duplicate Model dropdown from Tuning).
   - Switching models now fully resets all tuning parameters to the new model's defaults, preceded by a **Change Model & Reset Tuning?** warning modal with a **"Don't warn again on model change"** checkbox and matching **Settings → Confirm Model Change** toggle (`AppConfig::confirm_model_change_reset`).

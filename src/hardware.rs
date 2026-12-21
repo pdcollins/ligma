@@ -2143,6 +2143,7 @@ mod tests {
             resolved_inputs: Vec::new(),
             audio_resolved_inputs: Vec::new(),
             skip_unchanged_output: None,
+            variation_of: None,
         };
         assert!(evaluate_queue_compatibility(&hw, &sys, &[step_ok]).is_empty());
 
@@ -2160,6 +2161,7 @@ mod tests {
                 resolved_inputs: Vec::new(),
                 audio_resolved_inputs: Vec::new(),
                 skip_unchanged_output: None,
+                variation_of: None,
             }],
         );
         assert!(
@@ -2202,6 +2204,7 @@ mod tests {
                 resolved_inputs: Vec::new(),
                 audio_resolved_inputs: Vec::new(),
                 skip_unchanged_output: None,
+                variation_of: None,
             }],
         );
         assert!(warnings.iter().any(|w| w.scope.contains("Audio")));
@@ -2228,6 +2231,7 @@ mod tests {
                 resolved_inputs: Vec::new(),
                 audio_resolved_inputs: Vec::new(),
                 skip_unchanged_output: None,
+                variation_of: None,
             }],
         );
         assert!(warnings.iter().any(|w| w.title.contains("8n+1")));

@@ -617,11 +617,34 @@ where
         })
         .collect();
 
+    // Deduplicate expansions across seed variations of the same base work item so `llama-server`
+    // runs once and every variation uses the exact same expanded prompt (varying only seed).
+    let mut primary_var_cache: HashMap<String, ExpandedPromptResult> = HashMap::new();
+    let mut primary_var_failed: HashMap<String, ExpansionFailure> = HashMap::new();
+
     for idx in primary_indices {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let item_id = steps[idx].item.id.clone();
+        if let Some(base_id) = steps[idx].variation_of.clone() {
+            if let Some(cached) = primary_var_cache.get(&base_id) {
+                prompt_by_id.insert(item_id.clone(), cached.prompt.clone());
+                steps[idx].item.expanded_prompt = Some(cached.prompt.clone());
+                steps[idx].item.expanded_negative_prompt = cached.negative_prompt.clone();
+                steps[idx].item.expanded_source_hash =
+                    Some(steps[idx].item.expansion_fingerprint(&cfg.model_id));
+                continue;
+            }
+            if let Some(failure) = primary_var_failed.get(&base_id) {
+                failed_ids.push(item_id.clone());
+                on_event(ExpansionEvent::Failed {
+                    work_item_id: item_id,
+                    failure: failure.clone(),
+                });
+                continue;
+            }
+        }
         let upstream_prompt = if steps[idx].item.kind == crate::project::WorkItemKind::VideoGenerate
         {
             steps[idx].item.inputs.iter().find_map(|inp| match inp {
@@ -646,6 +669,9 @@ where
             &server,
         ) {
             Ok(result) => {
+                if let Some(base_id) = steps[idx].variation_of.clone() {
+                    primary_var_cache.insert(base_id, result.clone());
+                }
                 prompt_by_id.insert(item_id.clone(), result.prompt.clone());
                 steps[idx].item.expanded_prompt = Some(result.prompt.clone());
                 steps[idx].item.expanded_negative_prompt = result.negative_prompt.clone();
@@ -657,6 +683,9 @@ where
                 });
             }
             Err(failure) => {
+                if let Some(base_id) = steps[idx].variation_of.clone() {
+                    primary_var_failed.insert(base_id, failure.clone());
+                }
                 failed_ids.push(item_id.clone());
                 on_event(ExpansionEvent::Failed {
                     work_item_id: item_id,
@@ -666,6 +695,9 @@ where
         }
     }
 
+    let mut audio_var_cache: HashMap<String, ExpandedPromptResult> = HashMap::new();
+    let mut audio_var_failed: HashMap<String, ExpansionFailure> = HashMap::new();
+
     for idx in audio_indices {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -674,6 +706,28 @@ where
         if failed_ids.contains(&item_id) {
             continue;
         }
+        if let Some(base_id) = steps[idx].variation_of.clone() {
+            if let Some(cached) = audio_var_cache.get(&base_id) {
+                steps[idx].item.audio.expanded_prompt = Some(cached.prompt.clone());
+                steps[idx].item.audio.expanded_negative_prompt = cached.negative_prompt.clone();
+                let video_ctx = steps[idx].item.composite_prompt();
+                steps[idx].item.audio.expanded_source_hash = Some(
+                    steps[idx]
+                        .item
+                        .audio
+                        .expansion_fingerprint(&video_ctx, &cfg.model_id),
+                );
+                continue;
+            }
+            if let Some(failure) = audio_var_failed.get(&base_id) {
+                failed_ids.push(item_id.clone());
+                on_event(ExpansionEvent::Failed {
+                    work_item_id: item_id,
+                    failure: failure.clone(),
+                });
+                continue;
+            }
+        }
         on_event(ExpansionEvent::Status {
             work_item_id: item_id.clone(),
             message: "Expanding audio prompt with local LLM...".to_owned(),
@@ -681,6 +735,9 @@ where
 
         match request_audio_chat_expansion(port, cfg, &steps[idx].item, &server) {
             Ok(result) => {
+                if let Some(base_id) = steps[idx].variation_of.clone() {
+                    audio_var_cache.insert(base_id, result.clone());
+                }
                 steps[idx].item.audio.expanded_prompt = Some(result.prompt.clone());
                 steps[idx].item.audio.expanded_negative_prompt = result.negative_prompt.clone();
                 let video_ctx = steps[idx].item.composite_prompt();
@@ -696,6 +753,9 @@ where
                 });
             }
             Err(failure) => {
+                if let Some(base_id) = steps[idx].variation_of.clone() {
+                    audio_var_failed.insert(base_id, failure.clone());
+                }
                 failed_ids.push(item_id.clone());
                 on_event(ExpansionEvent::Failed {
                     work_item_id: item_id,

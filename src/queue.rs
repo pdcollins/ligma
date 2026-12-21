@@ -24,6 +24,11 @@ pub struct PlannedStep {
     /// upstream dependencies) matches the latest recorded output file still present on disk.
     #[serde(default)]
     pub skip_unchanged_output: Option<String>,
+    /// When this step is an ephemeral seed variation of an existing project work item,
+    /// holds the base work item's ID so prompt expansion / Vision I2T deduplication and
+    /// live UI progress tracking can group variations without adding items to the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variation_of: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,7 +309,62 @@ pub fn plan_execution_with_history(
             resolved_inputs,
             audio_resolved_inputs,
             skip_unchanged_output: None,
+            variation_of: None,
         });
+    }
+
+    Ok(steps)
+}
+
+/// Plans an ephemeral seed-variation batch for `base_work_item_id`.
+/// Any upstream `WorkItemOutput` dependencies are planned once before the variations,
+/// and then one ephemeral `PlannedStep` is emitted per seed in `seeds` without modifying
+/// `items`. When `audio_seeds` is provided for a video item with audio enabled, each
+/// variation also receives the corresponding audio RNG seed.
+pub fn plan_variations_with_history(
+    items: &[WorkItem],
+    output_history: &[OutputRecord],
+    base_work_item_id: &str,
+    seeds: &[u64],
+    audio_seeds: Option<&[u64]>,
+) -> Result<Vec<PlannedStep>, QueueError> {
+    if seeds.is_empty() {
+        return Err(QueueError::EmptyQueue);
+    }
+    let mut base_plan =
+        plan_execution_with_history(items, output_history, &[base_work_item_id.to_owned()], true)?;
+    let Some(base_pos) = base_plan
+        .iter()
+        .position(|s| s.item.id == base_work_item_id)
+    else {
+        return Err(QueueError::MissingWorkItem {
+            referenced_by: "<variations>".to_owned(),
+            missing_id: base_work_item_id.to_owned(),
+        });
+    };
+    let base_step = base_plan.remove(base_pos);
+    let mut used_paths: HashSet<String> = HashSet::with_capacity(seeds.len());
+
+    let mut steps = base_plan;
+    for (idx, &seed) in seeds.iter().enumerate() {
+        let mut var_step = base_step.clone();
+        var_step.item.id = format!("{}::var-{}", base_step.item.id, idx + 1);
+        var_step.item.name = format!("{} (seed {seed})", base_step.item.name);
+        var_step.item.tuning.seed = seed;
+        if var_step.item.kind == crate::project::WorkItemKind::VideoGenerate
+            && var_step.item.audio.enabled
+            && let Some(a_seed) = audio_seeds.and_then(|s| s.get(idx).copied())
+        {
+            var_step.item.audio.tuning.seed = a_seed;
+        }
+        let mut out_path = crate::project::variation_output_path(&base_step.item.output_path, seed);
+        while !used_paths.insert(out_path.to_ascii_lowercase()) {
+            out_path = crate::project::variation_output_path(&base_step.item.output_path, seed);
+        }
+        var_step.item.output_path = out_path;
+        var_step.skip_unchanged_output = None;
+        var_step.variation_of = Some(base_step.item.id.clone());
+        steps.push(var_step);
     }
 
     Ok(steps)
@@ -331,6 +391,12 @@ pub fn annotate_unchanged_steps(
 
     let mut regenerated_ids: HashSet<String> = HashSet::new();
     for step in steps.iter_mut() {
+        // Ephemeral seed variations always execute so the requested variation count is generated.
+        if step.variation_of.is_some() {
+            step.skip_unchanged_output = None;
+            regenerated_ids.insert(step.item.id.clone());
+            continue;
+        }
         let upstream_regenerated = step
             .resolved_inputs
             .iter()
@@ -595,5 +661,82 @@ mod tests {
         let mut modified = target.clone();
         modified.audio.prompt = "warm acoustic guitar soundtrack".to_owned();
         assert!(!modified.matches_prior_run(&target));
+    }
+
+    #[test]
+    fn plan_variations_fans_out_from_single_upstream_and_never_skips_variations() {
+        let dir = std::env::temp_dir().join(format!("ligma-var-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("outputs")).unwrap();
+        std::fs::write(dir.join("outputs/base-img.png"), b"img").unwrap();
+
+        let mut proj = crate::project::Project::new("Variations Test");
+        proj.system.skip_existing_outputs = true;
+
+        let mut img = WorkItem::new_image("img-1", "Base Image");
+        img.output_path = "outputs/base-img.png".to_owned();
+
+        let mut vid = WorkItem::new_video("vid-1", "Hero Clip");
+        vid.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        vid.output_path = "outputs/hero-clip.mp4".to_owned();
+        vid.tuning.seed = 42;
+        vid.audio.enabled = true;
+        vid.audio.tuning.seed = 7;
+        vid.audio.select_model("facebook/musicgen-small".to_owned());
+
+        proj.record_output(
+            "outputs/base-img.png".to_owned(),
+            3,
+            img.clone(),
+            Vec::new(),
+        );
+        proj.work_items = vec![img, vid];
+
+        let seeds = [101, 202, 303];
+        let audio_seeds = [1001, 2002, 3003];
+        let mut steps = plan_variations_with_history(
+            &proj.work_items,
+            &proj.output_history,
+            "vid-1",
+            &seeds,
+            Some(&audio_seeds),
+        )
+        .expect("variation planning should succeed");
+
+        annotate_unchanged_steps(&dir, &proj.output_history, &proj.system, &mut steps);
+
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].item.id, "img-1");
+        assert_eq!(steps[0].variation_of, None);
+        assert_eq!(
+            steps[0].skip_unchanged_output.as_deref(),
+            Some("outputs/base-img.png")
+        );
+
+        for (i, &seed) in seeds.iter().enumerate() {
+            let step = &steps[i + 1];
+            assert_eq!(step.variation_of.as_deref(), Some("vid-1"));
+            assert_eq!(step.skip_unchanged_output, None);
+            assert_eq!(step.item.id, format!("vid-1::var-{}", i + 1));
+            assert_eq!(step.item.tuning.seed, seed);
+            assert_eq!(step.item.audio.tuning.seed, audio_seeds[i]);
+            assert_eq!(
+                step.item.output_path,
+                format!("outputs/hero-clip-{seed}.mp4")
+            );
+            assert_eq!(step.resolved_inputs.len(), 1);
+            assert_eq!(
+                step.resolved_inputs[0].from_work_item.as_deref(),
+                Some("img-1")
+            );
+        }
+        // Original project items remain untouched.
+        assert_eq!(proj.work_items.len(), 2);
+        assert_eq!(proj.work_items[1].tuning.seed, 42);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

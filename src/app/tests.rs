@@ -2954,3 +2954,238 @@ fn tuning_default_buttons_selected_for_all_models_and_ux_cleanup() {
         }
     }
 }
+
+#[test]
+fn generate_variations_context_menu_modal_validation_and_restore_flow() {
+    let dir = std::env::temp_dir().join(format!("ligma-ui-vars-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("outputs")).unwrap();
+
+    let mut proj = Project::new("Variations UI");
+    let mut img = WorkItem::new_image("wi-hero", "Hero Shot");
+    img.adapter = crate::project::ModelAdapter::Mock;
+    img.model_id = "mock/image".to_owned();
+    img.tuning.seed = 42;
+    img.output_path = "outputs/hero.png".to_owned();
+
+    let cat = WorkItem::new_concat("wi-cat", "Final Concat");
+    proj.work_items = vec![img.clone(), cat];
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+
+    // 1. VideoConcat context menu must NOT offer Generate Variations.
+    {
+        let mut st_cat = State {
+            active_project: Some(ProjectHandle {
+                root: dir.clone(),
+                project: proj.clone(),
+            }),
+            context_menu: Some(ContextMenuState {
+                target: ContextMenuTarget::WorkItem {
+                    work_item_id: "wi-cat".to_owned(),
+                },
+                x: 120.0,
+                y: 120.0,
+            }),
+            ..State::default()
+        };
+        st_cat.deps.checked = true;
+        let mut rt_cat = Runtime::new(st_cat, view, (1200.0, 800.0), env);
+        rt_cat.frame(0.0);
+        assert!(rt_cat.find("work-item-context-menu").is_some());
+        assert!(
+            rt_cat.find("ctx-generate-variations").is_none(),
+            "VideoConcat should not offer Generate Variations"
+        );
+    }
+
+    // 2. Seeded Image work item context menu offers Generate Variations... and opens modal.
+    let mut st = State {
+        active_project: Some(ProjectHandle {
+            root: dir.clone(),
+            project: proj,
+        }),
+        context_menu: Some(ContextMenuState {
+            target: ContextMenuTarget::WorkItem {
+                work_item_id: "wi-hero".to_owned(),
+            },
+            x: 120.0,
+            y: 120.0,
+        }),
+        ..State::default()
+    };
+    st.deps.checked = true;
+    let mut rt = Runtime::new(st, view, (1200.0, 800.0), env);
+    rt.frame(0.0);
+    let (vx, vy) = rt
+        .find("ctx-generate-variations")
+        .expect("Generate Variations menu item should appear for image work items");
+    rt.pointer_down(vx, vy);
+    rt.pointer_up(vx, vy);
+    rt.frame(0.016);
+    assert!(rt.state.variations_modal.is_some());
+    assert!(rt.find("variations-modal").is_some());
+    assert!(rt.find("modal-variations-count").is_some());
+
+    // 3. Validation enforces 1..=100 bounds via real button click.
+    for bad in ["0", "101", "abc", ""] {
+        rt.state.variations_count_edit.text = bad.to_owned();
+        let (sx, sy) = rt
+            .find("modal-variations-submit")
+            .expect("Generate button should be rendered");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.016);
+        assert!(
+            rt.state.variations_modal.is_some(),
+            "Modal should stay open for invalid count `{bad}`"
+        );
+        assert!(!rt.state.queue_running);
+        assert!(rt.find("modal-variations-error").is_some());
+    }
+
+    // 4. Escape closes the modal cleanly.
+    let mut tx = rune::Tx::default();
+    let handled = crate::on_key(
+        &mut rt.state,
+        &rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        },
+        &mut tx,
+    );
+    assert!(handled);
+    assert!(rt.state.variations_modal.is_none());
+
+    // 5. Re-open and submit 3 variations -> queues ephemerally without adding items to project.
+    rt.state.open_variations_modal("wi-hero".to_owned());
+    rt.state.variations_count_edit.text = "3".to_owned();
+    rt.state.submit_variations_modal();
+
+    assert!(rt.state.variations_modal.is_none());
+    assert!(rt.state.queue_running);
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .len(),
+        2,
+        "Variations must NOT add work items to the project"
+    );
+    let active_run = rt
+        .state
+        .active_variation_run
+        .as_ref()
+        .expect("ActiveVariationRun should be tracked");
+    assert_eq!(active_run.base_work_item_id, "wi-hero");
+    assert_eq!(active_run.total, 3);
+    assert_eq!(active_run.step_indices.len(), 3);
+
+    // 6. Simulate progress and completion events -> records outputs and restores cleanly.
+    let seeds = [11111_u64, 22222_u64, 33333_u64];
+    for (idx, seed) in seeds.iter().enumerate() {
+        let step_id = format!("wi-hero::var-{}", idx + 1);
+        let out_rel = format!("outputs/hero-{seed}.png");
+        std::fs::write(dir.join(&out_rel), b"pngdata").unwrap();
+        let mut produced = img.clone();
+        produced.id = step_id.clone();
+        produced.name = format!("Hero Shot (seed {seed})");
+        produced.tuning.seed = *seed;
+        produced.output_path = out_rel.clone();
+
+        rt.state.apply_event(AppEvent::QueueEvent {
+            project_root: dir.clone(),
+            event: crate::worker::QueueRunEvent::ItemStarted {
+                work_item_id: step_id.clone(),
+            },
+        });
+        rt.state.apply_event(AppEvent::QueueEvent {
+            project_root: dir.clone(),
+            event: crate::worker::QueueRunEvent::ItemProgress {
+                work_item_id: step_id.clone(),
+                step: 5,
+                total: 10,
+                message: "Denoising".to_owned(),
+            },
+        });
+        if idx == 1 {
+            rt.frame(0.016);
+            assert_eq!(
+                rt.state
+                    .active_variation_run
+                    .as_ref()
+                    .and_then(|r| r.current_variation),
+                Some(2)
+            );
+        }
+        rt.state.apply_event(AppEvent::QueueEvent {
+            project_root: dir.clone(),
+            event: crate::worker::QueueRunEvent::ItemDone {
+                work_item_id: step_id,
+                output_path: out_rel,
+                size_bytes: 7,
+                skipped: false,
+                elapsed_ms: 500,
+                produced_item: Box::new(produced),
+                upstream_items: Vec::new(),
+            },
+        });
+    }
+    rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: dir.clone(),
+        event: crate::worker::QueueRunEvent::QueueFinished {
+            completed: 3,
+            failed: 0,
+        },
+    });
+
+    assert!(!rt.state.queue_running);
+    assert!(rt.state.active_variation_run.is_none());
+    let history = &rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .output_history;
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].path, "outputs/hero-33333.png");
+    assert_eq!(history[0].work_item_snapshot.tuning.seed, 33333);
+
+    // Base work item remains untouched with original seed 42.
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .len(),
+        2
+    );
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .seed,
+        42
+    );
+
+    // Restoring a variation output opens the restore dialog and creates a new work item with that exact winning seed.
+    let winning_rec_id = history[1].id.clone();
+    rt.state
+        .restore_work_item_from_output(winning_rec_id.clone());
+    assert!(rt.state.restore_output_modal.is_some());
+    rt.state
+        .execute_restore_from_output(winning_rec_id, true, false);
+    let items_after = &rt.state.active_project.as_ref().unwrap().project.work_items;
+    assert_eq!(items_after.len(), 3);
+    assert_eq!(items_after[2].tuning.seed, 22222);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

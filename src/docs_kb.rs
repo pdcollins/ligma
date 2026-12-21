@@ -268,6 +268,7 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
                 heading: "Editing, Batch Outputs, Renaming & Restore",
                 body: "• All prompt, reference description, Audio prompt, Simple Tuning, and Simple System Config edits autosave automatically; press `Ctrl+S` / `Cmd+S` anytime to save immediately.\n\
 • Setting `Num Images > 1` on supported image models saves every generated variation (`<stem>.png`, `<stem>_b2.png`, ...) and records all of them in `Outputs` history.\n\
+• Right-click any Image, Video, or Audio work item and choose **Generate Variations...** to queue 1–100 ephemeral random-seed variations without adding duplicate items to the project. Named outputs get a `-{seed}` suffix (UUID outputs keep unique UUID filenames), Local LLM prompt expansion and Vision I2T run once per batch so only the seed varies, and every finished output appears in `Outputs` with one-click **Restore**.\n\
 • Choose a cached checkpoint from the **Model** dropdown at the top of each work item (and Video `Audio` sub-item) first — **Tuning** unlocks once a model is selected and stays locked to that model. Switching models resets all tuning parameters to the new model's defaults (with a confirmation warning that can be toggled in **Settings → Confirm Model Change**) and invalidates stale expanded prompts.\n\
 • Click any Output row's inline **Restore** button (or right-click) to choose **Restore Entire Chain** vs **Restore Single Work Item** (configurable default in Settings).",
             },
@@ -295,7 +296,7 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
             KbSection {
                 heading: "Mouse, Drag-and-Drop & Preview Gestures",
                 body: "• **Double-click** a work item or output in the project tree to rename it inline.\n\
-• **Right-click** work items, outputs, assets, the Preview pane, or cached Hugging Face models for contextual actions (Run Item, Duplicate, Export, Restore, Reveal in File Browser, Open on Hugging Face, Delete).\n\
+• **Right-click** work items, outputs, assets, the Preview pane, or cached Hugging Face models for contextual actions (Run Item, Generate Variations, Duplicate, Export, Restore, Reveal in File Browser, Open on Hugging Face, Delete).\n\
 • **Drag from OS File Manager** onto `ASSETS`, any work item, or the Tuning `INPUTS` card to copy reference images/videos/audio directly into `assets/`.\n\
 • **Drag from Preview (at 100% zoom), `OUTPUTS`, or `ASSETS`** onto any work item to attach it as an input (auto-selecting `First Frame`, `Last Frame`, `Reference`, or `Video Clip`).\n\
 • **Scroll Wheel** over an image/video preview zooms smoothly (`100%`–`600%`); **Left-drag** while zoomed pans around the frame.",

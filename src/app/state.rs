@@ -167,9 +167,16 @@ pub(crate) enum RemoteServerState {
     Offline(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VariationRunSpec {
+    pub(crate) base_work_item_id: String,
+    pub(crate) count: usize,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PreflightPromptState {
     pub(crate) target_ids: Vec<String>,
+    pub(crate) variation_spec: Option<VariationRunSpec>,
     pub(crate) warnings: Vec<PreflightWarning>,
     pub(crate) missing_deps: bool,
     pub(crate) auto_adjust_preview: Vec<String>,
@@ -396,6 +403,28 @@ pub(crate) struct RestoreOutputModalState {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct GenerateVariationsModalState {
+    pub(crate) work_item_id: String,
+    pub(crate) work_item_name: String,
+    pub(crate) num_images_per_prompt: u32,
+    pub(crate) audio_enabled: bool,
+    pub(crate) output_uses_uuid: bool,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveVariationRun {
+    pub(crate) base_work_item_id: String,
+    pub(crate) base_work_item_name: String,
+    pub(crate) total: usize,
+    pub(crate) completed: usize,
+    pub(crate) failed: usize,
+    /// Maps ephemeral variation step IDs (e.g. `<base>::var-1`) to 1-based variation index.
+    pub(crate) step_indices: BTreeMap<String, usize>,
+    pub(crate) current_variation: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ContextMenuState {
     pub(crate) target: ContextMenuTarget,
     pub(crate) x: f32,
@@ -464,6 +493,8 @@ pub(crate) struct State {
     pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
     pub(crate) model_change_confirm: Option<ModelChangeConfirmState>,
     pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
+    pub(crate) variations_modal: Option<GenerateVariationsModalState>,
+    pub(crate) variations_count_edit: TextEdit,
     pub(crate) project_new_name: TextEdit,
     pub(crate) project_new_dir: TextEdit,
     pub(crate) project_open_path: TextEdit,
@@ -508,6 +539,7 @@ pub(crate) struct State {
     pub(crate) kb_search: TextEdit,
     pub(crate) queue_running: bool,
     pub(crate) queue_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) active_variation_run: Option<ActiveVariationRun>,
     pub(crate) on_demand_gpu_task: Option<String>,
     pub(crate) on_demand_gpu_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_local_job_id: Option<String>,
@@ -612,6 +644,8 @@ impl Default for State {
             delete_project_confirm: None,
             model_change_confirm: None,
             restore_output_modal: None,
+            variations_modal: None,
+            variations_count_edit: TextEdit::new("4"),
             project_new_name: TextEdit::default(),
             project_new_dir: TextEdit::default(),
             project_open_path: TextEdit::default(),
@@ -656,6 +690,7 @@ impl Default for State {
             kb_search: TextEdit::default(),
             queue_running: false,
             queue_cancel: None,
+            active_variation_run: None,
             on_demand_gpu_task: None,
             on_demand_gpu_cancel: None,
             active_local_job_id: None,

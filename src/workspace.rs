@@ -1120,6 +1120,20 @@ pub fn random_valid_seed() -> u64 {
     (h.finish() % 2_147_483_646) + 1
 }
 
+/// Generates `count` distinct random valid seeds in `1..=2_147_483_647`, excluding `exclude_seed`.
+pub fn random_unique_seeds(count: usize, exclude_seed: u64) -> Vec<u64> {
+    let mut seeds = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::with_capacity(count + 1);
+    seen.insert(exclude_seed);
+    while seeds.len() < count {
+        let candidate = random_valid_seed();
+        if seen.insert(candidate) {
+            seeds.push(candidate);
+        }
+    }
+    seeds
+}
+
 /// Rounds `v` to the nearest tenth (`0.1`).
 pub fn round_tenth(v: f32) -> f32 {
     (v * 10.0).round() / 10.0

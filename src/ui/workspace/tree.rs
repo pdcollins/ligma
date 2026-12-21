@@ -268,9 +268,34 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let is_renaming = s.renaming_work_item_id.as_deref() == Some(item.id.as_str());
                 let run_state = s.work_item_states.get(&item.id);
                 let has_report = s.work_item_reports.contains_key(&item.id);
-                let status_tag = run_state
-                    .map(WorkItemRunState::short_label)
-                    .unwrap_or_default();
+                let status_tag = if let Some(var_run) = s
+                    .active_variation_run
+                    .as_ref()
+                    .filter(|r| r.base_work_item_id == item.id)
+                {
+                    match run_state {
+                        Some(WorkItemRunState::Running { step, total, .. }) => {
+                            let v = var_run
+                                .current_variation
+                                .unwrap_or((var_run.completed + 1).min(var_run.total));
+                            if *total > 0 {
+                                format!("var {v}/{} · {step}/{total}", var_run.total)
+                            } else {
+                                format!("var {v}/{}", var_run.total)
+                            }
+                        }
+                        Some(WorkItemRunState::Queued) => {
+                            format!("var 0/{}", var_run.total)
+                        }
+                        _ => run_state
+                            .map(WorkItemRunState::short_label)
+                            .unwrap_or_default(),
+                    }
+                } else {
+                    run_state
+                        .map(WorkItemRunState::short_label)
+                        .unwrap_or_default()
+                };
                 let status_color = match run_state {
                     Some(WorkItemRunState::Completed) => ok_color,
                     Some(WorkItemRunState::Failed { .. }) => danger,

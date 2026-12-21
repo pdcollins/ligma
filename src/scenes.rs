@@ -552,6 +552,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         };
         s.preflight_modal = Some(PreflightPromptState {
             target_ids: vec!["img-001".to_owned()],
+            variation_spec: None,
             missing_deps: true,
             auto_adjust_preview: vec!["Offload Mode -> Group Leaf Offload".to_owned()],
             has_unadjustable_critical: true,
@@ -766,5 +767,17 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.active_menu = Some(MenuTab::Settings);
         s.drawer_width = 370.0;
         s.status_text = "Connected to LAN server: Desktop RTX".to_owned();
+    }),
+    ("variations", |s| {
+        let proj = demo_orange_cat_project();
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("img-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(14.0, 11_264, 32_768, Some((0.0, 1_024, 12_288)));
+        s.open_variations_modal("img-001".to_owned());
     }),
 ];

@@ -118,6 +118,8 @@ impl State {
         }
         self.work_item_states.clear();
         self.work_item_reports.clear();
+        self.active_variation_run = None;
+        self.variations_modal = None;
         self.project_files = ProjectFilesSnapshot::default();
         self.renaming_work_item_id = None;
         self.context_menu = None;
