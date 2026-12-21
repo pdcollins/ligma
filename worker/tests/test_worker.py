@@ -724,6 +724,109 @@ class WorkerProtocolTests(unittest.TestCase):
             out_ideo = json.loads(resolve_prompt_text(root, item_ideo))
             self.assertEqual(out_ideo["high_level_description"], "wtrclr style, A neon diner.")
 
+    def test_mixed_lora_and_fused_qkv_lokr_stacking_bakes_unfused_first(self) -> None:
+        import struct
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import maybe_load_lora
+
+        def write_st(path: Path, header_dict: dict) -> None:
+            raw = json.dumps(header_dict).encode("utf-8")
+            path.write_bytes(struct.pack("<Q", len(raw)) + raw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lora_file = root / "standard_lora.safetensors"
+            lokr_file = root / "bfl_lokr.safetensors"
+            write_st(
+                lora_file,
+                {"transformer_blocks.0.attn.to_q.lora_A.weight": {"dtype": "BF16", "shape": [8, 8], "data_offsets": [0, 0]}},
+            )
+            write_st(
+                lokr_file,
+                {"transformer_blocks.0.attn.to_qkv.lokr_w1": {"dtype": "BF16", "shape": [8, 8], "data_offsets": [0, 0]}},
+            )
+
+            class FakeFlux2Pipe:
+                def __init__(self) -> None:
+                    self.active_unfused = False
+                    self.fused_qkv = False
+                    self.events: list[tuple] = []
+
+                def load_lora_weights(self, source: str, **kwargs: object) -> None:
+                    wn = str(kwargs.get("weight_name") or "")
+                    if "lokr" in wn:
+                        if self.active_unfused:
+                            raise ValueError(
+                                "This LoKr checkpoint targets fused QKV projections, but an adapter is already loaded on the unfused projections"
+                            )
+                        self.fused_qkv = True
+                    else:
+                        self.active_unfused = True
+                    self.events.append(("load", wn, kwargs.get("adapter_name")))
+
+                def set_adapters(self, names: list[str], adapter_weights: list[float]) -> None:
+                    self.events.append(("set_adapters", list(names), list(adapter_weights)))
+
+                def fuse_lora(self, **kwargs: object) -> None:
+                    self.events.append(("fuse_lora", kwargs.get("lora_scale"), kwargs.get("adapter_names")))
+
+                def unload_lora_weights(self) -> None:
+                    self.active_unfused = False
+                    self.events.append(("unload",))
+
+            # Even when user lists LoKr FIRST and LoRA SECOND, worker reorders unfused LoRA first,
+            # bakes it at its exact scale, unloads PEFT wrappers, and loads LoKr cleanly on top!
+            pipe = FakeFlux2Pipe()
+            maybe_load_lora(
+                pipe,
+                {
+                    "loras": [
+                        {"repo_id": str(lokr_file), "scale": 0.65},
+                        {"repo_id": str(lora_file), "scale": 0.85},
+                    ]
+                },
+                {"quantization": "none"},
+            )
+            self.assertTrue(pipe.fused_qkv)
+            self.assertEqual(
+                pipe.events,
+                [
+                    ("load", "standard_lora.safetensors", "ligma_lora_0"),
+                    ("set_adapters", ["ligma_lora_0"], [0.85]),
+                    ("fuse_lora", 1.0, ["ligma_lora_0"]),
+                    ("unload",),
+                    ("load", "bfl_lokr.safetensors", "ligma_lora_1"),
+                    ("set_adapters", ["ligma_lora_1"], [0.65]),
+                ],
+            )
+
+            # Reactive fallback also handles uncached Hub LoKr repos where header wasn't on disk yet.
+            pipe2 = FakeFlux2Pipe()
+            maybe_load_lora(
+                pipe2,
+                {
+                    "loras": [
+                        {"repo_id": "remote/std-lora", "weight_name": "std.safetensors", "scale": 0.7},
+                        {"repo_id": "remote/flux2-lokr", "weight_name": "bfl_lokr.safetensors", "scale": 0.9},
+                    ]
+                },
+                {"quantization": "none"},
+            )
+            self.assertTrue(pipe2.fused_qkv)
+            self.assertEqual(
+                pipe2.events,
+                [
+                    ("load", "std.safetensors", "ligma_lora_0"),
+                    ("set_adapters", ["ligma_lora_0"], [0.7]),
+                    ("fuse_lora", 1.0, ["ligma_lora_0"]),
+                    ("unload",),
+                    ("load", "bfl_lokr.safetensors", "ligma_lora_1"),
+                    ("set_adapters", ["ligma_lora_1"], [0.9]),
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

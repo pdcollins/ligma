@@ -558,6 +558,62 @@ def resolve_lora_source(repo_id: str, weight_name: str | None = None) -> tuple[s
     return repo_id, weight_name
 
 
+def _is_lokr_safetensors(source: str, weight_name: str | None) -> bool:
+    """Fast header-only check returning True when a local `.safetensors` file contains LoKr keys
+    (e.g. BFL Flux2 LoKr checkpoints that target fused QKV projections `to_qkv` / `to_added_qkv`)."""
+    import struct
+
+    candidate: Path | None = None
+    src_path = Path(source)
+    if src_path.is_file():
+        candidate = src_path
+    elif src_path.is_dir():
+        if weight_name and (src_path / weight_name).is_file():
+            candidate = src_path / weight_name
+        elif (src_path / "pytorch_lora_weights.safetensors").is_file():
+            candidate = src_path / "pytorch_lora_weights.safetensors"
+    if candidate is None or candidate.suffix.lower() != ".safetensors":
+        return False
+    try:
+        with candidate.open("rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) < 8:
+                return False
+            header_len = struct.unpack("<Q", raw_len)[0]
+            if header_len == 0 or header_len > 2 * 1024 * 1024:
+                return False
+            header = json.loads(fh.read(header_len).decode("utf-8"))
+        if not isinstance(header, dict):
+            return False
+        for key in header:
+            if key == "__metadata__":
+                continue
+            if ".lokr_" in key or "lokr_w" in key:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _bake_and_unload_active_adapters(
+    pipe: Any,
+    adapter_names: list[str],
+    adapter_scales: list[float],
+) -> None:
+    """Merges currently loaded PEFT adapters into base weights at their exact `adapter_scales`
+    and unwraps the PEFT layers back to plain `nn.Linear` modules so a subsequent fused-QKV LoKr
+    checkpoint can safely call `fuse_qkv_projections()` while keeping all prior LoRA effects."""
+    if not adapter_names:
+        return
+    if hasattr(pipe, "set_adapters"):
+        pipe.set_adapters(list(adapter_names), adapter_weights=list(adapter_scales))
+    try:
+        pipe.fuse_lora(lora_scale=1.0, adapter_names=list(adapter_names))
+    except TypeError:
+        pipe.fuse_lora(lora_scale=1.0)
+    pipe.unload_lora_weights()
+
+
 def maybe_load_lora(
     pipe: Any,
     tuning: dict[str, Any],
@@ -565,8 +621,9 @@ def maybe_load_lora(
     *,
     fuse_if_unquantized: bool = False,
 ) -> None:
-    """Loads one or more LoRA adapters onto `pipe` (supporting multi-LoRA stacking,
-    custom `.safetensors` `weight_name`, per-LoRA `scale`, and Wan 2.2 dual-transformer routing).
+    """Loads one or more LoRA/LoKr adapters onto `pipe` (supporting multi-LoRA stacking,
+    mixed LoRA + fused-QKV LoKr stacking via automatic weight baking, custom `.safetensors`
+    `weight_name`, per-LoRA `scale`, and Wan 2.2 dual-transformer routing).
     Call BEFORE `apply_offload` so PEFT layers receive proper offload hooks."""
     loras = normalize_lora_configs(tuning)
     if not loras:
@@ -576,14 +633,45 @@ def maybe_load_lora(
             f"Pipeline `{type(pipe).__name__}` does not support Diffusers LoRA loading."
         )
 
-    adapter_names: list[str] = []
-    adapter_scales: list[float] = []
+    quant = str((system or {}).get("quantization", "none")).lower()
     has_transformer_2 = hasattr(pipe, "transformer_2")
     used_transformer_2 = False
 
-    for idx, entry in enumerate(loras):
+    # Pre-resolve sources and detect LoKr checkpoints. When stacking standard unfused-QKV LoRAs
+    # alongside BFL fused-QKV LoKrs (e.g. on FLUX.2-klein), load and bake unfused LoRAs into the
+    # base linear weights FIRST so `fuse_qkv_projections()` concatenates the LoRA-adapted Q/K/V
+    # weights cleanly before loading LoKr adapters on top (order-independent linear sum!).
+    resolved_entries: list[tuple[dict[str, Any], str, str | None, bool]] = []
+    for entry in loras:
+        source, weight_name = resolve_lora_source(entry["repo_id"], entry.get("weight_name"))
+        is_lokr = _is_lokr_safetensors(source, weight_name)
+        resolved_entries.append((entry, source, weight_name, is_lokr))
+
+    has_lokr = any(r[3] for r in resolved_entries)
+    has_non_lokr = any(not r[3] for r in resolved_entries)
+    if has_lokr and has_non_lokr:
+        resolved_entries.sort(key=lambda r: (1 if r[3] else 0))
+
+    adapter_names: list[str] = []
+    adapter_scales: list[float] = []
+    baked_non_lokr = False
+
+    for idx, (entry, source, weight_name, is_lokr) in enumerate(resolved_entries):
+        # Transitioning from unfused LoRAs -> fused-QKV LoKr: bake prior LoRAs into base weights.
+        if (
+            is_lokr
+            and adapter_names
+            and not baked_non_lokr
+            and quant == "none"
+            and hasattr(pipe, "fuse_lora")
+            and hasattr(pipe, "unload_lora_weights")
+        ):
+            _bake_and_unload_active_adapters(pipe, adapter_names, adapter_scales)
+            adapter_names.clear()
+            adapter_scales.clear()
+            baked_non_lokr = True
+
         repo_id = entry["repo_id"]
-        source, weight_name = resolve_lora_source(repo_id, entry.get("weight_name"))
         adapter_name = f"ligma_lora_{idx}"
         load_kwargs: dict[str, Any] = {"adapter_name": adapter_name}
         if weight_name:
@@ -598,12 +686,17 @@ def maybe_load_lora(
                 load_kwargs["load_into_transformer_2"] = True
                 used_transformer_2 = True
 
+        def _invoke_load(kwargs: dict[str, Any]) -> None:
+            try:
+                pipe.load_lora_weights(source, **kwargs)
+            except TypeError:
+                # Fallback for custom pipelines whose `load_lora_weights` doesn't accept `adapter_name`.
+                fallback = dict(kwargs)
+                fallback.pop("adapter_name", None)
+                pipe.load_lora_weights(source, **fallback)
+
         try:
-            pipe.load_lora_weights(source, **load_kwargs)
-        except TypeError:
-            # Fallback for custom pipelines whose `load_lora_weights` doesn't accept `adapter_name`.
-            load_kwargs.pop("adapter_name", None)
-            pipe.load_lora_weights(source, **load_kwargs)
+            _invoke_load(load_kwargs)
         except Exception as exc:
             msg = str(exc)
             if "peft" in msg.lower():
@@ -611,12 +704,25 @@ def maybe_load_lora(
                     "Loading LoRA adapters requires the `peft` package. "
                     "Open Settings -> Runtime Dependencies and click 'Install Required Dependencies'."
                 ) from exc
-            raise
+            # Reactive fallback for remote/uncached LoKr checkpoints that hit the fused-QKV guard.
+            if (
+                "fused qkv" in msg.lower()
+                and adapter_names
+                and quant == "none"
+                and hasattr(pipe, "fuse_lora")
+                and hasattr(pipe, "unload_lora_weights")
+            ):
+                _bake_and_unload_active_adapters(pipe, adapter_names, adapter_scales)
+                adapter_names.clear()
+                adapter_scales.clear()
+                baked_non_lokr = True
+                _invoke_load(load_kwargs)
+            else:
+                raise
 
         adapter_names.append(adapter_name)
         adapter_scales.append(float(entry.get("scale", 1.0)))
 
-    quant = str((system or {}).get("quantization", "none")).lower()
     if (
         fuse_if_unquantized
         and len(adapter_names) == 1
