@@ -438,6 +438,75 @@ impl State {
                 self.status_text = format!("Export failed: {err}");
                 true
             }
+            AppEvent::WorkItemInputArchived {
+                project_root,
+                work_item_id,
+                is_audio,
+                match_path,
+                match_output_id,
+                blob_path,
+            } => {
+                let mut updated = false;
+                if let Some(handle) = self.active_project.as_mut()
+                    && handle.root == project_root
+                {
+                    let rewrite = |inputs: &mut [WorkInput]| -> bool {
+                        let mut changed = false;
+                        for inp in inputs.iter_mut() {
+                            let role = match inp {
+                                WorkInput::AssetFile { path, role }
+                                    if match_path.as_deref() == Some(path.as_str()) =>
+                                {
+                                    Some(*role)
+                                }
+                                WorkInput::OutputRef { output_id, role }
+                                    if match_output_id.as_deref() == Some(output_id.as_str()) =>
+                                {
+                                    Some(*role)
+                                }
+                                _ => None,
+                            };
+                            if let Some(role) = role {
+                                *inp = WorkInput::AssetFile {
+                                    path: blob_path.clone(),
+                                    role,
+                                };
+                                changed = true;
+                            }
+                        }
+                        changed
+                    };
+                    if let Some(wi) = handle
+                        .project
+                        .work_items
+                        .iter_mut()
+                        .find(|w| w.id == work_item_id)
+                    {
+                        if is_audio {
+                            updated |= rewrite(&mut wi.audio.inputs);
+                        } else {
+                            updated |= rewrite(&mut wi.inputs);
+                        }
+                    }
+                    // Also update any immutable queued snapshot taken during the async archive window.
+                    for q in &mut handle.project.queued_items {
+                        if q.source_work_item_id == work_item_id {
+                            if is_audio {
+                                updated |= rewrite(&mut q.item.audio.inputs);
+                            } else {
+                                updated |= rewrite(&mut q.item.inputs);
+                            }
+                        }
+                    }
+                }
+                if updated {
+                    self.sync_json_editor_from_selection();
+                    self.mark_project_dirty();
+                    self.spawn_save_project();
+                    self.spawn_scan_project_files();
+                }
+                updated
+            }
             AppEvent::OutputsCleared(Ok(count)) => {
                 if let Some(handle) = self.active_project.as_mut() {
                     handle.project.output_history.clear();
@@ -459,7 +528,7 @@ impl State {
                 self.status_text = format!("Cleared {count} output file(s) and output history");
                 self.mark_project_dirty();
                 self.spawn_save_project();
-                self.spawn_scan_project_files();
+                self.spawn_prune_provenance_and_rescan();
                 true
             }
             AppEvent::OutputsCleared(Err(err)) => {

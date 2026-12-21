@@ -789,6 +789,7 @@ fn references_dropdown_pending_preview_output_restore_clear_and_disk_sizes_work(
         assets_bytes: 512_000,
         outputs_bytes: 2_048_000,
         work_item_bytes: BTreeMap::from([("img-001".to_owned(), 2_048_000)]),
+        work_items_total_bytes: 2_560_000,
     };
     init_state.expanded_items.insert("img-001".to_owned());
 
@@ -1094,11 +1095,45 @@ fn uuid_provenance_output_rename_drag_drop_and_preview_lru_work() {
         }]
     );
 
-    // Also verify dragging a historical output (whose work item was deleted) links via OutputRef.
-    state.delete_work_item(0);
-    // Deleting parent with dependent opens cascade confirmation modal (#6)!
+    // Deleting an UNGENERATED upstream work item with a dependent opens cascade confirmation modal!
+    let ungen_id = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .next_work_item_id("img");
+    let ungen_wi = WorkItem::new_image(ungen_id.clone(), "Ungenerated Draft");
+    let mut ungen_dep = WorkItem::new_video(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .next_work_item_id("vid"),
+        "Draft Zoom",
+    );
+    ungen_dep.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: ungen_id.clone(),
+        role: InputRole::FirstFrame,
+    });
+    {
+        let proj_mut = &mut state.active_project.as_mut().unwrap().project;
+        proj_mut.work_items.push(ungen_wi);
+        proj_mut.work_items.push(ungen_dep);
+    }
+    state.delete_work_item(2);
     assert!(state.delete_work_item_confirm.is_some());
-    state.delete_work_item_confirm = None;
+    state.confirm_delete_work_item_cascade();
+    assert_eq!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .len(),
+        2
+    );
 
     // 2. Rename output file cleanly (omitting extension -> preserves .png) and verify OutputRef stays linked!
     state.begin_rename_output("outputs/hero-portrait.png".to_owned());
@@ -4579,4 +4614,142 @@ fn silent_remote_server_auto_reconnect_avoids_flicker_and_clobber() {
     assert_eq!(rt.state.status_text, "LAN server Desktop RTX went offline");
     rt.click("tree-system-config"); // rebuild view to reflect updated title bar badge
     assert!(rt.find("title-remote-offline-warning").is_some());
+}
+
+#[test]
+fn eager_reference_copy_preserves_across_asset_output_and_generated_wi_deletes() {
+    let dir = std::env::temp_dir().join(format!("ligma-eager-ref-preserve-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "Ref Preservation").unwrap();
+
+    // Seed an asset in assets/ and two work items (img-1 generated, vid-1 chained from img-1).
+    std::fs::write(dir.join("assets/cat.png"), b"CAT-ASSET-BYTES-1234").unwrap();
+    let mut img1 = WorkItem::new_image("img-1", "Hero Cat");
+    img1.output_path = "outputs/hero-cat.png".to_owned();
+    let mut vid1 = WorkItem::new_video("vid-1", "Cat Motion");
+    vid1.output_path = "outputs/cat-motion.mp4".to_owned();
+    vid1.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-1".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+    let mut img2 = WorkItem::new_image("img-2", "Ungenerated Draft");
+    img2.output_path = "outputs/draft.png".to_owned();
+    let mut vid2 = WorkItem::new_video("vid-2", "Draft Clip");
+    vid2.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-2".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+
+    std::fs::write(dir.join("outputs/hero-cat.png"), b"HERO-OUTPUT-BYTES").unwrap();
+    let rec = handle.project.record_output(
+        "outputs/hero-cat.png".to_owned(),
+        17,
+        img1.clone(),
+        Vec::new(),
+    );
+    handle.project.work_items = vec![img1, vid1, img2, vid2];
+
+    let mut state = State {
+        active_project: Some(handle),
+        ..State::default()
+    };
+
+    // 1. Dragging an asset onto img-1 eagerly copies it into `.provenance/<hex16>__cat.png`.
+    state.attach_dropped_item_to_work_item(
+        "img-1",
+        &LigmaDragItem::Asset {
+            rel_path: "assets/cat.png".to_owned(),
+        },
+    );
+    let attached_path =
+        match &state.active_project.as_ref().unwrap().project.work_items[0].inputs[0] {
+            WorkInput::AssetFile { path, .. } => path.clone(),
+            other => panic!("expected preserved AssetFile, got {other:?}"),
+        };
+    assert!(project::is_preserved_input_path(&attached_path));
+    assert_eq!(
+        project::display_name_for_input_path(&attached_path),
+        "cat.png"
+    );
+    assert!(dir.join(&attached_path).is_file());
+
+    // 2. Deleting the asset from ASSETS keeps img-1's preserved reference intact!
+    state.execute_delete_asset("assets/cat.png".to_owned(), false);
+    assert!(!dir.join("assets/cat.png").exists());
+    assert_eq!(
+        state.active_project.as_ref().unwrap().project.work_items[0]
+            .inputs
+            .len(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(dir.join(&attached_path)).unwrap(),
+        b"CAT-ASSET-BYTES-1234"
+    );
+
+    // 3. Deleting an ALREADY-GENERATED upstream work item (img-1) does NOT open cascade modal;
+    //    instead it deletes only img-1 and preserves img-1's output on vid-1!
+    state.delete_work_item(0);
+    assert!(state.delete_work_item_confirm.is_none());
+    let proj = &state.active_project.as_ref().unwrap().project;
+    assert_eq!(proj.work_items.len(), 3);
+    assert_eq!(proj.work_items[0].id, "vid-1");
+    let vid1_ref_path = match &proj.work_items[0].inputs[0] {
+        WorkInput::AssetFile { path, .. } => path.clone(),
+        other => panic!("expected preserved AssetFile on vid-1, got {other:?}"),
+    };
+    assert!(project::is_preserved_input_path(&vid1_ref_path));
+    assert_eq!(
+        project::display_name_for_input_path(&vid1_ref_path),
+        "hero-cat.png"
+    );
+    assert_eq!(
+        std::fs::read(dir.join(&vid1_ref_path)).unwrap(),
+        b"HERO-OUTPUT-BYTES"
+    );
+    // img-1's old preserved cat.png blob was unreferenced and auto-pruned by GC!
+    assert!(!dir.join(&attached_path).exists());
+
+    // 4. Deleting the output file in OUTPUTS (and Clear Outputs) preserves vid-1's reference!
+    state.execute_delete_output("outputs/hero-cat.png".to_owned(), Some(rec.id), false);
+    assert!(!dir.join("outputs/hero-cat.png").exists());
+    assert!(dir.join(&vid1_ref_path).is_file());
+    state.spawn_clear_all_outputs();
+    assert!(dir.join(&vid1_ref_path).is_file());
+
+    // 5. Deleting an UNGENERATED upstream work item (img-2, now at idx 1) STILL opens cascade modal!
+    state.delete_work_item(1);
+    let confirm = state
+        .delete_work_item_confirm
+        .as_ref()
+        .expect("ungenerated upstream must require cascade confirmation");
+    assert_eq!(confirm.work_item_id, "img-2");
+    assert_eq!(confirm.dependent_ids, vec!["vid-2".to_owned()]);
+    state.confirm_delete_work_item_cascade();
+    assert_eq!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .len(),
+        1
+    );
+
+    // 6. Deleting the last live work item (vid-1) prunes `.provenance/` and drops WORK ITEMS size to 0!
+    state.delete_work_item(0);
+    assert!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .is_empty()
+    );
+    assert!(!dir.join(project::PROVENANCE_DIR).exists());
+    assert_eq!(state.project_files.total_work_items_bytes(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

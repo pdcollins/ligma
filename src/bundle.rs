@@ -332,6 +332,14 @@ pub fn pack_project_bundle(
     let mut rel_paths = BTreeSet::new();
     collect_relative_files_in_dir(project_root, &project.assets_dir, &mut rel_paths);
     collect_relative_files_in_dir(project_root, &project.prompts_dir, &mut rel_paths);
+    // Always include `.provenance/` blobs referenced by live work items and queued snapshots so
+    // exported projects stay 100% self-contained even when outputs are omitted or source assets
+    // were removed from `assets/`.
+    for blob_path in project.collect_active_item_provenance_blobs() {
+        if validate_bundle_rel_path(&blob_path).is_ok() && project_root.join(&blob_path).is_file() {
+            rel_paths.insert(blob_path);
+        }
+    }
     if include_outputs {
         collect_relative_files_in_dir(project_root, &project.output_dir, &mut rel_paths);
         // Include live content-addressed provenance blobs so restored outputs remain
@@ -743,6 +751,41 @@ mod tests {
         assert_eq!(
             fs::read(imported.root.join("assets/ref.png")).unwrap(),
             b"SAVED-REF-BYTES"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn project_bundle_without_outputs_still_packs_live_work_item_preserved_refs() {
+        let src = temp_dir("prov-live-bundle-src");
+        let dst = temp_dir("prov-live-bundle-dst");
+
+        let mut handle =
+            Project::create(&src.join("proj"), "Live Preserved Ref".to_owned()).unwrap();
+        fs::write(handle.root.join("assets/cat.png"), b"CAT-REF-DATA").unwrap();
+        let blob_rel =
+            crate::project::archive_work_item_input_to_provenance(&handle.root, "assets/cat.png")
+                .unwrap()
+                .unwrap();
+        fs::remove_file(handle.root.join("assets/cat.png")).unwrap();
+
+        let mut wi = crate::project::WorkItem::new_image("img-1", "Cat");
+        wi.inputs.push(crate::project::WorkInput::AssetFile {
+            path: blob_rel.clone(),
+            role: crate::project::InputRole::Reference,
+        });
+        handle.project.work_items.push(wi);
+        handle.project.save(&handle.root).unwrap();
+
+        let bundle_path = src.join("no-outputs.ligma-bundle");
+        pack_project_bundle(&handle.root, &handle.project, &bundle_path, false).unwrap();
+
+        let imported = unpack_project_bundle(&bundle_path, &dst).unwrap();
+        assert_eq!(
+            fs::read(imported.root.join(&blob_rel)).unwrap(),
+            b"CAT-REF-DATA"
         );
 
         let _ = fs::remove_dir_all(&src);

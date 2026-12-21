@@ -665,6 +665,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             assets_bytes: 840_000,
             outputs_bytes: 5_260_000,
             work_item_bytes: BTreeMap::from([("img-001".to_owned(), 5_260_000)]),
+            work_items_total_bytes: 6_100_000,
         };
         s.active_project = Some(ProjectHandle {
             root: PathBuf::from("/projects/orange-cat-fireplace"),

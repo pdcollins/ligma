@@ -1193,11 +1193,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     for (inp_idx, inp) in item.inputs.iter().enumerate() {
                         let (ref_label, ref_meta, ref_rel_path, ref_tip) = match inp {
                             WorkInput::AssetFile { path, role } => {
-                                let fname = Path::new(path)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or(path);
-                                let sz = s
+                                let fname = project::display_name_for_input_path(path);
+                                let preserved = project::is_preserved_input_path(path);
+                                let base_meta = s
                                     .project_files
                                     .file_sizes
                                     .get(path)
@@ -1205,12 +1203,17 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         format!("{} · {}", role.label(), cache::format_bytes(b))
                                     })
                                     .unwrap_or_else(|| role.label().to_owned());
-                                (
-                                    fname.to_owned(),
-                                    Some(sz),
-                                    Some(path.clone()),
-                                    "Click to preview reference image · Right-click to show in file browser or remove",
-                                )
+                                let sz = if preserved {
+                                    format!("{base_meta} · preserved")
+                                } else {
+                                    base_meta
+                                };
+                                let tip_msg = if preserved {
+                                    "Preserved immutable reference copy owned by this work item · Click to preview · Right-click to reveal or remove"
+                                } else {
+                                    "Click to preview reference image · Right-click to show in file browser or remove"
+                                };
+                                (fname.to_owned(), Some(sz), Some(path.clone()), tip_msg)
                             }
                             WorkInput::OutputRef { output_id, role } => {
                                 let rec = handle.project.output_record_by_id(output_id);
@@ -1356,6 +1359,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                             s.mutate_work_item_autosave(&id_rm_ref, |wi| {
                                                 wi.remove_input(inp_idx);
                                             });
+                                            s.spawn_prune_provenance_and_rescan();
                                         })
                                         .child(
                                             text("x")
@@ -2027,11 +2031,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             for (a_idx, inp) in item.audio.inputs.iter().enumerate() {
                                 let (a_label, a_meta, a_rel_path) = match inp {
                                     WorkInput::AssetFile { path, role } => {
-                                        let fname = Path::new(path)
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or(path);
-                                        let sz = s
+                                        let fname = project::display_name_for_input_path(path);
+                                        let preserved = project::is_preserved_input_path(path);
+                                        let base_meta = s
                                             .project_files
                                             .file_sizes
                                             .get(path)
@@ -2043,6 +2045,11 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                                 )
                                             })
                                             .unwrap_or_else(|| role.label().to_owned());
+                                        let sz = if preserved {
+                                            format!("{base_meta} · preserved")
+                                        } else {
+                                            base_meta
+                                        };
                                         (fname.to_owned(), Some(sz), Some(path.clone()))
                                     }
                                     WorkInput::OutputRef { output_id, role } => {
@@ -2164,6 +2171,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                                 s.mutate_work_item_autosave(&id_rm_aref, |wi| {
                                                     wi.audio.remove_input(a_idx);
                                                 });
+                                                s.spawn_prune_provenance_and_rescan();
                                             })
                                             .child(
                                                 text("x")

@@ -1441,7 +1441,16 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         for (inp_idx, inp) in item.inputs.iter().enumerate() {
             let cur_role = inp.role();
             let target_desc = match inp {
-                WorkInput::AssetFile { path, .. } => path.clone(),
+                WorkInput::AssetFile { path, .. } => {
+                    if crate::project::is_preserved_input_path(path) {
+                        format!(
+                            "{} (preserved)",
+                            crate::project::display_name_for_input_path(path)
+                        )
+                    } else {
+                        path.clone()
+                    }
+                }
                 WorkInput::OutputRef { output_id, .. } => handle
                     .project
                     .output_record_by_id(output_id)
@@ -1562,6 +1571,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                                 wi.remove_input(inp_idx);
                             }
                         });
+                        s.spawn_prune_provenance_and_rescan();
                     })
                     .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
                 tips,

@@ -517,6 +517,73 @@ impl State {
         self.spawn_import_assets_inner(None, false, src_paths);
     }
 
+    pub(crate) fn spawn_prune_provenance_and_rescan(&mut self) {
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            let _ = project::prune_project_provenance_blobs(&handle.root, &handle.project);
+            let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
+            self.apply_event(AppEvent::ProjectFilesScanned(snap));
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("prune-provenance-and-scan", move || {
+            let _ = project::prune_project_provenance_blobs(&handle.root, &handle.project);
+            let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
+            let _ = tx.send(AppEvent::ProjectFilesScanned(snap));
+            waker();
+        });
+    }
+
+    pub(crate) fn spawn_archive_work_item_input(
+        &mut self,
+        work_item_id: String,
+        is_audio: bool,
+        src_rel: String,
+        match_path: Option<String>,
+        match_output_id: Option<String>,
+    ) {
+        if project::is_preserved_input_path(&src_rel) {
+            return;
+        }
+        let Some(handle) = self.active_project.clone() else {
+            return;
+        };
+        let root = handle.root;
+        let Some(waker) = self.waker.clone() else {
+            if let Ok(Some(blob_path)) =
+                project::archive_work_item_input_to_provenance(&root, &src_rel)
+            {
+                self.apply_event(AppEvent::WorkItemInputArchived {
+                    project_root: root,
+                    work_item_id,
+                    is_audio,
+                    match_path,
+                    match_output_id,
+                    blob_path,
+                });
+            }
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("archive-work-item-ref", move || {
+            if let Ok(Some(blob_path)) =
+                project::archive_work_item_input_to_provenance(&root, &src_rel)
+            {
+                let _ = tx.send(AppEvent::WorkItemInputArchived {
+                    project_root: root,
+                    work_item_id,
+                    is_audio,
+                    match_path,
+                    match_output_id,
+                    blob_path,
+                });
+                waker();
+            }
+        });
+    }
+
     fn spawn_import_assets_inner(
         &mut self,
         work_item_id: Option<String>,
@@ -528,11 +595,20 @@ impl State {
         };
         let root = handle.root;
         let assets_dir = handle.project.assets_dir;
+        let archive_for_wi = work_item_id.is_some();
         let Some(waker) = self.waker.clone() else {
             let mut imported = Vec::new();
             for src in src_paths {
                 if let Ok(rel) = project::import_asset_file(&root, &assets_dir, &src) {
-                    imported.push(rel);
+                    let final_rel = if archive_for_wi {
+                        project::archive_work_item_input_to_provenance(&root, &rel)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(rel)
+                    } else {
+                        rel
+                    };
+                    imported.push(final_rel);
                 }
             }
             self.apply_event(AppEvent::AssetImported {
@@ -548,7 +624,17 @@ impl State {
             let mut imported = Vec::new();
             for src in src_paths {
                 match project::import_asset_file(&root, &assets_dir, &src) {
-                    Ok(rel) => imported.push(rel),
+                    Ok(rel) => {
+                        let final_rel = if archive_for_wi {
+                            project::archive_work_item_input_to_provenance(&root, &rel)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(rel)
+                        } else {
+                            rel
+                        };
+                        imported.push(final_rel);
+                    }
                     Err(err) => {
                         let _ = tx.send(AppEvent::AssetImported {
                             work_item_id,
@@ -588,22 +674,29 @@ impl State {
             return;
         };
         let role = InputRole::AudioReference;
+        let mut archive_job: Option<(String, Option<String>, Option<String>)> = None;
         let next_input = match dragged {
             LigmaDragItem::Output {
                 output_id: Some(oid),
-                ..
-            } => WorkInput::OutputRef {
-                output_id: oid.clone(),
-                role,
-            },
+                rel_path,
+            } => {
+                archive_job = Some((rel_path.clone(), None, Some(oid.clone())));
+                WorkInput::OutputRef {
+                    output_id: oid.clone(),
+                    role,
+                }
+            }
             LigmaDragItem::Output {
                 output_id: None,
                 rel_path,
             }
-            | LigmaDragItem::Asset { rel_path } => WorkInput::AssetFile {
-                path: rel_path.clone(),
-                role,
-            },
+            | LigmaDragItem::Asset { rel_path } => {
+                archive_job = Some((rel_path.clone(), Some(rel_path.clone()), None));
+                WorkInput::AssetFile {
+                    path: rel_path.clone(),
+                    role,
+                }
+            }
             LigmaDragItem::WorkItem { work_item_id } => {
                 if work_item_id == target_work_item_id {
                     self.status_text = "Cannot chain a work item into itself".to_owned();
@@ -626,6 +719,17 @@ impl State {
         self.status_text = format!("Attached audio reference to '{target_name}'");
         self.mark_project_dirty();
         self.spawn_save_project();
+        if let Some((src_rel, match_path, match_output_id)) = archive_job {
+            self.spawn_archive_work_item_input(
+                target_work_item_id.to_owned(),
+                true,
+                src_rel,
+                match_path,
+                match_output_id,
+            );
+        } else {
+            self.spawn_scan_project_files();
+        }
     }
 
     /// Attaches an in-app dragged output, asset, or work item as an input to `target_work_item_id`.
@@ -674,6 +778,7 @@ impl State {
             return;
         };
         let role = workspace::default_chain_role(item);
+        let mut archive_job: Option<(String, Option<String>, Option<String>)> = None;
         let next_input = if let Some(up_id) = active_upstream_id {
             WorkInput::WorkItemOutput {
                 work_item_id: up_id,
@@ -683,19 +788,25 @@ impl State {
             match dragged {
                 LigmaDragItem::Output {
                     output_id: Some(oid),
-                    ..
-                } => WorkInput::OutputRef {
-                    output_id: oid.clone(),
-                    role,
-                },
+                    rel_path,
+                } => {
+                    archive_job = Some((rel_path.clone(), None, Some(oid.clone())));
+                    WorkInput::OutputRef {
+                        output_id: oid.clone(),
+                        role,
+                    }
+                }
                 LigmaDragItem::Output {
                     output_id: None,
                     rel_path,
                 }
-                | LigmaDragItem::Asset { rel_path } => WorkInput::AssetFile {
-                    path: rel_path.clone(),
-                    role,
-                },
+                | LigmaDragItem::Asset { rel_path } => {
+                    archive_job = Some((rel_path.clone(), Some(rel_path.clone()), None));
+                    WorkInput::AssetFile {
+                        path: rel_path.clone(),
+                        role,
+                    }
+                }
                 LigmaDragItem::WorkItem { work_item_id } => {
                     if work_item_id == target_work_item_id {
                         self.status_text = "Cannot chain a work item into itself".to_owned();
@@ -718,6 +829,17 @@ impl State {
         self.status_text = format!("Attached dropped input to '{target_name}'");
         self.mark_project_dirty();
         self.spawn_save_project();
+        if let Some((src_rel, match_path, match_output_id)) = archive_job {
+            self.spawn_archive_work_item_input(
+                target_work_item_id.to_owned(),
+                false,
+                src_rel,
+                match_path,
+                match_output_id,
+            );
+        } else {
+            self.spawn_scan_project_files();
+        }
     }
 
     pub(crate) fn spawn_reveal_in_file_browser(&mut self, rel_path: String) {
@@ -1083,21 +1205,25 @@ impl State {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
-        let abs = handle.root.join(&rel_path);
+        let root = handle.root.clone();
+        // Safety net: preserve any live or queued work item reference pointing at this output
+        // before unlinking the file from `outputs/`.
+        let preserved = handle.project.preserve_reference_on_work_items(
+            &root,
+            Some(&rel_path),
+            output_record_id.as_deref(),
+        );
+        let abs = root.join(&rel_path);
         if abs.is_file()
             && let Err(err) = std::fs::remove_file(&abs)
         {
             self.status_text = format!("Failed to delete output {rel_path}: {err}");
             return;
         }
-        // Remove matching OutputRecord(s) from history and prune unreferenced provenance blobs.
+        // Remove matching OutputRecord(s) from history; provenance GC keeps any blobs still
+        // referenced by live/queued work items or remaining OutputRecords.
         handle.project.output_history.retain(|r| {
             r.path != rel_path && output_record_id.as_deref().is_none_or(|oid| r.id != oid)
-        });
-        let prune_root = handle.root.clone();
-        let prune_history = handle.project.output_history.clone();
-        let _ = rune::task::spawn("prune-provenance-blobs", move || {
-            let _ = project::prune_unreferenced_provenance_blobs(&prune_root, &prune_history);
         });
         self.preview_image_lru.retain(|e| e.abs_path != abs);
         if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
@@ -1116,11 +1242,15 @@ impl State {
             }
             _ => {}
         }
-        self.status_text = format!("Deleted output: {rel_path}");
+        self.status_text = if preserved {
+            format!("Deleted output: {rel_path} (preserved work item reference)")
+        } else {
+            format!("Deleted output: {rel_path}")
+        };
         self.sync_json_editor_from_selection();
         self.mark_project_dirty();
         self.spawn_save_project();
-        self.spawn_scan_project_files();
+        self.spawn_prune_provenance_and_rescan();
     }
 
     pub(crate) fn request_delete_asset(&mut self, rel_path: String) {
@@ -1147,28 +1277,19 @@ impl State {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
-        let abs = handle.root.join(&rel_path);
+        let root = handle.root.clone();
+        // Safety net: if any legacy work item or in-flight attach still points directly at
+        // `assets/<file>`, snapshot it into `.provenance/` before removing the `assets/` copy.
+        let preserved =
+            handle
+                .project
+                .preserve_reference_on_work_items(&root, Some(&rel_path), None);
+        let abs = root.join(&rel_path);
         if abs.is_file()
             && let Err(err) = std::fs::remove_file(&abs)
         {
             self.status_text = format!("Failed to delete asset {rel_path}: {err}");
             return;
-        }
-        // Remove stale AssetFile references via `remove_input` in reverse index order so
-        // `input_descriptions` & `input_description_hashes` stay aligned across primary & audio.
-        for wi in &mut handle.project.work_items {
-            for idx in (0..wi.inputs.len()).rev() {
-                if matches!(&wi.inputs[idx], WorkInput::AssetFile { path, .. } if path == &rel_path)
-                {
-                    wi.remove_input(idx);
-                }
-            }
-            for idx in (0..wi.audio.inputs.len()).rev() {
-                if matches!(&wi.audio.inputs[idx], WorkInput::AssetFile { path, .. } if path == &rel_path)
-                {
-                    wi.audio.remove_input(idx);
-                }
-            }
         }
         self.preview_image_lru.retain(|e| e.abs_path != abs);
         if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
@@ -1187,7 +1308,11 @@ impl State {
             }
             _ => {}
         }
-        self.status_text = format!("Deleted project asset copy: {rel_path}");
+        self.status_text = if preserved {
+            format!("Deleted project asset copy: {rel_path} (preserved work item reference)")
+        } else {
+            format!("Deleted project asset copy: {rel_path}")
+        };
         self.sync_json_editor_from_selection();
         self.mark_project_dirty();
         self.spawn_save_project();
@@ -1196,11 +1321,53 @@ impl State {
 
     pub(crate) fn spawn_clear_all_outputs(&mut self) {
         self.clear_outputs_modal_open = false;
-        let Some(handle) = self.active_project.clone() else {
-            return;
+        let (root, output_dir, preserved_any) = {
+            let Some(handle) = self.active_project.as_mut() else {
+                return;
+            };
+            let root = handle.root.clone();
+            let output_dir = handle.project.output_dir.clone();
+            let output_refs: Vec<(String, String)> = handle
+                .project
+                .output_history
+                .iter()
+                .map(|r| (r.path.clone(), r.id.clone()))
+                .collect();
+            let mut preserved_any = false;
+            for (rel, oid) in &output_refs {
+                preserved_any |= handle.project.preserve_reference_on_work_items(
+                    &root,
+                    Some(rel.as_str()),
+                    Some(oid.as_str()),
+                );
+            }
+            let direct_output_paths: Vec<String> = handle
+                .project
+                .work_items
+                .iter()
+                .flat_map(|wi| wi.inputs.iter().chain(wi.audio.inputs.iter()))
+                .filter_map(|inp| match inp {
+                    WorkInput::AssetFile { path, .. }
+                        if path.starts_with(&format!("{output_dir}/")) =>
+                    {
+                        Some(path.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for rel in &direct_output_paths {
+                preserved_any |= handle.project.preserve_reference_on_work_items(
+                    &root,
+                    Some(rel.as_str()),
+                    None,
+                );
+            }
+            (root, output_dir, preserved_any)
         };
-        let root = handle.root;
-        let output_dir = handle.project.output_dir;
+        if preserved_any {
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
         let Some(waker) = self.waker.clone() else {
             let res = project::clear_outputs_on_disk(&root, &output_dir).map_err(|e| e.to_string());
             self.apply_event(AppEvent::OutputsCleared(res));
@@ -2489,7 +2656,11 @@ impl State {
         let Some(target) = handle.project.work_items.get(idx) else {
             return;
         };
-        let dep_ids = handle.project.dependent_work_items(&target.id);
+        // Only require cascade-delete confirmation when `target` has NOT been generated yet;
+        // if its output already exists on disk, downstream items preserve an immutable copy.
+        let dep_ids = handle
+            .project
+            .dependent_work_items_requiring_cascade(&handle.root, &target.id);
         if !dep_ids.is_empty() {
             let dep_names: Vec<String> = dep_ids
                 .iter()
@@ -2527,6 +2698,7 @@ impl State {
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };
+        let root = handle.root.clone();
         let remove_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
         let removed_names: Vec<String> = handle
             .project
@@ -2537,6 +2709,19 @@ impl State {
             .collect();
         if removed_names.is_empty() {
             return;
+        }
+        // For any deleted work item that already has a generated output on disk, preserve an
+        // immutable `.provenance/` copy on surviving downstream dependents before removing it.
+        let mut preserved_dependents = 0usize;
+        for id in ids {
+            if let Some(out_rel) = handle
+                .project
+                .generated_output_path_for_work_item(&root, id)
+            {
+                preserved_dependents += handle
+                    .project
+                    .preserve_upstream_output_for_dependents(&root, id, &out_rel);
+            }
         }
         handle
             .project
@@ -2571,7 +2756,14 @@ impl State {
             }
         }
         self.status_text = if removed_names.len() == 1 {
-            format!("Removed work item: {}", removed_names[0])
+            if preserved_dependents > 0 {
+                format!(
+                    "Removed work item: {} (preserved output reference in {preserved_dependents} item(s))",
+                    removed_names[0]
+                )
+            } else {
+                format!("Removed work item: {}", removed_names[0])
+            }
         } else {
             format!(
                 "Removed {} work items: {}",
@@ -2581,6 +2773,7 @@ impl State {
         };
         self.mark_project_dirty();
         self.spawn_save_project();
+        self.spawn_prune_provenance_and_rescan();
     }
 
     pub(crate) fn enqueue_work_item(&mut self, idx: usize) {
@@ -2655,6 +2848,7 @@ impl State {
             );
             self.mark_project_dirty();
             self.spawn_save_project();
+            self.spawn_prune_provenance_and_rescan();
         }
     }
 
@@ -2706,9 +2900,16 @@ impl State {
                 item.inputs.push(input);
             }
             let item_name = item.name.clone();
-            self.select_tree_node(TreeSelection::WorkItemConfig(selected_id));
+            self.select_tree_node(TreeSelection::WorkItemConfig(selected_id.clone()));
             self.status_text = format!("Attached {asset_rel} to {item_name}");
             self.spawn_save_project();
+            self.spawn_archive_work_item_input(
+                selected_id,
+                false,
+                asset_rel.clone(),
+                Some(asset_rel),
+                None,
+            );
         }
     }
 

@@ -241,7 +241,7 @@ pub(crate) fn delete_output_confirm_modal(
             .wrap(),
         )
         .child(
-            text("Any work item currently pointing to this output will show Output: n/a until regenerated.")
+            text("Any work item using this output as a reference keeps its preserved copy; the producing work item will show Output: n/a until regenerated.")
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
                 .wrap(),
@@ -347,7 +347,7 @@ pub(crate) fn delete_asset_confirm_modal(
             .wrap(),
         )
         .child(
-            text("This only deletes the copy stored inside this project's assets/ folder. Your original source file outside the project will NOT be deleted.")
+            text("This only deletes the copy stored inside this project's assets/ folder. Your original source file outside the project will NOT be deleted, and any work items referencing this asset keep their preserved copy.")
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
                 .wrap(),
@@ -989,12 +989,14 @@ pub(crate) fn context_menu_overlay(
                                 s.sync_json_editor_from_selection();
                                 s.mark_project_dirty();
                                 s.spawn_save_project();
+                                s.spawn_prune_provenance_and_rescan();
                             }
                         } else if idx_copy < wi.inputs.len() {
                             wi.remove_input(idx_copy);
                             s.sync_json_editor_from_selection();
                             s.mark_project_dirty();
                             s.spawn_save_project();
+                            s.spawn_prune_provenance_and_rescan();
                         }
                     }
                 },

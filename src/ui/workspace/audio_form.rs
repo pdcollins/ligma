@@ -645,7 +645,17 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
         let danger = tok::accent(2, s.config.dark_mode);
         for (a_idx, inp) in audio.inputs.iter().enumerate() {
             let desc = match inp {
-                WorkInput::AssetFile { path, role } => format!("[{}] {}", role.label(), path),
+                WorkInput::AssetFile { path, role } => {
+                    if crate::project::is_preserved_input_path(path) {
+                        format!(
+                            "[{}] {} (preserved)",
+                            role.label(),
+                            crate::project::display_name_for_input_path(path)
+                        )
+                    } else {
+                        format!("[{}] {}", role.label(), path)
+                    }
+                }
                 WorkInput::OutputRef { output_id, role } => {
                     let path = handle
                         .project
@@ -698,6 +708,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
                                 s.mutate_work_item_autosave(&id_rm, |wi| {
                                     wi.audio.remove_input(a_idx);
                                 });
+                                s.spawn_prune_provenance_and_rescan();
                             })
                             .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
                         tips,

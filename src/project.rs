@@ -2508,8 +2508,316 @@ impl Project {
         None
     }
 
+    /// Returns the on-disk relative output path of `work_item_id` if it has already been
+    /// generated (checking its latest `OutputRecord` first, then `wi.output_path`).
+    pub fn generated_output_path_for_work_item(
+        &self,
+        project_root: &Path,
+        work_item_id: &str,
+    ) -> Option<String> {
+        if let Some(rec) = self.latest_output_for_work_item(work_item_id)
+            && project_root.join(&rec.path).is_file()
+        {
+            return Some(rec.path.clone());
+        }
+        let wi = self.work_items.iter().find(|w| w.id == work_item_id)?;
+        if !wi.output_path.trim().is_empty() && project_root.join(&wi.output_path).is_file() {
+            return Some(wi.output_path.clone());
+        }
+        None
+    }
+
+    /// Returns the transitive list of dependent work item IDs (in project order) that would break
+    /// if `parent_id` were deleted and therefore require user cascade-delete confirmation.
+    ///
+    /// If `parent_id` has **already been generated** on disk, returns an empty list because
+    /// downstream dependents can preserve its generated output snapshot cleanly instead of being
+    /// deleted. If `parent_id` has **not yet been generated**, returns all downstream dependents
+    /// chained through ungenerated work items (stopping any transitive branch whose intermediate
+    /// work item already has a generated output on disk).
+    pub fn dependent_work_items_requiring_cascade(
+        &self,
+        project_root: &Path,
+        parent_id: &str,
+    ) -> Vec<String> {
+        if self
+            .generated_output_path_for_work_item(project_root, parent_id)
+            .is_some()
+        {
+            return Vec::new();
+        }
+        let mut ungenerated_deleted: HashSet<String> = HashSet::new();
+        ungenerated_deleted.insert(parent_id.to_owned());
+        let mut cascade_ids: HashSet<String> = HashSet::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for item in &self.work_items {
+                if item.id == parent_id || cascade_ids.contains(&item.id) {
+                    continue;
+                }
+                let depends_on_ungenerated = item
+                    .inputs
+                    .iter()
+                    .chain(item.audio.inputs.iter())
+                    .any(|inp| match inp {
+                        WorkInput::WorkItemOutput { work_item_id, .. } => {
+                            ungenerated_deleted.contains(work_item_id)
+                        }
+                        _ => false,
+                    });
+                if depends_on_ungenerated {
+                    cascade_ids.insert(item.id.clone());
+                    if self
+                        .generated_output_path_for_work_item(project_root, &item.id)
+                        .is_none()
+                    {
+                        ungenerated_deleted.insert(item.id.clone());
+                    }
+                    changed = true;
+                }
+            }
+        }
+        self.work_items
+            .iter()
+            .filter(|w| cascade_ids.contains(&w.id))
+            .map(|w| w.id.clone())
+            .collect()
+    }
+
+    /// Archives `upstream_output_rel` into `.provenance/` and rewrites any downstream
+    /// `WorkInput::WorkItemOutput` referencing `upstream_id` (across live work items) to that
+    /// immutable preserved `AssetFile`, keeping `input_descriptions` and hashes intact.
+    /// Returns the number of downstream work items whose reference was preserved.
+    pub fn preserve_upstream_output_for_dependents(
+        &mut self,
+        project_root: &Path,
+        upstream_id: &str,
+        upstream_output_rel: &str,
+    ) -> usize {
+        let Ok(Some(blob_rel)) =
+            archive_work_item_input_to_provenance(project_root, upstream_output_rel)
+        else {
+            return 0;
+        };
+        let mut preserved_items = 0usize;
+        for item in &mut self.work_items {
+            if item.id == upstream_id {
+                continue;
+            }
+            let mut item_updated = false;
+            for inp in item.inputs.iter_mut().chain(item.audio.inputs.iter_mut()) {
+                if let WorkInput::WorkItemOutput { work_item_id, role } = inp
+                    && work_item_id == upstream_id
+                {
+                    *inp = WorkInput::AssetFile {
+                        path: blob_rel.clone(),
+                        role: *role,
+                    };
+                    item_updated = true;
+                }
+            }
+            if item_updated {
+                preserved_items += 1;
+            }
+        }
+        preserved_items
+    }
+
+    /// Safety-net helper run before unlinking a project asset or output file: if any live work
+    /// item or queued snapshot still directly references `match_rel_path` or `match_output_id`,
+    /// archives that file into `.provenance/` and rewrites those inputs to the preserved blob so
+    /// no reference is ever lost or broken.
+    pub fn preserve_reference_on_work_items(
+        &mut self,
+        project_root: &Path,
+        match_rel_path: Option<&str>,
+        match_output_id: Option<&str>,
+    ) -> bool {
+        let resolve_path = |inp: &WorkInput| -> Option<String> {
+            match inp {
+                WorkInput::AssetFile { path, .. }
+                    if match_rel_path.is_some_and(|p| p == path.as_str()) =>
+                {
+                    Some(path.clone())
+                }
+                WorkInput::OutputRef { output_id, .. }
+                    if match_output_id.is_some_and(|oid| oid == output_id.as_str())
+                        || match_rel_path.is_some_and(|p| {
+                            self.output_record_by_id(output_id)
+                                .is_some_and(|r| r.path == p)
+                        }) =>
+                {
+                    self.output_record_by_id(output_id)
+                        .map(|r| r.path.clone())
+                        .or_else(|| match_rel_path.map(str::to_owned))
+                }
+                _ => None,
+            }
+        };
+
+        let mut source_path: Option<String> = None;
+        for wi in &self.work_items {
+            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                if let Some(p) = resolve_path(inp) {
+                    source_path = Some(p);
+                    break;
+                }
+            }
+            if source_path.is_some() {
+                break;
+            }
+        }
+        if source_path.is_none() {
+            for q in &self.queued_items {
+                for wi in std::iter::once(&q.item).chain(q.upstream_snapshots.iter()) {
+                    for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                        if let Some(p) = resolve_path(inp) {
+                            source_path = Some(p);
+                            break;
+                        }
+                    }
+                    if source_path.is_some() {
+                        break;
+                    }
+                }
+                if source_path.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(src_rel) = source_path else {
+            return false;
+        };
+        let Ok(Some(blob_rel)) = archive_work_item_input_to_provenance(project_root, &src_rel)
+        else {
+            return false;
+        };
+
+        let matching_output_ids: HashSet<String> = self
+            .output_history
+            .iter()
+            .filter(|r| {
+                match_output_id.is_some_and(|oid| r.id == oid)
+                    || match_rel_path.is_some_and(|p| r.path == p)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+
+        let rewrite_inputs = |inputs: &mut [WorkInput]| -> bool {
+            let mut changed = false;
+            for inp in inputs.iter_mut() {
+                let role = match inp {
+                    WorkInput::AssetFile { path, role }
+                        if match_rel_path.is_some_and(|p| p == path.as_str()) =>
+                    {
+                        Some(*role)
+                    }
+                    WorkInput::OutputRef { output_id, role }
+                        if match_output_id.is_some_and(|oid| oid == output_id.as_str())
+                            || matching_output_ids.contains(output_id) =>
+                    {
+                        Some(*role)
+                    }
+                    _ => None,
+                };
+                if let Some(role) = role {
+                    *inp = WorkInput::AssetFile {
+                        path: blob_rel.clone(),
+                        role,
+                    };
+                    changed = true;
+                }
+            }
+            changed
+        };
+
+        let mut any_changed = false;
+        for wi in &mut self.work_items {
+            any_changed |= rewrite_inputs(&mut wi.inputs);
+            any_changed |= rewrite_inputs(&mut wi.audio.inputs);
+        }
+        for q in &mut self.queued_items {
+            any_changed |= rewrite_inputs(&mut q.item.inputs);
+            any_changed |= rewrite_inputs(&mut q.item.audio.inputs);
+            for up in &mut q.upstream_snapshots {
+                any_changed |= rewrite_inputs(&mut up.inputs);
+                any_changed |= rewrite_inputs(&mut up.audio.inputs);
+            }
+        }
+        any_changed
+    }
+
+    /// Collects every `.provenance/...` relative blob path currently kept alive by
+    /// `output_history`, live `work_items`, or immutable `queued_items`.
+    pub fn collect_live_provenance_blobs(&self) -> HashSet<String> {
+        let mut live = HashSet::new();
+        for rec in &self.output_history {
+            for blob in &rec.provenance_blobs {
+                if is_preserved_input_path(&blob.blob_path) {
+                    live.insert(blob.blob_path.clone());
+                }
+            }
+        }
+        let mut collect_item = |wi: &WorkItem| {
+            if let Some(pf) = &wi.prompt_file
+                && is_preserved_input_path(pf)
+            {
+                live.insert(pf.clone());
+            }
+            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                if let WorkInput::AssetFile { path, .. } = inp
+                    && is_preserved_input_path(path)
+                {
+                    live.insert(path.clone());
+                }
+            }
+        };
+        for wi in &self.work_items {
+            collect_item(wi);
+        }
+        for q in &self.queued_items {
+            collect_item(&q.item);
+            for up in &q.upstream_snapshots {
+                collect_item(up);
+            }
+        }
+        live
+    }
+
+    /// Collects `.provenance/...` blob paths referenced by live `work_items` and `queued_items`
+    /// (excluding historical `output_history` blobs).
+    pub fn collect_active_item_provenance_blobs(&self) -> HashSet<String> {
+        let mut live = HashSet::new();
+        let mut collect_item = |wi: &WorkItem| {
+            if let Some(pf) = &wi.prompt_file
+                && is_preserved_input_path(pf)
+            {
+                live.insert(pf.clone());
+            }
+            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                if let WorkInput::AssetFile { path, .. } = inp
+                    && is_preserved_input_path(path)
+                {
+                    live.insert(path.clone());
+                }
+            }
+        };
+        for wi in &self.work_items {
+            collect_item(wi);
+        }
+        for q in &self.queued_items {
+            collect_item(&q.item);
+            for up in &q.upstream_snapshots {
+                collect_item(up);
+            }
+        }
+        live
+    }
+
     /// Returns the transitive list of work item IDs (in project order) that depend on
     /// `parent_id` via `WorkInput::WorkItemOutput`.
+    #[cfg(test)]
     pub fn dependent_work_items(&self, parent_id: &str) -> Vec<String> {
         let mut affected: HashSet<String> = HashSet::new();
         affected.insert(parent_id.to_owned());
@@ -3485,9 +3793,9 @@ pub fn import_asset_file(
     Ok(format!("{assets_dir}/{dest_name}"))
 }
 
-/// Removes all files and subdirectories inside `<project_root>/<output_dir>/` (as well as
-/// `<project_root>/.provenance/` since all output history is cleared) while keeping the
-/// `output_dir` folder itself intact. Returns the number of deleted output files.
+/// Removes all files and subdirectories inside `<project_root>/<output_dir>/` while keeping
+/// the `output_dir` folder itself intact. Callers should run `prune_project_provenance_blobs`
+/// afterwards so `.provenance/` blobs still needed by live or queued work items are preserved.
 pub fn clear_outputs_on_disk(project_root: &Path, output_dir: &str) -> Result<usize, io::Error> {
     let base = project_root.join(output_dir);
     let mut removed = 0usize;
@@ -3506,11 +3814,114 @@ pub fn clear_outputs_on_disk(project_root: &Path, output_dir: &str) -> Result<us
             }
         }
     }
-    let prov_dir = project_root.join(PROVENANCE_DIR);
-    if prov_dir.is_dir() {
-        let _ = fs::remove_dir_all(&prov_dir);
-    }
     Ok(removed)
+}
+
+/// Returns `true` when `rel_path` points to a content-addressed preserved file in `.provenance/`.
+pub fn is_preserved_input_path(rel_path: &str) -> bool {
+    rel_path.starts_with(".provenance/")
+}
+
+/// Extracts a human-readable filename for any work-item input path. For preserved blobs named
+/// `.provenance/<hex16>__<filename>`, strips the content-hash prefix and returns `<filename>`.
+pub fn display_name_for_input_path(rel_path: &str) -> &str {
+    let fname = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    if is_preserved_input_path(rel_path)
+        && let Some((prefix, rest)) = fname.split_once("__")
+        && prefix.len() >= 16
+        && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+        && !rest.is_empty()
+    {
+        return rest;
+    }
+    fname
+}
+
+fn sanitize_preserved_filename(raw_name: &str) -> String {
+    let path = Path::new(raw_name);
+    let ext: String = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .take(12)
+                .collect()
+        })
+        .unwrap_or_default();
+    let stem_raw = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("reference");
+    let mut stem: String = stem_raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while stem.contains("..") {
+        stem = stem.replace("..", "_");
+    }
+    let stem = stem.trim_matches(|c| c == '.' || c == '_');
+    let truncated: String = if stem.is_empty() {
+        "reference".to_owned()
+    } else {
+        stem.chars().take(72).collect()
+    };
+    if ext.is_empty() {
+        truncated
+    } else {
+        format!("{truncated}.{ext}")
+    }
+}
+
+/// Snapshots a project-relative reference file into `<project_root>/.provenance/<sha256_16>__<name>`
+/// so it stays immutably attached to a work item even if the original asset/output is deleted or
+/// edited externally. Idempotent if `rel_path` is already inside `.provenance/`.
+pub fn archive_work_item_input_to_provenance(
+    project_root: &Path,
+    rel_path: &str,
+) -> io::Result<Option<String>> {
+    if validate_relative_path("work_item_ref_source", rel_path).is_err() {
+        return Ok(None);
+    }
+    let abs = project_root.join(rel_path);
+    if !abs.is_file() {
+        return Ok(None);
+    }
+    if is_preserved_input_path(rel_path) {
+        return Ok(Some(rel_path.to_owned()));
+    }
+    let (hex, _) = crate::hf::auth::sha256_file_hex(&abs)?;
+    let short_hex = &hex[..hex.len().min(16)];
+    let safe_name = sanitize_preserved_filename(display_name_for_input_path(rel_path));
+    let blob_rel = format!("{PROVENANCE_DIR}/{short_hex}__{safe_name}");
+    let blob_abs = project_root.join(&blob_rel);
+    if !blob_abs.is_file() {
+        let prov_dir = project_root.join(PROVENANCE_DIR);
+        fs::create_dir_all(&prov_dir)?;
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_abs = prov_dir.join(format!(".tmp-{}-{seq}-{short_hex}", std::process::id()));
+        if let Err(err) = fs::copy(&abs, &tmp_abs) {
+            let _ = fs::remove_file(&tmp_abs);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_abs, &blob_abs) {
+            let _ = fs::remove_file(&tmp_abs);
+            if !blob_abs.is_file() {
+                return Err(err);
+            }
+        }
+    }
+    Ok(Some(blob_rel))
 }
 
 /// Copies a single project-relative file into the content-addressed `<project_root>/.provenance/`
@@ -3526,6 +3937,16 @@ pub fn archive_file_to_provenance(
     let abs = project_root.join(rel_path);
     if !abs.is_file() {
         return Ok(None);
+    }
+    // If the input already resides in `.provenance/`, reuse it directly without duplicating bytes.
+    if is_preserved_input_path(rel_path) {
+        let size_bytes = fs::metadata(&abs)?.len();
+        return Ok(Some(ProvenanceBlob {
+            original_path: rel_path.to_owned(),
+            output_record_id,
+            blob_path: rel_path.to_owned(),
+            size_bytes,
+        }));
     }
     let (hex, size_bytes) = crate::hf::auth::sha256_file_hex(&abs)?;
     let ext: String = Path::new(rel_path)
@@ -3547,7 +3968,8 @@ pub fn archive_file_to_provenance(
     if !blob_abs.is_file() {
         let prov_dir = project_root.join(PROVENANCE_DIR);
         fs::create_dir_all(&prov_dir)?;
-        let tmp_abs = prov_dir.join(format!(".tmp-{}-{hex}", std::process::id()));
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_abs = prov_dir.join(format!(".tmp-{}-{seq}-{hex}", std::process::id()));
         if let Err(err) = fs::copy(&abs, &tmp_abs) {
             let _ = fs::remove_file(&tmp_abs);
             return Err(err);
@@ -3586,20 +4008,13 @@ pub fn archive_provenance_inputs(
     blobs
 }
 
-/// Deletes any files in `<project_root>/.provenance/` that are no longer referenced by any
-/// `OutputRecord` in `output_history`, removing `.provenance/` itself when empty.
-pub fn prune_unreferenced_provenance_blobs(
-    project_root: &Path,
-    output_history: &[OutputRecord],
-) -> usize {
+/// Deletes any files in `<project_root>/.provenance/` that are not in `live_blobs`,
+/// removing `.provenance/` itself when empty.
+pub fn prune_provenance_blobs_except(project_root: &Path, live_blobs: &HashSet<String>) -> usize {
     let prov_dir = project_root.join(PROVENANCE_DIR);
     if !prov_dir.is_dir() {
         return 0;
     }
-    let live: HashSet<&str> = output_history
-        .iter()
-        .flat_map(|r| r.provenance_blobs.iter().map(|b| b.blob_path.as_str()))
-        .collect();
     let mut removed = 0usize;
     let Ok(entries) = fs::read_dir(&prov_dir) else {
         return 0;
@@ -3611,7 +4026,7 @@ pub fn prune_unreferenced_provenance_blobs(
             continue;
         };
         let rel = format!("{PROVENANCE_DIR}/{fname}");
-        if path.is_file() && !live.contains(rel.as_str()) {
+        if path.is_file() && !live_blobs.contains(&rel) {
             if fs::remove_file(&path).is_ok() {
                 removed += 1;
             } else {
@@ -3625,6 +4040,27 @@ pub fn prune_unreferenced_provenance_blobs(
         let _ = fs::remove_dir(&prov_dir);
     }
     removed
+}
+
+/// Deletes any files in `<project_root>/.provenance/` no longer referenced by any `OutputRecord`,
+/// live `WorkItem`, or immutable `QueuedWorkItem` in `project`.
+pub fn prune_project_provenance_blobs(project_root: &Path, project: &Project) -> usize {
+    let live = project.collect_live_provenance_blobs();
+    prune_provenance_blobs_except(project_root, &live)
+}
+
+/// Deletes any files in `<project_root>/.provenance/` that are no longer referenced by any
+/// `OutputRecord` in `output_history`, removing `.provenance/` itself when empty.
+#[cfg(test)]
+pub fn prune_unreferenced_provenance_blobs(
+    project_root: &Path,
+    output_history: &[OutputRecord],
+) -> usize {
+    let live: HashSet<String> = output_history
+        .iter()
+        .flat_map(|r| r.provenance_blobs.iter().map(|b| b.blob_path.clone()))
+        .collect();
+    prune_provenance_blobs_except(project_root, &live)
 }
 
 fn recover_input_path_from_provenance(
@@ -3648,11 +4084,13 @@ fn recover_input_path_from_provenance(
         .or_else(|| blobs.iter().find(|b| b.original_path == original_path));
 
     let desired_rel = if place_in_assets {
-        let fname = Path::new(original_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("restored_input");
-        format!("{assets_dir}/{fname}")
+        let fname = display_name_for_input_path(original_path);
+        let clean = if fname.is_empty() {
+            "restored_input"
+        } else {
+            fname
+        };
+        format!("{assets_dir}/{clean}")
     } else {
         original_path.to_owned()
     };

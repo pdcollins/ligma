@@ -309,6 +309,9 @@ pub struct ProjectFilesSnapshot {
     pub assets_bytes: u64,
     pub outputs_bytes: u64,
     pub work_item_bytes: BTreeMap<String, u64>,
+    /// Deduplicated total on-disk bytes across all live work items' outputs and the input files
+    /// (assets, preserved `.provenance/` copies, referenced outputs, external prompts) they rely on.
+    pub work_items_total_bytes: u64,
 }
 
 impl ProjectFilesSnapshot {
@@ -319,6 +322,10 @@ impl ProjectFilesSnapshot {
             crate::project::list_relative_files_with_sizes(project_root, &project.assets_dir);
         let output_entries =
             crate::project::list_relative_files_with_sizes(project_root, &project.output_dir);
+        let provenance_entries = crate::project::list_relative_files_with_sizes(
+            project_root,
+            crate::project::PROVENANCE_DIR,
+        );
 
         let mut file_sizes = BTreeMap::new();
         let mut prompts_bytes = 0u64;
@@ -349,27 +356,77 @@ impl ProjectFilesSnapshot {
                 p
             })
             .collect();
+        for (p, sz) in provenance_entries {
+            file_sizes.insert(p, sz);
+        }
 
-        // Compute per-work-item disk usage across all retained output files belonging to each item.
+        // Compute per-work-item output disk usage strictly for live work items present in
+        // `project.work_items`, plus a deduplicated union of all outputs + relied-on inputs for
+        // the `WORK ITEMS (N)` header.
+        let live_ids: BTreeSet<&str> = project.work_items.iter().map(|w| w.id.as_str()).collect();
         let mut work_item_bytes: BTreeMap<String, u64> = BTreeMap::new();
-        let mut accounted_paths: BTreeSet<String> = BTreeSet::new();
+        let mut accounted_outputs: BTreeSet<String> = BTreeSet::new();
+        let mut work_item_relied_paths: BTreeSet<String> = BTreeSet::new();
+
         for rec in &project.output_history {
-            if let Some(&sz) = file_sizes.get(&rec.path)
-                && accounted_paths.insert(rec.path.clone())
+            if live_ids.contains(rec.work_item_id.as_str())
+                && let Some(&sz) = file_sizes.get(&rec.path)
+                && accounted_outputs.insert(rec.path.clone())
             {
                 let entry = work_item_bytes.entry(rec.work_item_id.clone()).or_insert(0);
                 *entry = entry.saturating_add(sz);
+                work_item_relied_paths.insert(rec.path.clone());
             }
         }
         for wi in &project.work_items {
             if let Some(&sz) = file_sizes.get(&wi.output_path)
-                && accounted_paths.insert(wi.output_path.clone())
+                && accounted_outputs.insert(wi.output_path.clone())
             {
                 let entry = work_item_bytes.entry(wi.id.clone()).or_insert(0);
                 *entry = entry.saturating_add(sz);
             }
+            if file_sizes.contains_key(&wi.output_path) {
+                work_item_relied_paths.insert(wi.output_path.clone());
+            }
+            if let Some(pf) = &wi.prompt_file
+                && file_sizes.contains_key(pf)
+            {
+                work_item_relied_paths.insert(pf.clone());
+            }
+            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                match inp {
+                    WorkInput::AssetFile { path, .. } => {
+                        if file_sizes.contains_key(path) {
+                            work_item_relied_paths.insert(path.clone());
+                        }
+                    }
+                    WorkInput::OutputRef { output_id, .. } => {
+                        if let Some(rec) = project.output_record_by_id(output_id)
+                            && file_sizes.contains_key(&rec.path)
+                        {
+                            work_item_relied_paths.insert(rec.path.clone());
+                        }
+                    }
+                    WorkInput::WorkItemOutput { work_item_id, .. } => {
+                        if let Some(rec) = project.latest_output_for_work_item(work_item_id)
+                            && file_sizes.contains_key(&rec.path)
+                        {
+                            work_item_relied_paths.insert(rec.path.clone());
+                        } else if let Some(up_wi) =
+                            project.work_items.iter().find(|w| w.id == *work_item_id)
+                            && file_sizes.contains_key(&up_wi.output_path)
+                        {
+                            work_item_relied_paths.insert(up_wi.output_path.clone());
+                        }
+                    }
+                }
+            }
         }
 
+        let work_items_total_bytes = work_item_relied_paths
+            .iter()
+            .filter_map(|p| file_sizes.get(p).copied())
+            .fold(0u64, u64::saturating_add);
         let project_total_bytes = crate::project::directory_size_bytes(project_root);
 
         Self {
@@ -382,14 +439,12 @@ impl ProjectFilesSnapshot {
             assets_bytes,
             outputs_bytes,
             work_item_bytes,
+            work_items_total_bytes,
         }
     }
 
     pub fn total_work_items_bytes(&self) -> u64 {
-        self.work_item_bytes
-            .values()
-            .copied()
-            .fold(0u64, u64::saturating_add)
+        self.work_items_total_bytes
     }
 }
 
@@ -1309,6 +1364,67 @@ mod tests {
             role: InputRole::FirstFrame,
         });
         assert_eq!(default_chain_role(&vid), InputRole::LastFrame);
+    }
+
+    #[test]
+    fn work_items_size_tracks_live_items_and_relied_inputs_only() {
+        let dir = std::env::temp_dir().join(format!("ligma-wi-size-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut handle = Project::create(&dir, "Size Check").unwrap();
+
+        // Write an orphaned historical output whose work item was deleted.
+        std::fs::write(dir.join("outputs/old-deleted.png"), vec![1u8; 4096]).unwrap();
+        let old_wi = WorkItem::new_image("deleted-wi", "Deleted");
+        handle.project.record_output(
+            "outputs/old-deleted.png".to_owned(),
+            4096,
+            old_wi,
+            Vec::new(),
+        );
+
+        // With 0 live work items, WORK ITEMS size MUST be 0 even though OUTPUTS has 4096 bytes.
+        let snap_empty = ProjectFilesSnapshot::scan(&dir, &handle.project);
+        assert_eq!(snap_empty.outputs_bytes, 4096);
+        assert_eq!(snap_empty.total_work_items_bytes(), 0);
+        assert!(snap_empty.work_item_bytes.is_empty());
+
+        // Add two live work items sharing a preserved reference (1000 B), one live output (2000 B),
+        // and an external prompt file (500 B). Total should deduplicate the shared reference!
+        std::fs::write(dir.join("assets/shared.png"), vec![2u8; 1000]).unwrap();
+        let blob_rel =
+            crate::project::archive_work_item_input_to_provenance(&dir, "assets/shared.png")
+                .unwrap()
+                .unwrap();
+        std::fs::write(dir.join("outputs/live-1.png"), vec![3u8; 2000]).unwrap();
+        std::fs::write(dir.join("prompts/p1.txt"), vec![b'a'; 500]).unwrap();
+
+        let mut wi1 = WorkItem::new_image("wi-1", "Live 1");
+        wi1.output_path = "outputs/live-1.png".to_owned();
+        wi1.prompt_file = Some("prompts/p1.txt".to_owned());
+        wi1.inputs.push(WorkInput::AssetFile {
+            path: blob_rel.clone(),
+            role: InputRole::Reference,
+        });
+        let mut wi2 = WorkItem::new_image("wi-2", "Live 2");
+        wi2.inputs.push(WorkInput::AssetFile {
+            path: blob_rel,
+            role: InputRole::Reference,
+        });
+        handle.project.record_output(
+            "outputs/live-1.png".to_owned(),
+            2000,
+            wi1.clone(),
+            Vec::new(),
+        );
+        handle.project.work_items = vec![wi1, wi2];
+
+        let snap_live = ProjectFilesSnapshot::scan(&dir, &handle.project);
+        assert_eq!(snap_live.work_item_bytes.get("wi-1"), Some(&2000));
+        assert!(!snap_live.work_item_bytes.contains_key("deleted-wi"));
+        // Deduplicated union: 2000 (live-1.png) + 1000 (shared preserved ref) + 500 (p1.txt) = 3500.
+        assert_eq!(snap_live.total_work_items_bytes(), 3500);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
