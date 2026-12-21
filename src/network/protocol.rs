@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::deps::DependencyReport;
 use crate::hardware::{HardwareProfile, HardwareTier};
@@ -17,6 +18,8 @@ use crate::workspace::ExecutionReport;
 
 pub const DISCOVERY_MAGIC: &[u8] = b"LIGMA_DISCOVER_V1";
 pub(crate) static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+static PENDING_JOB_LOCK: Mutex<()> = Mutex::new(());
+static PENDING_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -245,6 +248,10 @@ pub struct PendingRemoteJob {
     pub steps: Vec<PlannedStep>,
     #[serde(default)]
     pub downloaded_keys: Vec<String>,
+    /// Maps completed remote step IDs -> retained local project-relative paths on the client
+    /// so downstream chained steps archive the exact downloaded file (even across restarts).
+    #[serde(default)]
+    pub downloaded_local_paths: BTreeMap<String, String>,
     #[serde(default)]
     pub submitted_at_unix: u64,
 }
@@ -253,20 +260,81 @@ pub fn pending_remote_job_path(project_root: &Path) -> PathBuf {
     project_root.join(PENDING_REMOTE_JOB_FILE)
 }
 
-pub fn load_pending_remote_job(project_root: &Path) -> Option<PendingRemoteJob> {
-    let raw = fs::read_to_string(pending_remote_job_path(project_root)).ok()?;
-    serde_json::from_str(&raw).ok()
+fn read_pending_remote_jobs_unlocked(project_root: &Path) -> Vec<PendingRemoteJob> {
+    let Ok(raw) = fs::read_to_string(pending_remote_job_path(project_root)) else {
+        return Vec::new();
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<PendingRemoteJob>>(&raw) {
+        return list;
+    }
+    if let Ok(single) = serde_json::from_str::<PendingRemoteJob>(&raw) {
+        return vec![single];
+    }
+    Vec::new()
 }
 
-pub fn save_pending_remote_job(project_root: &Path, job: &PendingRemoteJob) -> io::Result<()> {
+fn write_pending_remote_jobs_unlocked(
+    project_root: &Path,
+    jobs: &[PendingRemoteJob],
+) -> io::Result<()> {
     let path = pending_remote_job_path(project_root);
-    let tmp = project_root.join(format!(".ligma-remote-job-{}.tmp", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(job)
+    if jobs.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(());
+    }
+    let seq = PENDING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = project_root.join(format!(
+        ".ligma-remote-job-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let bytes = serde_json::to_vec_pretty(jobs)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     fs::write(&tmp, &bytes)?;
-    fs::rename(&tmp, &path)
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
-pub fn clear_pending_remote_job(project_root: &Path) {
-    let _ = fs::remove_file(pending_remote_job_path(project_root));
+/// Loads all persisted in-flight or undownloaded remote LAN jobs for `project_root`
+/// (backwards-compatible with legacy single-object `.ligma-remote-job.json` files).
+pub fn load_pending_remote_jobs(project_root: &Path) -> Vec<PendingRemoteJob> {
+    let _guard = PENDING_JOB_LOCK.lock().ok();
+    read_pending_remote_jobs_unlocked(project_root)
+}
+
+/// Inserts or updates a remote LAN job record in `.ligma-remote-job.json` without
+/// clobbering other active or undownloaded remote jobs for the same project.
+pub fn upsert_pending_remote_job(project_root: &Path, job: &PendingRemoteJob) -> io::Result<()> {
+    let _guard = PENDING_JOB_LOCK.lock().ok();
+    let mut jobs = read_pending_remote_jobs_unlocked(project_root);
+    if let Some(existing) = jobs.iter_mut().find(|j| j.job_id == job.job_id) {
+        *existing = job.clone();
+    } else {
+        jobs.push(job.clone());
+    }
+    write_pending_remote_jobs_unlocked(project_root, &jobs)
+}
+
+/// Removes a single finished remote LAN job record from `.ligma-remote-job.json` (deleting
+/// the file once no pending remote jobs remain).
+pub fn remove_pending_remote_job(project_root: &Path, job_id: &str) {
+    let _guard = PENDING_JOB_LOCK.lock().ok();
+    let mut jobs = read_pending_remote_jobs_unlocked(project_root);
+    let before = jobs.len();
+    jobs.retain(|j| j.job_id != job_id);
+    if jobs.len() != before {
+        let _ = write_pending_remote_jobs_unlocked(project_root, &jobs);
+    }
+}
+
+#[cfg(test)]
+pub fn load_pending_remote_job(project_root: &Path) -> Option<PendingRemoteJob> {
+    load_pending_remote_jobs(project_root).into_iter().next()
+}
+
+#[cfg(test)]
+pub fn save_pending_remote_job(project_root: &Path, job: &PendingRemoteJob) -> io::Result<()> {
+    upsert_pending_remote_job(project_root, job)
 }

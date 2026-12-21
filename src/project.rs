@@ -2831,6 +2831,17 @@ impl Project {
     /// it to `self.queued_items`. Editing or deleting the live work item afterwards never
     /// alters this queued entry.
     pub fn enqueue_work_item(&mut self, work_item_id: &str) -> Option<QueuedWorkItem> {
+        self.enqueue_work_item_with_active(work_item_id, &BTreeMap::new())
+    }
+
+    /// Same as `enqueue_work_item`, but also checks `active_snapshots` (items currently
+    /// executing in an active local or LAN run) so a downstream work item added mid-run links
+    /// directly to the in-flight upstream snapshot instead of regenerating it redundantly.
+    pub fn enqueue_work_item_with_active(
+        &mut self,
+        work_item_id: &str,
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+    ) -> Option<QueuedWorkItem> {
         let source = self
             .work_items
             .iter()
@@ -2873,6 +2884,21 @@ impl Project {
                 collect_refs(&frozen, &mut stack);
                 upstream_snapshots.push(frozen);
                 for gp in &latest_queued.upstream_snapshots {
+                    if seen.insert(gp.id.clone()) {
+                        upstream_snapshots.push(gp.clone());
+                    }
+                }
+            } else if let Some(active_q) = active_snapshots
+                .values()
+                .rev()
+                .find(|q| q.source_work_item_id == up_id)
+            {
+                linked_queue_deps.insert(up_id.clone(), active_q.id.clone());
+                let mut frozen = active_q.item.clone();
+                frozen.id = up_id.clone();
+                collect_refs(&frozen, &mut stack);
+                upstream_snapshots.push(frozen);
+                for gp in &active_q.upstream_snapshots {
                     if seen.insert(gp.id.clone()) {
                         upstream_snapshots.push(gp.clone());
                     }

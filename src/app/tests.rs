@@ -4171,3 +4171,291 @@ fn completed_and_failed_outputs_do_not_hijack_active_preview() {
         Some("outputs/img-1_r6.png")
     );
 }
+
+#[test]
+fn lan_pipelining_option1_continuous_normalization_and_vision_sync_work() {
+    use crate::config::{QueueBehavior, RememberedServer};
+    use crate::network::ServerInfo;
+    use crate::worker::QueueRunEvent;
+
+    let root = PathBuf::from("/tmp/ligma-lan-pipelining-test");
+    let mut proj = Project::new("LAN Pipelining Test");
+    proj.system.execution_server_id = Some("srv-lan".to_owned());
+    proj.system.local_llm.enabled = true;
+    proj.system.local_llm.model_id = "Qwen/Qwen3-8B-GGUF".to_owned();
+
+    let mut img1 = WorkItem::new_image("img-1", "Hero Shot");
+    img1.adapter = ModelAdapter::Mock;
+    img1.model_id = "mock/image".to_owned();
+    img1.prompt = "sunset portrait".to_owned();
+    img1.inputs.push(WorkInput::AssetFile {
+        path: "assets/ref.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    img1.output_path = "outputs/img-1.png".to_owned();
+
+    let mut img2 = WorkItem::new_image("img-2", "Independent Shot");
+    img2.adapter = ModelAdapter::Mock;
+    img2.model_id = "mock/image".to_owned();
+    img2.prompt = "alpine lake".to_owned();
+    img2.output_path = "outputs/img-2.png".to_owned();
+
+    let mut vid1 = WorkItem::new_video("vid-1", "Chained Clip");
+    vid1.adapter = ModelAdapter::Mock;
+    vid1.model_id = "mock/video".to_owned();
+    vid1.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-1".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+    vid1.output_path = "outputs/vid-1.mp4".to_owned();
+
+    proj.work_items = vec![img1.clone(), img2.clone(), vid1.clone()];
+
+    let mut init_state = State::default();
+    init_state.config.queue_behavior = QueueBehavior::Continuous;
+    init_state
+        .config
+        .upsert_remembered_server(RememberedServer {
+            id: "srv-lan".to_owned(),
+            name: "Desktop RTX".to_owned(),
+            host: "192.168.1.50".to_owned(),
+            port: 47820,
+            last_gpu_summary: "RTX 4090".to_owned(),
+            auth_token: None,
+        });
+    init_state.remote_server_states.insert(
+        "srv-lan".to_owned(),
+        crate::RemoteServerState::Connected(Box::new(ServerInfo {
+            server_id: "srv-lan".to_owned(),
+            server_name: "Desktop RTX".to_owned(),
+            hostname: "desktop".to_owned(),
+            app_version: "0.1.0".to_owned(),
+            port: 47820,
+            hardware: HardwareProfile::default(),
+            deps: DependencyReport {
+                checked: true,
+                venv_exists: true,
+                python_bin_used: "python3".to_owned(),
+                items: Vec::new(),
+            },
+            cached_models: Vec::new(),
+            queue: Vec::new(),
+        })),
+    );
+    init_state.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+        root: root.clone(),
+        project: proj,
+    })));
+    init_state.expanded_items.clear();
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(init_state, view, (1200.0, 900.0), env);
+    rt.frame(0.016);
+
+    // 1. Enqueue Hero Shot (img-1) and click Run Queue -> remote job #1 starts.
+    rt.click("wi-enqueue-0");
+    let q_img1_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items[0]
+        .id
+        .clone();
+    rt.click("queue-run-btn");
+    assert_eq!(rt.state.active_remote_jobs.len(), 1);
+    assert_eq!(rt.state.remote_queue.len(), 1);
+    let r1_id = rt.state.active_remote_jobs[0].runner_id.clone();
+
+    // 2. Continuous mode on LAN: clicking + on independent img-2 IMMEDIATELY pipelines remote job #2!
+    rt.click("wi-enqueue-1");
+    assert_eq!(rt.state.active_remote_jobs.len(), 2);
+    assert_eq!(rt.state.remote_queue.len(), 2);
+    assert!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .is_empty()
+    );
+    let r2_id = rt.state.active_remote_jobs[1].runner_id.clone();
+
+    // 3. Option 1: clicking + on chained vid-1 while img-1 is still in-flight holds ONLY vid-1
+    // in queued_items with deferred_lan_queue_ids + "waiting for Hero Shot" status.
+    rt.click("wi-enqueue-2");
+    assert_eq!(rt.state.active_remote_jobs.len(), 2);
+    let q_vid1 = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items[0]
+        .clone();
+    assert!(rt.state.deferred_lan_queue_ids.contains(&q_vid1.id));
+    assert_eq!(
+        rt.state.in_flight_upstream_name(&q_vid1).as_deref(),
+        Some("Hero Shot")
+    );
+
+    // 4. Phase 0 Vision I2T + Phase 1 Prompt Expansion for q_img1 MUST both write back to live img-1.
+    rt.state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: root.clone(),
+        runner_id: r1_id.clone(),
+        event: QueueRunEvent::ItemReferenceDescribed {
+            work_item_id: q_img1_id.clone(),
+            input_idx: 0,
+            description: "Portrait subject in golden light".to_owned(),
+            source_hash: Some("hash-1".to_owned()),
+        },
+    });
+    rt.state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: root.clone(),
+        runner_id: r1_id.clone(),
+        event: QueueRunEvent::ItemPromptExpanded {
+            work_item_id: q_img1_id.clone(),
+            expanded_prompt: "Expanded golden hour portrait".to_owned(),
+            expanded_negative_prompt: None,
+        },
+    });
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .expanded_prompt
+            .as_deref(),
+        Some("Expanded golden hour portrait")
+    );
+
+    // 5. img-1 finishes (with two ItemDone events simulating Num Images = 2):
+    //    - remote_queue[0].completed_items counts step ONCE (not 2!)
+    //    - OutputRecord.work_item_id is normalized back to "img-1"
+    //    - Option 1 IMMEDIATELY streams waiting vid-1 as remote job #3!
+    let mut produced_img1 = img1.clone();
+    produced_img1.id = q_img1_id.clone();
+    rt.state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: root.clone(),
+        runner_id: r1_id.clone(),
+        event: QueueRunEvent::ItemDone {
+            work_item_id: q_img1_id.clone(),
+            output_path: "outputs/img-1.png".to_owned(),
+            size_bytes: 100,
+            skipped: false,
+            elapsed_ms: 400,
+            produced_item: Box::new(produced_img1.clone()),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+    rt.state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: root.clone(),
+        runner_id: r1_id.clone(),
+        event: QueueRunEvent::ItemDone {
+            work_item_id: q_img1_id.clone(),
+            output_path: "outputs/img-1_b2.png".to_owned(),
+            size_bytes: 100,
+            skipped: false,
+            elapsed_ms: 400,
+            produced_item: Box::new(produced_img1.clone()),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+    assert_eq!(rt.state.remote_queue[0].completed_items, 1);
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .output_history[0]
+            .work_item_id,
+        "img-1"
+    );
+    assert_eq!(rt.state.active_remote_jobs.len(), 3);
+    assert!(rt.state.deferred_lan_queue_ids.is_empty());
+    assert!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .is_empty()
+    );
+
+    // 6. Chained vid-1 finishes -> OutputRecord normalizes BOTH produced_item.inputs and upstream_snapshots IDs!
+    let r3_id = rt.state.active_remote_jobs[2].runner_id.clone();
+    let mut produced_vid1 = vid1.clone();
+    produced_vid1.id = q_vid1.id.clone();
+    produced_vid1.inputs = vec![WorkInput::WorkItemOutput {
+        work_item_id: q_img1_id.clone(),
+        role: InputRole::FirstFrame,
+    }];
+    rt.state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: root.clone(),
+        runner_id: r3_id,
+        event: QueueRunEvent::ItemDone {
+            work_item_id: q_vid1.id.clone(),
+            output_path: "outputs/vid-1.mp4".to_owned(),
+            size_bytes: 200,
+            skipped: false,
+            elapsed_ms: 600,
+            produced_item: Box::new(produced_vid1),
+            upstream_items: vec![produced_img1],
+            provenance_blobs: Vec::new(),
+        },
+    });
+    let latest_vid_rec = &rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .output_history[0];
+    assert_eq!(latest_vid_rec.work_item_id, "vid-1");
+    assert_eq!(
+        latest_vid_rec.work_item_snapshot.inputs[0],
+        WorkInput::WorkItemOutput {
+            work_item_id: "img-1".to_owned(),
+            role: InputRole::FirstFrame,
+        }
+    );
+    assert_eq!(latest_vid_rec.upstream_snapshots[0].id, "img-1");
+
+    // 7. Cancelling remote job #2 cancels ONLY job #2 while job #1 & #3 stay active!
+    rt.state.cancel_remote_job(&r2_id);
+    assert_eq!(rt.state.active_remote_jobs.len(), 2);
+    assert!(rt.state.queue_running);
+
+    // 8. Batching mode on LAN: clicking + holds item in queued_items and Run Queue remains available!
+    rt.state.config.queue_behavior = QueueBehavior::Batching;
+    rt.frame(0.016);
+    rt.click("wi-enqueue-1");
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        1
+    );
+    assert!(rt.find("queue-run-btn").is_some());
+    rt.click("queue-run-btn");
+    assert_eq!(rt.state.active_remote_jobs.len(), 3);
+    assert!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .is_empty()
+    );
+}

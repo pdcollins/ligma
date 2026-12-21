@@ -1273,32 +1273,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         "WORKING QUEUE".to_owned()
     };
 
-    let run_or_cancel = if s.queue_running {
-        tip(
-            secondary_button("queue-cancel-btn", "Cancel", t, accent, |s: &mut State| {
-                s.cancel_queue_run()
-            }),
-            tips,
-            "Stop the currently running batch queue and free GPU memory",
-        )
-    } else if s.on_demand_gpu_task.is_some() {
-        tip(
-            secondary_button(
-                "queue-cancel-ondemand-btn",
-                "Cancel GPU Task",
-                t,
-                accent,
-                |s: &mut State| s.cancel_on_demand_gpu_task(),
-            ),
-            tips,
-            "Cancel the currently running Vision LLM / Prompt Expansion GPU task",
-        )
-    } else {
-        let label = if queued_count > 0 {
-            format!("Run Queue ({queued_count})")
-        } else {
-            "Run Queue".to_owned()
-        };
+    let run_btn = |label: String, tooltip: &'static str| {
         tip(
             el().key("queue-run-btn")
                 .role("button")
@@ -1316,7 +1291,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 .on_press(|s: &mut State| s.spawn_run_queue())
                 .child(text(label).font(type_::MONO_CAPTION).color(t.knob)),
             tips,
-            "Run all queued work items in dependency order (Vision I2T -> Local LLM expansion -> diffusion)",
+            tooltip,
         )
     };
 
@@ -1347,7 +1322,45 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
             "Clear completed, failed, or cancelled jobs and any error reports from the queue monitor",
         ));
     }
-    header_actions = header_actions.child(run_or_cancel);
+    if s.queue_running {
+        // When targeting a LAN server, allow streaming another prepared batch right behind
+        // active remote jobs without waiting for Batch 1 to finish.
+        if s.can_submit_remote_batch() && queued_count > 0 {
+            header_actions = header_actions.child(run_btn(
+                format!("Run Queue ({queued_count})"),
+                "Stream the queued items to the connected LAN server right behind active remote job(s)",
+            ));
+        }
+        header_actions = header_actions.child(tip(
+            secondary_button("queue-cancel-btn", "Cancel", t, accent, |s: &mut State| {
+                s.cancel_queue_run()
+            }),
+            tips,
+            "Stop active batch run(s) and free GPU memory",
+        ));
+    } else if s.on_demand_gpu_task.is_some() {
+        header_actions = header_actions.child(tip(
+            secondary_button(
+                "queue-cancel-ondemand-btn",
+                "Cancel GPU Task",
+                t,
+                accent,
+                |s: &mut State| s.cancel_on_demand_gpu_task(),
+            ),
+            tips,
+            "Cancel the currently running Vision LLM / Prompt Expansion GPU task",
+        ));
+    } else {
+        let label = if queued_count > 0 {
+            format!("Run Queue ({queued_count})")
+        } else {
+            "Run Queue".to_owned()
+        };
+        header_actions = header_actions.child(run_btn(
+            label,
+            "Run all queued work items in dependency order (Vision I2T -> Local LLM expansion -> diffusion)",
+        ));
+    }
 
     let header = row()
         .w_full()
@@ -1561,7 +1574,14 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         .hover_fill(danger_color.alpha(0.32))
                         .on_press(move |s: &mut State| {
                             if is_client_remote {
-                                s.cancel_queue_run();
+                                if s.active_remote_jobs
+                                    .iter()
+                                    .any(|j| j.runner_id == job_id_cancel)
+                                {
+                                    s.cancel_remote_job(&job_id_cancel);
+                                } else {
+                                    s.cancel_queue_run();
+                                }
                             } else {
                                 s.job_coordinator.cancel_job(&job_id_cancel);
                                 s.coordinator_queue = s.job_coordinator.snapshot_queue();
@@ -1724,48 +1744,65 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 let remove_id = q_item.id.clone();
                 let subtitle = q_item.summary_subtitle();
                 let detail_tip = q_item.detail_tooltip();
+                let waiting_upstream = s
+                    .deferred_lan_queue_ids
+                    .contains(&q_item.id)
+                    .then(|| s.in_flight_upstream_name(q_item))
+                    .flatten();
 
-                let info = col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
+                let mut title_row = row()
+                    .w_full()
+                    .items_center()
+                    .gap(5.0)
                     .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .gap(5.0)
+                        text(format!("#{}", q_idx + 1))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    )
+                    .child(
+                        el().px(4.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(t.control_track)
                             .child(
-                                text(format!("#{}", q_idx + 1))
+                                text(q_item.item.kind.badge())
                                     .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary),
-                            )
-                            .child(
-                                el().px(4.0)
-                                    .py(1.0)
-                                    .radius(3.0)
-                                    .fill(t.control_track)
-                                    .child(
-                                        text(q_item.item.kind.badge())
-                                            .font(type_::MONO_CAPTION)
-                                            .color(accent),
-                                    ),
-                            )
-                            .child(
-                                text(q_item.item.name.clone())
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .font(type_::LABEL)
-                                    .color(t.text)
-                                    .truncate(),
+                                    .color(accent),
                             ),
                     )
                     .child(
-                        text(subtitle)
-                            .w_full()
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary)
+                        text(q_item.item.name.clone())
+                            .shrink()
+                            .min_w(0.0)
+                            .font(type_::LABEL)
+                            .color(t.text)
                             .truncate(),
                     );
+                if let Some(up_name) = waiting_upstream {
+                    title_row = title_row.child(tip(
+                        el().px(5.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(warn_color.alpha(0.16))
+                            .child(
+                                text(format!("waiting for {up_name}"))
+                                    .font(type_::MONO_CAPTION)
+                                    .color(warn_color),
+                            ),
+                        tips,
+                        format!(
+                            "Chained to in-flight '{up_name}' — will automatically bundle and stream to the LAN server as soon as '{up_name}' finishes and downloads"
+                        ),
+                    ));
+                }
+
+                let info = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row).child(
+                    text(subtitle)
+                        .w_full()
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                );
 
                 let remove_btn = tip(
                     el().key(format!("queue-pending-remove-{q_idx}"))

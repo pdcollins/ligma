@@ -124,6 +124,7 @@ impl State {
         self.active_queue_snapshots.clear();
         self.failed_queue_snapshots.clear();
         self.completed_queue_outputs.clear();
+        self.deferred_lan_queue_ids.clear();
         self.variations_modal = None;
         self.project_files = ProjectFilesSnapshot::default();
         self.cancel_active_rename();
@@ -2584,37 +2585,64 @@ impl State {
     pub(crate) fn enqueue_work_item(&mut self, idx: usize) {
         // Flush any unapplied prompt or tuning edits so the frozen snapshot matches what the user sees.
         self.flush_active_editor_into_project();
-        let Some(handle) = self.active_project.as_mut() else {
-            return;
-        };
-        let Some((work_item_id, name)) = handle
-            .project
-            .work_items
-            .get(idx)
-            .map(|w| (w.id.clone(), w.name.clone()))
-        else {
-            return;
-        };
-        if handle.project.enqueue_work_item(&work_item_id).is_some() {
-            let pending = handle.project.queued_items.len();
-            self.status_text = if self.queue_running {
-                match self.config.queue_behavior {
-                    crate::config::QueueBehavior::Continuous => format!(
-                        "Added '{name}' to queue ({pending} pending — will auto-start when current run finishes)"
-                    ),
-                    crate::config::QueueBehavior::Batching => format!(
-                        "Added '{name}' to queue ({pending} pending — click Run Queue after current run finishes)"
-                    ),
-                }
-            } else {
-                format!("Added '{name}' to queue ({pending} queued)")
+        let active_snaps = self.active_queue_snapshots.clone();
+        let added = {
+            let Some(handle) = self.active_project.as_mut() else {
+                return;
             };
-            self.mark_project_dirty();
-            self.spawn_save_project();
+            let Some(work_item_id) = handle.project.work_items.get(idx).map(|w| w.id.clone())
+            else {
+                return;
+            };
+            handle
+                .project
+                .enqueue_work_item_with_active(&work_item_id, &active_snaps)
+                .map(|entry| (entry, handle.project.queued_items.len()))
+        };
+        let Some((entry, pending)) = added else {
+            return;
+        };
+        let name = entry.item.name.clone();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+
+        // Option 1: In Continuous mode targeting a LAN server with an already-started remote run,
+        // immediately stream independent newly added items to the server's JobCoordinator; if the
+        // new item chains from an in-flight upstream step, hold just that item until its upstream
+        // downloads and auto-stream it immediately on ItemDone.
+        if self.selected_remote_server().is_some()
+            && self.config.queue_behavior == crate::config::QueueBehavior::Continuous
+            && !self.active_remote_jobs.is_empty()
+            && self.on_demand_gpu_task.is_none()
+            && self.active_local_job_id.is_none()
+        {
+            if let Some(up_name) = self.in_flight_upstream_name(&entry) {
+                self.deferred_lan_queue_ids.insert(entry.id);
+                self.status_text = format!(
+                    "Queued '{name}' — waiting for '{up_name}' to finish before streaming to server"
+                );
+            } else {
+                self.spawn_run_queued_subset(vec![entry]);
+            }
+            return;
         }
+
+        self.status_text = if self.queue_running {
+            match self.config.queue_behavior {
+                crate::config::QueueBehavior::Continuous => format!(
+                    "Added '{name}' to queue ({pending} pending — will auto-start when current run finishes)"
+                ),
+                crate::config::QueueBehavior::Batching => format!(
+                    "Added '{name}' to queue ({pending} pending — click Run Queue after current run finishes)"
+                ),
+            }
+        } else {
+            format!("Added '{name}' to queue ({pending} queued)")
+        };
     }
 
     pub(crate) fn remove_queued_item(&mut self, queue_entry_id: &str) {
+        self.deferred_lan_queue_ids.remove(queue_entry_id);
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };

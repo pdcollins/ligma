@@ -18,7 +18,7 @@ use crate::network::protocol::{
     DISCOVERY_MAGIC, DiscoveredServer, DiscoveryBeacon, JOB_SEQ, JobPhase, PendingRemoteJob,
     RemoteExpandPromptRequest, RemoteExpandPromptResponse, RemoteJobStatus,
     RemoteVisionDescribeRequest, RemoteVisionDescribeResponse, ServerInfo, SubmitJobResponse,
-    clear_pending_remote_job, save_pending_remote_job,
+    remove_pending_remote_job, upsert_pending_remote_job,
 };
 use crate::network::server::percent_encode_query;
 use crate::project::{self, SystemConfig};
@@ -537,6 +537,11 @@ pub fn run_remote_queue_blocking<F>(
         });
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        on_event(QueueRunEvent::QueueCancelled);
+        return;
+    }
+
     if let Some(first) = steps.first() {
         on_event(QueueRunEvent::ItemStatus {
             work_item_id: first.item.id.clone(),
@@ -564,6 +569,12 @@ pub fn run_remote_queue_blocking<F>(
             err.to_string(),
             &mut on_event,
         );
+        return;
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = fs::remove_file(&tmp_bundle);
+        on_event(QueueRunEvent::QueueCancelled);
         return;
     }
 
@@ -642,9 +653,10 @@ pub fn run_remote_queue_blocking<F>(
         project_name: project_name.to_owned(),
         steps: steps.to_vec(),
         downloaded_keys: Vec::new(),
+        downloaded_local_paths: BTreeMap::new(),
         submitted_at_unix,
     };
-    let _ = save_pending_remote_job(project_root, &pending);
+    let _ = upsert_pending_remote_job(project_root, &pending);
 
     attach_remote_job_blocking(pending, project_root, cancel, on_event);
 }
@@ -680,8 +692,13 @@ pub fn attach_remote_job_blocking<F>(
     let mut emitted_failed: BTreeSet<String> = BTreeSet::new();
     let mut downloaded_outputs: BTreeSet<String> =
         pending.downloaded_keys.iter().cloned().collect();
+    let mut completed_step_ids: BTreeSet<String> = pending
+        .downloaded_keys
+        .iter()
+        .filter_map(|k| k.split_once("::").map(|(id, _)| id.to_owned()))
+        .collect();
     let mut cancel_sent = false;
-    let mut completed_count = downloaded_outputs.len();
+    let mut completed_count = completed_step_ids.len();
     let mut failed_count = 0usize;
     let mut all_downloads_ok = true;
     let mut poll_errors = 0usize;
@@ -767,7 +784,7 @@ pub fn attach_remote_job_blocking<F>(
             }
             Err((fatal, err_msg)) => {
                 if fatal {
-                    clear_pending_remote_job(project_root);
+                    remove_pending_remote_job(project_root, &job_id);
                     fail_remaining(
                         format!("Server {server_display_name} lost job `{job_id}`"),
                         err_msg,
@@ -795,7 +812,7 @@ pub fn attach_remote_job_blocking<F>(
                         req = req.header("Authorization", format!("Bearer {tok}"));
                     }
                     let _ = req.send_empty();
-                    clear_pending_remote_job(project_root);
+                    remove_pending_remote_job(project_root, &job_id);
                     on_event(QueueRunEvent::QueueCancelled);
                     return;
                 }
@@ -946,11 +963,23 @@ pub fn attach_remote_job_blocking<F>(
             if out_meta.skipped {
                 downloaded_outputs.insert(key.clone());
                 pending.downloaded_keys.push(key);
-                let _ = save_pending_remote_job(project_root, &pending);
+                pending
+                    .downloaded_local_paths
+                    .entry(out_meta.work_item_id.clone())
+                    .or_insert_with(|| out_meta.rel_path.clone());
+                let _ = upsert_pending_remote_job(project_root, &pending);
                 let local_bytes = fs::metadata(project_root.join(&out_meta.rel_path))
                     .map(|m| m.len())
                     .unwrap_or(out_meta.size_bytes);
-                completed_count += 1;
+                if completed_step_ids.insert(out_meta.work_item_id.clone()) {
+                    completed_count += 1;
+                }
+                let mut upstream_items = out_meta.upstream_items.clone();
+                for up in &mut upstream_items {
+                    if let Some(local_up) = pending.downloaded_local_paths.get(&up.id) {
+                        up.output_path = local_up.clone();
+                    }
+                }
                 on_event(QueueRunEvent::ItemDone {
                     work_item_id: out_meta.work_item_id.clone(),
                     output_path: out_meta.rel_path.clone(),
@@ -958,7 +987,7 @@ pub fn attach_remote_job_blocking<F>(
                     skipped: true,
                     elapsed_ms: out_meta.elapsed_ms,
                     produced_item: Box::new(out_meta.produced_item.clone()),
-                    upstream_items: out_meta.upstream_items.clone(),
+                    upstream_items,
                     provenance_blobs: Vec::new(),
                 });
                 continue;
@@ -983,16 +1012,28 @@ pub fn attach_remote_job_blocking<F>(
                 Ok(written_bytes) => {
                     downloaded_outputs.insert(key.clone());
                     pending.downloaded_keys.push(key);
-                    let _ = save_pending_remote_job(project_root, &pending);
+                    pending
+                        .downloaded_local_paths
+                        .entry(out_meta.work_item_id.clone())
+                        .or_insert_with(|| local_rel.clone());
+                    let _ = upsert_pending_remote_job(project_root, &pending);
                     let mut produced_item = out_meta.produced_item.clone();
                     produced_item.output_path = local_rel.clone();
+                    let mut upstream_items = out_meta.upstream_items.clone();
+                    for up in &mut upstream_items {
+                        if let Some(local_up) = pending.downloaded_local_paths.get(&up.id) {
+                            up.output_path = local_up.clone();
+                        }
+                    }
                     let provenance_blobs = collect_remote_item_provenance(
                         project_root,
                         &pending.steps,
                         &out_meta.work_item_id,
-                        &out_meta.upstream_items,
+                        &upstream_items,
                     );
-                    completed_count += 1;
+                    if completed_step_ids.insert(out_meta.work_item_id.clone()) {
+                        completed_count += 1;
+                    }
                     on_event(QueueRunEvent::ItemDone {
                         work_item_id: out_meta.work_item_id.clone(),
                         output_path: local_rel,
@@ -1000,7 +1041,7 @@ pub fn attach_remote_job_blocking<F>(
                         skipped: false,
                         elapsed_ms: out_meta.elapsed_ms,
                         produced_item: Box::new(produced_item),
-                        upstream_items: out_meta.upstream_items.clone(),
+                        upstream_items,
                         provenance_blobs,
                     });
                 }
@@ -1035,7 +1076,7 @@ pub fn attach_remote_job_blocking<F>(
                     del_req = del_req.header("Authorization", format!("Bearer {tok}"));
                 }
                 let _ = del_req.call();
-                clear_pending_remote_job(project_root);
+                remove_pending_remote_job(project_root, &job_id);
             }
             if status.summary.phase == JobPhase::Cancelled || cancel_sent {
                 on_event(QueueRunEvent::QueueCancelled);

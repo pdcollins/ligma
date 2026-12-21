@@ -115,6 +115,11 @@ pub(crate) enum AppEvent {
         project_root: PathBuf,
         event: QueueRunEvent,
     },
+    RemoteQueueEvent {
+        project_root: PathBuf,
+        runner_id: String,
+        event: QueueRunEvent,
+    },
     OnDemandReferenceDescribed {
         project_root: PathBuf,
         work_item_id: String,
@@ -424,6 +429,14 @@ pub(crate) struct GenerateVariationsModalState {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ActiveRemoteJob {
+    pub(crate) runner_id: String,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) step_ids: BTreeSet<String>,
+    pub(crate) completed_step_ids: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ActiveVariationRun {
     pub(crate) base_work_item_id: String,
     pub(crate) base_work_item_name: String,
@@ -562,6 +575,12 @@ pub(crate) struct State {
     /// Maps completed `QueuedWorkItem::id` -> `OutputRecord::id` within the active project so
     /// downstream queued items running in a subsequent batch can reuse earlier outputs.
     pub(crate) completed_queue_outputs: BTreeMap<String, String>,
+    /// Tracks active pipelined remote LAN job runners (each with its own cancel flag & step set).
+    pub(crate) active_remote_jobs: Vec<ActiveRemoteJob>,
+    pub(crate) remote_runner_seq: u64,
+    /// Pending `QueuedWorkItem::id`s waiting for an in-flight LAN upstream step to finish &
+    /// download before auto-streaming to the remote server (Option 1).
+    pub(crate) deferred_lan_queue_ids: BTreeSet<String>,
     pub(crate) on_demand_gpu_task: Option<String>,
     pub(crate) on_demand_gpu_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_local_job_id: Option<String>,
@@ -719,6 +738,9 @@ impl Default for State {
             active_queue_snapshots: BTreeMap::new(),
             failed_queue_snapshots: BTreeMap::new(),
             completed_queue_outputs: BTreeMap::new(),
+            active_remote_jobs: Vec::new(),
+            remote_runner_seq: 0,
+            deferred_lan_queue_ids: BTreeSet::new(),
             on_demand_gpu_task: None,
             on_demand_gpu_cancel: None,
             active_local_job_id: None,

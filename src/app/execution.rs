@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,13 +10,84 @@ use crate::project::{self, ModelAdapter, ProjectHandle, QueuedWorkItem, WorkItem
 use crate::queue::{self, PlannedStep, WorkItemRunState};
 use crate::workspace::TreeSelection;
 use crate::{
-    ActiveVariationRun, AppEvent, GenerateVariationsModalState, PreflightPromptState,
-    PreflightRunTarget, State, VariationRunSpec,
+    ActiveRemoteJob, ActiveVariationRun, AppEvent, GenerateVariationsModalState,
+    PreflightPromptState, PreflightRunTarget, State, VariationRunSpec,
 };
 
 impl State {
     pub(crate) fn is_gpu_busy(&self) -> bool {
         self.queue_running || self.on_demand_gpu_task.is_some()
+    }
+
+    /// True when the active project targets a connected LAN server and can pipeline an
+    /// additional remote job without contending with a local GPU run.
+    pub(crate) fn can_submit_remote_batch(&self) -> bool {
+        self.selected_remote_server().is_some()
+            && self.on_demand_gpu_task.is_none()
+            && self.active_local_job_id.is_none()
+    }
+
+    /// Returns the display name of an in-flight upstream snapshot that `q` depends on (directly
+    /// or transitively through other pending queued items) and has not yet completed/downloaded.
+    pub(crate) fn in_flight_upstream_name(&self, q: &QueuedWorkItem) -> Option<String> {
+        let mut stack: Vec<String> = q.linked_queue_deps.values().cloned().collect();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        visited.insert(q.id.clone());
+        let pending_items = self
+            .active_project
+            .as_ref()
+            .map(|h| h.project.queued_items.as_slice())
+            .unwrap_or(&[]);
+
+        while let Some(dep_q_id) = stack.pop() {
+            if !visited.insert(dep_q_id.clone()) {
+                continue;
+            }
+            if !self.completed_queue_outputs.contains_key(&dep_q_id)
+                && let Some(active_snap) = self.active_queue_snapshots.get(&dep_q_id)
+            {
+                return Some(active_snap.item.name.clone());
+            }
+            if let Some(pending_dep) = pending_items.iter().find(|p| p.id == dep_q_id) {
+                stack.extend(pending_dep.linked_queue_deps.values().cloned());
+            }
+        }
+        None
+    }
+
+    /// Streams any pending LAN-deferred chained items whose in-flight upstream outputs have now
+    /// completed and downloaded (Option 1).
+    pub(crate) fn try_stream_unblocked_deferred_lan_items(&mut self) {
+        if self.deferred_lan_queue_ids.is_empty() || !self.can_submit_remote_batch() {
+            return;
+        }
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let ready: Vec<QueuedWorkItem> = handle
+            .project
+            .queued_items
+            .iter()
+            .filter(|q| {
+                self.deferred_lan_queue_ids.contains(&q.id)
+                    && self.in_flight_upstream_name(q).is_none()
+            })
+            .cloned()
+            .collect();
+        if ready.is_empty() {
+            return;
+        }
+        for q in &ready {
+            self.deferred_lan_queue_ids.remove(&q.id);
+        }
+        self.spawn_run_queued_subset(ready);
+    }
+
+    pub(crate) fn spawn_run_queued_subset(&mut self, items: Vec<QueuedWorkItem>) {
+        if items.is_empty() {
+            return;
+        }
+        self.spawn_run_target(PreflightRunTarget::PendingQueue(items));
     }
 
     pub(crate) fn cancel_on_demand_gpu_task(&mut self) {
@@ -370,7 +441,8 @@ impl State {
     }
 
     pub(crate) fn spawn_run_queue(&mut self) {
-        if self.is_gpu_busy() {
+        let remote_pipelining = self.can_submit_remote_batch();
+        if !remote_pipelining && self.is_gpu_busy() {
             self.status_text =
                 "Another GPU task is currently running — wait for it to finish or cancel it first."
                     .to_owned();
@@ -387,6 +459,30 @@ impl State {
             return;
         }
         let queued = handle.project.queued_items.clone();
+        if remote_pipelining && !self.active_remote_jobs.is_empty() {
+            let mut ready = Vec::new();
+            let mut waiting = Vec::new();
+            for q in queued {
+                if let Some(up_name) = self.in_flight_upstream_name(&q) {
+                    waiting.push((q.id, up_name));
+                } else {
+                    ready.push(q);
+                }
+            }
+            for (wait_id, _) in &waiting {
+                self.deferred_lan_queue_ids.insert(wait_id.clone());
+            }
+            if !ready.is_empty() {
+                self.spawn_run_target(PreflightRunTarget::PendingQueue(ready));
+            } else if let Some((_, first_up)) = waiting.first() {
+                self.status_text = format!(
+                    "Waiting for '{}' to finish before streaming {} chained item(s) to server...",
+                    first_up,
+                    waiting.len()
+                );
+            }
+            return;
+        }
         self.spawn_run_target(PreflightRunTarget::PendingQueue(queued));
     }
 
@@ -556,7 +652,12 @@ impl State {
     }
 
     fn spawn_run_target(&mut self, target: PreflightRunTarget) {
-        if self.is_gpu_busy() {
+        let allow_remote_pipeline = self.can_submit_remote_batch()
+            && matches!(
+                target,
+                PreflightRunTarget::PendingQueue(_) | PreflightRunTarget::RetrySnapshots(_)
+            );
+        if !allow_remote_pipeline && self.is_gpu_busy() {
             self.status_text = "Another GPU task is already running".to_owned();
             return;
         }
@@ -1195,7 +1296,8 @@ impl State {
         drain_from_pending: bool,
     ) {
         self.preflight_modal = None;
-        if self.queue_running {
+        let allow_remote_pipeline = self.can_submit_remote_batch();
+        if self.queue_running && !allow_remote_pipeline {
             self.status_text = "Queue is already running".to_owned();
             return;
         }
@@ -1222,8 +1324,10 @@ impl State {
             &mut steps,
         );
 
-        let launched_ids: std::collections::BTreeSet<String> =
-            items.iter().map(|q| q.id.clone()).collect();
+        let launched_ids: BTreeSet<String> = items.iter().map(|q| q.id.clone()).collect();
+        for id in &launched_ids {
+            self.deferred_lan_queue_ids.remove(id);
+        }
         if drain_from_pending && let Some(active) = self.active_project.as_mut() {
             active
                 .project
@@ -1235,8 +1339,11 @@ impl State {
             self.spawn_save_project_inner(true);
         }
 
-        self.active_queue_source_map.clear();
-        self.active_queue_snapshots.clear();
+        // Preserve active mappings for any already-running pipelined LAN jobs.
+        if !self.queue_running {
+            self.active_queue_source_map.clear();
+            self.active_queue_snapshots.clear();
+        }
         for q in items {
             self.failed_queue_snapshots.remove(&q.id);
             self.work_item_reports.remove(&q.id);
@@ -1398,12 +1505,21 @@ impl State {
 
         if let Some(srv) = remote_target {
             let cancel = Arc::new(AtomicBool::new(false));
+            self.remote_runner_seq += 1;
+            let runner_id = format!("client-remote-{}", self.remote_runner_seq);
+            let step_ids: BTreeSet<String> = steps.iter().map(|s| s.item.id.clone()).collect();
+            self.active_remote_jobs.push(ActiveRemoteJob {
+                runner_id: runner_id.clone(),
+                cancel: cancel.clone(),
+                step_ids,
+                completed_step_ids: BTreeSet::new(),
+            });
             self.queue_running = true;
             self.queue_cancel = Some(cancel.clone());
             self.active_local_job_id = None;
             let srv_name = srv.display_name();
             self.remote_queue.push(network::QueuedJobSummary {
-                job_id: format!("client-remote-{}", self.remote_queue.len() + 1),
+                job_id: runner_id.clone(),
                 owner: network::JobOwner::Remote {
                     client_name: srv_name.clone(),
                     client_addr: srv.address(),
@@ -1433,6 +1549,7 @@ impl State {
             };
             let tx = self.event_tx.clone();
             let event_root = handle.root.clone();
+            let runner_id_ev = runner_id;
             let _ = rune::task::spawn("remote-queue-runner", move || {
                 network::run_remote_queue_blocking(
                     &network::RemoteQueueRequest {
@@ -1448,8 +1565,9 @@ impl State {
                     },
                     &cancel,
                     |ev| {
-                        let _ = tx.send(AppEvent::QueueEvent {
+                        let _ = tx.send(AppEvent::RemoteQueueEvent {
                             project_root: event_root.clone(),
+                            runner_id: runner_id_ev.clone(),
                             event: ev,
                         });
                         waker();
@@ -1495,78 +1613,128 @@ impl State {
     }
 
     pub(crate) fn maybe_reattach_pending_remote_job(&mut self) {
-        if rune::is_headless() || self.queue_running {
+        if rune::is_headless() || self.active_local_job_id.is_some() {
             return;
         }
         let Some(handle) = self.active_project.clone() else {
             return;
         };
-        let Some(mut pending) = network::load_pending_remote_job(&handle.root) else {
+        let pending_jobs = network::load_pending_remote_jobs(&handle.root);
+        if pending_jobs.is_empty() {
             return;
-        };
-        if !pending.server_id.is_empty()
-            && let Some(srv) = self
-                .config
-                .remembered_servers
-                .iter()
-                .find(|s| s.id == pending.server_id)
-        {
-            pending.host = srv.host.clone();
-            pending.port = srv.port;
-            pending.server_name = srv.display_name();
-            if pending.auth_token.is_none() {
-                pending.auth_token = srv.auth_token.clone();
-            }
         }
         let Some(waker) = self.waker.clone() else {
             return;
         };
-        for step in &pending.steps {
-            let already_done = pending
+
+        let mut reattached_count = 0usize;
+        for mut pending in pending_jobs {
+            if self
+                .active_remote_jobs
+                .iter()
+                .any(|j| j.runner_id == pending.job_id)
+            {
+                continue;
+            }
+            if !pending.server_id.is_empty()
+                && let Some(srv) = self
+                    .config
+                    .remembered_servers
+                    .iter()
+                    .find(|s| s.id == pending.server_id)
+            {
+                pending.host = srv.host.clone();
+                pending.port = srv.port;
+                pending.server_name = srv.display_name();
+                if pending.auth_token.is_none() {
+                    pending.auth_token = srv.auth_token.clone();
+                }
+            }
+
+            let mut step_ids = BTreeSet::new();
+            let completed_step_ids: BTreeSet<String> = pending
                 .downloaded_keys
                 .iter()
-                .any(|k| k.starts_with(&format!("{}::", step.item.id)));
-            if !already_done {
-                self.work_item_states
-                    .insert(step.item.id.clone(), WorkItemRunState::Queued);
-                self.work_item_reports.remove(&step.item.id);
+                .filter_map(|k| k.split_once("::").map(|(id, _)| id.to_owned()))
+                .collect();
+
+            // Reconstruct immutable queue mappings so output attribution, tree status badges,
+            // prompt sync, and Retry Failed continue working seamlessly after re-attach.
+            for step in &pending.steps {
+                let source_id = step
+                    .source_work_item_id
+                    .clone()
+                    .unwrap_or_else(|| step.item.id.clone());
+                step_ids.insert(step.item.id.clone());
+                self.active_queue_source_map
+                    .insert(step.item.id.clone(), source_id.clone());
+                self.active_queue_snapshots.insert(
+                    step.item.id.clone(),
+                    QueuedWorkItem {
+                        id: step.item.id.clone(),
+                        source_work_item_id: source_id.clone(),
+                        item: step.item.clone(),
+                        upstream_snapshots: Vec::new(),
+                        linked_queue_deps: BTreeMap::new(),
+                    },
+                );
+                if !completed_step_ids.contains(&step.item.id) {
+                    self.work_item_states
+                        .insert(source_id.clone(), WorkItemRunState::Queued);
+                    self.work_item_reports.remove(&source_id);
+                    self.work_item_reports.remove(&step.item.id);
+                }
             }
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.queue_running = true;
-        self.queue_cancel = Some(cancel.clone());
-        self.active_local_job_id = None;
-        self.remote_queue.push(network::QueuedJobSummary {
-            job_id: pending.job_id.clone(),
-            owner: network::JobOwner::Remote {
-                client_name: pending.server_name.clone(),
-                client_addr: format!("{}:{}", pending.host, pending.port),
-            },
-            project_name: pending.project_name.clone(),
-            phase: network::JobPhase::Running,
-            total_items: pending.steps.len(),
-            completed_items: pending.downloaded_keys.len(),
-            failed_items: 0,
-            active_item_name: pending.steps.first().map(|s| s.item.name.clone()),
-            active_message: format!("Re-attaching to {}...", pending.server_name),
-            active_step: 0,
-            active_total: 0,
-        });
-        self.status_text = format!(
-            "Re-attaching to remote job {} on {}...",
-            pending.job_id, pending.server_name
-        );
-        let tx = self.event_tx.clone();
-        let event_root = handle.root.clone();
-        let _ = rune::task::spawn("remote-queue-reattach", move || {
-            network::attach_remote_job_blocking(pending, &handle.root, &cancel, |ev| {
-                let _ = tx.send(AppEvent::QueueEvent {
-                    project_root: event_root.clone(),
-                    event: ev,
-                });
-                waker();
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let runner_id = pending.job_id.clone();
+            self.active_remote_jobs.push(ActiveRemoteJob {
+                runner_id: runner_id.clone(),
+                cancel: cancel.clone(),
+                step_ids,
+                completed_step_ids: completed_step_ids.clone(),
             });
-        });
+            self.queue_running = true;
+            self.queue_cancel = Some(cancel.clone());
+            self.active_local_job_id = None;
+            self.remote_queue.push(network::QueuedJobSummary {
+                job_id: runner_id.clone(),
+                owner: network::JobOwner::Remote {
+                    client_name: pending.server_name.clone(),
+                    client_addr: format!("{}:{}", pending.host, pending.port),
+                },
+                project_name: pending.project_name.clone(),
+                phase: network::JobPhase::Running,
+                total_items: pending.steps.len(),
+                completed_items: completed_step_ids.len(),
+                failed_items: 0,
+                active_item_name: pending.steps.first().map(|s| s.item.name.clone()),
+                active_message: format!("Re-attaching to {}...", pending.server_name),
+                active_step: 0,
+                active_total: 0,
+            });
+            reattached_count += 1;
+            let tx = self.event_tx.clone();
+            let event_root = handle.root.clone();
+            let waker_job = waker.clone();
+            let _ = rune::task::spawn("remote-queue-reattach", move || {
+                network::attach_remote_job_blocking(pending, &event_root, &cancel, |ev| {
+                    let _ = tx.send(AppEvent::RemoteQueueEvent {
+                        project_root: event_root.clone(),
+                        runner_id: runner_id.clone(),
+                        event: ev,
+                    });
+                    waker_job();
+                });
+            });
+        }
+        if reattached_count == 1
+            && let Some(job) = self.remote_queue.last()
+        {
+            self.status_text = format!("Re-attaching to remote job {}...", job.job_id);
+        } else if reattached_count > 1 {
+            self.status_text = format!("Re-attaching to {reattached_count} remote job(s)...");
+        }
     }
 
     pub(crate) fn reset_active_work_item_states(&mut self) {
@@ -1580,16 +1748,89 @@ impl State {
         }
     }
 
-    pub(crate) fn cancel_queue_run(&mut self) {
-        if let Some(job_id) = self.active_local_job_id.clone() {
-            self.job_coordinator.cancel_job(&job_id);
-        } else if let Some(job) = self
+    /// Cancels a single pipelined remote LAN job by its client `runner_id`.
+    pub(crate) fn cancel_remote_job(&mut self, runner_id: &str) {
+        let mut removed_steps = BTreeSet::new();
+        if let Some(job) = self
+            .active_remote_jobs
+            .iter()
+            .find(|j| j.runner_id == runner_id)
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+            removed_steps = job.step_ids.clone();
+        }
+        if let Some(summary) = self
             .remote_queue
             .iter_mut()
-            .rev()
-            .find(|j| j.phase.is_active())
+            .find(|j| j.job_id == runner_id && j.phase.is_active())
         {
-            job.active_message = "Cancelling...".to_owned();
+            summary.active_message = "Cancelling...".to_owned();
+        }
+        if !removed_steps.is_empty() {
+            self.clear_deferred_dependents_of(&removed_steps);
+        }
+        self.status_text = format!("Cancelling remote job {runner_id}...");
+        if self.waker.is_none() {
+            self.active_remote_jobs.retain(|j| j.runner_id != runner_id);
+            for step_id in &removed_steps {
+                self.active_queue_source_map.remove(step_id);
+                self.active_queue_snapshots.remove(step_id);
+            }
+            if let Some(summary) = self
+                .remote_queue
+                .iter_mut()
+                .find(|j| j.job_id == runner_id && j.phase.is_active())
+            {
+                summary.phase = network::JobPhase::Cancelled;
+                summary.active_item_name = None;
+                summary.active_message = "Cancelled".to_owned();
+            }
+            self.queue_running =
+                self.active_local_job_id.is_some() || !self.active_remote_jobs.is_empty();
+            if !self.queue_running {
+                self.queue_cancel = None;
+                self.reset_active_work_item_states();
+            }
+            self.status_text = format!("Cancelled remote job {runner_id}");
+        }
+    }
+
+    pub(crate) fn clear_deferred_dependents_of(&mut self, aborted_step_ids: &BTreeSet<String>) {
+        if self.deferred_lan_queue_ids.is_empty() || aborted_step_ids.is_empty() {
+            return;
+        }
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let to_unmark: Vec<String> = handle
+            .project
+            .queued_items
+            .iter()
+            .filter(|q| {
+                self.deferred_lan_queue_ids.contains(&q.id)
+                    && q.linked_queue_deps
+                        .values()
+                        .any(|dep| aborted_step_ids.contains(dep))
+            })
+            .map(|q| q.id.clone())
+            .collect();
+        for id in to_unmark {
+            self.deferred_lan_queue_ids.remove(&id);
+        }
+    }
+
+    pub(crate) fn cancel_queue_run(&mut self) {
+        self.deferred_lan_queue_ids.clear();
+        if let Some(job_id) = self.active_local_job_id.clone() {
+            self.job_coordinator.cancel_job(&job_id);
+        }
+        for rj in &self.active_remote_jobs {
+            rj.cancel.store(true, Ordering::Relaxed);
+        }
+        for job in &mut self.remote_queue {
+            if job.phase.is_active() {
+                job.active_message = "Cancelling...".to_owned();
+            }
         }
         self.reset_active_work_item_states();
         if let Some(flag) = &self.queue_cancel {
@@ -1600,17 +1841,15 @@ impl State {
                 self.queue_cancel = None;
                 self.active_local_job_id = None;
                 self.active_variation_run = None;
+                self.active_remote_jobs.clear();
                 self.active_queue_source_map.clear();
                 self.active_queue_snapshots.clear();
-                if let Some(job) = self
-                    .remote_queue
-                    .iter_mut()
-                    .rev()
-                    .find(|j| j.phase.is_active())
-                {
-                    job.phase = network::JobPhase::Cancelled;
-                    job.active_item_name = None;
-                    job.active_message = "Cancelled".to_owned();
+                for job in &mut self.remote_queue {
+                    if job.phase.is_active() {
+                        job.phase = network::JobPhase::Cancelled;
+                        job.active_item_name = None;
+                        job.active_message = "Cancelled".to_owned();
+                    }
                 }
                 self.status_text = "Queue cancelled".to_owned();
             }
@@ -1639,6 +1878,7 @@ impl State {
             self.active_queue_snapshots.clear();
             self.failed_queue_snapshots.clear();
             self.completed_queue_outputs.clear();
+            self.deferred_lan_queue_ids.clear();
             self.variations_modal = None;
             self.tree_selection = TreeSelection::None;
             self.tree_nav_focus = None;

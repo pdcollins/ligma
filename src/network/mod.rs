@@ -20,7 +20,7 @@ pub use client::{
 pub use lan_diag::{LanSetupReport, check_lan_setup, initialize_lan_access};
 pub use protocol::{
     DiscoveredServer, JobOwner, JobPhase, LocalNodeSnapshot, QueuedJobSummary, ServerInfo,
-    load_pending_remote_job,
+    load_pending_remote_jobs,
 };
 pub use server::LanServerHandle;
 
@@ -35,7 +35,9 @@ mod tests {
     use crate::deps::DependencyReport;
     use crate::hardware::{GpuBackend, HardwareProfile, HardwareTier};
     use crate::network::client::download_remote_output;
-    use crate::network::protocol::{PendingRemoteJob, save_pending_remote_job};
+    use crate::network::protocol::{
+        PendingRemoteJob, load_pending_remote_job, save_pending_remote_job,
+    };
     use crate::network::server::parse_range_start;
     use crate::project::{InputRole, ModelAdapter, Project, WorkInput, WorkItem};
     use crate::queue::plan_execution;
@@ -69,6 +71,53 @@ mod tests {
         );
         assert!(parse_host_and_port("", 47820).is_err());
         assert!(parse_host_and_port("host:notaport", 47820).is_err());
+    }
+
+    #[test]
+    fn multi_job_pending_remote_job_persistence_and_legacy_load_work() {
+        use crate::network::protocol::{
+            load_pending_remote_jobs, pending_remote_job_path, remove_pending_remote_job,
+            upsert_pending_remote_job,
+        };
+
+        let dir = temp_dir("multi-pending");
+        let make_job = |id: &str| PendingRemoteJob {
+            job_id: id.to_owned(),
+            server_id: "srv-1".to_owned(),
+            server_name: "Desktop".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 47820,
+            auth_token: None,
+            project_name: "Demo".to_owned(),
+            steps: Vec::new(),
+            downloaded_keys: Vec::new(),
+            downloaded_local_paths: std::collections::BTreeMap::new(),
+            submitted_at_unix: 100,
+        };
+
+        // Legacy single-object JSON loads cleanly as a 1-element list.
+        let legacy_json = serde_json::to_string(&make_job("remote-legacy")).unwrap();
+        fs::write(pending_remote_job_path(&dir), legacy_json).unwrap();
+        let loaded_legacy = load_pending_remote_jobs(&dir);
+        assert_eq!(loaded_legacy.len(), 1);
+        assert_eq!(loaded_legacy[0].job_id, "remote-legacy");
+
+        // Upserting a second job preserves the first (never overwrites undownloaded jobs!).
+        upsert_pending_remote_job(&dir, &make_job("remote-0002")).unwrap();
+        let both = load_pending_remote_jobs(&dir);
+        assert_eq!(both.len(), 2);
+
+        // Removing only the first leaves the second intact; removing the second deletes the file.
+        remove_pending_remote_job(&dir, "remote-legacy");
+        let remaining = load_pending_remote_jobs(&dir);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].job_id, "remote-0002");
+
+        remove_pending_remote_job(&dir, "remote-0002");
+        assert!(load_pending_remote_jobs(&dir).is_empty());
+        assert!(!pending_remote_job_path(&dir).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -285,6 +334,7 @@ mod tests {
             project_name: handle.project.name.clone(),
             steps,
             downloaded_keys: Vec::new(),
+            downloaded_local_paths: std::collections::BTreeMap::new(),
             submitted_at_unix: 0,
         };
         save_pending_remote_job(&handle.root, &pending).unwrap();
