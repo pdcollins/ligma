@@ -450,6 +450,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 weight_name: Some("watercolor_v1.safetensors".to_owned()),
                 scale: 0.8,
                 target: None,
+                trigger_word: Some("watercolor ink".to_owned()),
+                auto_apply_trigger: true,
             }];
         }
         s.active_project = Some(ProjectHandle {

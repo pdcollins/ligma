@@ -6101,26 +6101,45 @@ fn simple_tuning_multi_lora_stacking_weight_file_scale_and_trigger_work() {
         "4B Klein LoRA must be excluded for 9B Klein base model"
     );
 
-    // Select first LoRA -> card renders with multi-file dropdown, strength slider, and trigger helper!
+    // Select first LoRA -> card renders with multi-file dropdown, strength slider, editable Trigger & Auto toggle!
     rt.click("dd-opt-wi-lora-pick-new-1");
     rt.frame(0.0);
     assert!(rt.find("wi-lora-card-0").is_some());
     assert!(rt.find("dd-wi-lora-file-0").is_some());
     assert!(rt.find("wi-lora-scale-0-track").is_some());
-    assert!(rt.find("wi-lora-insert-trigger-0").is_some());
+    assert!(rt.find("wi-lora-trigger-input-0").is_some());
+    assert!(rt.find("wi-lora-trigger-auto-0").is_some());
 
-    // Insert trigger phrase into prompt.
-    rt.click("wi-lora-insert-trigger-0");
-    rt.frame(0.0);
+    // Base prompt remains clean while trigger_word + auto_apply_trigger are pre-populated on LoraConfig!
     {
         let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
-        assert_eq!(wi.prompt, "wtrclr style, a tabby cat by the fireplace");
+        assert_eq!(wi.prompt, "a tabby cat by the fireplace");
         assert_eq!(wi.tuning.loras.len(), 1);
         assert_eq!(
             wi.tuning.loras[0].weight_name.as_deref(),
             Some("watercolor_v1.safetensors")
         );
+        assert_eq!(
+            wi.tuning.loras[0].trigger_word.as_deref(),
+            Some("wtrclr style")
+        );
+        assert!(wi.tuning.loras[0].auto_apply_trigger);
+        assert_eq!(
+            wi.tuning.active_lora_triggers(),
+            vec!["wtrclr style".to_owned()]
+        );
     }
+
+    // Toggling Auto off disables automatic injection without losing the trigger text.
+    rt.click("wi-lora-trigger-auto-0");
+    rt.frame(0.0);
+    {
+        let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert!(!wi.tuning.loras[0].auto_apply_trigger);
+        assert!(wi.tuning.active_lora_triggers().is_empty());
+    }
+    rt.click("wi-lora-trigger-auto-0");
+    rt.frame(0.0);
 
     // Stack a second LoRA via `+ Add LoRA`!
     rt.click("wi-lora-add");

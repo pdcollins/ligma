@@ -1302,8 +1302,13 @@ fn default_lora_scale() -> f32 {
     1.0
 }
 
+fn default_auto_apply_trigger() -> bool {
+    true
+}
+
 /// Structured LoRA adapter attachment for a work item (supports multi-LoRA stacking,
-/// weight-file selection, per-LoRA strength scaling, and Wan 2.2 dual-transformer targeting).
+/// weight-file selection, per-LoRA strength scaling, Wan 2.2 dual-transformer targeting,
+/// and unquoted trigger-word preservation/injection).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoraConfig {
     /// Hugging Face repo ID or local `.safetensors` path.
@@ -1318,6 +1323,14 @@ pub struct LoraConfig {
     /// `"transformer"` high-noise or `"transformer_2"` low-noise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// Optional unquoted trigger phrase (e.g. `wtrclr style`, `ohwx woman`) preserved during
+    /// prompt expansion and automatically prepended at inference time when `auto_apply_trigger` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_word: Option<String>,
+    /// When true, `trigger_word` is preserved verbatim (unquoted) during Local LLM prompt expansion
+    /// and automatically prepended before generation if not already present in the prompt.
+    #[serde(default = "default_auto_apply_trigger")]
+    pub auto_apply_trigger: bool,
 }
 
 impl LoraConfig {
@@ -1327,6 +1340,8 @@ impl LoraConfig {
             weight_name: None,
             scale: 1.0,
             target: None,
+            trigger_word: None,
+            auto_apply_trigger: true,
         }
     }
 }
@@ -1392,6 +1407,28 @@ impl ModelTuning {
             return vec![LoraConfig::new(lw)];
         }
         Vec::new()
+    }
+
+    /// Returns active, non-empty, deduplicated unquoted LoRA trigger phrases whose
+    /// `auto_apply_trigger` flag is enabled.
+    pub fn active_lora_triggers(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for lora in self.effective_loras() {
+            if !lora.auto_apply_trigger {
+                continue;
+            }
+            if let Some(raw) = lora.trigger_word.as_deref() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && !out
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1948,6 +1985,10 @@ impl WorkItem {
         }
         mix(&mut h, self.model_id.as_bytes());
         mix(&mut h, effective_adapter.id().as_bytes());
+        for trig in self.tuning.active_lora_triggers() {
+            mix(&mut h, b"lora_trigger:");
+            mix(&mut h, trig.as_bytes());
+        }
         mix(
             &mut h,
             if self.expand_negative_prompt {

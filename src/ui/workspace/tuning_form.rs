@@ -1674,26 +1674,28 @@ fn build_default_lora_config(
     base_model_id: &str,
 ) -> LoraConfig {
     let mut cfg = LoraConfig::new(model.repo_id.clone());
-    if let Some(lm) = model.lora.as_ref()
-        && let Some(first_file) = lm.weight_files.first()
-    {
-        // Only pin weight_name explicitly when multiple files exist or filename is non-default.
-        if lm.weight_files.len() > 1
-            || !first_file
-                .path
-                .eq_ignore_ascii_case("pytorch_lora_weights.safetensors")
-        {
-            cfg.weight_name = Some(first_file.path.clone());
-        }
-        let lower_base = base_model_id.to_ascii_lowercase();
-        if adapter == ModelAdapter::Wan22
-            && (lower_base.contains("a14b") || lower_base.contains("14b"))
-        {
-            let lower_f = first_file.path.to_ascii_lowercase();
-            if lower_f.contains("low_noise") || lower_f.contains("low-noise") {
-                cfg.target = Some("transformer_2".to_owned());
-            } else if lower_f.contains("high_noise") || lower_f.contains("high-noise") {
-                cfg.target = Some("transformer".to_owned());
+    if let Some(lm) = model.lora.as_ref() {
+        cfg.trigger_word = lm.trigger_words.first().cloned();
+        cfg.auto_apply_trigger = true;
+        if let Some(first_file) = lm.weight_files.first() {
+            // Only pin weight_name explicitly when multiple files exist or filename is non-default.
+            if lm.weight_files.len() > 1
+                || !first_file
+                    .path
+                    .eq_ignore_ascii_case("pytorch_lora_weights.safetensors")
+            {
+                cfg.weight_name = Some(first_file.path.clone());
+            }
+            let lower_base = base_model_id.to_ascii_lowercase();
+            if adapter == ModelAdapter::Wan22
+                && (lower_base.contains("a14b") || lower_base.contains("14b"))
+            {
+                let lower_f = first_file.path.to_ascii_lowercase();
+                if lower_f.contains("low_noise") || lower_f.contains("low-noise") {
+                    cfg.target = Some("transformer_2".to_owned());
+                } else if lower_f.contains("high_noise") || lower_f.contains("high-noise") {
+                    cfg.target = Some("transformer".to_owned());
+                }
             }
         }
     }
@@ -2188,76 +2190,104 @@ fn lora_stack_section(
             );
         }
 
-        // Trigger word helper when the cached LoRA README declares `instance_prompt` / trigger words.
-        if let Some(triggers) = matched_model
-            .and_then(|m| m.lora.as_ref())
-            .map(|lm| lm.trigger_words.as_slice())
-            .filter(|tr| !tr.is_empty())
-        {
-            let first_trig = triggers[0].clone();
-            let already_in_prompt = item
-                .prompt
-                .to_ascii_lowercase()
-                .contains(&first_trig.to_ascii_lowercase());
-            let id_trig = id_base.clone();
-            let trig_to_insert = first_trig.clone();
-            let insert_btn = if already_in_prompt {
-                text("In prompt")
-                    .font(type_::MONO_CAPTION)
-                    .color(tok::accent(4, dark))
-            } else {
-                tip(
-                    el().key(format!("wi-lora-insert-trigger-{idx}"))
-                        .role("button")
-                        .label(format!("Insert trigger phrase {first_trig}"))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(7.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(accent.alpha(0.18))
-                        .hover_fill(accent.alpha(0.32))
-                        .on_press(move |s: &mut State| {
-                            let phrase = trig_to_insert.clone();
-                            s.mutate_work_item_autosave(&id_trig, |wi| {
-                                if !wi
-                                    .prompt
-                                    .to_ascii_lowercase()
-                                    .contains(&phrase.to_ascii_lowercase())
-                                {
-                                    let trimmed = wi.prompt.trim();
-                                    wi.prompt = if trimmed.is_empty() {
-                                        phrase
-                                    } else {
-                                        format!("{phrase}, {trimmed}")
-                                    };
-                                }
-                            });
-                            s.status_text = "Inserted LoRA trigger phrase into prompt".to_owned();
-                        })
-                        .child(text("+ Insert").font(type_::MONO_CAPTION).color(accent)),
-                    tips,
-                    format!("Prepend `{first_trig}` to this work item's prompt"),
+        // Editable Trigger Word + Auto-Include toggle (preserved unquoted during Prompt Expansion
+        // and automatically prepended at generation time unless already present in the prompt).
+        let fallback_edit = rune::TextEdit::new(cfg.trigger_word.as_deref().unwrap_or(""));
+        let trig_edit = s
+            .simple_tuning
+            .lora_triggers
+            .get(idx)
+            .unwrap_or(&fallback_edit);
+        let auto_on = cfg.auto_apply_trigger;
+        let id_trig_toggle = id_base.clone();
+        let auto_toggle = tip(
+            el().key(format!("wi-lora-trigger-auto-{idx}"))
+                .role("switch")
+                .label(format!("Auto-include trigger for LoRA {}", idx + 1))
+                .checked(auto_on)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(7.0)
+                .py(3.0)
+                .radius(4.0)
+                .fill(if auto_on {
+                    accent.alpha(0.22)
+                } else {
+                    t.control_track
+                })
+                .hover_fill(if auto_on { accent.alpha(0.34) } else { t.hover })
+                .border(
+                    1.0,
+                    if auto_on {
+                        accent.alpha(0.6)
+                    } else {
+                        t.card_border
+                    },
                 )
-            };
-            card = card.child(
-                row()
-                    .key(format!("wi-lora-trigger-{idx}"))
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(6.0)
-                    .child(
-                        text(format!("Trigger: \"{first_trig}\""))
-                            .shrink()
-                            .min_w(0.0)
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text_secondary)
-                            .truncate(),
-                    )
-                    .child(insert_btn),
-            );
-        }
+                .on_press(move |s: &mut State| {
+                    let _ = s.flush_simple_edits_into_project(false);
+                    s.mutate_work_item_autosave(&id_trig_toggle, |wi| {
+                        let mut list = wi.tuning.effective_loras();
+                        if let Some(slot) = list.get_mut(idx) {
+                            slot.auto_apply_trigger = !slot.auto_apply_trigger;
+                        }
+                        wi.tuning.loras = list;
+                        wi.tuning.lora_weights = None;
+                    });
+                })
+                .child(
+                    text(if auto_on { "Auto" } else { "Manual" })
+                        .font(type_::MONO_CAPTION)
+                        .color(if auto_on { accent } else { t.text_secondary }),
+                ),
+            tips,
+            "When Auto is on, this unquoted trigger phrase is preserved verbatim during Prompt Expansion and automatically prepended at generation time unless already present in your prompt (never quoted so text-rendering models won't paint it as signage).",
+        );
+
+        let trigger_row = tip(
+            row()
+                .key(format!("wi-lora-trigger-{idx}"))
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(6.0)
+                .child(
+                    text("Trigger")
+                        .w(108.0)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(
+                    text_input(trig_edit, type_::MONO_CAPTION)
+                        .key(format!("wi-lora-trigger-input-{idx}"))
+                        .label(format!("LoRA {} trigger phrase", idx + 1))
+                        .single_line()
+                        .placeholder("optional trigger word", t.text_secondary)
+                        .grow(1.0)
+                        .min_w(60.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(radius::SM)
+                        .fill(t.card)
+                        .border(1.0, t.card_border)
+                        .color(if auto_on { t.text } else { t.text_secondary })
+                        .on_edit(move |s: &mut State| {
+                            if s.simple_tuning.lora_triggers.len() <= idx {
+                                s.simple_tuning
+                                    .lora_triggers
+                                    .resize_with(idx + 1, rune::TextEdit::default);
+                            }
+                            &mut s.simple_tuning.lora_triggers[idx]
+                        })
+                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                            s.autosave_simple_tuning_from_edits()
+                        }),
+                )
+                .child(auto_toggle),
+            tips,
+            "LoRA activation keyword/phrase (auto-filled from README.md if declared, or type your own). Kept unquoted and automatically applied when Auto is enabled.",
+        );
+        card = card.child(trigger_row);
 
         section = section.child(card);
     }

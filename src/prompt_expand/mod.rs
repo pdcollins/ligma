@@ -391,4 +391,65 @@ mod tests {
         wi.prompt_format = PromptFormat::IdeogramJson;
         assert!(wi.needs_prompt_expansion("llm-a"));
     }
+
+    #[test]
+    fn prompt_expansion_preserves_unquoted_lora_triggers_and_invalidates_hash() {
+        let mut wi = WorkItem::new_image("wi-lora-exp", "Klein LoRA");
+        wi.prompt = "a cozy orange cat".to_owned();
+        wi.expand_prompt = true;
+        let hash_before = wi.expansion_fingerprint("llm-a");
+
+        wi.tuning.loras.push(crate::project::LoraConfig {
+            repo_id: "studio/klein-watercolor".to_owned(),
+            weight_name: None,
+            scale: 0.85,
+            target: None,
+            trigger_word: Some("wtrclr style".to_owned()),
+            auto_apply_trigger: true,
+        });
+        let hash_after = wi.expansion_fingerprint("llm-a");
+        assert_ne!(
+            hash_before, hash_after,
+            "adding an active LoRA trigger must invalidate cached expansion hash"
+        );
+
+        let (sys, user) = build_expansion_messages(&wi);
+        assert!(sys.contains("UNQUOTED"));
+        assert!(user.contains("wtrclr style"));
+
+        // Even if the local LLM drops the trigger word, parse_expansion_response prepends it unquoted!
+        let dropped =
+            parse_expansion_response(&wi, "Warm portrait of a tabby cat by the fire.").unwrap();
+        assert_eq!(
+            dropped.prompt,
+            "wtrclr style, Warm portrait of a tabby cat by the fire."
+        );
+        assert!(!dropped.prompt.contains("\"wtrclr style\""));
+
+        // If the LLM already kept it mid-sentence, do NOT duplicate it!
+        let kept = parse_expansion_response(
+            &wi,
+            "A warm Wtrclr Style portrait of a tabby cat by the fire.",
+        )
+        .unwrap();
+        assert_eq!(
+            kept.prompt,
+            "A warm Wtrclr Style portrait of a tabby cat by the fire."
+        );
+
+        // Ideogram JSON injects cleanly inside `high_level_description` without breaking JSON.
+        let mut ideo = WorkItem::new_image("wi-ideo-lora", "Ideo LoRA");
+        ideo.adapter = ModelAdapter::Ideogram46;
+        ideo.prompt_format = PromptFormat::IdeogramJson;
+        ideo.tuning.loras = wi.tuning.loras.clone();
+        let raw_ideo = r##"{"high_level_description":"A cozy cafe exterior.","style_description":{"aesthetics":"warm","lighting":"golden hour","art_style":"gouache","medium":"illustration","color_palette":["#ffaa55"]},"compositional_deconstruction":{"background":"Cobblestone street.","elements":[]}}"##;
+        let parsed_ideo = parse_expansion_response(&ideo, raw_ideo).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&parsed_ideo.prompt).unwrap();
+        assert!(
+            val["high_level_description"]
+                .as_str()
+                .unwrap()
+                .starts_with("wtrclr style, A cozy cafe exterior.")
+        );
+    }
 }

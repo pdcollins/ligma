@@ -679,6 +679,51 @@ class WorkerProtocolTests(unittest.TestCase):
         )
         self.assertNotEqual(sig_a, sig_b)
 
+        # 6. `resolve_prompt_text` automatically prepends unquoted active LoRA triggers without
+        #    duplicating user-placed triggers or breaking Ideogram JSON.
+        from worker.common import resolve_prompt_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            item_plain = {
+                "adapter": "flux2_klein_kv",
+                "model_id": "black-forest-labs/FLUX.2-klein-9b-kv",
+                "prompt": "a tabby cat by the fireplace",
+                "tuning": {
+                    "loras": [
+                        {
+                            "repo_id": "studio/watercolor",
+                            "trigger_word": "wtrclr style",
+                            "auto_apply_trigger": True,
+                        },
+                        {
+                            "repo_id": "studio/manual-off",
+                            "trigger_word": "ignored_tok",
+                            "auto_apply_trigger": False,
+                        },
+                    ]
+                },
+            }
+            self.assertEqual(
+                resolve_prompt_text(root, item_plain),
+                "wtrclr style, a tabby cat by the fireplace",
+            )
+            # Already present mid-sentence -> no duplicate prepend!
+            item_present = dict(item_plain, prompt="a Wtrclr Style painting of a cat")
+            self.assertEqual(
+                resolve_prompt_text(root, item_present),
+                "a Wtrclr Style painting of a cat",
+            )
+            # Ideogram JSON injects inside high_level_description, keeping valid JSON.
+            item_ideo = {
+                "adapter": "ideogram46",
+                "prompt_format": "ideogram_json",
+                "prompt": json.dumps({"high_level_description": "A neon diner."}),
+                "tuning": item_plain["tuning"],
+            }
+            out_ideo = json.loads(resolve_prompt_text(root, item_ideo))
+            self.assertEqual(out_ideo["high_level_description"], "wtrclr style, A neon diner.")
+
 
 if __name__ == "__main__":
     unittest.main()

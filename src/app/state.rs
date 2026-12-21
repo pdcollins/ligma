@@ -278,6 +278,7 @@ pub(crate) struct SimpleTuningEdits {
     pub(crate) height: TextEdit,
     pub(crate) num_images: TextEdit,
     pub(crate) output_path: TextEdit,
+    pub(crate) lora_triggers: Vec<TextEdit>,
 }
 
 impl SimpleTuningEdits {
@@ -288,6 +289,12 @@ impl SimpleTuningEdits {
             height: TextEdit::new(item.tuning.height.to_string()),
             num_images: TextEdit::new(item.tuning.num_images_per_prompt.to_string()),
             output_path: TextEdit::new(&item.output_path),
+            lora_triggers: item
+                .tuning
+                .effective_loras()
+                .iter()
+                .map(|l| TextEdit::new(l.trigger_word.as_deref().unwrap_or("")))
+                .collect(),
         }
     }
 
@@ -341,6 +348,24 @@ impl SimpleTuningEdits {
                 .parse::<u32>()
                 .map_err(|_| "Num images must be a positive integer".to_owned())?
                 .clamp(1, 16);
+        }
+        if caps.uses_lora_weights && !self.lora_triggers.is_empty() {
+            let mut list = item.tuning.effective_loras();
+            let mut changed = false;
+            for (idx, edit) in self.lora_triggers.iter().enumerate() {
+                if let Some(slot) = list.get_mut(idx) {
+                    let trimmed = edit.text.trim();
+                    let next = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    if slot.trigger_word != next {
+                        slot.trigger_word = next;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                item.tuning.loras = list;
+                item.tuning.lora_weights = None;
+            }
         }
         Ok(())
     }

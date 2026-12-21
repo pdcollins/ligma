@@ -561,6 +561,15 @@ pub fn build_expansion_messages_with_context(
          === TARGET MODEL CONTRACT ===\n\
          {output_contract}"
     );
+    let lora_triggers = item.tuning.active_lora_triggers();
+    if !lora_triggers.is_empty() {
+        system.push_str(
+            "\n\n=== ACTIVE LORA TRIGGER PRESERVATION ===\n\
+             - Active LoRA trigger phrase(s) are required activation tokens for loaded LoRA weights.\n\
+             - Keep every active LoRA trigger phrase verbatim and UNQUOTED in your final prompt.\n\
+             - Do NOT paraphrase, translate, drop, or wrap LoRA trigger tokens in double quotes (double quotes are reserved strictly for literal visible signage/text).",
+        );
+    }
     if !guide_block.is_empty() {
         system.push_str("\n\n=== MODEL REFERENCE RULES ===\n");
         system.push_str(guide_block);
@@ -595,6 +604,12 @@ pub fn build_expansion_messages_with_context(
     }
     if let Some(cfg) = item.tuning.guidance_scale {
         user.push_str(&format!("\nGuidance Scale (CFG): {cfg:.1}"));
+    }
+    if !lora_triggers.is_empty() {
+        user.push_str(&format!(
+            "\nActive LoRA Trigger Phrase(s) (keep verbatim & unquoted): {}",
+            lora_triggers.join(", ")
+        ));
     }
     user.push_str(&format!(
         "\n\nAttached Input Analysis:\n{inputs_section}\n\nUser Prompt / Instruction:\n{}",
@@ -1253,6 +1268,70 @@ pub fn parse_audio_expansion_response(
     })
 }
 
+/// Deterministic safety net: ensures every active unquoted LoRA trigger phrase is present
+/// in `prompt` (case-insensitive check) without wrapping it in quotes or breaking Ideogram JSON.
+pub fn ensure_lora_triggers_in_prompt(
+    prompt: &str,
+    triggers: &[String],
+    is_ideogram_json: bool,
+    has_inputs: bool,
+) -> String {
+    if triggers.is_empty() {
+        return prompt.to_owned();
+    }
+    let lower_prompt = prompt.to_ascii_lowercase();
+    let missing: Vec<&str> = triggers
+        .iter()
+        .map(|s| s.trim())
+        .filter(|t| !t.is_empty() && !lower_prompt.contains(&t.to_ascii_lowercase()))
+        .collect();
+    if missing.is_empty() {
+        return prompt.to_owned();
+    }
+    let prefix = missing.join(", ");
+
+    if is_ideogram_json
+        && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(prompt)
+        && let Some(obj) = val.as_object_mut()
+    {
+        let target_key = if obj.contains_key("high_level_instruction") {
+            "high_level_instruction"
+        } else {
+            "high_level_description"
+        };
+        if let Some(existing) = obj.get(target_key).and_then(|v| v.as_str()) {
+            let trimmed = existing.trim();
+            let updated = if trimmed.is_empty() {
+                prefix
+            } else {
+                format!("{prefix}, {trimmed}")
+            };
+            obj.insert(target_key.to_owned(), serde_json::Value::String(updated));
+            if let Ok(raw) = serde_json::to_string(&val) {
+                let formatted = if has_inputs {
+                    validate_and_format_edit(&raw)
+                } else {
+                    validate_and_format_t2i(&raw)
+                };
+                if let Ok(ok_json) = formatted {
+                    return ok_json;
+                }
+            }
+            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                return pretty;
+            }
+        }
+        return prompt.to_owned();
+    }
+
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}, {trimmed}")
+    }
+}
+
 /// Parses and validates the cleaned LLM response for a work item.
 pub fn parse_expansion_response(
     item: &WorkItem,
@@ -1263,7 +1342,11 @@ pub fn parse_expansion_response(
         return Err("local LLM returned an empty prompt expansion".to_owned());
     }
 
-    match item.adapter {
+    let triggers = item.tuning.active_lora_triggers();
+    let is_ideogram_json = item.adapter == ModelAdapter::Ideogram46
+        && item.prompt_format == PromptFormat::IdeogramJson;
+
+    let mut res = match item.adapter {
         ModelAdapter::Ideogram46 if item.prompt_format == PromptFormat::IdeogramJson => {
             let json_candidate = extract_first_json_object(&cleaned).unwrap_or(&cleaned);
             let formatted = if item.inputs.is_empty() {
@@ -1271,19 +1354,28 @@ pub fn parse_expansion_response(
             } else {
                 validate_and_format_edit(json_candidate)?
             };
-            Ok(ExpandedPromptResult {
+            ExpandedPromptResult {
                 prompt: formatted,
                 negative_prompt: None,
-            })
+            }
         }
         _ if item.expand_negative_prompt && effective_supports_negative(item) => {
-            parse_prompt_and_negative_json_or_prose(&cleaned)
+            parse_prompt_and_negative_json_or_prose(&cleaned)?
         }
-        _ => Ok(ExpandedPromptResult {
+        _ => ExpandedPromptResult {
             prompt: cleaned,
             negative_prompt: None,
-        }),
+        },
+    };
+    if !triggers.is_empty() {
+        res.prompt = ensure_lora_triggers_in_prompt(
+            &res.prompt,
+            &triggers,
+            is_ideogram_json,
+            !item.inputs.is_empty(),
+        );
     }
+    Ok(res)
 }
 
 #[derive(Deserialize)]
