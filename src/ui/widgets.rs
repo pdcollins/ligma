@@ -276,9 +276,9 @@ pub(crate) fn section_header_with_help(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn simple_dropdown<F>(
-    dropdown_id: &'static str,
-    label_text: &'static str,
-    tooltip: &'static str,
+    dropdown_id: &str,
+    label_text: &str,
+    tooltip: &str,
     current_label: String,
     options: Vec<(String, String, String)>,
     is_open: bool,
@@ -704,8 +704,8 @@ pub(crate) fn toggle_switch(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn simple_slider_row<FSet, FDef>(
-    key: &'static str,
-    label: &'static str,
+    key: &str,
+    label: &str,
     help: &str,
     value: f32,
     min: f32,
@@ -737,6 +737,8 @@ where
         format!("{default_label} (def)")
     } else if is_int {
         format!("{}", value.round() as i64)
+    } else if step < 0.099 {
+        format!("{:.2}", (value * 100.0).round() / 100.0)
     } else {
         format!("{:.1}", (value * 10.0).round() / 10.0)
     };
@@ -758,6 +760,8 @@ where
         let stepped = min + ((c - min) / step).round() * step;
         if is_int {
             stepped.round().clamp(min, max)
+        } else if step < 0.099 {
+            (stepped * 100.0).round() / 100.0
         } else {
             (stepped * 10.0).round() / 10.0
         }

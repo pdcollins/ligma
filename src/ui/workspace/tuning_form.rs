@@ -8,8 +8,9 @@ use rune::{
     text_input,
 };
 
+use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::icons::{ICON_LANDSCAPE, ICON_PORTRAIT, ICON_REFRESH, ICON_SQUARE};
-use crate::project::{InputRole, ModelAdapter, PromptFormat, WorkInput, WorkItemKind};
+use crate::project::{InputRole, LoraConfig, ModelAdapter, PromptFormat, WorkInput, WorkItemKind};
 use crate::ui::widgets::{
     secondary_button_tx, section_header_with_help, simple_dropdown, simple_field_row,
     simple_slider_row, simple_toggle_row, simple_toggle_row_enabled, tip,
@@ -1346,16 +1347,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         ));
     }
     if caps.uses_lora_weights {
-        form = form.child(simple_field_row(
-            "wi-lora",
-            "LoRA Weights",
-            "Optional LoRA repo ID or path (e.g. TurboTime 8-step LoRA for Ideogram 4.6)",
-            &s.simple_tuning.lora_weights,
-            "optional LoRA repo/path",
-            tips,
-            t,
-            |s| &mut s.simple_tuning.lora_weights,
-        ));
+        form = form.child(lora_stack_section(s, item, eff_models, tips, t, accent));
     }
 
     // Inputs management card (supports drag-and-drop from Preview, Outputs, Assets, or OS files!).
@@ -1674,4 +1666,601 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     ));
 
     form.child(inputs_card)
+}
+
+fn build_default_lora_config(
+    model: &CachedModel,
+    adapter: ModelAdapter,
+    base_model_id: &str,
+) -> LoraConfig {
+    let mut cfg = LoraConfig::new(model.repo_id.clone());
+    if let Some(lm) = model.lora.as_ref()
+        && let Some(first_file) = lm.weight_files.first()
+    {
+        // Only pin weight_name explicitly when multiple files exist or filename is non-default.
+        if lm.weight_files.len() > 1
+            || !first_file
+                .path
+                .eq_ignore_ascii_case("pytorch_lora_weights.safetensors")
+        {
+            cfg.weight_name = Some(first_file.path.clone());
+        }
+        let lower_base = base_model_id.to_ascii_lowercase();
+        if adapter == ModelAdapter::Wan22
+            && (lower_base.contains("a14b") || lower_base.contains("14b"))
+        {
+            let lower_f = first_file.path.to_ascii_lowercase();
+            if lower_f.contains("low_noise") || lower_f.contains("low-noise") {
+                cfg.target = Some("transformer_2".to_owned());
+            } else if lower_f.contains("high_noise") || lower_f.contains("high-noise") {
+                cfg.target = Some("transformer".to_owned());
+            }
+        }
+    }
+    cfg
+}
+
+fn lora_option_tooltip(m: &CachedModel) -> String {
+    let sz = cache::format_bytes(m.size_bytes);
+    let mut tip_text = match m.lora.as_ref() {
+        Some(lm) => {
+            let files_part = if lm.weight_files.len() > 1 {
+                format!(" · {} files", lm.weight_files.len())
+            } else {
+                String::new()
+            };
+            format!("{} ({sz}{files_part}) · {}", m.repo_id, lm.target_label)
+        }
+        None => format!("{} ({sz})", m.repo_id),
+    };
+    if let Some(trig) = m.lora.as_ref().and_then(|lm| lm.trigger_words.first()) {
+        tip_text.push_str(&format!(" · Trigger: \"{trig}\""));
+    }
+    tip_text
+}
+
+fn lora_stack_section(
+    s: &State,
+    item: &crate::project::WorkItem,
+    eff_models: &[CachedModel],
+    tips: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let dark = s.config.dark_mode;
+    let danger = tok::accent(2, dark);
+    let compatible_loras: Vec<&CachedModel> = eff_models
+        .iter()
+        .filter(|m| {
+            m.category == ModelCategory::Lora
+                && m.supported
+                && !m.incomplete
+                && m.lora.as_ref().is_some_and(|lm| {
+                    crate::models::is_lora_compatible_with_model(lm, item.adapter, &item.model_id)
+                })
+        })
+        .collect();
+
+    let active_loras = item.tuning.effective_loras();
+    let id_base = item.id.clone();
+    let adapter = item.adapter;
+    let base_model_id = item.model_id.clone();
+    let is_dual_wan = adapter == ModelAdapter::Wan22
+        && (base_model_id.to_ascii_lowercase().contains("a14b")
+            || base_model_id.to_ascii_lowercase().contains("14b"));
+
+    let header_title = if active_loras.is_empty() {
+        "LORAS".to_owned()
+    } else {
+        format!("LORAS ({})", active_loras.len())
+    };
+
+    let mut header_right = row().items_center().gap(6.0);
+    if !compatible_loras.is_empty() && !active_loras.is_empty() {
+        // Pick first compatible LoRA not yet stacked (or first overall if all are already stacked).
+        let next_pick = compatible_loras
+            .iter()
+            .find(|m| !active_loras.iter().any(|l| l.repo_id == m.repo_id))
+            .copied()
+            .unwrap_or(compatible_loras[0]);
+        let next_cfg = build_default_lora_config(next_pick, adapter, &base_model_id);
+        let id_add = id_base.clone();
+        header_right = header_right.child(tip(
+            el().key("wi-lora-add")
+                .role("button")
+                .label("Add another LoRA to stack")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(8.0)
+                .py(2.0)
+                .radius(radius::SM)
+                .fill(accent.alpha(0.18))
+                .hover_fill(accent.alpha(0.30))
+                .on_press(move |s: &mut State| {
+                    let cfg_to_add = next_cfg.clone();
+                    s.mutate_work_item_autosave(&id_add, |wi| {
+                        let mut list = wi.tuning.effective_loras();
+                        list.push(cfg_to_add);
+                        wi.tuning.loras = list;
+                        wi.tuning.lora_weights = None;
+                    });
+                })
+                .child(text("+ Add LoRA").font(type_::MONO_CAPTION).color(accent)),
+            tips,
+            "Stack another compatible LoRA adapter on top of this base model (e.g. Lightning + Style LoRA)",
+        ));
+    }
+
+    let browse_model_id = base_model_id.clone();
+    header_right = header_right.child(tip(
+        el().key("wi-lora-browse")
+            .role("button")
+            .label("Browse Hugging Face LoRAs for this model")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(7.0)
+            .py(2.0)
+            .radius(radius::SM)
+            .fill(t.control_track)
+            .hover_fill(t.hover)
+            .on_press(move |s: &mut State| {
+                s.open_hf_lora_browser_for_model(adapter, &browse_model_id);
+            })
+            .child(
+                text("Browse")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            ),
+        tips,
+        format!(
+            "Open the Hugging Face LoRAs section to search and download LoRAs for {}",
+            adapter.label()
+        ),
+    ));
+
+    let mut section = col()
+        .key("wi-lora-section")
+        .w_full()
+        .gap(8.0)
+        .child(hairline(t.separator))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(header_title)
+                        .shrink()
+                        .font(type_::SECTION)
+                        .color(t.text_secondary)
+                        .truncate(),
+                )
+                .child(header_right),
+        );
+
+    if active_loras.is_empty() {
+        if compatible_loras.is_empty() {
+            section = section.child(
+                text(format!(
+                    "No compatible LoRAs installed for {} — click Browse to download one from Hugging Face.",
+                    adapter.label()
+                ))
+                .key("wi-lora-empty-note")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+            );
+        } else {
+            let mut opts: Vec<(String, String, String)> = vec![(
+                String::new(),
+                "None".to_owned(),
+                "Generate using the base model without any LoRA adapter".to_owned(),
+            )];
+            let lora_defaults: Vec<(String, LoraConfig)> = compatible_loras
+                .iter()
+                .map(|m| {
+                    (
+                        m.repo_id.clone(),
+                        build_default_lora_config(m, adapter, &base_model_id),
+                    )
+                })
+                .collect();
+            opts.extend(compatible_loras.iter().map(|m| {
+                (
+                    m.repo_id.clone(),
+                    format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
+                    lora_option_tooltip(m),
+                )
+            }));
+            let id_pick = id_base.clone();
+            section = section.child(simple_dropdown(
+                "wi-lora-pick-new",
+                "LoRA",
+                "Select an installed compatible LoRA adapter for this model (you can stack multiple LoRAs once added)",
+                "None".to_owned(),
+                opts,
+                s.open_dropdown.as_deref() == Some("wi-lora-pick-new"),
+                tips,
+                t,
+                accent,
+                move |s, val| {
+                    if val.is_empty() {
+                        return;
+                    }
+                    let cfg = lora_defaults
+                        .iter()
+                        .find(|(r, _)| r == &val)
+                        .map(|(_, c)| c.clone())
+                        .unwrap_or_else(|| LoraConfig::new(val));
+                    s.mutate_work_item_autosave(&id_pick, |wi| {
+                        wi.tuning.loras = vec![cfg];
+                        wi.tuning.lora_weights = None;
+                    });
+                },
+            ));
+        }
+        return section;
+    }
+
+    // Active stacked LoRA cards.
+    for (idx, cfg) in active_loras.iter().enumerate() {
+        let matched_model = eff_models
+            .iter()
+            .find(|m| m.repo_id.eq_ignore_ascii_case(&cfg.repo_id));
+        let repo_dd_id = format!("wi-lora-repo-{idx}");
+
+        let mut repo_opts: Vec<(String, String, String)> = compatible_loras
+            .iter()
+            .map(|m| {
+                (
+                    m.repo_id.clone(),
+                    format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
+                    lora_option_tooltip(m),
+                )
+            })
+            .collect();
+        if !repo_opts
+            .iter()
+            .any(|(r, _, _)| r.eq_ignore_ascii_case(&cfg.repo_id))
+        {
+            repo_opts.insert(
+                0,
+                (
+                    cfg.repo_id.clone(),
+                    cfg.repo_id.clone(),
+                    "Custom or uncached LoRA repo/path".to_owned(),
+                ),
+            );
+        }
+
+        let lora_defaults: Vec<(String, LoraConfig)> = compatible_loras
+            .iter()
+            .map(|m| {
+                (
+                    m.repo_id.clone(),
+                    build_default_lora_config(m, adapter, &base_model_id),
+                )
+            })
+            .collect();
+        let id_swap = id_base.clone();
+        let id_rem = id_base.clone();
+
+        let repo_dropdown = simple_dropdown(
+            &repo_dd_id,
+            &format!("LoRA {}", idx + 1),
+            "Choose which cached LoRA adapter to apply in this slot",
+            cfg.repo_id.clone(),
+            repo_opts,
+            s.open_dropdown.as_deref() == Some(repo_dd_id.as_str()),
+            tips,
+            t,
+            accent,
+            move |s, val| {
+                if val.is_empty() {
+                    return;
+                }
+                let next_cfg = lora_defaults
+                    .iter()
+                    .find(|(r, _)| r == &val)
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_else(|| LoraConfig::new(val));
+                s.mutate_work_item_autosave(&id_swap, |wi| {
+                    let mut list = wi.tuning.effective_loras();
+                    if let Some(slot) = list.get_mut(idx) {
+                        let prev_scale = slot.scale;
+                        *slot = next_cfg;
+                        slot.scale = prev_scale;
+                    }
+                    wi.tuning.loras = list;
+                    wi.tuning.lora_weights = None;
+                });
+            },
+        );
+
+        let remove_btn = tip(
+            el().key(format!("wi-lora-remove-{idx}"))
+                .role("button")
+                .label(format!("Remove LoRA {}", idx + 1))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(22.0, 22.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.control_track)
+                .hover_fill(danger.alpha(0.25))
+                .on_press(move |s: &mut State| {
+                    s.mutate_work_item_autosave(&id_rem, |wi| {
+                        let mut list = wi.tuning.effective_loras();
+                        if idx < list.len() {
+                            list.remove(idx);
+                        }
+                        wi.tuning.loras = list;
+                        wi.tuning.lora_weights = None;
+                    });
+                })
+                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+            tips,
+            "Remove this LoRA adapter from the work item",
+        );
+
+        let mut card = col()
+            .key(format!("wi-lora-card-{idx}"))
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(radius::SM)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(6.0)
+                    .child(repo_dropdown.grow(1.0).min_w(0.0))
+                    .child(remove_btn),
+            );
+
+        // Weight file selector (shown when repo has multiple cached .safetensors files or a custom file is pinned).
+        let weight_files = matched_model
+            .and_then(|m| m.lora.as_ref())
+            .map(|lm| lm.weight_files.as_slice())
+            .unwrap_or(&[]);
+        if weight_files.len() > 1 || cfg.weight_name.is_some() && !weight_files.is_empty() {
+            let file_dd_id = format!("wi-lora-file-{idx}");
+            let mut file_opts: Vec<(String, String, String)> = vec![(
+                String::new(),
+                "Auto-select file".to_owned(),
+                "Automatically selects the repository's primary LoRA .safetensors file".to_owned(),
+            )];
+            file_opts.extend(weight_files.iter().map(|wf| {
+                let short = wf.path.rsplit('/').next().unwrap_or(&wf.path);
+                (
+                    wf.path.clone(),
+                    format!("{short} ({})", cache::format_bytes(wf.size_bytes)),
+                    format!("Load LoRA weight file `{}`", wf.path),
+                )
+            }));
+            let cur_file_lbl = cfg
+                .weight_name
+                .as_deref()
+                .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
+                .unwrap_or_else(|| "Auto-select file".to_owned());
+            let id_file = id_base.clone();
+            card = card.child(simple_dropdown(
+                &file_dd_id,
+                "Weight File",
+                "Select which .safetensors file to load from this LoRA repository",
+                cur_file_lbl,
+                file_opts,
+                s.open_dropdown.as_deref() == Some(file_dd_id.as_str()),
+                tips,
+                t,
+                accent,
+                move |s, val| {
+                    s.mutate_work_item_autosave(&id_file, |wi| {
+                        let mut list = wi.tuning.effective_loras();
+                        if let Some(slot) = list.get_mut(idx) {
+                            slot.weight_name = (!val.is_empty()).then_some(val);
+                        }
+                        wi.tuning.loras = list;
+                        wi.tuning.lora_weights = None;
+                    });
+                },
+            ));
+        }
+
+        // Strength / Scale slider (0.00 - 2.00, step 0.05, default 1.00).
+        let cur_scale = cfg.scale;
+        let is_def_scale = (cur_scale - 1.0).abs() < 0.005;
+        let out_of_range = !(0.0..=2.0).contains(&cur_scale);
+        let id_sc_set = id_base.clone();
+        let id_sc_def = id_base.clone();
+        let scale_key = format!("wi-lora-scale-{idx}");
+        card = card.child(simple_slider_row(
+            &scale_key,
+            "Strength",
+            "LoRA adapter weight multiplier (0.6–0.9 for subtle styles, 1.0 default, >1.0 stronger effect)",
+            cur_scale,
+            0.0,
+            2.0,
+            0.05,
+            false,
+            is_def_scale,
+            out_of_range,
+            "1.00".to_owned(),
+            tips,
+            t,
+            accent,
+            move |s, v| {
+                let snapped = ((v * 20.0).round() / 20.0).clamp(0.0, 2.0);
+                s.mutate_work_item_autosave(&id_sc_set, |wi| {
+                    let mut list = wi.tuning.effective_loras();
+                    if let Some(slot) = list.get_mut(idx) {
+                        slot.scale = snapped;
+                    }
+                    wi.tuning.loras = list;
+                    wi.tuning.lora_weights = None;
+                });
+            },
+            Some(move |s: &mut State| {
+                s.mutate_work_item_autosave(&id_sc_def, |wi| {
+                    let mut list = wi.tuning.effective_loras();
+                    if let Some(slot) = list.get_mut(idx) {
+                        slot.scale = 1.0;
+                    }
+                    wi.tuning.loras = list;
+                    wi.tuning.lora_weights = None;
+                });
+            }),
+        ));
+
+        // Dual-transformer target selector for Wan 2.2 A14B (High-Noise transformer vs Low-Noise transformer_2).
+        if is_dual_wan {
+            let cur_target = cfg.target.as_deref();
+            let mut pills = row().items_center().flex_wrap().gap(4.0);
+            for (opt_val, opt_lbl, opt_tip) in [
+                (
+                    None,
+                    "Auto",
+                    "Auto-routes `low_noise` filenames to transformer_2 and others to high-noise transformer",
+                ),
+                (
+                    Some("transformer"),
+                    "High Noise",
+                    "Load into primary high-noise transformer (`transformer`)",
+                ),
+                (
+                    Some("transformer_2"),
+                    "Low Noise",
+                    "Load into low-noise expert transformer (`load_into_transformer_2=True`)",
+                ),
+            ] {
+                let selected = cur_target == opt_val;
+                let id_tgt = id_base.clone();
+                let owned_val = opt_val.map(str::to_owned);
+                let pill_key = format!("wi-lora-target-{idx}-{}", opt_val.unwrap_or("auto"));
+                pills = pills.child(tip(
+                    el().key(pill_key)
+                        .role("radio")
+                        .checked(selected)
+                        .label(format!("Wan target {opt_lbl}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(7.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if selected { accent } else { t.control_track })
+                        .hover_fill(if selected { accent } else { t.hover })
+                        .on_press(move |s: &mut State| {
+                            let target_val = owned_val.clone();
+                            s.mutate_work_item_autosave(&id_tgt, |wi| {
+                                let mut list = wi.tuning.effective_loras();
+                                if let Some(slot) = list.get_mut(idx) {
+                                    slot.target = target_val;
+                                }
+                                wi.tuning.loras = list;
+                                wi.tuning.lora_weights = None;
+                            });
+                        })
+                        .child(text(opt_lbl).font(type_::MONO_CAPTION).color(if selected {
+                            Color::WHITE
+                        } else {
+                            t.text
+                        })),
+                    tips,
+                    opt_tip,
+                ));
+            }
+            card = card.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text("Noise Expert")
+                            .w(108.0)
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+                    .child(pills),
+            );
+        }
+
+        // Trigger word helper when the cached LoRA README declares `instance_prompt` / trigger words.
+        if let Some(triggers) = matched_model
+            .and_then(|m| m.lora.as_ref())
+            .map(|lm| lm.trigger_words.as_slice())
+            .filter(|tr| !tr.is_empty())
+        {
+            let first_trig = triggers[0].clone();
+            let already_in_prompt = item
+                .prompt
+                .to_ascii_lowercase()
+                .contains(&first_trig.to_ascii_lowercase());
+            let id_trig = id_base.clone();
+            let trig_to_insert = first_trig.clone();
+            let insert_btn = if already_in_prompt {
+                text("In prompt")
+                    .font(type_::MONO_CAPTION)
+                    .color(tok::accent(4, dark))
+            } else {
+                tip(
+                    el().key(format!("wi-lora-insert-trigger-{idx}"))
+                        .role("button")
+                        .label(format!("Insert trigger phrase {first_trig}"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(7.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(accent.alpha(0.18))
+                        .hover_fill(accent.alpha(0.32))
+                        .on_press(move |s: &mut State| {
+                            let phrase = trig_to_insert.clone();
+                            s.mutate_work_item_autosave(&id_trig, |wi| {
+                                if !wi
+                                    .prompt
+                                    .to_ascii_lowercase()
+                                    .contains(&phrase.to_ascii_lowercase())
+                                {
+                                    let trimmed = wi.prompt.trim();
+                                    wi.prompt = if trimmed.is_empty() {
+                                        phrase
+                                    } else {
+                                        format!("{phrase}, {trimmed}")
+                                    };
+                                }
+                            });
+                            s.status_text = "Inserted LoRA trigger phrase into prompt".to_owned();
+                        })
+                        .child(text("+ Insert").font(type_::MONO_CAPTION).color(accent)),
+                    tips,
+                    format!("Prepend `{first_trig}` to this work item's prompt"),
+                )
+            };
+            card = card.child(
+                row()
+                    .key(format!("wi-lora-trigger-{idx}"))
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(format!("Trigger: \"{first_trig}\""))
+                            .shrink()
+                            .min_w(0.0)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .truncate(),
+                    )
+                    .child(insert_btn),
+            );
+        }
+
+        section = section.child(card);
+    }
+
+    section
 }

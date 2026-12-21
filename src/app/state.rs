@@ -277,7 +277,6 @@ pub(crate) struct SimpleTuningEdits {
     pub(crate) width: TextEdit,
     pub(crate) height: TextEdit,
     pub(crate) num_images: TextEdit,
-    pub(crate) lora_weights: TextEdit,
     pub(crate) output_path: TextEdit,
 }
 
@@ -288,7 +287,6 @@ impl SimpleTuningEdits {
             width: TextEdit::new(item.tuning.width.to_string()),
             height: TextEdit::new(item.tuning.height.to_string()),
             num_images: TextEdit::new(item.tuning.num_images_per_prompt.to_string()),
-            lora_weights: TextEdit::new(item.tuning.lora_weights.as_deref().unwrap_or("")),
             output_path: TextEdit::new(&item.output_path),
         }
     }
@@ -343,10 +341,6 @@ impl SimpleTuningEdits {
                 .parse::<u32>()
                 .map_err(|_| "Num images must be a positive integer".to_owned())?
                 .clamp(1, 16);
-        }
-        if caps.uses_lora_weights {
-            let lw = self.lora_weights.text.trim();
-            item.tuning.lora_weights = (!lw.is_empty()).then(|| lw.to_owned());
         }
         Ok(())
     }

@@ -5961,3 +5961,185 @@ fn hf_loras_section_search_support_badges_and_cached_table_work() {
     assert!(rt.find("hf-cached-lora-file-del-0-0").is_some());
     assert!(rt.find("hf-cached-lora-file-del-0-1").is_some());
 }
+
+#[test]
+fn simple_tuning_multi_lora_stacking_weight_file_scale_and_trigger_work() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("LoRA Tuning Test");
+    let mut img = WorkItem::new_image("img-1", "Klein Shot");
+    img.select_model(
+        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        Some(ModelAdapter::Flux2KleinKv),
+    );
+    img.prompt = "a tabby cat by the fireplace".to_owned();
+    proj.work_items = vec![img];
+
+    let lora_a = CachedModel {
+        repo_id: "studio/klein9b-watercolor-lora".to_owned(),
+        category: ModelCategory::Lora,
+        size_bytes: 485_000_000,
+        snapshot_count: 1,
+        path: PathBuf::from("/cache/lora-a"),
+        gguf_files: Vec::new(),
+        gguf_variants: Vec::new(),
+        mmproj_files: Vec::new(),
+        cached_weight_files: vec![
+            "watercolor_v1.safetensors".to_owned(),
+            "watercolor_v2.safetensors".to_owned(),
+        ],
+        supported: true,
+        detected_adapter: Some(ModelAdapter::Flux2KleinKv),
+        supported_categories: vec![ModelCategory::Lora],
+        incomplete: false,
+        incomplete_bytes: 0,
+        incomplete_blob_count: 0,
+        pending_download_selection: None,
+        lora: Some(crate::hf::cache::LoraMetadata {
+            base_models: vec!["black-forest-labs/FLUX.2-klein-9B".to_owned()],
+            target_adapter: Some(ModelAdapter::Flux2KleinKv),
+            target_variant: Some("klein-9b".to_owned()),
+            target_label: "FLUX.2-klein 9B".to_owned(),
+            trigger_words: vec!["wtrclr style".to_owned()],
+            weight_files: vec![
+                crate::hf::cache::CachedFileEntry {
+                    path: "watercolor_v1.safetensors".to_owned(),
+                    size_bytes: 240_000_000,
+                },
+                crate::hf::cache::CachedFileEntry {
+                    path: "watercolor_v2.safetensors".to_owned(),
+                    size_bytes: 245_000_000,
+                },
+            ],
+        }),
+    };
+    let lora_b = CachedModel {
+        repo_id: "studio/klein9b-filmgrain-lora".to_owned(),
+        category: ModelCategory::Lora,
+        size_bytes: 180_000_000,
+        snapshot_count: 1,
+        path: PathBuf::from("/cache/lora-b"),
+        gguf_files: Vec::new(),
+        gguf_variants: Vec::new(),
+        mmproj_files: Vec::new(),
+        cached_weight_files: vec!["filmgrain.safetensors".to_owned()],
+        supported: true,
+        detected_adapter: Some(ModelAdapter::Flux2KleinKv),
+        supported_categories: vec![ModelCategory::Lora],
+        incomplete: false,
+        incomplete_bytes: 0,
+        incomplete_blob_count: 0,
+        pending_download_selection: None,
+        lora: Some(crate::hf::cache::LoraMetadata {
+            base_models: vec!["black-forest-labs/FLUX.2-klein-9b-kv".to_owned()],
+            target_adapter: Some(ModelAdapter::Flux2KleinKv),
+            target_variant: Some("klein-9b".to_owned()),
+            target_label: "FLUX.2-klein 9B".to_owned(),
+            trigger_words: Vec::new(),
+            weight_files: vec![crate::hf::cache::CachedFileEntry {
+                path: "filmgrain.safetensors".to_owned(),
+                size_bytes: 180_000_000,
+            }],
+        }),
+    };
+    // Incompatible 4B LoRA must NOT appear in the dropdown for a 9B Klein model!
+    let lora_4b = CachedModel {
+        repo_id: "studio/klein4b-only-lora".to_owned(),
+        category: ModelCategory::Lora,
+        size_bytes: 120_000_000,
+        snapshot_count: 1,
+        path: PathBuf::from("/cache/lora-4b"),
+        gguf_files: Vec::new(),
+        gguf_variants: Vec::new(),
+        mmproj_files: Vec::new(),
+        cached_weight_files: vec!["klein4b.safetensors".to_owned()],
+        supported: true,
+        detected_adapter: Some(ModelAdapter::Flux2KleinKv),
+        supported_categories: vec![ModelCategory::Lora],
+        incomplete: false,
+        incomplete_bytes: 0,
+        incomplete_blob_count: 0,
+        pending_download_selection: None,
+        lora: Some(crate::hf::cache::LoraMetadata {
+            base_models: vec!["black-forest-labs/FLUX.2-klein-4B".to_owned()],
+            target_adapter: Some(ModelAdapter::Flux2KleinKv),
+            target_variant: Some("klein-4b".to_owned()),
+            target_label: "FLUX.2-klein 4B".to_owned(),
+            trigger_words: Vec::new(),
+            weight_files: vec![crate::hf::cache::CachedFileEntry {
+                path: "klein4b.safetensors".to_owned(),
+                size_bytes: 120_000_000,
+            }],
+        }),
+    };
+
+    let mut init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/tmp/ligma-lora-test"),
+            project: proj,
+        }),
+        hf_cached_models: vec![lora_a, lora_b, lora_4b],
+        ..State::default()
+    };
+    init_state.select_tree_node(TreeSelection::WorkItemConfig("img-1".to_owned()));
+
+    let mut rt = Runtime::new(init_state, view, (1280.0, 2200.0), env);
+    rt.frame(0.0);
+
+    // Initially no LoRA selected; opening picker shows None + 2 compatible 9B LoRAs (excludes 4B!).
+    assert!(rt.find("wi-lora-section").is_some());
+    rt.click("dd-wi-lora-pick-new");
+    rt.frame(0.0);
+    assert!(rt.find("dd-opt-wi-lora-pick-new-0").is_some()); // None
+    assert!(rt.find("dd-opt-wi-lora-pick-new-1").is_some()); // lora_a
+    assert!(rt.find("dd-opt-wi-lora-pick-new-2").is_some()); // lora_b
+    assert!(
+        rt.find("dd-opt-wi-lora-pick-new-3").is_none(),
+        "4B Klein LoRA must be excluded for 9B Klein base model"
+    );
+
+    // Select first LoRA -> card renders with multi-file dropdown, strength slider, and trigger helper!
+    rt.click("dd-opt-wi-lora-pick-new-1");
+    rt.frame(0.0);
+    assert!(rt.find("wi-lora-card-0").is_some());
+    assert!(rt.find("dd-wi-lora-file-0").is_some());
+    assert!(rt.find("wi-lora-scale-0-track").is_some());
+    assert!(rt.find("wi-lora-insert-trigger-0").is_some());
+
+    // Insert trigger phrase into prompt.
+    rt.click("wi-lora-insert-trigger-0");
+    rt.frame(0.0);
+    {
+        let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert_eq!(wi.prompt, "wtrclr style, a tabby cat by the fireplace");
+        assert_eq!(wi.tuning.loras.len(), 1);
+        assert_eq!(
+            wi.tuning.loras[0].weight_name.as_deref(),
+            Some("watercolor_v1.safetensors")
+        );
+    }
+
+    // Stack a second LoRA via `+ Add LoRA`!
+    rt.click("wi-lora-add");
+    rt.frame(0.0);
+    assert!(rt.find("wi-lora-card-1").is_some());
+    {
+        let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+        assert_eq!(wi.tuning.loras.len(), 2);
+        assert_eq!(wi.tuning.loras[1].repo_id, "studio/klein9b-filmgrain-lora");
+    }
+
+    // Remove second LoRA cleanly.
+    rt.click("wi-lora-remove-1");
+    rt.frame(0.0);
+    assert!(rt.find("wi-lora-card-1").is_none());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .loras
+            .len(),
+        1
+    );
+}

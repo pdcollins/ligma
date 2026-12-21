@@ -203,7 +203,6 @@ impl State {
         false
     }
 
-    #[allow(dead_code)]
     pub(crate) fn open_hf_lora_browser_for_model(
         &mut self,
         adapter: crate::project::ModelAdapter,

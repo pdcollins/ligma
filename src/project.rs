@@ -1321,7 +1321,6 @@ pub struct LoraConfig {
 }
 
 impl LoraConfig {
-    #[allow(dead_code)]
     pub fn new(repo_id: impl Into<String>) -> Self {
         Self {
             repo_id: repo_id.into(),
@@ -1380,7 +1379,6 @@ pub struct ModelTuning {
 impl ModelTuning {
     /// Returns the active list of LoRA attachments, falling back cleanly to legacy
     /// `lora_weights` if `loras` is empty.
-    #[allow(dead_code)]
     pub fn effective_loras(&self) -> Vec<LoraConfig> {
         if !self.loras.is_empty() {
             return self.loras.clone();
