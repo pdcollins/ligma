@@ -566,13 +566,23 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                         .wrap(),
                                 )
                                 .child(
-                                    row().pt(4.0).child(secondary_button(
-                                        "preview-open-system-player-btn",
-                                        "Open in System Player",
-                                        t,
-                                        accent,
-                                        |s| s.open_current_preview_in_system_player(),
-                                    )),
+                                    row()
+                                        .pt(4.0)
+                                        .gap(8.0)
+                                        .child(secondary_button(
+                                            "preview-retry-video-btn",
+                                            "Retry Preview",
+                                            t,
+                                            accent,
+                                            |s| s.retry_current_media_preview(),
+                                        ))
+                                        .child(secondary_button(
+                                            "preview-open-system-player-btn",
+                                            "Open in System Player",
+                                            t,
+                                            accent,
+                                            |s| s.open_current_preview_in_system_player(),
+                                        )),
                                 ),
                         );
                     body_col = body_col.child(card);

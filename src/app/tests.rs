@@ -5351,3 +5351,96 @@ fn per_item_working_queue_separates_in_progress_queued_and_completed_for_lan_and
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn video_preview_recovers_after_rename_toggle_and_retry_button() {
+    use crate::workspace::PreviewContent;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ligma-video-preview-recovery-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "Video Recovery").unwrap();
+    let vid = WorkItem::new_video("vid-1", "Hearth Clip");
+    std::fs::write(dir.join("outputs/hearth.mp4"), b"FAKE-MP4-BYTES").unwrap();
+    handle
+        .project
+        .record_output("outputs/hearth.mp4".to_owned(), 14, vid.clone(), Vec::new());
+    handle.project.work_items.push(vid);
+
+    let mut init = State::default();
+    init.apply_event(AppEvent::ProjectOpened(Ok(handle)));
+    init.preview = PreviewContent::Video {
+        rel_path: "outputs/hearth.mp4".to_owned(),
+        bytes_len: 14,
+    };
+    init.pending_preview_path = Some("outputs/hearth.mp4".to_owned());
+
+    // 1. Renaming a previewed video updates preview path AND triggers a fresh preview reload
+    //    (instead of leaving media_player cleared and stranded on "Video Output Ready").
+    init.begin_rename_output("outputs/hearth.mp4".to_owned());
+    init.rename_output_edit = TextEdit::new("hearth-renamed.mp4");
+    init.commit_rename_output();
+    assert!(
+        matches!(
+            &init.preview,
+            PreviewContent::Video { rel_path, .. } if rel_path == "outputs/hearth-renamed.mp4"
+        ),
+        "preview path should update to renamed video"
+    );
+    assert_eq!(
+        init.pending_preview_path.as_deref(),
+        Some("outputs/hearth-renamed.mp4"),
+        "renaming a previewed video must schedule a fresh player reload for the new path"
+    );
+
+    // 2. Fallback card exposes both Retry Preview and Open in System Player buttons, and
+    //    clicking Retry Preview resets & schedules reload cleanly.
+    init.pending_preview_path = None;
+    let mut rt = Runtime::new(
+        init,
+        view,
+        (1280.0, 900.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("preview-retry-video-btn").is_some());
+    assert!(rt.find("preview-open-system-player-btn").is_some());
+    rt.click("preview-retry-video-btn");
+    assert_eq!(
+        rt.state.pending_preview_path.as_deref(),
+        Some("outputs/hearth-renamed.mp4")
+    );
+
+    // 3. Toggling Preview Off -> selecting another item clears stale Video preview so toggling
+    //    Preview On never flashes a playerless "Video Output Ready" card, and toggling Preview On
+    //    when pending_preview_path is None falls back to reloading the current preview path.
+    rt.state.toggle_preview_enabled();
+    assert!(!rt.state.config.preview_enabled);
+    rt.state.spawn_load_preview("outputs/other.mp4".to_owned());
+    assert!(matches!(rt.state.preview, PreviewContent::Empty));
+    rt.state.toggle_preview_enabled();
+    assert!(rt.state.config.preview_enabled);
+    assert_eq!(
+        rt.state.pending_preview_path.as_deref(),
+        Some("outputs/other.mp4")
+    );
+
+    rt.state.pending_preview_path = None;
+    rt.state.preview = PreviewContent::Video {
+        rel_path: "outputs/hearth-renamed.mp4".to_owned(),
+        bytes_len: 14,
+    };
+    rt.state.config.preview_enabled = false;
+    rt.state.toggle_preview_enabled();
+    assert_eq!(
+        rt.state.pending_preview_path.as_deref(),
+        Some("outputs/hearth-renamed.mp4")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

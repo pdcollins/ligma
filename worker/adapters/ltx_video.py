@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -9,7 +10,9 @@ from ..common import (
     CancelledError,
     apply_offload,
     apply_vae_memory_opts,
+    atomic_temp_path,
     configure_torch_runtime,
+    export_to_video_atomic,
     inputs_by_role,
     load_image_or_video_frame,
     maybe_load_lora,
@@ -157,6 +160,7 @@ def run_item(
             sample_rate = getattr(getattr(active_pipe, "vocoder", None), "config", None)
             sr = int(getattr(sample_rate, "output_sampling_rate", 24000))
             if not drop_first:
+                tmp_enc = atomic_temp_path(out_path, "ltx2tmp")
                 try:
                     from diffusers.pipelines.ltx2.export_utils import encode_video
 
@@ -170,11 +174,16 @@ def run_item(
                         fps=float(fps),
                         audio=audio_tensor,
                         audio_sample_rate=sr,
-                        output_path=str(out_path),
+                        output_path=str(tmp_enc),
                     )
+                    os.replace(tmp_enc, out_path)
                     return out_path
                 except Exception:
-                    pass
+                    try:
+                        if tmp_enc.exists():
+                            tmp_enc.unlink()
+                    except OSError:
+                        pass
 
             # Reliable FFmpeg mux fallback (and audio-trimmed path when `drop_first_frame=True`)
             # so synchronized stereo audio is preserved instead of silently dropped.
@@ -207,7 +216,7 @@ def run_item(
                     except OSError:
                         pass
 
-        export_to_video(frames, str(out_path), fps=fps)
+        export_to_video_atomic(frames, out_path, fps=fps)
         return out_path
 
     with torch.inference_mode():
@@ -216,7 +225,7 @@ def run_item(
     frames = [to_uint8_pil(f) for f in raw_frames]
     if tuning.get("drop_first_frame", False) and len(frames) > 1:
         frames = frames[1:]
-    export_to_video(frames, str(out_path), fps=fps)
+    export_to_video_atomic(frames, out_path, fps=fps)
     return out_path
 
 

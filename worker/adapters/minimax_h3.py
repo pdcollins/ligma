@@ -9,6 +9,7 @@ from ..common import (
     CancelledError,
     cleanup_gpu,
     configure_torch_runtime,
+    export_to_video_atomic,
     inputs_by_role,
     load_image_or_video_frame,
     maybe_load_lora,
@@ -271,7 +272,7 @@ def run_item(
                 except OSError:
                     pass
 
-    export_to_video(frames, str(out_path), fps=MINIMAX_H3_FPS)
+    export_to_video_atomic(frames, out_path, fps=MINIMAX_H3_FPS)
     return out_path
 
 

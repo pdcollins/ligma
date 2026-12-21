@@ -10,6 +10,7 @@ from ..common import (
     apply_offload,
     apply_vae_memory_opts,
     configure_torch_runtime,
+    export_to_video_atomic,
     inputs_by_role,
     load_image_or_video_frame,
     maybe_load_lora,
@@ -115,6 +116,5 @@ def run_item(
         frames = frames[1:]
 
     out_path = project_root / str(item["output_path"])
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    export_to_video(frames, str(out_path), fps=fps)
+    export_to_video_atomic(frames, out_path, fps=fps)
     return out_path

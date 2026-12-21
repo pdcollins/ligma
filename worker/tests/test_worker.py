@@ -504,6 +504,57 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertTrue(callable(getattr(fake_tpu, "find_pruneable_heads_and_indices", None)))
             self.assertTrue(callable(getattr(fake_tpu, "prune_linear_layer", None)))
 
+    def test_atomic_temp_path_and_video_export_cleanup(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import types
+        from unittest.mock import patch
+        from worker.common import atomic_temp_path, export_to_video_atomic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "outputs" / "clip.mp4"
+            tmp_p = atomic_temp_path(out, "vidtmp")
+            self.assertTrue(tmp_p.name.startswith(".clip.vidtmp."))
+            self.assertEqual(tmp_p.suffix, ".mp4")
+            self.assertEqual(tmp_p.parent, out.parent)
+
+            seen_paths: list[Path] = []
+
+            def fake_export(frames, output_video_path, fps=16):
+                p = Path(output_video_path)
+                seen_paths.append(p)
+                # Final path must not exist yet during write!
+                self.assertNotEqual(p, out)
+                p.write_bytes(b"FAKE-MP4-COMPLETE")
+
+            fake_utils = types.SimpleNamespace(export_to_video=fake_export)
+            fake_diffusers = types.SimpleNamespace(utils=fake_utils)
+            with patch.dict(
+                sys.modules,
+                {"diffusers": fake_diffusers, "diffusers.utils": fake_utils},
+            ):
+                res = export_to_video_atomic([], out, fps=24)
+            self.assertEqual(res, out)
+            self.assertEqual(out.read_bytes(), b"FAKE-MP4-COMPLETE")
+            self.assertFalse(seen_paths[0].exists())
+
+            # Failure cleans up temp file and leaves prior good output untouched.
+            def failing_export(frames, output_video_path, fps=16):
+                Path(output_video_path).write_bytes(b"PARTIAL")
+                raise RuntimeError("encoder boom")
+
+            fake_utils_fail = types.SimpleNamespace(export_to_video=failing_export)
+            fake_diffusers_fail = types.SimpleNamespace(utils=fake_utils_fail)
+            with patch.dict(
+                sys.modules,
+                {"diffusers": fake_diffusers_fail, "diffusers.utils": fake_utils_fail},
+            ):
+                with self.assertRaises(RuntimeError):
+                    export_to_video_atomic([], out, fps=24)
+            self.assertEqual(out.read_bytes(), b"FAKE-MP4-COMPLETE")
+            leftovers = [p for p in out.parent.iterdir() if p.name.startswith(".clip.vidtmp.")]
+            self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

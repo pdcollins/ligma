@@ -1222,7 +1222,8 @@ impl State {
             self.spawn_save_config();
         }
         // Release any open media handle first so Windows does not fail with ERROR_SHARING_VIOLATION.
-        if self.media_player_path.as_deref() == Some(rel_path.as_str()) {
+        let was_previewing_media = self.media_player_path.as_deref() == Some(rel_path.as_str());
+        if was_previewing_media {
             self.clear_media_preview();
         }
         let Some(handle) = self.active_project.as_mut() else {
@@ -1241,6 +1242,9 @@ impl State {
             && let Err(err) = std::fs::remove_file(&abs)
         {
             self.status_text = format!("Failed to delete output {rel_path}: {err}");
+            if was_previewing_media {
+                self.spawn_load_preview(rel_path);
+            }
             return;
         }
         // Remove matching OutputRecord(s) from history; provenance GC keeps any blobs still
@@ -1294,7 +1298,8 @@ impl State {
             self.config.confirm_delete_asset = false;
             self.spawn_save_config();
         }
-        if self.media_player_path.as_deref() == Some(rel_path.as_str()) {
+        let was_previewing_media = self.media_player_path.as_deref() == Some(rel_path.as_str());
+        if was_previewing_media {
             self.clear_media_preview();
         }
         let Some(handle) = self.active_project.as_mut() else {
@@ -1312,6 +1317,9 @@ impl State {
             && let Err(err) = std::fs::remove_file(&abs)
         {
             self.status_text = format!("Failed to delete asset {rel_path}: {err}");
+            if was_previewing_media {
+                self.spawn_load_preview(rel_path);
+            }
             return;
         }
         self.preview_image_lru.retain(|e| e.abs_path != abs);
@@ -1606,7 +1614,8 @@ impl State {
             return;
         }
         // Release active media player handle before renaming on disk (required on Windows).
-        if self.media_player_path.as_deref() == Some(old_rel.as_str()) {
+        let was_previewing_media = self.media_player_path.as_deref() == Some(old_rel.as_str());
+        if was_previewing_media {
             self.clear_media_preview();
         }
         let Some(handle) = self.active_project.as_mut() else {
@@ -1619,6 +1628,9 @@ impl State {
         {
             Ok((old_path, new_path)) => {
                 if old_path == new_path {
+                    if was_previewing_media {
+                        self.spawn_load_preview(old_path);
+                    }
                     return;
                 }
                 let old_abs = root.join(&old_path);
@@ -1626,19 +1638,27 @@ impl State {
                 if self.tree_selection == TreeSelection::OutputFile(old_path.clone()) {
                     self.tree_selection = TreeSelection::OutputFile(new_path.clone());
                 }
+                if self.pending_preview_path.as_deref() == Some(old_path.as_str()) {
+                    self.pending_preview_path = Some(new_path.clone());
+                }
+                let mut reload_renamed_media = was_previewing_media;
                 match &mut self.preview {
-                    PreviewContent::Image { rel_path, .. }
-                    | PreviewContent::Video { rel_path, .. }
-                    | PreviewContent::Audio { rel_path, .. }
-                    | PreviewContent::Missing(rel_path)
+                    PreviewContent::Image { rel_path, .. } | PreviewContent::Missing(rel_path)
                         if *rel_path == old_path =>
                     {
                         *rel_path = new_path.clone();
-                        if self.media_player_path.as_deref() == Some(old_path.as_str()) {
-                            self.media_player_path = Some(new_path.clone());
-                        }
+                    }
+                    PreviewContent::Video { rel_path, .. }
+                    | PreviewContent::Audio { rel_path, .. }
+                        if *rel_path == old_path =>
+                    {
+                        *rel_path = new_path.clone();
+                        reload_renamed_media = true;
                     }
                     _ => {}
+                }
+                if reload_renamed_media {
+                    self.spawn_load_preview(new_path.clone());
                 }
                 self.status_text = format!("Renamed output to {new_path}");
                 self.sync_json_editor_from_selection();
@@ -1647,6 +1667,9 @@ impl State {
                 self.spawn_scan_project_files();
             }
             Err(err) => {
+                if was_previewing_media {
+                    self.spawn_load_preview(old_rel);
+                }
                 self.notice_modal = Some(("Naming Conflict".to_owned(), err.clone()));
                 self.status_text = format!("Rename output failed: {err}");
             }
@@ -1834,7 +1857,17 @@ impl State {
         self.config.preview_enabled = !self.config.preview_enabled;
         if self.config.preview_enabled {
             self.status_text = "Previews enabled".to_owned();
-            if let Some(rel) = self.pending_preview_path.clone() {
+            let reload_rel = self
+                .pending_preview_path
+                .clone()
+                .or_else(|| match &self.preview {
+                    PreviewContent::Image { rel_path, .. }
+                    | PreviewContent::Video { rel_path, .. }
+                    | PreviewContent::Audio { rel_path, .. }
+                    | PreviewContent::Missing(rel_path) => Some(rel_path.clone()),
+                    _ => None,
+                });
+            if let Some(rel) = reload_rel {
                 self.spawn_load_preview(rel);
             }
         } else {

@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rune::{Image, Player, PlayerState};
 
@@ -83,6 +83,9 @@ impl State {
         self.pending_preview_path = Some(rel_path.clone());
         if !self.config.preview_enabled {
             self.clear_media_preview();
+            if !matches!(self.preview, PreviewContent::Report(_)) {
+                self.preview = PreviewContent::Empty;
+            }
             return;
         }
         let Some(handle) = self.active_project.clone() else {
@@ -180,6 +183,8 @@ impl State {
         }
         self.media_player_path = None;
         self.media_player_last_mtime = 0;
+        self.media_player_retry_count = 0;
+        self.media_player_retry_at = None;
         self.media_scrubbing_frac = None;
         self.media_poll_accum_s = 0.0;
     }
@@ -191,13 +196,25 @@ impl State {
         mtime_nanos: u128,
         is_audio_only: bool,
     ) {
-        if self.media_player_path.as_deref() == Some(rel_path.as_str())
-            && self.media_player_last_mtime == mtime_nanos
-            && self.media_player.is_some()
+        let same_media = self.media_player_path.as_deref() == Some(rel_path.as_str())
+            && self.media_player_last_mtime == mtime_nanos;
+        // Never reuse a `Failed` player instance — transient backend or mid-write errors must
+        // always allow a clean retry when re-selected or auto-retried.
+        if same_media
+            && self
+                .media_player
+                .as_ref()
+                .is_some_and(|p| !matches!(p.state(), PlayerState::Failed(_)))
         {
             return;
         }
+        let preserved_retry_count = if same_media {
+            self.media_player_retry_count
+        } else {
+            0
+        };
         self.clear_media_preview();
+        self.media_player_retry_count = preserved_retry_count;
 
         let player = if is_audio_only {
             Player::audio(abs_path)
@@ -222,6 +239,19 @@ impl State {
         self.media_player_path = Some(rel_path);
         self.media_player_last_mtime = mtime_nanos;
         self.media_player = Some(player);
+    }
+
+    pub(crate) fn retry_current_media_preview(&mut self) {
+        let rel = match &self.preview {
+            PreviewContent::Video { rel_path, .. } | PreviewContent::Audio { rel_path, .. } => {
+                Some(rel_path.clone())
+            }
+            _ => None,
+        };
+        if let Some(rel_path) = rel {
+            self.clear_media_preview();
+            self.spawn_load_preview(rel_path);
+        }
     }
 
     pub(crate) fn toggle_media_playback(&mut self) {
@@ -310,17 +340,68 @@ impl State {
     }
 
     /// Keeps `poll` idle-quiet when paused/stopped, waking ~20 Hz only while actively playing
-    /// or finishing an async seek so the scrub bar and timestamp update smoothly.
+    /// or finishing an async seek so the scrub bar and timestamp update smoothly. Also
+    /// self-heals a missing player for an active video preview and performs one automatic
+    /// delayed retry on transient `PlayerState::Failed` errors.
     pub(crate) fn poll_media_player(&mut self, dt: f64) -> bool {
-        let Some(player) = self.media_player.as_ref() else {
-            return false;
-        };
         if !self.config.preview_enabled {
-            if player.is_playing() {
+            if let Some(player) = self.media_player.as_ref()
+                && player.is_playing()
+            {
                 player.pause();
             }
             return false;
         }
+
+        // Self-heal any state where `PreviewContent::Video` is active without a matching `Player`
+        // (unless headless or an async `spawn_load_preview` for that exact path is already in flight).
+        if !rune::is_headless()
+            && self.waker.is_some()
+            && let PreviewContent::Video { rel_path, .. } = &self.preview
+        {
+            let needs_player = self.media_player.is_none()
+                || self.media_player_path.as_deref() != Some(rel_path.as_str());
+            let already_loading = self.pending_preview_path.as_deref() == Some(rel_path.as_str());
+            if needs_player && !already_loading {
+                let rel = rel_path.clone();
+                self.spawn_load_preview(rel);
+                return true;
+            }
+        }
+
+        let Some(player) = self.media_player.as_ref() else {
+            return false;
+        };
+
+        // One automatic delayed retry (~250ms) when the native media backend hits a transient
+        // decode/session-allocation failure.
+        if !rune::is_headless()
+            && matches!(player.state(), PlayerState::Failed(_))
+            && self.media_player_retry_count == 0
+        {
+            match self.media_player_retry_at {
+                None => {
+                    self.media_player_retry_at = Some(Instant::now() + Duration::from_millis(250));
+                    if let Some(waker) = self.waker.clone() {
+                        let _ = rune::task::spawn("media-retry-wake", move || {
+                            std::thread::sleep(Duration::from_millis(260));
+                            waker();
+                        });
+                    }
+                    return false;
+                }
+                Some(deadline) if Instant::now() >= deadline => {
+                    self.media_player_retry_count = 1;
+                    self.media_player_retry_at = None;
+                    if let Some(rel) = self.media_player_path.clone() {
+                        self.spawn_load_preview(rel);
+                        return true;
+                    }
+                }
+                Some(_) => return false,
+            }
+        }
+
         if !player.is_playing() && !player.is_seeking() {
             self.media_poll_accum_s = 0.0;
             return false;

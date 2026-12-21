@@ -825,6 +825,34 @@ def build_mux_command(
     return cmd
 
 
+def atomic_temp_path(out_path: Path, tag: str = "tmp") -> Path:
+    """Returns a sibling hidden temporary file path preserving `out_path`'s suffix so
+    video encoders/FFmpeg infer the right container format while keeping the final path
+    invisible until atomically published via `os.replace`."""
+    suffix = out_path.suffix or ".mp4"
+    return out_path.with_name(f".{out_path.stem}.{tag}.{os.getpid()}{suffix}")
+
+
+def export_to_video_atomic(frames: list[Any], out_path: Path, fps: float | int) -> Path:
+    """Writes video frames to a hidden sibling temp file and atomically replaces `out_path`
+    so the UI can never open a partially-written MP4 missing its trailing `moov` atom."""
+    from diffusers.utils import export_to_video
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = atomic_temp_path(out_path, "vidtmp")
+    try:
+        export_to_video(frames, str(tmp_path), fps=fps)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return out_path
+
+
 def mux_video_and_audio(
     video_path: Path,
     audio_path: Path,
@@ -833,23 +861,34 @@ def mux_video_and_audio(
     gain_db: float = 0.0,
     video_has_audio: bool = False,
 ) -> Path:
-    """Merges `video_path` and `audio_path` into `out_path` via FFmpeg without re-encoding video."""
+    """Merges `video_path` and `audio_path` into `out_path` via FFmpeg atomically without
+    re-encoding video."""
     import subprocess
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = resolve_ffmpeg_bin()
+    tmp_out = atomic_temp_path(out_path, "muxtmp")
     cmd = build_mux_command(
         ffmpeg_bin=ffmpeg_bin,
         video_path=video_path,
         audio_path=audio_path,
-        out_path=out_path,
+        out_path=tmp_out,
         mix_mode=mix_mode,
         gain_db=gain_db,
         video_has_audio=video_has_audio,
     )
-    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"ffmpeg audio/video merge failed (exit {proc.returncode}): {proc.stderr.strip()}"
-        )
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg audio/video merge failed (exit {proc.returncode}): {proc.stderr.strip()}"
+            )
+        os.replace(tmp_out, out_path)
+    except Exception:
+        try:
+            if tmp_out.exists():
+                tmp_out.unlink()
+        except OSError:
+            pass
+        raise
     return out_path
