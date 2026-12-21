@@ -1,6 +1,7 @@
 //! Hugging Face Hub model search (autocomplete) and cancellable background downloads
 //! into the local HF cache directory. Always call network/disk functions off the UI thread.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
@@ -40,7 +41,8 @@ impl HubModelResult {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DownloadSelection {
     /// Download all files in the repository.
     FullRepo,
@@ -48,9 +50,52 @@ pub enum DownloadSelection {
     Files {
         variant_label: String,
         files: Vec<String>,
+        #[serde(default)]
         exclude_globs: Vec<String>,
+        #[serde(default)]
         total_bytes: Option<u64>,
     },
+}
+
+/// Filename written inside `models--<org>--<repo>/` while a download is in progress so
+/// restarting the app still knows which exact variant to resume instead of falling back to FullRepo.
+pub const PENDING_DOWNLOAD_FILE: &str = ".ligma-download.json";
+
+pub fn save_pending_download_selection(
+    hf_home: &Path,
+    repo_id: &str,
+    selection: &DownloadSelection,
+) {
+    let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
+    let model_dir = hf_home.join("hub").join(cache_dir_name);
+    if fs::create_dir_all(&model_dir).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(selection) {
+        let _ = fs::write(model_dir.join(PENDING_DOWNLOAD_FILE), json);
+    }
+}
+
+pub fn load_pending_download_selection(model_dir: &Path) -> Option<DownloadSelection> {
+    let raw = fs::read_to_string(model_dir.join(PENDING_DOWNLOAD_FILE)).ok()?;
+    let sel: DownloadSelection = serde_json::from_str(&raw).ok()?;
+    if let DownloadSelection::Files { ref files, .. } = sel
+        && files
+            .iter()
+            .any(|f| crate::bundle::validate_bundle_rel_path(f).is_err())
+    {
+        return None;
+    }
+    Some(sel)
+}
+
+pub fn clear_pending_download_selection(hf_home: &Path, repo_id: &str) {
+    let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
+    let path = hf_home
+        .join("hub")
+        .join(cache_dir_name)
+        .join(PENDING_DOWNLOAD_FILE);
+    let _ = fs::remove_file(path);
 }
 
 impl DownloadSelection {
@@ -849,6 +894,7 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err(HubError::Cancelled);
     }
+    save_pending_download_selection(&hf_home, repo_id, selection);
 
     let can_use_cli = match selection {
         DownloadSelection::FullRepo => true,
@@ -882,6 +928,7 @@ where
         download_via_http(repo_id, selection, &hf_home, token, cancel, on_progress)
     };
     if res.is_ok() {
+        clear_pending_download_selection(&hf_home, repo_id);
         let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
         let blobs_dir = hf_home.join("hub").join(cache_dir_name).join("blobs");
         cache::prune_superseded_incomplete_blobs(&blobs_dir);

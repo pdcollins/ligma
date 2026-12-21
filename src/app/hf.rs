@@ -337,6 +337,103 @@ impl State {
         self.spawn_hf_download_selection(repo_id, selection);
     }
 
+    /// Safely resumes an incomplete cached model without ever blindly falling back to a full-repo
+    /// download on a multi-variant / GGUF repository.
+    pub(crate) fn resume_hf_download(&mut self, repo_id: String) {
+        if let Some(sel) = self.hf_last_download_selection.get(&repo_id).cloned() {
+            self.spawn_hf_download_selection(repo_id, sel);
+            return;
+        }
+        if let Some(cached) = self.cached_model_for(&repo_id).cloned() {
+            if let Some(sel) = cached.pending_download_selection {
+                self.spawn_hf_download_selection(repo_id, sel);
+                return;
+            }
+            if let Some(inc_var) = cached.gguf_variants.iter().find(|v| v.incomplete)
+                && let Some(all_shards) =
+                    crate::hf::variants::reconstruct_gguf_shard_paths(&inc_var.primary_file)
+            {
+                let sel = DownloadSelection::Files {
+                    variant_label: inc_var.label.clone(),
+                    files: all_shards,
+                    exclude_globs: Vec::new(),
+                    total_bytes: None,
+                };
+                self.spawn_hf_download_selection(repo_id, sel);
+                return;
+            }
+            let is_gguf = repo_id.to_ascii_lowercase().contains("gguf")
+                || !cached.gguf_variants.is_empty()
+                || !cached.gguf_files.is_empty()
+                || cached.category == crate::hf::cache::ModelCategory::LocalInference;
+            if is_gguf {
+                self.inspect_cached_hf_repo_variants(repo_id.clone());
+                self.status_text = format!(
+                    "Select which quantization of {repo_id} to resume (or clean partial blobs)"
+                );
+                return;
+            }
+        }
+        self.spawn_hf_download_selection(repo_id, DownloadSelection::FullRepo);
+    }
+
+    /// Resumes a specific incomplete sharded GGUF variant by reconstructing its full shard list.
+    pub(crate) fn resume_hf_gguf_variant(
+        &mut self,
+        repo_id: String,
+        variant_label: String,
+        sample_file: String,
+    ) {
+        if let Some(all_shards) = crate::hf::variants::reconstruct_gguf_shard_paths(&sample_file) {
+            let sel = DownloadSelection::Files {
+                variant_label,
+                files: all_shards,
+                exclude_globs: Vec::new(),
+                total_bytes: None,
+            };
+            self.spawn_hf_download_selection(repo_id, sel);
+        } else {
+            self.inspect_cached_hf_repo_variants(repo_id);
+        }
+    }
+
+    pub(crate) fn spawn_clean_hf_incomplete_blobs(&mut self, model: CachedModel) {
+        let repo_id = model.repo_id.clone();
+        self.status_text = format!("Cleaning partial download blobs for {repo_id}...");
+        let Some(waker) = self.waker.clone() else {
+            if let Some(m) = self
+                .hf_cached_models
+                .iter_mut()
+                .find(|m| m.repo_id == repo_id)
+            {
+                let freed = m.incomplete_bytes;
+                let removed = m.incomplete_blob_count;
+                m.size_bytes = m.size_bytes.saturating_sub(freed);
+                m.incomplete_bytes = 0;
+                m.incomplete_blob_count = 0;
+                m.pending_download_selection = None;
+                m.incomplete = m.gguf_variants.iter().any(|v| v.incomplete);
+                self.status_text = format!(
+                    "Cleaned {removed} partial file(s) ({}) from {repo_id}",
+                    cache::format_bytes(freed)
+                );
+            }
+            return;
+        };
+        let hub_dir = cache::resolve_hf_hub_dir(self.config.hf_cache_dir.as_deref());
+        let model_path = model.path;
+        let tx = self.event_tx.clone();
+        let _ = rune::task::spawn("hf-clean-incomplete", move || {
+            let res =
+                cache::clean_incomplete_blobs(&hub_dir, &model_path).map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::HfIncompleteCleaned {
+                repo_id,
+                result: res,
+            });
+            waker();
+        });
+    }
+
     pub(crate) fn spawn_hf_download_selection(
         &mut self,
         repo_id: String,

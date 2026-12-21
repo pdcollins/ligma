@@ -2053,8 +2053,9 @@ fn hf_category_group(
             let repo_for_resume = model.repo_id.clone();
             let unsupported = !model.supported;
             let incomplete = model.incomplete;
-            let has_gguf_details =
-                !model.gguf_variants.is_empty() || !model.mmproj_files.is_empty();
+            let has_gguf_details = !model.gguf_variants.is_empty()
+                || !model.mmproj_files.is_empty()
+                || model.incomplete_bytes > 0;
             let cached_expanded =
                 has_gguf_details && s.hf_expanded_cached_repos.contains(&model.repo_id);
 
@@ -2158,7 +2159,7 @@ fn hf_category_group(
                         .fill(warn_color.alpha(0.22))
                         .hover_fill(warn_color.alpha(0.35))
                         .on_press(move |s: &mut State| {
-                            s.spawn_hf_download(repo_for_resume.clone());
+                            s.resume_hf_download(repo_for_resume.clone());
                         })
                         .child(
                             text("Incomplete · Resume")
@@ -2188,7 +2189,7 @@ fn hf_category_group(
                         .fill(accent.alpha(0.16))
                         .child(text(badge).font(type_::MONO_CAPTION).color(accent)),
                 );
-            } else if has_gguf_details && !cached_expanded {
+            } else if has_gguf_details && !cached_expanded && !model.gguf_variants.is_empty() {
                 let badge = if model.gguf_variants.len() == 1 {
                     model.gguf_variants[0].label.clone()
                 } else {
@@ -2213,7 +2214,7 @@ fn hf_category_group(
                         s.context_menu = Some(ContextMenuState {
                             target: ContextMenuTarget::HfModel {
                                 repo_id: repo_for_ctx.clone(),
-                                cached_model: Some(model_for_ctx.clone()),
+                                cached_model: Some(Box::new(model_for_ctx.clone())),
                             },
                             x: pos.x,
                             y: pos.y,
@@ -2282,11 +2283,40 @@ fn hf_category_group(
                             .truncate(),
                     );
                     if v.incomplete {
-                        left = left.child(
-                            text("missing shards")
-                                .font(type_::MONO_CAPTION)
-                                .color(warn_color),
-                        );
+                        let repo_var_resume = model.repo_id.clone();
+                        let label_var_resume = v.label.clone();
+                        let file_var_resume = v.primary_file.clone();
+                        left = left.child(tip(
+                            el().key(format!(
+                                "hf-cached-variant-resume-{group_key}-{idx}-{v_idx}"
+                            ))
+                            .role("button")
+                            .label(format!("Resume {} {}", model.repo_id, v.label))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(warn_color.alpha(0.22))
+                            .hover_fill(warn_color.alpha(0.36))
+                            .on_press(move |s: &mut State| {
+                                s.resume_hf_gguf_variant(
+                                    repo_var_resume.clone(),
+                                    label_var_resume.clone(),
+                                    file_var_resume.clone(),
+                                );
+                            })
+                            .child(
+                                text("missing shards · Resume")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(warn_color),
+                            ),
+                            tips,
+                            format!(
+                                "Download only the missing shards for `{}` without pulling other variants",
+                                v.label
+                            ),
+                        ));
                     }
                     sub_col = sub_col.child(
                         row()
@@ -2342,6 +2372,70 @@ fn hf_category_group(
                                 text(cache::format_bytes(mm.size_bytes))
                                     .font(type_::MONO_CAPTION)
                                     .color(t.text_secondary),
+                            ),
+                    );
+                }
+
+                if model.incomplete_bytes > 0 {
+                    let model_for_clean = model.clone();
+                    let count_lbl = if model.incomplete_blob_count == 1 {
+                        "1 file".to_owned()
+                    } else {
+                        format!("{} files", model.incomplete_blob_count)
+                    };
+                    sub_col = sub_col.child(
+                        row()
+                            .key(format!("hf-cached-incomplete-row-{group_key}-{idx}"))
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                text(format!("Partial downloads ({count_lbl})"))
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(warn_color)
+                                    .truncate(),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(
+                                        text(cache::format_bytes(model.incomplete_bytes))
+                                            .font(type_::MONO_CAPTION)
+                                            .color(warn_color),
+                                    )
+                                    .child(tip(
+                                        el().key(format!(
+                                            "hf-cached-clean-incomplete-{group_key}-{idx}"
+                                        ))
+                                        .role("button")
+                                        .label(format!(
+                                            "Clean partial downloads for {}",
+                                            model.repo_id
+                                        ))
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .px(6.0)
+                                        .py(1.0)
+                                        .radius(3.0)
+                                        .fill(danger.alpha(0.18))
+                                        .hover_fill(danger.alpha(0.32))
+                                        .on_press(move |s: &mut State| {
+                                            s.spawn_clean_hf_incomplete_blobs(
+                                                model_for_clean.clone(),
+                                            );
+                                        })
+                                        .child(
+                                            text("Clean")
+                                                .font(type_::MONO_CAPTION)
+                                                .color(danger),
+                                        ),
+                                        tips,
+                                        "Delete temporary/orphaned `.incomplete` files in `blobs/` to reclaim disk space (completed variants and mmproj files are untouched)",
+                                    )),
                             ),
                     );
                 }

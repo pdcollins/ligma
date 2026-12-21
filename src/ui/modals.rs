@@ -1108,7 +1108,7 @@ pub(crate) fn context_menu_overlay(
                     danger.alpha(0.18),
                     move |s| {
                         s.context_menu = None;
-                        s.hf_confirm_delete = Some(model.clone());
+                        s.hf_confirm_delete = Some((*model).clone());
                     },
                 ));
             }

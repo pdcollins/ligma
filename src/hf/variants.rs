@@ -262,6 +262,49 @@ pub fn parse_gguf_shard(file_name: &str) -> Option<(&str, usize, usize)> {
     Some((&stem[..dash_pos], shard_idx, shard_total))
 }
 
+/// Given one shard relative path (e.g. `UD-Q4_K_M/model-UD-Q4_K_M-00002-of-00002.gguf`),
+/// reconstructs all shard relative paths (`00001-of-00002` .. `00002-of-00002`) preserving
+/// the parent folder, zero-padding width, and exact extension casing.
+pub fn reconstruct_gguf_shard_paths(sample_rel_path: &str) -> Option<Vec<String>> {
+    let (parent_dir, file_name) = split_rel_path(sample_rel_path);
+    let len = file_name.len();
+    if len < 5 || !file_name[len - 5..].eq_ignore_ascii_case(".gguf") {
+        return None;
+    }
+    let ext = &file_name[len - 5..];
+    let stem = &file_name[..len - 5];
+    let lower = stem.to_ascii_lowercase();
+    let of_pos = lower.rfind("-of-")?;
+    let of_sep = &stem[of_pos..of_pos + 4];
+    let total_str = &stem[of_pos + 4..];
+    if total_str.is_empty() || total_str.len() > 6 || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let before_of = &stem[..of_pos];
+    let dash_pos = before_of.rfind('-')?;
+    let idx_str = &before_of[dash_pos + 1..];
+    if idx_str.is_empty() || idx_str.len() > 6 || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let total: usize = total_str.parse().ok()?;
+    if total <= 1 || total > 256 {
+        return None;
+    }
+    let width = idx_str.len().max(total_str.len());
+    let base_stem = &stem[..dash_pos];
+    let mut out = Vec::with_capacity(total);
+    for idx in 1..=total {
+        let name = format!("{base_stem}-{idx:0width$}{of_sep}{total:0width$}{ext}");
+        if parent_dir.is_empty() {
+            out.push(name);
+        } else {
+            out.push(format!("{parent_dir}/{name}"));
+        }
+    }
+    Some(out)
+}
+
 /// Splits a relative repo path into `(parent_dir, file_name)`.
 fn split_rel_path(rel_path: &str) -> (&str, &str) {
     match rel_path.rsplit_once('/') {
@@ -1063,6 +1106,14 @@ mod tests {
         );
         assert_eq!(parse_gguf_shard("Qwen3-8B-Q4_K_M.gguf"), None);
         assert_eq!(parse_gguf_shard("not-a-gguf.safetensors"), None);
+        assert_eq!(
+            reconstruct_gguf_shard_paths("UD-Q4_K_M/Huihui-Qwen4-UD-Q4_K_M-00002-of-00002.gguf"),
+            Some(vec![
+                "UD-Q4_K_M/Huihui-Qwen4-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
+                "UD-Q4_K_M/Huihui-Qwen4-UD-Q4_K_M-00002-of-00002.gguf".to_owned(),
+            ])
+        );
+        assert_eq!(reconstruct_gguf_shard_paths("Qwen3-8B-Q4_K_M.gguf"), None);
     }
 
     #[test]

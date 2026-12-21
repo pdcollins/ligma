@@ -22,7 +22,7 @@ Shipped pure-Rust Hugging Face subsystem (`src/hf/{auth.rs, cache.rs, hub.rs, su
   3. Falls through to strict `models::detect_supported_repo_id()` (GGUF diffusion, V2A Foley, `ModularPipeline` like `MiniMax-H3`, custom subclasses).
   4. Non-empty `.gguf` files → `ModelCategory::LocalInference` (`llama-server`).
 - **Multi-capability models:** `supported_categories` populates `[VideoGeneration, AudioGeneration]` for `MiniMax-H3` and `LTX-2.x` (`Vid+Aud` badge).
-- **Incomplete download detection:** Detects unresolved `.incomplete` blobs (ignoring superseded ones whose completed blob exists) and missing weight shards (`incomplete: true`), showing an `Incomplete · Resume` action and pruning stale `.incomplete` files on completion.
+- **Incomplete download detection & safe resume:** Detects unresolved `.incomplete` blobs (ignoring superseded ones whose completed blob exists, reporting `incomplete_bytes` and `incomplete_blob_count` with a one-click `clean_incomplete_blobs()` action) and missing weight shards (`incomplete: true`), persists the active `DownloadSelection` in `.ligma-download.json` across restarts, and reconstructs missing GGUF shard paths so **Incomplete · Resume** never falls back to a full-repo download on multi-variant GGUF repositories.
 
 ## Hub Search, Variant Inspection, Downloads & Suggested Models (`src/hf/hub.rs`, `src/hf/variants.rs`, `src/hf/suggested.rs`)
 

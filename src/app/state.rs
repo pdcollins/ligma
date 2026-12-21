@@ -163,6 +163,10 @@ pub(crate) enum AppEvent {
         variant_label: String,
         result: Result<bool, String>,
     },
+    HfIncompleteCleaned {
+        repo_id: String,
+        result: Result<(usize, u64), String>,
+    },
     HfManifestFetched {
         repo_id: String,
         result: Result<RepoManifest, String>,
@@ -396,7 +400,7 @@ pub(crate) enum ContextMenuTarget {
     },
     HfModel {
         repo_id: String,
-        cached_model: Option<CachedModel>,
+        cached_model: Option<Box<CachedModel>>,
     },
     ErrorReport {
         work_item_id: String,

@@ -859,6 +859,24 @@ impl State {
                     format!("Delete variant failed ({repo_id} · {variant_label}): {err}");
                 true
             }
+            AppEvent::HfIncompleteCleaned {
+                repo_id,
+                result: Ok((removed, freed)),
+            } => {
+                self.status_text = format!(
+                    "Cleaned {removed} partial blob(s) ({}) from {repo_id}",
+                    crate::hf::cache::format_bytes(freed)
+                );
+                self.spawn_scan_hf_cache();
+                true
+            }
+            AppEvent::HfIncompleteCleaned {
+                repo_id,
+                result: Err(err),
+            } => {
+                self.status_text = format!("Clean partial blobs failed ({repo_id}): {err}");
+                true
+            }
             AppEvent::HfManifestFetched { repo_id, result } => {
                 match result {
                     Ok(manifest) => {

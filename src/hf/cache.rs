@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::hf::auth::default_hf_home;
+use crate::hf::hub::{self, DownloadSelection};
 use crate::project::ModelAdapter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -97,6 +98,15 @@ pub struct CachedModel {
     /// True when unresolved `.incomplete` blobs or missing sharded weights were detected in this cache entry.
     #[serde(default)]
     pub incomplete: bool,
+    /// Total bytes occupied by unresolved `.incomplete` partial download blobs in `blobs/`.
+    #[serde(default)]
+    pub incomplete_bytes: u64,
+    /// Number of unresolved `.incomplete` partial download files in `blobs/`.
+    #[serde(default)]
+    pub incomplete_blob_count: usize,
+    /// Persisted download selection (`.ligma-download.json`) from an interrupted download, if any.
+    #[serde(default)]
+    pub pending_download_selection: Option<DownloadSelection>,
 }
 
 impl CachedModel {
@@ -415,8 +425,10 @@ pub fn scan_hf_cache(
 
         let snapshots_dir = path.join("snapshots");
         let (snapshot_count, snapshot_files, gguf_files, meta) = inspect_snapshots(&snapshots_dir);
-        let has_incomplete_blobs = has_incomplete_blob_files(&path.join("blobs"));
-        let incomplete = has_incomplete_blobs || meta.missing_weights;
+        let (incomplete_blob_count, incomplete_bytes) =
+            inspect_incomplete_blobs(&path.join("blobs"));
+        let incomplete = incomplete_blob_count > 0 || meta.missing_weights;
+        let pending_download_selection = hub::load_pending_download_selection(&path);
 
         let (_, size_bytes) = collect_model_files(&path);
 
@@ -452,6 +464,9 @@ pub fn scan_hf_cache(
             detected_adapter,
             supported_categories,
             incomplete,
+            incomplete_bytes,
+            incomplete_blob_count,
+            pending_download_selection,
         });
     }
 
@@ -621,16 +636,59 @@ pub fn delete_cached_gguf_variant(
     Ok(false)
 }
 
-/// Returns `true` only when `blobs_dir` contains a `.incomplete` blob whose finished `<etag>`
+/// Removes all `*.incomplete` temporary partial download blobs inside `model_path/blobs/`
+/// (plus any stale `.ligma-download.json` tracker) to reclaim disk space from cancelled or
+/// interrupted downloads. Completed snapshots and blobs are never touched.
+/// Returns `(removed_file_count, freed_bytes)`.
+pub fn clean_incomplete_blobs(
+    hub_dir: &Path,
+    model_path: &Path,
+) -> Result<(usize, u64), CacheError> {
+    let hub_canon = fs::canonicalize(hub_dir)?;
+    let model_canon = fs::canonicalize(model_path)?;
+    let is_direct_child = model_canon.parent() == Some(hub_canon.as_path());
+    let has_models_prefix = model_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("models--"));
+    if !is_direct_child || !has_models_prefix {
+        return Err(CacheError(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to modify path outside Hugging Face hub cache",
+        )));
+    }
+
+    let blobs_dir = model_canon.join("blobs");
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    if let Ok(entries) = fs::read_dir(&blobs_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s.ends_with(".incomplete")
+            {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                    freed = freed.saturating_add(sz);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(model_canon.join(hub::PENDING_DOWNLOAD_FILE));
+    Ok((removed, freed))
+}
+
+/// Returns `(unresolved_count, unresolved_bytes)` for `.incomplete` blobs whose finished `<etag>`
 /// file does NOT exist yet. Interrupted `huggingface_hub` attempts leave behind stale
 /// `<etag>.<rand>.incomplete` files even after a subsequent run completes `<etag>` — those
 /// superseded temp files must NOT falsely mark a working model as incomplete.
-fn has_incomplete_blob_files(blobs_dir: &Path) -> bool {
+fn inspect_incomplete_blobs(blobs_dir: &Path) -> (usize, u64) {
     let Ok(entries) = fs::read_dir(blobs_dir) else {
-        return false;
+        return (0, 0);
     };
     let mut completed = HashSet::<String>::new();
-    let mut incomplete_etags = Vec::<String>::new();
+    let mut incomplete_entries = Vec::<(String, u64)>::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else {
@@ -639,15 +697,22 @@ fn has_incomplete_blob_files(blobs_dir: &Path) -> bool {
         if let Some(prefix) = s.strip_suffix(".incomplete") {
             let etag = prefix.split('.').next().unwrap_or(prefix);
             if !etag.is_empty() {
-                incomplete_etags.push(etag.to_owned());
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                incomplete_entries.push((etag.to_owned(), sz));
             }
         } else if !s.ends_with(".lock") {
             completed.insert(s.to_owned());
         }
     }
-    incomplete_etags
-        .into_iter()
-        .any(|etag| !completed.contains(&etag))
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for (etag, sz) in incomplete_entries {
+        if !completed.contains(&etag) {
+            count += 1;
+            bytes = bytes.saturating_add(sz);
+        }
+    }
+    (count, bytes)
 }
 
 /// Removes stale `<etag>.*.incomplete` files inside `blobs_dir` whose completed `<etag>` blob
@@ -1644,6 +1709,63 @@ mod tests {
         let removed_all = delete_cached_gguf_variant(&hub, &model_dir, &all_remaining).unwrap();
         assert!(removed_all);
         assert!(!model_dir.exists());
+
+        let _ = fs::remove_dir_all(&hub);
+    }
+
+    #[test]
+    fn tracks_incomplete_blob_bytes_persisted_selection_and_cleans_partial_blobs() {
+        let hub = temp_hub("incomplete-clean");
+        let model_dir = hub.join("models--huihui-ai--Huihui-Qwen4-35B-A3B-abliterated-GGUF");
+        let blobs = model_dir.join("blobs");
+        let snap = model_dir.join("snapshots").join("rev1");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        fs::write(
+            snap.join("model-UD-Q4_K_M-00002-of-00002.gguf"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+        fs::write(blobs.join("partial1.abc.incomplete"), vec![2u8; 8192]).unwrap();
+        fs::write(blobs.join("partial2.def.incomplete"), vec![3u8; 2048]).unwrap();
+
+        let sel = DownloadSelection::Files {
+            variant_label: "UD-Q4_K_M".to_owned(),
+            files: vec![
+                "model-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
+                "model-UD-Q4_K_M-00002-of-00002.gguf".to_owned(),
+            ],
+            exclude_globs: Vec::new(),
+            total_bytes: Some(12_288),
+        };
+        // Persist `.ligma-download.json` directly into `model_dir` (since temp_hub is our hub root).
+        fs::write(
+            model_dir.join(hub::PENDING_DOWNLOAD_FILE),
+            serde_json::to_string_pretty(&sel).unwrap(),
+        )
+        .unwrap();
+
+        let models = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        assert!(m.incomplete);
+        assert_eq!(m.incomplete_blob_count, 2);
+        assert_eq!(m.incomplete_bytes, 10_240);
+        assert_eq!(m.pending_download_selection.as_ref(), Some(&sel));
+
+        // Cleaning partial blobs removes `.incomplete` files & tracker without touching snapshots.
+        let (removed, freed) = clean_incomplete_blobs(&hub, &model_dir).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(freed, 10_240);
+        assert!(snap.join("model-UD-Q4_K_M-00002-of-00002.gguf").exists());
+
+        let models2 = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        assert_eq!(models2[0].incomplete_blob_count, 0);
+        assert_eq!(models2[0].incomplete_bytes, 0);
+        assert!(models2[0].pending_download_selection.is_none());
+        // Still flagged incomplete because shard 1 of 2 is missing!
+        assert!(models2[0].incomplete);
 
         let _ = fs::remove_dir_all(&hub);
     }

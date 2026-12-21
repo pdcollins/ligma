@@ -258,6 +258,9 @@ fn hf_menu_toggles_and_clears_token_on_submit() {
                 detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
                 supported_categories: Vec::new(),
                 incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
             }])))
     );
     let (hx, hy) = rt.find("menu-hf").unwrap();
@@ -474,6 +477,9 @@ fn hf_variant_inspector_filters_mmproj_targeted_download_and_variant_delete_work
             detected_adapter: None,
             supported_categories: vec![ModelCategory::LocalInference],
             incomplete: false,
+            incomplete_bytes: 0,
+            incomplete_blob_count: 0,
+            pending_download_selection: None,
         }],
         ..State::default()
     };
@@ -537,6 +543,89 @@ fn hf_variant_inspector_filters_mmproj_targeted_download_and_variant_delete_work
 }
 
 #[test]
+fn hf_incomplete_gguf_resume_never_falls_back_to_full_repo_and_cleans_partial_blobs() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let repo_id = "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF";
+    let init = State {
+        active_menu: Some(MenuTab::HuggingFace),
+        drawer_width: 440.0,
+        hf_cached_models: vec![CachedModel {
+            repo_id: repo_id.to_owned(),
+            category: ModelCategory::LocalInference,
+            size_bytes: 30 * GIB,
+            snapshot_count: 1,
+            path: PathBuf::from("/tmp/huihui-partial"),
+            gguf_files: Vec::new(),
+            gguf_variants: vec![crate::hf::cache::CachedGgufVariant {
+                label: "UD-Q4_K_M".to_owned(),
+                primary_file: "UD-Q4_K_M/model-UD-Q4_K_M-00002-of-00002.gguf".to_owned(),
+                files: vec!["UD-Q4_K_M/model-UD-Q4_K_M-00002-of-00002.gguf".to_owned()],
+                size_bytes: 11 * GIB,
+                incomplete: true,
+            }],
+            mmproj_files: vec![crate::hf::cache::CachedFileEntry {
+                path: "mmproj-BF16.gguf".to_owned(),
+                size_bytes: GIB,
+            }],
+            cached_weight_files: vec![
+                "UD-Q4_K_M/model-UD-Q4_K_M-00002-of-00002.gguf".to_owned(),
+                "mmproj-BF16.gguf".to_owned(),
+            ],
+            supported: true,
+            detected_adapter: None,
+            supported_categories: vec![ModelCategory::LocalInference],
+            incomplete: true,
+            incomplete_bytes: 18 * GIB,
+            incomplete_blob_count: 2,
+            pending_download_selection: None,
+        }],
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(
+        init,
+        view,
+        (1280.0, 1200.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // Clicking `Incomplete · Resume` without in-memory or persisted selection MUST reconstruct
+    // only UD-Q4_K_M's shards — NEVER `DownloadSelection::FullRepo`!
+    rt.click("hf-incomplete-hf-cat-local-0");
+    assert!(rt.state.hf_download.is_downloading());
+    assert_eq!(rt.state.hf_download.active_variant(), Some("UD-Q4_K_M"));
+    match rt.state.hf_last_download_selection.get(repo_id).unwrap() {
+        crate::hf::hub::DownloadSelection::Files { files, .. } => {
+            assert_eq!(
+                files,
+                &vec![
+                    "UD-Q4_K_M/model-UD-Q4_K_M-00001-of-00002.gguf".to_owned(),
+                    "UD-Q4_K_M/model-UD-Q4_K_M-00002-of-00002.gguf".to_owned(),
+                ]
+            );
+        }
+        other => panic!("expected targeted shard resume, got {other:?}"),
+    }
+    rt.click("hf-download-cancel");
+
+    // Expand cached repo -> verify partial blobs row & inline variant Resume + Clean button!
+    rt.click("hf-cached-toggle-hf-cat-local-0");
+    assert!(
+        rt.find("hf-cached-variant-resume-hf-cat-local-0-0")
+            .is_some()
+    );
+    assert!(rt.find("hf-cached-incomplete-row-hf-cat-local-0").is_some());
+    rt.click("hf-cached-clean-incomplete-hf-cat-local-0");
+    assert_eq!(rt.state.hf_cached_models[0].incomplete_bytes, 0);
+    assert_eq!(rt.state.hf_cached_models[0].incomplete_blob_count, 0);
+    assert_eq!(rt.state.hf_cached_models[0].size_bytes, 12 * GIB);
+}
+
+#[test]
 fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
     let mut init_state = State::default();
     let handle = ProjectHandle {
@@ -577,6 +666,9 @@ fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
         detected_adapter: Some(ModelAdapter::Flux2KleinKv),
         supported_categories: vec![ModelCategory::ImageGeneration],
         incomplete: false,
+        incomplete_bytes: 0,
+        incomplete_blob_count: 0,
+        pending_download_selection: None,
     });
     let (ix, iy) = rt.find("wi-add-image").unwrap();
     rt.pointer_down(ix, iy);
@@ -1172,6 +1264,9 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
             supported_categories: Vec::new(),
             incomplete: false,
+            incomplete_bytes: 0,
+            incomplete_blob_count: 0,
+            pending_download_selection: None,
         }],
         queue: Vec::new(),
     };
@@ -1873,6 +1968,9 @@ fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
             detected_adapter: None,
             supported_categories: Vec::new(),
             incomplete: false,
+            incomplete_bytes: 0,
+            incomplete_blob_count: 0,
+            pending_download_selection: None,
         }],
         ..State::default()
     };
@@ -1930,6 +2028,9 @@ fn multi_capability_minimax_h3_is_selectable_in_both_video_and_audio_dropdowns()
                 ModelCategory::AudioGeneration,
             ],
             incomplete: false,
+            incomplete_bytes: 0,
+            incomplete_blob_count: 0,
+            pending_download_selection: None,
         }],
         ..State::default()
     };
@@ -2302,6 +2403,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 detected_adapter: Some(ModelAdapter::Wan22),
                 supported_categories: vec![ModelCategory::VideoGeneration],
                 incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
             },
             CachedModel {
                 repo_id: "Lightricks/LTX-Video".to_owned(),
@@ -2317,6 +2421,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 detected_adapter: Some(ModelAdapter::LtxVideo),
                 supported_categories: vec![ModelCategory::VideoGeneration],
                 incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
             },
             CachedModel {
                 repo_id: "cvssp/audioldm2-large".to_owned(),
@@ -2332,6 +2439,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 detected_adapter: Some(ModelAdapter::AudioLdm2),
                 supported_categories: vec![ModelCategory::AudioGeneration],
                 incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
             },
             CachedModel {
                 repo_id: "facebook/musicgen-stereo-medium".to_owned(),
@@ -2347,6 +2457,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 detected_adapter: Some(ModelAdapter::MusicGen),
                 supported_categories: vec![ModelCategory::AudioGeneration],
                 incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
             },
         ],
         ..State::default()
@@ -2626,6 +2739,9 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 detected_adapter: None,
                 supported_categories: vec![ModelCategory::LocalInference],
                 incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
             },
             CachedModel {
                 repo_id: "Qwen/Qwen3-VL-8B-Instruct-GGUF".to_owned(),
@@ -2641,6 +2757,9 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 detected_adapter: None,
                 supported_categories: vec![ModelCategory::LocalInference],
                 incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
             },
             CachedModel {
                 repo_id: "unsloth/Qwen3-8B-GGUF".to_owned(),
@@ -2656,6 +2775,9 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 detected_adapter: None,
                 supported_categories: vec![ModelCategory::LocalInference],
                 incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
             },
         ],
         ..State::default()
@@ -2709,6 +2831,9 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
             detected_adapter: None,
             supported_categories: vec![ModelCategory::LocalInference],
             incomplete: false,
+            incomplete_bytes: 0,
+            incomplete_blob_count: 0,
+            pending_download_selection: None,
         }],
         ..State::default()
     };
