@@ -16,6 +16,7 @@ Key rules:
 - **Step-distilled (`num_inference_steps=4`):** `is_distilled=True`. No CFG (`guidance_scale`) and no `negative_prompt`. Slightly bumping to `5`–`8` steps can help fine anatomy/text; high counts (`20`–`50`) degrade output.
 - **KV-caching:** Step 0 encodes reference image(s) passed via `image=` and caches their attention `K/V` projections; steps `1..N-1` reuse them (~2–2.5x speedup on multi-ref edits).
 - **Unified T2I + editing:** Omit `image` (`None`) for T2I; pass a `PIL.Image.Image` or `list[PIL.Image.Image]` for single/multi-reference editing, pose/style/wardrobe transfer.
+- **LoRA support:** Both `Flux2KleinKVPipeline` and `Flux2KleinPipeline` support `load_lora_weights` + `set_adapters` (multi-LoRA stacking with per-adapter scale and `weight_name`). Always call `maybe_load_lora` **before** `apply_offload`. Keep `9B` LoRAs paired with `9B` / `9b-kv` / `base-9B` and `4B` LoRAs paired with `4B` / `base-4B` (hidden dims differ).
 - **No built-in prompt upsampling:** `caption_upsample_temperature` is only on `Flux2Pipeline`. Expand prompts before calling `pipe(...)` (see [prompt-engineering.md](prompt-engineering.md)).
 
 ## Install & Load

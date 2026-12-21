@@ -97,7 +97,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
             },
             KbSection {
                 heading: "FLUX.2-klein, FLUX.1 / Kontext & FLUX.2-dev",
-                body: "• FLUX.2-klein (4B / 9B-KV): Step-distilled 4–8 step flow-matching image & multi-ref editing (`Flux2KleinKVPipeline`, 16 px grid, no CFG or negative prompt).\n\
+                body: "• FLUX.2-klein (4B / 9B-KV / Base): Step-distilled 4–8 step flow-matching image & multi-ref editing (`Flux2KleinKVPipeline` / `Flux2KleinPipeline`, 16 px grid) with full LoRA stacking support (9B LoRAs match 9B/9B-KV/base-9B; 4B LoRAs match 4B).\n\
 • FLUX.1 (dev / schnell) & FLUX.1-Kontext-dev: 12B rectified-flow T2I/img2img (`FluxPipeline` / `FluxImg2ImgPipeline`, `schnell` 4 steps, `dev` 28 steps CFG 3.5) and surgical single-ref editing (`FluxKontextPipeline`, CFG 2.5). Supports LoRA, GGUF, and 4-bit NF4.\n\
 • FLUX.2-dev: 32B flagship DiT + Mistral 3 encoder (`Flux2Pipeline`, 28–50 steps, CFG 4.0, multi-reference `image=[...]`). Use 4-bit NF4 (`diffusers/FLUX.2-dev-bnb-4bit`) + offload on 16–24 GB GPUs.",
             },
@@ -121,6 +121,12 @@ pub const KB_ARTICLES: &[KbArticle] = &[
 • Lightricks LTX-2 / 2.3 / 2.5 & LTX-Video: Fast T2V/I2V on `8n+1` frames & 32 px grid (`LTX2Pipeline` / `LTXPipeline`). LTX-2.x synthesizes synchronized video + audio directly into MP4 and is selectable in both Video and Audio dropdowns; LTX-Video 2B runs fast on 8–12 GB GPUs.\n\
 • Tencent HunyuanVideo-1.5 & HunyuanVideo: Cinematic 480p/720p T2V & I2V (`HunyuanVideo15Pipeline` with negative prompts; v1 `HunyuanVideoPipeline` with CFG + NF4, `4n+1` frames, VAE tiling).\n\
 • CogVideoX / 1.5 (`2b`, `5b`, `5b-I2V`): Prompt-faithful 2B/5B T2V & I2V (`CogVideoXPipeline`, `4n+1` frames, 8/16 fps) running cleanly on 12–16 GB GPUs with offload + VAE tiling.",
+            },
+            KbSection {
+                heading: "LoRA Adapters & Multi-LoRA Stacking",
+                body: "• Search and download LoRAs from the dedicated **LORAS** section in the **Hugging Face** sidebar drawer (filtered with `Supported only` and quick pills for your installed models). Every LoRA displays whether its target base model is **Supported** or **Not supported** and lets you inspect and download individual `.safetensors` files.\n\
+• Supported across all 16 Diffusers LoRA-capable adapters: `FLUX.2-klein` (9B & 4B matched independently), `FLUX.2-dev`, `FLUX.1` / `Kontext`, `Ideogram 4.6`, `Qwen-Image` / `2.1`, `Qwen-Image-Edit`, `Z-Image`, `HiDream-I1`, `SDXL`, `SD 3.5`, `SD 1.5`, `Wan 2.2` (with High/Low-Noise expert targeting on A14B), `MiniMax-H3`, `LTX-2` / `LTX-Video`, `HunyuanVideo` (v1), and `CogVideoX`.\n\
+• In **Simple Tuning**, select any installed compatible LoRA, stack multiple LoRAs via **+ Add LoRA** (e.g. a Lightning/distillation LoRA + a style LoRA), tune per-LoRA **Strength** (`0.0`–`2.0`), choose a specific `.safetensors` file when a repo contains multiple weights, and one-click **+ Insert** any `instance_prompt` trigger phrase declared by the LoRA's model card.",
             },
             KbSection {
                 heading: "Audio Models & Video Soundtracks",

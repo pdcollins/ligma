@@ -19,8 +19,9 @@ Shipped pure-Rust Hugging Face subsystem (`src/hf/{auth.rs, cache.rs, hub.rs, su
 - **Adapter & category detection:**
   1. Inspects `model_index.json` / `modular_model_index.json` `_class_name` → `models::adapter_from_pipeline_class()`.
   2. Inspects `config.json` `architectures` / `model_type` (e.g., `MusicGen`, `Bark`).
-  3. Falls through to strict `models::detect_supported_repo_id()` (GGUF diffusion, V2A Foley, `ModularPipeline` like `MiniMax-H3`, custom subclasses).
-  4. Non-empty `.gguf` files → `ModelCategory::LocalInference` (`llama-server`).
+  3. Detects LoRA adapters (`ModelCategory::Lora`, kept separate from base-model dropdowns) via `.ligma-lora-meta.json`, `adapter_config.json`, `README.md` YAML frontmatter (`base_model`, `tags`, `instance_prompt`), `.safetensors` header metadata, or repo-ID tokens, resolving target adapter + architecture variant (`klein-9b` vs `klein-4b`, `wan-5b` vs `wan-14b`, `sd35-medium` vs `sd35-large`) and `supported` status.
+  4. Falls through to strict `models::detect_supported_repo_id()` (GGUF diffusion, V2A Foley, `ModularPipeline` like `MiniMax-H3`, custom subclasses).
+  5. Non-empty `.gguf` files → `ModelCategory::LocalInference` (`llama-server`).
 - **Multi-capability models:** `supported_categories` populates `[VideoGeneration, AudioGeneration]` for `MiniMax-H3` and `LTX-2.x` (`Vid+Aud` badge).
 - **Incomplete download detection & safe resume:** Detects unresolved `.incomplete` blobs (ignoring superseded ones whose completed blob exists, reporting `incomplete_bytes` and `incomplete_blob_count` with a one-click `clean_incomplete_blobs()` action) and missing weight shards (`incomplete: true`), persists the active `DownloadSelection` in `.ligma-download.json` across restarts, and reconstructs missing GGUF shard paths so **Incomplete · Resume** never falls back to a full-repo download on multi-variant GGUF repositories.
 

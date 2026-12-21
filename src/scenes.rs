@@ -278,6 +278,35 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 pending_download_selection: None,
                 lora: None,
             },
+            CachedModel {
+                repo_id: "studio/flux2-klein-watercolor-lora".to_owned(),
+                category: ModelCategory::Lora,
+                size_bytes: 242_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/klein-watercolor-lora"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: vec!["watercolor_v1.safetensors".to_owned()],
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![ModelCategory::Lora],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: Some(crate::hf::cache::LoraMetadata {
+                    base_models: vec!["black-forest-labs/FLUX.2-klein-9B".to_owned()],
+                    target_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                    target_variant: Some("klein-9b".to_owned()),
+                    target_label: "FLUX.2-klein 9B".to_owned(),
+                    trigger_words: vec!["watercolor ink".to_owned()],
+                    weight_files: vec![crate::hf::cache::CachedFileEntry {
+                        path: "watercolor_v1.safetensors".to_owned(),
+                        size_bytes: 242_000_000,
+                    }],
+                }),
+            },
         ];
         let gib: u64 = 1024 * 1024 * 1024;
         let qwen_demo_repo = "Qwen/Qwen3-30B-A3B-GGUF";
@@ -413,6 +442,141 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         };
         s.status_text = "Downloading Qwen3-30B-A3B-GGUF · UD-Q4_K_M (62%)".to_owned();
     }),
+    ("hf-loras", |s| {
+        let mut proj = demo_orange_cat_project();
+        if let Some(img) = proj.work_items.first_mut() {
+            img.tuning.loras = vec![crate::project::LoraConfig {
+                repo_id: "studio/flux2-klein-watercolor-lora".to_owned(),
+                weight_name: Some("watercolor_v1.safetensors".to_owned()),
+                scale: 0.8,
+                target: None,
+            }];
+        }
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("img-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(14.0, 14_336, 65_536, Some((16.0, 3_072, 12_288)));
+        s.active_menu = Some(MenuTab::HuggingFace);
+        s.hf_loras_tab = true;
+        s.drawer_width = 440.0;
+        s.hf_auth = HfAuthState::SignedIn {
+            username: "studio-user".to_owned(),
+            source: TokenSource::OAuth,
+        };
+        s.hf_cache_loaded = true;
+        let klein_lora = crate::hf::cache::LoraMetadata {
+            base_models: vec!["black-forest-labs/FLUX.2-klein-9B".to_owned()],
+            target_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+            target_variant: Some("klein-9b".to_owned()),
+            target_label: "FLUX.2-klein 9B".to_owned(),
+            trigger_words: vec!["watercolor ink".to_owned()],
+            weight_files: vec![crate::hf::cache::CachedFileEntry {
+                path: "watercolor_v1.safetensors".to_owned(),
+                size_bytes: 242_000_000,
+            }],
+        };
+        let af_lora = crate::hf::cache::LoraMetadata {
+            base_models: vec!["fal/AuraFlow-v0.3".to_owned()],
+            target_adapter: None,
+            target_variant: None,
+            target_label: "AuraFlow-v0.3".to_owned(),
+            trigger_words: Vec::new(),
+            weight_files: vec![crate::hf::cache::CachedFileEntry {
+                path: "sketch.safetensors".to_owned(),
+                size_bytes: 185_000_000,
+            }],
+        };
+        s.hf_cached_models = vec![
+            CachedModel {
+                repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 34_725_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux2"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![ModelCategory::ImageGeneration],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            CachedModel {
+                repo_id: "studio/flux2-klein-watercolor-lora".to_owned(),
+                category: ModelCategory::Lora,
+                size_bytes: 242_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/klein-watercolor-lora"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: vec!["watercolor_v1.safetensors".to_owned()],
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![ModelCategory::Lora],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: Some(klein_lora.clone()),
+            },
+            CachedModel {
+                repo_id: "community/auraflow-sketch-lora".to_owned(),
+                category: ModelCategory::Lora,
+                size_bytes: 185_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/af-lora"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: vec!["sketch.safetensors".to_owned()],
+                supported: false,
+                detected_adapter: None,
+                supported_categories: vec![ModelCategory::Lora],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: Some(af_lora.clone()),
+            },
+        ];
+        s.hf_lora_search_input.text = "FLUX.2-klein-9B".to_owned();
+        s.hf_lora_search_supported_only = false;
+        s.hf_lora_search_results = vec![
+            HubModelResult {
+                repo_id: "studio/flux2-klein-watercolor-lora".to_owned(),
+                pipeline_tag: Some("text-to-image".to_owned()),
+                category: ModelCategory::Lora,
+                downloads: 4_800,
+                likes: 210,
+                gated: false,
+                supported: true,
+                supported_categories: vec![ModelCategory::Lora],
+                lora: Some(klein_lora),
+            },
+            HubModelResult {
+                repo_id: "community/auraflow-sketch-lora".to_owned(),
+                pipeline_tag: Some("text-to-image".to_owned()),
+                category: ModelCategory::Lora,
+                downloads: 950,
+                likes: 42,
+                gated: false,
+                supported: false,
+                supported_categories: vec![ModelCategory::Lora],
+                lora: Some(af_lora),
+            },
+        ];
+        s.status_text = "HF LoRA search 'FLUX.2-klein-9B': 2 LoRA(s)".to_owned();
+    }),
     ("light", |s| {
         s.config.dark_mode = false;
         s.config.server.server_name = "gpu-workstation".to_owned();
@@ -513,6 +677,35 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 pending_download_selection: None,
                 lora: None,
             },
+            CachedModel {
+                repo_id: "studio/flux2-klein-watercolor-lora".to_owned(),
+                category: ModelCategory::Lora,
+                size_bytes: 242_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/klein-watercolor-lora"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: vec!["watercolor_v1.safetensors".to_owned()],
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![ModelCategory::Lora],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: Some(crate::hf::cache::LoraMetadata {
+                    base_models: vec!["black-forest-labs/FLUX.2-klein-9B".to_owned()],
+                    target_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                    target_variant: Some("klein-9b".to_owned()),
+                    target_label: "FLUX.2-klein 9B".to_owned(),
+                    trigger_words: vec!["watercolor ink".to_owned()],
+                    weight_files: vec![crate::hf::cache::CachedFileEntry {
+                        path: "watercolor_v1.safetensors".to_owned(),
+                        size_bytes: 242_000_000,
+                    }],
+                }),
+            },
         ];
         s.active_project = Some(ProjectHandle {
             root: PathBuf::from("/projects/orange-cat-fireplace"),
@@ -600,6 +793,35 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
                 lora: None,
+            },
+            CachedModel {
+                repo_id: "studio/flux2-klein-watercolor-lora".to_owned(),
+                category: ModelCategory::Lora,
+                size_bytes: 242_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/klein-watercolor-lora"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: vec!["watercolor_v1.safetensors".to_owned()],
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![ModelCategory::Lora],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: Some(crate::hf::cache::LoraMetadata {
+                    base_models: vec!["black-forest-labs/FLUX.2-klein-9B".to_owned()],
+                    target_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                    target_variant: Some("klein-9b".to_owned()),
+                    target_label: "FLUX.2-klein 9B".to_owned(),
+                    trigger_words: vec!["watercolor ink".to_owned()],
+                    weight_files: vec![crate::hf::cache::CachedFileEntry {
+                        path: "watercolor_v1.safetensors".to_owned(),
+                        size_bytes: 242_000_000,
+                    }],
+                }),
             },
         ];
         s.active_project = Some(ProjectHandle {

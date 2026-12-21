@@ -41,6 +41,7 @@ Every adapter registered in `worker/adapters/__init__.py` (`ADAPTERS[ModelAdapte
 - Optional `run_audio(pipe, project_root, system, item, video_path, video_meta, audio_inputs, emit_status, emit_progress, cancel_check)` -> `(wav_path, sample_rate)`
 
 Key invariants:
-- `PipelineManager._system_signature()` keys on `(adapter, model_id, device, dtype, offload_mode, group_offload_non_blocking, group_offload_use_stream, quantization, bnb_skip_modules, vae_tiling, vae_slicing, gguf_file, lora_weights)`.
+- `PipelineManager._system_signature()` keys on `(adapter, model_id, device, dtype, offload_mode, group_offload_non_blocking, group_offload_use_stream, quantization, bnb_skip_modules, vae_tiling, vae_slicing, gguf_file, lora_weights, loras, scheduler, flow_shift)`.
+- `maybe_load_lora(pipe, tuning, system)` supports multi-LoRA stacking (`loras: [{repo_id, weight_name, scale, target}]` + legacy `lora_weights`), auto-detects non-default `.safetensors` filenames in cached HF snapshots, sets per-adapter weights via `set_adapters`, routes dual-transformer Wan 2.2 low-noise weights via `load_into_transformer_2=True`, and is called **before** `apply_offload` across all 16 LoRA-capable adapters.
 - Before loading `audio_pipe` (or on exception), `worker/main.py` clears local `pipe = None` and traceback frames before `manager.unload()` so 14B–62 GB video pipelines actually free VRAM.
 - Shared helpers in `worker/common.py`: `opt_float`, `opt_int`, `load_rgb_image`, `load_image_or_video_frame`, `save_generated_images`, `resolve_gguf_source`, `resolve_prompt_text`, `trim_audio_leading_frame`, `probe_video_metadata` (`ffprobe` → PyAV → `ffmpeg -i`), and `mux_video_and_audio`.

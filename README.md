@@ -31,7 +31,7 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 - **Guided Editing** — Pick a model and get clean, model-aware presets, sliders, and defaults that fit your hardware and keep everything autosaved. Switch to raw JSON editing whenever you want direct control.
 - **Local AI Prompt Expansion & Reference Understanding** — Run optional local LLMs to turn rough ideas into detailed, model-tailored prompts and automatically describe attached reference images before generating—keeping your original prompts intact.
 - **Immutable Queue, Variations & One-Click Restore** — Queue immutable snapshots or random-seed variations from any work item, edit immediately without affecting queued runs, and follow every individual item across **In Progress**, **Queued**, and **Completed** (in either **Batching** or **Continuous** queue mode). Past outputs are never overwritten—restore any standalone output in one click or bring back an entire chained workflow with its references intact.
-- **Built-in Hugging Face & One-Click Setup** — Sign in with Hugging Face right from the app, expand any searched or hardware-suggested model to inspect exact download sizes, pick specific GGUF quantizations (with hardware fit badges, auto-recommendations, and optional Vision `mmproj` projectors) or lean Diffusers profiles before downloading, manage individual cached variants, and install Python ML dependencies automatically from Settings.
+- **Built-in Hugging Face, LoRAs & One-Click Setup** — Sign in with Hugging Face right from the app, inspect exact download sizes and pick specific GGUF quantizations or Diffusers profiles, search and download compatible **LoRA adapters** (with clear supported/unsupported model badges) into a dedicated LoRAs section, stack multiple LoRAs with per-LoRA strength and trigger-word helpers in Simple Tuning, and install Python ML dependencies automatically from Settings.
 - **LAN Client / Server Offloading** — Turn a desktop GPU into a private LAN render server and work smoothly from a laptop on your network. Hardware checks, model lists, prompt expansion, and a shared live queue stay in sync with automatic reconnection.
 
 ---
@@ -83,7 +83,7 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 
 | Model Family | Best For |
 | --- | --- |
-| **FLUX.2-klein** (`4B`, `9b-kv`) | Fast 4–8 step generation and multi-reference editing |
+| **FLUX.2-klein** (`4B`, `9b-kv`, `base`) | Fast 4–8 step generation, multi-reference editing, and LoRAs |
 | **FLUX.1 &amp; FLUX.1-Kontext** (`dev`, `schnell`, `Kontext-dev`) | Text-to-image, img2img, surgical single-reference edits, LoRAs |
 | **FLUX.2-dev** | High-detail 32B image generation with 4-bit quantization &amp; offload |
 | **Stable Diffusion XL (SDXL)** &amp; fine-tunes | Fast 6–8 GB VRAM generation, img2img, negative prompts, LoRAs |
@@ -217,7 +217,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the full module map and d
 
 ## Roadmap
 
-- Additional image &amp; video diffusion adapters (LoRA stacking, ControlNet/IP-Adapter workflows)
+- Additional image &amp; video diffusion adapters (ControlNet/IP-Adapter workflows)
 - Multi-worker / multi-GPU scheduling on LAN server nodes
 - Signed &amp; notarized macOS/Windows installers via GitHub Releases
 
