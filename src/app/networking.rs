@@ -19,6 +19,7 @@ use crate::{
 
 impl State {
     pub(crate) fn toggle_menu(&mut self, tab: MenuTab) {
+        self.cancel_active_rename();
         if self.active_menu == Some(tab) {
             self.active_menu = None;
         } else {

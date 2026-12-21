@@ -719,12 +719,12 @@ pub(crate) fn context_menu_overlay(
                 .border(1.0, t.card_border)
                 .shadow(6.0, 18.0, t.shadow)
                 .absolute(left, top)
-                .child(context_menu_item(
+                .child(context_menu_item_tx(
                     "ctx-rename",
                     "Rename",
                     t.text,
                     t.hover,
-                    move |s| s.begin_rename_work_item(id_rename.clone()),
+                    move |s, tx| s.begin_rename_work_item_tx(id_rename.clone(), tx),
                 ))
                 .child(context_menu_item(
                     "ctx-run-one",
@@ -824,8 +824,9 @@ pub(crate) fn context_menu_overlay(
         ContextMenuTarget::Output {
             rel_path,
             output_record_id,
-            from_preview,
+            source,
         } => {
+            let from_preview = *source == RenameOutputSource::PreviewBar;
             let rel_show = rel_path.clone();
             let rel_export = rel_path.clone();
             let rel_preview = rel_path.clone();
@@ -857,18 +858,16 @@ pub(crate) fn context_menu_overlay(
 
             let rel_del = rel_path.clone();
             let rec_del = output_record_id.clone();
-            let rename_src = if *from_preview {
-                RenameOutputSource::PreviewBar
-            } else {
-                RenameOutputSource::OutputsList
-            };
+            let rename_src = source.clone();
             c = c
-                .child(context_menu_item(
+                .child(context_menu_item_tx(
                     "ctx-output-rename",
                     "Rename Output...",
                     t.text,
                     t.hover,
-                    move |s| s.begin_rename_output_from(rel_rename.clone(), rename_src.clone()),
+                    move |s, tx| {
+                        s.begin_rename_output_from_tx(rel_rename.clone(), rename_src.clone(), tx)
+                    },
                 ))
                 .child(context_menu_item(
                     "ctx-output-reveal",
@@ -901,7 +900,7 @@ pub(crate) fn context_menu_overlay(
                     move |s| s.restore_work_item_from_output(rec_id.clone()),
                 ));
             }
-            if *from_preview {
+            if from_preview {
                 c = c.child(hairline(t.separator)).child(context_menu_item(
                     "ctx-preview-toggle",
                     if s.config.preview_enabled {

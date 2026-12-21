@@ -122,7 +122,7 @@ impl State {
         self.active_variation_run = None;
         self.variations_modal = None;
         self.project_files = ProjectFilesSnapshot::default();
-        self.renaming_work_item_id = None;
+        self.cancel_active_rename();
         self.context_menu = None;
         self.open_dropdown = None;
         self.project_dirty = false;
@@ -273,6 +273,7 @@ impl State {
         self.editor_error = None;
         self.open_dropdown = None;
         self.context_menu = None;
+        self.cancel_active_rename();
         self.tree_selection = sel.clone();
         self.tree_nav_focus = TreeNavNode::from_selection(&sel);
 
@@ -1208,14 +1209,96 @@ impl State {
         });
     }
 
+    pub(crate) fn is_renaming(&self) -> bool {
+        self.renaming_work_item_id.is_some() || self.renaming_output_rel_path.is_some()
+    }
+
+    pub(crate) fn cancel_active_rename(&mut self) {
+        self.renaming_work_item_id = None;
+        self.renaming_output_rel_path = None;
+        self.renaming_output_source = None;
+    }
+
+    fn active_rename_nav_anchor(&self) -> Option<TreeNavNode> {
+        if let Some(id) = &self.renaming_work_item_id {
+            return Some(TreeNavNode::WorkItemHeader(id.clone()));
+        }
+        if let Some(rel) = &self.renaming_output_rel_path {
+            return match self.renaming_output_source.as_ref() {
+                Some(RenameOutputSource::WorkItemRow(wi_id)) => {
+                    Some(TreeNavNode::WorkItemOutput(wi_id.clone()))
+                }
+                Some(RenameOutputSource::OutputsList) => Some(TreeNavNode::OutputFile(rel.clone())),
+                Some(RenameOutputSource::PreviewBar) | None => None,
+            };
+        }
+        None
+    }
+
+    fn active_rename_input_key(&self) -> Option<String> {
+        if let Some(id) = &self.renaming_work_item_id {
+            let handle = self.active_project.as_ref()?;
+            let idx = handle.project.work_items.iter().position(|w| w.id == *id)?;
+            return Some(format!("tree-wi-rename-input-{idx}"));
+        }
+        let rel = self.renaming_output_rel_path.as_deref()?;
+        match self.renaming_output_source.as_ref()? {
+            RenameOutputSource::WorkItemRow(wi_id) => {
+                let handle = self.active_project.as_ref()?;
+                let idx = handle
+                    .project
+                    .work_items
+                    .iter()
+                    .position(|w| w.id == *wi_id)?;
+                Some(format!("tree-wi-{idx}-output-rename-input"))
+            }
+            RenameOutputSource::OutputsList => {
+                let handle = self.active_project.as_ref()?;
+                let mut seen = std::collections::BTreeSet::new();
+                let mut out_idx = 0usize;
+                for rec in &handle.project.output_history {
+                    if seen.insert(rec.path.as_str()) {
+                        if rec.path == rel {
+                            return Some(format!("tree-output-rename-input-{out_idx}"));
+                        }
+                        out_idx += 1;
+                    }
+                }
+                for path in &self.project_files.outputs {
+                    if seen.insert(path.as_str()) {
+                        if path == rel {
+                            return Some(format!("tree-output-rename-input-{out_idx}"));
+                        }
+                        out_idx += 1;
+                    }
+                }
+                None
+            }
+            RenameOutputSource::PreviewBar => Some("preview-rename-input".to_owned()),
+        }
+    }
+
+    pub(crate) fn focus_active_rename_input(&self, tx: &mut Tx) {
+        if let Some(key) = self.active_rename_input_key() {
+            tx.focus_when_shown(key, false);
+        }
+    }
+
     pub(crate) fn begin_rename_work_item(&mut self, id: String) {
         self.context_menu = None;
+        self.renaming_output_rel_path = None;
+        self.renaming_output_source = None;
         if let Some(handle) = &self.active_project
             && let Some(item) = handle.project.work_items.iter().find(|w| w.id == id)
         {
             self.rename_edit = TextEdit::new(&item.name);
             self.renaming_work_item_id = Some(id);
         }
+    }
+
+    pub(crate) fn begin_rename_work_item_tx(&mut self, id: String, tx: &mut Tx) {
+        self.begin_rename_work_item(id);
+        self.focus_active_rename_input(tx);
     }
 
     pub(crate) fn commit_rename_work_item(&mut self) {
@@ -1266,6 +1349,55 @@ impl State {
         self.rename_output_edit = TextEdit::new(&stem_or_name);
         self.renaming_output_rel_path = Some(rel_path);
         self.renaming_output_source = Some(source);
+    }
+
+    pub(crate) fn begin_rename_output_from_tx(
+        &mut self,
+        rel_path: String,
+        source: RenameOutputSource,
+        tx: &mut Tx,
+    ) {
+        self.begin_rename_output_from(rel_path, source);
+        self.focus_active_rename_input(tx);
+    }
+
+    pub(crate) fn handle_rename_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.mods.shift || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+            return false;
+        }
+        match ev.key {
+            Key::Up | Key::Down => {
+                let anchor = self.active_rename_nav_anchor();
+                self.cancel_active_rename();
+                if let Some(node) = anchor {
+                    self.tree_nav_focus = Some(node);
+                }
+                if !self.handle_workspace_tree_key(ev, tx) {
+                    tx.blur();
+                }
+                true
+            }
+            Key::Escape => {
+                let anchor = self.active_rename_nav_anchor();
+                self.cancel_active_rename();
+                if let Some(node) = anchor {
+                    self.tree_nav_focus = Some(node.clone());
+                    if let Some((_, key)) = self
+                        .visible_tree_nodes()
+                        .into_iter()
+                        .find(|(n, _)| *n == node)
+                    {
+                        tx.focus_when_shown(key, false);
+                    } else {
+                        tx.blur();
+                    }
+                } else {
+                    tx.blur();
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn commit_rename_output(&mut self) {
@@ -1889,6 +2021,7 @@ impl State {
                 }
                 self.open_dropdown = None;
                 self.context_menu = None;
+                self.cancel_active_rename();
                 self.tree_nav_focus = Some(node);
                 if let Some(report) = self.work_item_reports.get(&id).cloned() {
                     self.preview = PreviewContent::Report(report);
@@ -1915,6 +2048,7 @@ impl State {
             | TreeNavNode::OutputsSection => {
                 self.open_dropdown = None;
                 self.context_menu = None;
+                self.cancel_active_rename();
                 self.tree_nav_focus = Some(node);
             }
         }
@@ -1926,13 +2060,24 @@ impl State {
             || self.context_menu.is_some()
             || self.open_dropdown.is_some()
             || self.active_menu.is_some()
-            || self.renaming_work_item_id.is_some()
-            || self.renaming_output_rel_path.is_some()
             || ev.mods.cmd
             || ev.mods.ctrl
             || ev.mods.alt
         {
             return false;
+        }
+        if !matches!(
+            ev.key,
+            Key::Down | Key::Up | Key::Left | Key::Right | Key::Home | Key::End
+        ) {
+            return false;
+        }
+        if self.is_renaming() {
+            let anchor = self.active_rename_nav_anchor();
+            self.cancel_active_rename();
+            if let Some(node) = anchor {
+                self.tree_nav_focus = Some(node);
+            }
         }
 
         let visible = self.visible_tree_nodes();
@@ -1952,7 +2097,7 @@ impl State {
                 let (target, key) = visible[next_idx].clone();
                 self.activate_tree_nav_node(target);
                 tx.scroll_into_view(key.clone());
-                tx.focus(key, false);
+                tx.focus_when_shown(key, false);
                 true
             }
             Key::Up => {
@@ -1960,21 +2105,21 @@ impl State {
                 let (target, key) = visible[prev_idx].clone();
                 self.activate_tree_nav_node(target);
                 tx.scroll_into_view(key.clone());
-                tx.focus(key, false);
+                tx.focus_when_shown(key, false);
                 true
             }
             Key::Home => {
                 let (target, key) = visible[0].clone();
                 self.activate_tree_nav_node(target);
                 tx.scroll_into_view(key.clone());
-                tx.focus(key, false);
+                tx.focus_when_shown(key, false);
                 true
             }
             Key::End => {
                 let (target, key) = visible[visible.len() - 1].clone();
                 self.activate_tree_nav_node(target);
                 tx.scroll_into_view(key.clone());
-                tx.focus(key, false);
+                tx.focus_when_shown(key, false);
                 true
             }
             Key::Right => {
@@ -1982,7 +2127,7 @@ impl State {
                     let (target, key) = visible[0].clone();
                     self.activate_tree_nav_node(target);
                     tx.scroll_into_view(key.clone());
-                    tx.focus(key, false);
+                    tx.focus_when_shown(key, false);
                     return true;
                 };
                 let (cur_node, cur_key) = visible[idx].clone();
@@ -1991,7 +2136,7 @@ impl State {
                         self.set_tree_node_expanded(&cur_node, true);
                         self.tree_nav_focus = Some(cur_node);
                         tx.scroll_into_view(cur_key.clone());
-                        tx.focus(cur_key, false);
+                        tx.focus_when_shown(cur_key, false);
                     }
                     Some(true) => {
                         if let Some((next_node, next_key)) = visible.get(idx + 1).cloned()
@@ -1999,7 +2144,7 @@ impl State {
                         {
                             self.activate_tree_nav_node(next_node);
                             tx.scroll_into_view(next_key.clone());
-                            tx.focus(next_key, false);
+                            tx.focus_when_shown(next_key, false);
                         }
                     }
                     None => {}
@@ -2011,7 +2156,7 @@ impl State {
                     let (target, key) = visible[0].clone();
                     self.activate_tree_nav_node(target);
                     tx.scroll_into_view(key.clone());
-                    tx.focus(key, false);
+                    tx.focus_when_shown(key, false);
                     return true;
                 };
                 let (cur_node, cur_key) = visible[idx].clone();
@@ -2019,14 +2164,14 @@ impl State {
                     self.set_tree_node_expanded(&cur_node, false);
                     self.tree_nav_focus = Some(cur_node);
                     tx.scroll_into_view(cur_key.clone());
-                    tx.focus(cur_key, false);
+                    tx.focus_when_shown(cur_key, false);
                 } else if let Some(parent) = cur_node.parent()
                     && let Some((_, parent_key)) = visible.iter().find(|(n, _)| *n == parent)
                 {
                     let parent_key = parent_key.clone();
                     self.activate_tree_nav_node(parent);
                     tx.scroll_into_view(parent_key.clone());
-                    tx.focus(parent_key, false);
+                    tx.focus_when_shown(parent_key, false);
                 }
                 true
             }

@@ -167,8 +167,7 @@ impl State {
                             self.work_item_states.clear();
                             self.work_item_reports.clear();
                             self.expanded_audio_sections.clear();
-                            self.renaming_output_rel_path = None;
-                            self.renaming_output_source = None;
+                            self.cancel_active_rename();
                             self.project_dirty = false;
                         }
                         self.config.unlink_project(&path);

@@ -816,7 +816,7 @@ fn references_dropdown_pending_preview_output_restore_clear_and_disk_sizes_work(
         target: ContextMenuTarget::Output {
             rel_path: "outputs/img-001.png".to_owned(),
             output_record_id: Some(rec.id.clone()),
-            from_preview: false,
+            source: crate::RenameOutputSource::OutputsList,
         },
         x: 200.0,
         y: 200.0,
@@ -826,7 +826,7 @@ fn references_dropdown_pending_preview_output_restore_clear_and_disk_sizes_work(
         target: ContextMenuTarget::Output {
             rel_path: "outputs/img-001.png".to_owned(),
             output_record_id: Some(rec.id.clone()),
-            from_preview: false,
+            source: crate::RenameOutputSource::OutputsList,
         },
         x: 200.0,
         y: 200.0,
@@ -3445,6 +3445,325 @@ fn workspace_tree_arrow_navigation_respects_collapse_preview_and_text_inputs() {
         Some(TreeNavNode::WorkItemPrompt("img-1".to_owned())),
         "ArrowDown inside a focused text editor must NOT hijack tree selection"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
+    use crate::workspace::{PreviewContent, ProjectFilesSnapshot, TreeNavNode, TreeSelection};
+    use rune::{Key, KeyEvent};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ligma-rename-cancel-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(dir.join("outputs"));
+    std::fs::write(dir.join("outputs/output1.png"), b"png1").unwrap();
+    std::fs::write(dir.join("outputs/output2.png"), b"png2").unwrap();
+
+    let mut proj = Project::new("Rename Cancel Test");
+    proj.work_items.clear();
+    let mut wi1 = WorkItem::new_image("img-1", "Scene One");
+    wi1.output_path = "outputs/output1.png".to_owned();
+    let mut wi2 = WorkItem::new_image("img-2", "Scene Two");
+    wi2.output_path = "outputs/output2.png".to_owned();
+    proj.work_items.push(wi1.clone());
+    proj.work_items.push(wi2.clone());
+    // Record output2 first then output1 so output_history (newest-first) lists
+    // tree-output-0 = outputs/output1.png and tree-output-1 = outputs/output2.png.
+    proj.record_output("outputs/output2.png".to_owned(), 4, wi2, Vec::new());
+    let rec1 = proj.record_output("outputs/output1.png".to_owned(), 4, wi1, Vec::new());
+    let _ = rec1.id;
+
+    let mut files = ProjectFilesSnapshot::default();
+    files.outputs.push("outputs/output1.png".to_owned());
+    files.outputs.push("outputs/output2.png".to_owned());
+    files.file_sizes.insert("outputs/output1.png".to_owned(), 4);
+    files.file_sizes.insert("outputs/output2.png".to_owned(), 4);
+
+    let mut st = State {
+        active_project: Some(ProjectHandle {
+            root: dir.clone(),
+            project: proj,
+        }),
+        project_files: files,
+        workspace_editor_split_frac: 0.75,
+        ..State::default()
+    };
+    st.expanded_items.insert("img-1".to_owned());
+    st.expanded_items.insert("img-2".to_owned());
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(st, view, (1200.0, 1400.0), env);
+    rt.frame(0.0);
+
+    let send_key = |rt: &mut Runtime<State>, key: Key| {
+        rt.key(KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+    };
+    let type_text = |rt: &mut Runtime<State>, text: &str| {
+        rt.key(KeyEvent {
+            key: Key::Text(text.to_owned()),
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+    };
+    // Realistic two-frame click (pointer_down -> frame -> pointer_up -> frame)
+    // so any pointer_down focus transition runs before pointer_up press dispatch.
+    let real_click = |rt: &mut Runtime<State>, key: &str| {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected element '{key}' to exist"));
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+    };
+    let right_click = |rt: &mut Runtime<State>, key: &str| {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected element '{key}' to exist"));
+        rt.secondary_down(x, y);
+        rt.frame(0.016);
+        rt.secondary_up(x, y);
+        rt.frame(0.016);
+    };
+    let double_click = |rt: &mut Runtime<State>, key: &str| {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected element '{key}' to exist"));
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        // Settle focus_when_shown on the newly mounted rename input.
+        rt.frame(0.016);
+    };
+
+    // 1. Work item Output row: double-click -> type "output-1" -> ArrowDown cancels silently & moves down.
+    double_click(&mut rt, "tree-wi-0-output");
+    assert_eq!(
+        rt.state.renaming_output_rel_path.as_deref(),
+        Some("outputs/output1.png")
+    );
+    assert_eq!(
+        rt.state.renaming_output_source,
+        Some(crate::RenameOutputSource::WorkItemRow("img-1".to_owned()))
+    );
+    assert!(rt.find("tree-wi-0-output-rename-input").is_some());
+    assert!(
+        rt.state.rename_output_edit.focused,
+        "double-clicking an output must focus the inline rename input immediately"
+    );
+    type_text(&mut rt, "-edit");
+    assert!(rt.state.rename_output_edit.text.contains("-edit"));
+
+    // Left/Right arrow keys keep editing inside the rename text input.
+    send_key(&mut rt, Key::Left);
+    assert_eq!(
+        rt.state.renaming_output_rel_path.as_deref(),
+        Some("outputs/output1.png"),
+        "ArrowLeft must keep inline rename active for caret navigation"
+    );
+
+    // ArrowDown cancels without any prompt, keeps output1.png, returns to neutral state, and moves down.
+    send_key(&mut rt, Key::Down);
+    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(rt.state.renaming_output_source.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert!(dir.join("outputs/output1.png").is_file());
+    assert!(!dir.join("outputs/output-1.png").exists());
+    assert!(rt.find("tree-wi-0-output-rename-input").is_none());
+    assert!(rt.find("tree-wi-0-output").is_some());
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemHeader("img-2".to_owned()))
+    );
+
+    // 2. Work item Output row via REAL right-click context menu -> type "-edit" -> click another work item cancels silently.
+    right_click(&mut rt, "tree-wi-0-output");
+    real_click(&mut rt, "ctx-output-rename");
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state.renaming_output_source,
+        Some(crate::RenameOutputSource::WorkItemRow("img-1".to_owned()))
+    );
+    assert!(rt.find("tree-wi-0-output-rename-input").is_some());
+    assert!(rt.state.rename_output_edit.focused);
+    type_text(&mut rt, "-edit");
+
+    real_click(&mut rt, "tree-wi-select-1");
+    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert!(dir.join("outputs/output1.png").is_file());
+    assert!(!dir.join("outputs/output1-edit.png").exists());
+    assert!(rt.find("tree-wi-0-output-rename-input").is_none());
+    assert!(rt.find("tree-wi-0-output").is_some());
+    assert_eq!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemPrompt("img-2".to_owned())
+    );
+
+    // 3. Outputs list row: double-click output1.png -> type "-edit" -> click output2.png cancels silently & selects output2.png.
+    double_click(&mut rt, "tree-output-0");
+    assert_eq!(
+        rt.state.renaming_output_rel_path.as_deref(),
+        Some("outputs/output1.png")
+    );
+    assert_eq!(
+        rt.state.renaming_output_source,
+        Some(crate::RenameOutputSource::OutputsList)
+    );
+    assert!(rt.find("tree-output-rename-input-0").is_some());
+    assert!(rt.state.rename_output_edit.focused);
+    type_text(&mut rt, "-edit");
+
+    real_click(&mut rt, "tree-output-1");
+    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert!(dir.join("outputs/output1.png").is_file());
+    assert!(!dir.join("outputs/output1-edit.png").exists());
+    assert!(rt.find("tree-output-rename-input-0").is_none());
+    assert!(rt.find("tree-output-0").is_some());
+    assert_eq!(
+        rt.state.tree_selection,
+        TreeSelection::OutputFile("outputs/output2.png".to_owned())
+    );
+
+    // 4. Outputs list row: double-click output2.png -> type "-edit" -> ArrowUp cancels silently & selects output1.png.
+    double_click(&mut rt, "tree-output-1");
+    assert!(rt.find("tree-output-rename-input-1").is_some());
+    assert!(rt.state.rename_output_edit.focused);
+    type_text(&mut rt, "-edit");
+
+    send_key(&mut rt, Key::Up);
+    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert!(dir.join("outputs/output2.png").is_file());
+    assert!(!dir.join("outputs/output2-edit.png").exists());
+    assert!(rt.find("tree-output-rename-input-1").is_none());
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::OutputFile("outputs/output1.png".to_owned()))
+    );
+
+    // 5. Work item name: double-click Scene One -> type " Draft" -> ArrowDown cancels silently & steps to Prompt.
+    double_click(&mut rt, "tree-wi-select-0");
+    assert_eq!(rt.state.renaming_work_item_id.as_deref(), Some("img-1"));
+    assert!(rt.find("tree-wi-rename-input-0").is_some());
+    assert!(rt.state.rename_edit.focused);
+    type_text(&mut rt, " Draft");
+
+    send_key(&mut rt, Key::Left);
+    assert_eq!(rt.state.renaming_work_item_id.as_deref(), Some("img-1"));
+
+    send_key(&mut rt, Key::Down);
+    assert!(rt.state.renaming_work_item_id.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
+        "Scene One"
+    );
+    assert!(rt.find("tree-wi-rename-input-0").is_none());
+    assert!(rt.find("tree-wi-select-0").is_some());
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemPrompt("img-1".to_owned()))
+    );
+
+    // 6. Work item name via REAL right-click -> type " Draft" -> click another work item cancels silently.
+    right_click(&mut rt, "tree-wi-select-0");
+    real_click(&mut rt, "ctx-rename");
+    rt.frame(0.016);
+    assert_eq!(rt.state.renaming_work_item_id.as_deref(), Some("img-1"));
+    assert!(rt.find("tree-wi-rename-input-0").is_some());
+    assert!(rt.state.rename_edit.focused);
+    type_text(&mut rt, " Draft");
+
+    real_click(&mut rt, "tree-wi-select-1");
+    assert!(rt.state.renaming_work_item_id.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
+        "Scene One"
+    );
+    assert_eq!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemPrompt("img-2".to_owned())
+    );
+
+    // 7. Clicking the OK button inside the rename row still commits the rename (must NOT cancel on blur!).
+    double_click(&mut rt, "tree-wi-select-0");
+    assert!(rt.find("tree-wi-rename-input-0").is_some());
+    assert!(rt.state.rename_edit.focused);
+    type_text(&mut rt, " Final");
+    real_click(&mut rt, "tree-wi-rename-ok-0");
+    assert!(rt.state.renaming_work_item_id.is_none());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
+        "Scene One Final"
+    );
+
+    // 8. Clicking non-focusable background space (status bar) also cancels rename silently.
+    double_click(&mut rt, "tree-wi-select-0");
+    assert!(rt.find("tree-wi-rename-input-0").is_some());
+    assert!(rt.state.rename_edit.focused);
+    type_text(&mut rt, " Ignored");
+    real_click(&mut rt, "status-bar");
+    assert!(rt.state.renaming_work_item_id.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
+        "Scene One Final"
+    );
+
+    // 9. Preview rename bar via REAL right-click: clicking another work item OR pressing ArrowDown cancels silently.
+    rt.state.preview = PreviewContent::Video {
+        rel_path: "outputs/output1.png".to_owned(),
+        bytes_len: 4,
+    };
+    real_click(&mut rt, "tree-system-config"); // rebuild view with video preview visible
+    right_click(&mut rt, "preview-video-body");
+    real_click(&mut rt, "ctx-output-rename");
+    rt.frame(0.016);
+    assert!(rt.find("preview-rename-input").is_some());
+    assert!(rt.state.rename_output_edit.focused);
+    type_text(&mut rt, "-edit");
+
+    real_click(&mut rt, "tree-wi-select-1");
+    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert!(rt.find("preview-rename-input").is_none());
+    assert!(dir.join("outputs/output1.png").is_file());
+    assert!(!dir.join("outputs/output1-edit.png").exists());
+
+    // Preview rename bar + ArrowDown cancels silently.
+    right_click(&mut rt, "preview-video-body");
+    real_click(&mut rt, "ctx-output-rename");
+    rt.frame(0.016);
+    assert!(rt.find("preview-rename-input").is_some());
+    assert!(rt.state.rename_output_edit.focused);
+    type_text(&mut rt, "-edit");
+    send_key(&mut rt, Key::Down);
+    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(rt.state.notice_modal.is_none());
+    assert!(rt.find("preview-rename-input").is_none());
+    assert!(dir.join("outputs/output1.png").is_file());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

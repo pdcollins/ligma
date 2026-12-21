@@ -329,7 +329,7 @@ pub(crate) enum ContextMenuTarget {
     Output {
         rel_path: String,
         output_record_id: Option<String>,
-        from_preview: bool,
+        source: RenameOutputSource,
     },
     ReferenceInput {
         work_item_id: String,

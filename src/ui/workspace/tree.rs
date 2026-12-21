@@ -400,6 +400,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         }
                     })
                     .on_secondary_press(move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                        s.cancel_active_rename();
                         s.open_dropdown = None;
                         s.context_menu = Some(ContextMenuState {
                             target: ContextMenuTarget::WorkItem {
@@ -411,15 +412,26 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     });
 
                 let name_widget = if is_renaming {
+                    let id_blur = item.id.clone();
                     row()
+                        .key(format!("tree-wi-rename-{idx}"))
                         .grow(1.0)
                         .min_w(0.0)
                         .items_center()
                         .gap(4.0)
+                        .preserve_focus_on_press(true)
+                        .on_focus_within_change(move |s: &mut State, within: bool, _tx: &mut Tx| {
+                            if !within
+                                && s.renaming_work_item_id.as_deref() == Some(id_blur.as_str())
+                            {
+                                s.cancel_rename_work_item();
+                            }
+                        })
                         .child(
                             text_input(&s.rename_edit, type_::LABEL)
                                 .key(format!("tree-wi-rename-input-{idx}"))
                                 .label("Rename work item")
+                                .single_line()
                                 .autofocus()
                                 .grow(1.0)
                                 .min_w(40.0)
@@ -430,6 +442,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .border(1.0, accent)
                                 .color(t.text)
                                 .on_edit(|s: &mut State| &mut s.rename_edit)
+                                .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                                    s.handle_rename_input_key(ev, tx)
+                                })
                                 .on_submit(|s: &mut State, _tx: &mut Tx| {
                                     s.commit_rename_work_item()
                                 }),
@@ -482,8 +497,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 s.expanded_items.insert(item_id_select.clone());
                                 s.select_tree_node(default_sel.clone());
                             })
-                            .on_double_press(move |s: &mut State| {
-                                s.begin_rename_work_item(item_id_rename.clone());
+                            .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                                s.begin_rename_work_item_tx(item_id_rename.clone(), tx);
                             })
                             .child(
                                 text(item.name.clone())
@@ -1291,6 +1306,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         .min_w(0.0)
                                         .on_secondary_press(
                                             move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                                s.cancel_active_rename();
                                                 s.open_dropdown = None;
                                                 s.context_menu = Some(ContextMenuState {
                                                     target: ContextMenuTarget::ReferenceInput {
@@ -2094,6 +2110,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                                     move |s: &mut State,
                                                           pos: PointerPress,
                                                           _tx: &mut Tx| {
+                                                        s.cancel_active_rename();
                                                         s.open_dropdown = None;
                                                         s.context_menu = Some(ContextMenuState {
                                                             target:
@@ -2176,6 +2193,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             "No output file exists yet (or it was deleted). Run the queue to generate this output.",
                         ));
                     } else if is_renaming_wi_out {
+                        let rel_blur = out_rel.clone();
+                        let src_blur = RenameOutputSource::WorkItemRow(item.id.clone());
                         wi_section = wi_section.child(
                             row()
                                 .key(format!("tree-wi-{idx}-output-rename"))
@@ -2188,10 +2207,23 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .radius(radius::SM)
                                 .fill(t.card)
                                 .border(1.0, accent)
+                                .preserve_focus_on_press(true)
+                                .on_focus_within_change(
+                                    move |s: &mut State, within: bool, _tx: &mut Tx| {
+                                        if !within
+                                            && s.renaming_output_rel_path.as_deref()
+                                                == Some(rel_blur.as_str())
+                                            && s.renaming_output_source.as_ref() == Some(&src_blur)
+                                        {
+                                            s.cancel_rename_output();
+                                        }
+                                    },
+                                )
                                 .child(
                                     text_input(&s.rename_output_edit, type_::MONO_CAPTION)
                                         .key(format!("tree-wi-{idx}-output-rename-input"))
                                         .label("Rename output file")
+                                        .single_line()
                                         .autofocus()
                                         .grow(1.0)
                                         .min_w(60.0)
@@ -2202,6 +2234,11 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         .border(1.0, t.card_border)
                                         .color(t.text)
                                         .on_edit(|s: &mut State| &mut s.rename_output_edit)
+                                        .on_input_key(
+                                            |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                                                s.handle_rename_input_key(ev, tx)
+                                            },
+                                        )
                                         .on_submit(|s: &mut State, _tx: &mut Tx| {
                                             s.commit_rename_output()
                                         }),
@@ -2244,6 +2281,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     } else {
                         let out_rel_dbl = out_rel.clone();
                         let wi_id_dbl = item.id.clone();
+                        let wi_id_ctx = item.id.clone();
                         let wi_id_out_sel = item.id.clone();
                         let wi_out_selected = s.is_tree_leaf_selected(
                             &TreeNavNode::WorkItemOutput(item.id.clone()),
@@ -2265,10 +2303,11 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 );
                             },
                         )
-                        .on_double_press(move |s: &mut State| {
-                            s.begin_rename_output_from(
+                        .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                            s.begin_rename_output_from_tx(
                                 out_rel_dbl.clone(),
                                 RenameOutputSource::WorkItemRow(wi_id_dbl.clone()),
+                                tx,
                             );
                         })
                         .drag_payload(LigmaDragItem::Output {
@@ -2278,12 +2317,13 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         .drag_preview_label(format!("Output: {out_drag_name}"))
                         .on_secondary_press(
                             move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                s.cancel_active_rename();
                                 s.open_dropdown = None;
                                 s.context_menu = Some(ContextMenuState {
                                     target: ContextMenuTarget::Output {
                                         rel_path: out_rel_ctx.clone(),
                                         output_record_id: out_rec_id.clone(),
-                                        from_preview: false,
+                                        source: RenameOutputSource::WorkItemRow(wi_id_ctx.clone()),
                                     },
                                     x: pos.x,
                                     y: pos.y,
@@ -2517,6 +2557,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .drag_preview_label(format!("Asset: {fname}"))
                                 .on_secondary_press(
                                     move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                        s.cancel_active_rename();
                                         s.open_dropdown = None;
                                         s.context_menu = Some(ContextMenuState {
                                             target: ContextMenuTarget::Asset {
@@ -2691,6 +2732,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let is_renaming_out = s.renaming_output_rel_path.as_deref() == Some(rel.as_str())
                     && s.renaming_output_source == Some(RenameOutputSource::OutputsList);
                 if is_renaming_out {
+                    let rel_blur = rel.clone();
                     outputs_section = outputs_section.child(
                         row()
                             .key(format!("tree-output-rename-{idx}"))
@@ -2703,10 +2745,24 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             .radius(radius::SM)
                             .fill(t.card)
                             .border(1.0, accent)
+                            .preserve_focus_on_press(true)
+                            .on_focus_within_change(
+                                move |s: &mut State, within: bool, _tx: &mut Tx| {
+                                    if !within
+                                        && s.renaming_output_rel_path.as_deref()
+                                            == Some(rel_blur.as_str())
+                                        && s.renaming_output_source
+                                            == Some(RenameOutputSource::OutputsList)
+                                    {
+                                        s.cancel_rename_output();
+                                    }
+                                },
+                            )
                             .child(
                                 text_input(&s.rename_output_edit, type_::MONO_CAPTION)
                                     .key(format!("tree-output-rename-input-{idx}"))
                                     .label("Rename output file")
+                                    .single_line()
                                     .autofocus()
                                     .grow(1.0)
                                     .min_w(60.0)
@@ -2717,6 +2773,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     .border(1.0, t.card_border)
                                     .color(t.text)
                                     .on_edit(|s: &mut State| &mut s.rename_output_edit)
+                                    .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                                        s.handle_rename_input_key(ev, tx)
+                                    })
                                     .on_submit(|s: &mut State, _tx: &mut Tx| {
                                         s.commit_rename_output()
                                     }),
@@ -2774,59 +2833,66 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let rel_del = rel.clone();
                 let rec_del = rec_id.clone();
                 let rec_restore = rec_id.clone();
-                let mut out_row = row().w_full().items_center().gap(4.0).child(
-                    tip(
-                        tree_row_owned(
-                            format!("tree-output-{idx}"),
-                            label,
-                            meta,
-                            s.is_tree_leaf_selected(
-                                &TreeNavNode::OutputFile(rel.clone()),
-                                &TreeSelection::OutputFile(rel),
-                            ),
-                            8.0,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node_with_nav(
-                                    TreeSelection::OutputFile(rel_sel.clone()),
-                                    TreeNavNode::OutputFile(rel_sel.clone()),
+                let mut out_row = row()
+                    .key(format!("tree-output-row-{idx}"))
+                    .w_full()
+                    .items_center()
+                    .gap(4.0)
+                    .child(
+                        tip(
+                            tree_row_owned(
+                                format!("tree-output-{idx}"),
+                                label,
+                                meta,
+                                s.is_tree_leaf_selected(
+                                    &TreeNavNode::OutputFile(rel.clone()),
+                                    &TreeSelection::OutputFile(rel),
+                                ),
+                                8.0,
+                                t,
+                                accent,
+                                move |s: &mut State| {
+                                    s.select_tree_node_with_nav(
+                                        TreeSelection::OutputFile(rel_sel.clone()),
+                                        TreeNavNode::OutputFile(rel_sel.clone()),
+                                    );
+                                },
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                                s.begin_rename_output_from_tx(
+                                    rel_dbl.clone(),
+                                    RenameOutputSource::OutputsList,
+                                    tx,
                                 );
-                            },
+                            })
+                            .drag_payload(LigmaDragItem::Output {
+                                output_id: rec_id,
+                                rel_path: rel_ctx.clone(),
+                            })
+                            .drag_preview_label(format!("Output: {fname}"))
+                            .on_secondary_press(
+                                move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                    s.cancel_active_rename();
+                                    s.open_dropdown = None;
+                                    s.context_menu = Some(ContextMenuState {
+                                        target: ContextMenuTarget::Output {
+                                            rel_path: rel_ctx.clone(),
+                                            output_record_id: rec_ctx.clone(),
+                                            source: RenameOutputSource::OutputsList,
+                                        },
+                                        x: pos.x,
+                                        y: pos.y,
+                                    });
+                                },
+                            ),
+                            tips,
+                            tip_str,
                         )
                         .grow(1.0)
-                        .min_w(0.0)
-                        .on_double_press(move |s: &mut State| {
-                            s.begin_rename_output_from(
-                                rel_dbl.clone(),
-                                RenameOutputSource::OutputsList,
-                            );
-                        })
-                        .drag_payload(LigmaDragItem::Output {
-                            output_id: rec_id,
-                            rel_path: rel_ctx.clone(),
-                        })
-                        .drag_preview_label(format!("Output: {fname}"))
-                        .on_secondary_press(
-                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                                s.open_dropdown = None;
-                                s.context_menu = Some(ContextMenuState {
-                                    target: ContextMenuTarget::Output {
-                                        rel_path: rel_ctx.clone(),
-                                        output_record_id: rec_ctx.clone(),
-                                        from_preview: false,
-                                    },
-                                    x: pos.x,
-                                    y: pos.y,
-                                });
-                            },
-                        ),
-                        tips,
-                        tip_str,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                );
+                        .min_w(0.0),
+                    );
                 if let Some(rec_id_restore) = rec_restore {
                     out_row = out_row.child(tip(
                         el().key(format!("tree-output-restore-{idx}"))

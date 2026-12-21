@@ -292,11 +292,11 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
                 body: "• `Ctrl+S` / `Cmd+S`: Save the active project (`project.json`, prompt file, or active Settings form) immediately.\n\
 • `Up` / `Down` / `Left` / `Right` / `Home` / `End`: Navigate the Workspace tree (`System Config`, `WORK ITEMS`, work items & sub-items, `PROMPTS`, `ASSETS`, and `OUTPUTS`) when the tree is focused (or no text input is focused). `Up`/`Down` move across visible rows without auto-expanding collapsed items, `Right` expands or steps into the first child, `Left` collapses or jumps to the parent, and stepping across work items or `OUTPUTS` updates the Preview pane (respecting the global Preview On/Off toggle).\n\
 • `Escape`: Dismisses the topmost visible overlay in strict visual order (Notice -> Confirmation Modal -> Preflight -> Welcome Tour -> Context Menu -> Dropdown -> Inline Rename -> Open Sidebar Drawer).\n\
-• `Enter`: Commits an active inline work-item or output rename (or inserts a newline inside multi-line prompt/JSON editors).",
+• `Enter`: Commits an active inline work-item or output rename (or inserts a newline inside multi-line prompt/JSON editors). Clicking outside an inline rename box or pressing `Up`/`Down` cancels the rename immediately without saving.",
             },
             KbSection {
                 heading: "Mouse, Drag-and-Drop & Preview Gestures",
-                body: "• **Double-click** a work item or output in the project tree to rename it inline.\n\
+                body: "• **Double-click** (or **Right-click → Rename**) a work item or output in the project tree to rename it inline (`Enter` or **OK** saves; clicking away, `Up`/`Down`, or `Escape` cancels without saving).\n\
 • **Right-click** work items, outputs, assets, the Preview pane, or cached Hugging Face models for contextual actions (Run Item, Generate Variations, Duplicate, Export, Restore, Reveal in File Browser, Open on Hugging Face, Delete).\n\
 • **Drag from OS File Manager** onto `ASSETS`, any work item, or the Tuning `INPUTS` card to copy reference images/videos/audio directly into `assets/`.\n\
 • **Drag from Preview (at 100% zoom), `OUTPUTS`, or `ASSETS`** onto any work item to attach it as an input (auto-selecting `First Frame`, `Last Frame`, `Reference`, or `Video Clip`).\n\
