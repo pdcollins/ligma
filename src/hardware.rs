@@ -1700,6 +1700,18 @@ pub fn auto_adjust_queued_items_for_preflight(
     auto_adjust_system_and_items(hw, system, &mut refs)
 }
 
+/// Automatically adjusts fixable `SystemConfig` and frozen `PlannedStep` settings flagged by
+/// `evaluate_queue_compatibility` without requiring live work items to still exist.
+pub fn auto_adjust_planned_steps_for_preflight(
+    hw: &HardwareProfile,
+    system: &mut SystemConfig,
+    steps: &mut [crate::queue::PlannedStep],
+) -> Vec<String> {
+    let mut refs: Vec<&mut crate::project::WorkItem> =
+        steps.iter_mut().map(|s| &mut s.item).collect();
+    auto_adjust_system_and_items(hw, system, &mut refs)
+}
+
 fn auto_adjust_system_and_items(
     hw: &HardwareProfile,
     system: &mut SystemConfig,

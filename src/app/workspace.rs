@@ -120,6 +120,7 @@ impl State {
         self.work_item_states.clear();
         self.work_item_reports.clear();
         self.active_variation_run = None;
+        self.active_local_steps.clear();
         self.active_queue_source_map.clear();
         self.active_queue_snapshots.clear();
         self.failed_queue_snapshots.clear();
@@ -521,15 +522,24 @@ impl State {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
+        let extra_live = self.collect_inflight_provenance_blobs();
         let Some(waker) = self.waker.clone() else {
-            let _ = project::prune_project_provenance_blobs(&handle.root, &handle.project);
+            let _ = project::prune_project_provenance_blobs_with_extra(
+                &handle.root,
+                &handle.project,
+                &extra_live,
+            );
             let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
             self.apply_event(AppEvent::ProjectFilesScanned(snap));
             return;
         };
         let tx = self.event_tx.clone();
         let _ = rune::task::spawn("prune-provenance-and-scan", move || {
-            let _ = project::prune_project_provenance_blobs(&handle.root, &handle.project);
+            let _ = project::prune_project_provenance_blobs_with_extra(
+                &handle.root,
+                &handle.project,
+                &extra_live,
+            );
             let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
             let _ = tx.send(AppEvent::ProjectFilesScanned(snap));
             waker();

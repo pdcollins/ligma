@@ -598,4 +598,102 @@ mod tests {
             .join()
             .expect("monitor thread joined cleanly");
     }
+
+    #[test]
+    fn loopback_lan_variations_complete_and_stream_outputs_after_parent_deleted() {
+        let client_dir = temp_dir("lan-var-del-client");
+        let mut handle = Project::create(&client_dir, "LAN Variations Delete").unwrap();
+        handle.project.system.python_bin = crate::worker::resolve_python_bin("");
+
+        fs::write(client_dir.join("assets/ref.png"), b"REF-IMG-BYTES-999").unwrap();
+        let blob_rel =
+            crate::project::archive_work_item_input_to_provenance(&client_dir, "assets/ref.png")
+                .unwrap()
+                .unwrap();
+
+        let mut wi = WorkItem::new_image("img-parent", "Hero Portrait");
+        wi.adapter = ModelAdapter::Mock;
+        wi.model_id = "mock/image".to_owned();
+        wi.prompt = "studio portrait".to_owned();
+        wi.output_path = "outputs/hero.png".to_owned();
+        wi.inputs.push(WorkInput::AssetFile {
+            path: blob_rel.clone(),
+            role: InputRole::Reference,
+        });
+        handle.project.work_items.push(wi);
+
+        let seeds = [11111u64, 22222, 33333];
+        let mut steps = crate::queue::plan_variations_with_history(
+            &handle.project.work_items,
+            &handle.project.output_history,
+            "img-parent",
+            &seeds,
+            None,
+        )
+        .expect("plan variations");
+        crate::project::freeze_step_static_inputs_to_provenance(&client_dir, &mut steps);
+
+        // Simulate user immediately deleting BOTH the asset AND the parent work item and running
+        // provenance GC while `steps` is in-flight!
+        let inflight_blobs = crate::project::collect_provenance_blobs_from_steps(&steps);
+        fs::remove_file(client_dir.join("assets/ref.png")).unwrap();
+        handle.project.work_items.clear();
+        let pruned = crate::project::prune_project_provenance_blobs_with_extra(
+            &client_dir,
+            &handle.project,
+            &inflight_blobs,
+        );
+        assert_eq!(pruned, 0);
+        assert!(client_dir.join(&blob_rel).is_file());
+
+        // Start loopback LAN server and stream the 3-variation bundle end-to-end.
+        let node = Arc::new(RwLock::new(LocalNodeSnapshot::default()));
+        let coordinator = JobCoordinator::new(Arc::clone(&node));
+        let mut server = LanServerHandle::start(0, 0, Arc::clone(&node), Arc::clone(&coordinator))
+            .expect("start ephemeral LAN server");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut returned: Vec<(String, String, usize)> = Vec::new();
+        let mut finished = None;
+
+        run_remote_queue_blocking(
+            &RemoteQueueRequest {
+                server_id: "srv-var-test",
+                host: "127.0.0.1",
+                port: server.port,
+                auth_token: None,
+                server_display_name: "Desktop RTX",
+                project_root: &client_dir,
+                project_name: &handle.project.name,
+                system: &handle.project.system,
+                steps: &steps,
+            },
+            &cancel,
+            |ev| match ev {
+                QueueRunEvent::ItemDone {
+                    work_item_id,
+                    output_path,
+                    provenance_blobs,
+                    ..
+                } => returned.push((work_item_id, output_path, provenance_blobs.len())),
+                QueueRunEvent::QueueFinished { completed, failed } => {
+                    finished = Some((completed, failed));
+                }
+                _ => {}
+            },
+        );
+
+        assert_eq!(finished, Some((3, 0)));
+        assert_eq!(returned.len(), 3);
+        for (_, rel, prov_count) in &returned {
+            assert!(client_dir.join(rel).is_file());
+            assert!(
+                *prov_count >= 1,
+                "returned variation should include preserved reference provenance blob"
+            );
+        }
+
+        server.stop();
+        let _ = fs::remove_dir_all(&client_dir);
+    }
 }

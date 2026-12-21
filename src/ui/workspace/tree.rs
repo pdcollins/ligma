@@ -294,11 +294,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let report_key = s.report_key_for_work_item(&item.id);
                 let has_report = report_key.is_some();
                 let pending_q_count = handle.project.queued_count_for_work_item(&item.id);
-                let status_tag = if let Some(var_run) = s
-                    .active_variation_run
-                    .as_ref()
-                    .filter(|r| r.base_work_item_id == item.id)
-                {
+                let status_tag = if let Some(var_run) = s.active_variation_run_for_base(&item.id) {
                     match run_state {
                         Some(WorkItemRunState::Running { step, total, .. }) => {
                             let v = var_run

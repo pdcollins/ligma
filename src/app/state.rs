@@ -207,10 +207,13 @@ impl Drop for RemoteMonitorHandle {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct VariationRunSpec {
     pub(crate) base_work_item_id: String,
-    pub(crate) count: usize,
+    pub(crate) base_work_item_name: String,
+    /// Pre-planned immutable steps (any upstream work items + N seed-variation work items),
+    /// frozen at submission time so editing or deleting the live work item never breaks the run.
+    pub(crate) steps: Vec<crate::queue::PlannedStep>,
 }
 
 #[derive(Clone, Debug)]
@@ -469,6 +472,10 @@ pub(crate) struct ActiveRemoteJob {
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) step_ids: BTreeSet<String>,
     pub(crate) completed_step_ids: BTreeSet<String>,
+    /// Frozen planned steps sent to the server (protects `.provenance/` inputs from GC until done).
+    pub(crate) steps: Vec<crate::queue::PlannedStep>,
+    /// Per-job variation tracker when this remote job is an ephemeral seed-variation batch.
+    pub(crate) variation_run: Option<ActiveVariationRun>,
 }
 
 #[derive(Clone, Debug)]
@@ -480,6 +487,7 @@ pub(crate) struct ActiveVariationRun {
     pub(crate) failed: usize,
     /// Maps ephemeral variation step IDs (e.g. `<base>::var-1`) to 1-based variation index.
     pub(crate) step_indices: BTreeMap<String, usize>,
+    pub(crate) completed_step_ids: BTreeSet<String>,
     pub(crate) current_variation: Option<usize>,
 }
 
@@ -619,6 +627,8 @@ pub(crate) struct State {
     pub(crate) on_demand_gpu_task: Option<String>,
     pub(crate) on_demand_gpu_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_local_job_id: Option<String>,
+    /// Frozen planned steps for the active local job (protects `.provenance/` inputs from GC).
+    pub(crate) active_local_steps: Vec<crate::queue::PlannedStep>,
     pub(crate) node_snapshot: Arc<RwLock<LocalNodeSnapshot>>,
     pub(crate) job_coordinator: Arc<JobCoordinator>,
     pub(crate) coordinator_queue: Vec<QueuedJobSummary>,
@@ -781,6 +791,7 @@ impl Default for State {
             on_demand_gpu_task: None,
             on_demand_gpu_cancel: None,
             active_local_job_id: None,
+            active_local_steps: Vec::new(),
             node_snapshot,
             job_coordinator,
             coordinator_queue: Vec::new(),

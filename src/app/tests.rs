@@ -4770,3 +4770,180 @@ fn eager_reference_copy_preserves_across_asset_output_and_generated_wi_deletes()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lan_variations_survive_parent_deletion_and_concurrent_pipelining() {
+    use crate::config::{QueueBehavior, RememberedServer};
+    use crate::deps::DependencyReport;
+    use crate::hardware::HardwareProfile;
+    use crate::network::ServerInfo;
+    use crate::worker::QueueRunEvent;
+
+    let dir =
+        std::env::temp_dir().join(format!("ligma-lan-var-delete-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "LAN Variations Survive Delete").unwrap();
+    handle.project.system.execution_server_id = Some("srv-lan".to_owned());
+
+    std::fs::write(dir.join("assets/cat.png"), b"CAT-VAR-REF-BYTES").unwrap();
+    let blob_rel = project::archive_work_item_input_to_provenance(&dir, "assets/cat.png")
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(dir.join("assets/cat.png")).unwrap();
+
+    let mut img1 = WorkItem::new_image("img-1", "Hero Cat");
+    img1.adapter = ModelAdapter::Mock;
+    img1.model_id = "mock/image".to_owned();
+    img1.prompt = "orange cat in studio".to_owned();
+    img1.output_path = "outputs/hero-cat.png".to_owned();
+    img1.inputs.push(WorkInput::AssetFile {
+        path: blob_rel.clone(),
+        role: InputRole::Reference,
+    });
+
+    let mut img2 = WorkItem::new_image("img-2", "Second Shot");
+    img2.adapter = ModelAdapter::Mock;
+    img2.model_id = "mock/image".to_owned();
+    img2.prompt = "alpine sunrise".to_owned();
+    img2.output_path = "outputs/second-shot.png".to_owned();
+
+    handle.project.work_items = vec![img1, img2];
+
+    let mut state = State::default();
+    state.config.queue_behavior = QueueBehavior::Continuous;
+    state.config.upsert_remembered_server(RememberedServer {
+        id: "srv-lan".to_owned(),
+        name: "Desktop RTX".to_owned(),
+        host: "192.168.1.50".to_owned(),
+        port: 47820,
+        last_gpu_summary: "RTX 4090".to_owned(),
+        auth_token: None,
+    });
+    state.remote_server_states.insert(
+        "srv-lan".to_owned(),
+        crate::RemoteServerState::Connected(Box::new(ServerInfo {
+            server_id: "srv-lan".to_owned(),
+            server_name: "Desktop RTX".to_owned(),
+            hostname: "desktop".to_owned(),
+            app_version: "0.1.0".to_owned(),
+            port: 47820,
+            hardware: HardwareProfile::default(),
+            deps: DependencyReport {
+                checked: true,
+                venv_exists: true,
+                python_bin_used: "python3".to_owned(),
+                items: Vec::new(),
+            },
+            cached_models: Vec::new(),
+            queue: Vec::new(),
+        })),
+    );
+    state.apply_event(AppEvent::ProjectOpened(Ok(handle)));
+
+    // 1. Submit 3 variations of img-1 to the LAN server.
+    state.spawn_generate_variations("img-1".to_owned(), 3);
+    assert_eq!(state.active_remote_jobs.len(), 1);
+    let var_runner_id = state.active_remote_jobs[0].runner_id.clone();
+    let var_steps = state.active_remote_jobs[0].steps.clone();
+    assert_eq!(var_steps.len(), 3);
+    assert!(state.active_remote_jobs[0].variation_run.is_some());
+
+    // 2. IMMEDIATELY delete img-1 on the client (which runs provenance GC!).
+    //    The `.provenance/` blob MUST remain intact because remote job #1 pins it!
+    state.delete_work_item(0);
+    assert_eq!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .len(),
+        1
+    );
+    assert!(
+        dir.join(&blob_rel).is_file(),
+        "in-flight variation job must protect its preserved reference blob from GC"
+    );
+
+    // 3. Pipeline a second LAN batch (img-2 via Continuous mode `+`) while variations run.
+    //    Remote job #1's variation tracking must NOT be clobbered!
+    state.enqueue_work_item(0);
+    assert_eq!(state.active_remote_jobs.len(), 2);
+    let other_runner_id = state.active_remote_jobs[1].runner_id.clone();
+    assert!(state.active_remote_jobs[0].variation_run.is_some());
+
+    // 4. Second job finishes first -> must NOT steal or clear variation job #1's tracking!
+    state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: other_runner_id,
+        event: QueueRunEvent::QueueFinished {
+            completed: 1,
+            failed: 0,
+        },
+    });
+    assert_eq!(state.active_remote_jobs.len(), 1);
+    assert!(state.active_remote_jobs[0].variation_run.is_some());
+
+    // 5. All 3 variations stream back from server -> recorded with canonical `img-1` ID,
+    //    no phantom `work_item_states` for deleted `img-1`, and full provenance preserved!
+    for step in &var_steps {
+        let out_rel = step.item.output_path.clone();
+        std::fs::write(dir.join(&out_rel), b"VAR-PNG").unwrap();
+        let blobs = project::archive_provenance_inputs(&dir, &[(blob_rel.clone(), None)]);
+        state.apply_event(AppEvent::RemoteQueueEvent {
+            project_root: dir.clone(),
+            runner_id: var_runner_id.clone(),
+            event: QueueRunEvent::ItemDone {
+                work_item_id: step.item.id.clone(),
+                output_path: out_rel,
+                size_bytes: 7,
+                skipped: false,
+                elapsed_ms: 250,
+                produced_item: Box::new(step.item.clone()),
+                upstream_items: Vec::new(),
+                provenance_blobs: blobs,
+            },
+        });
+    }
+    state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: var_runner_id,
+        event: QueueRunEvent::QueueFinished {
+            completed: 3,
+            failed: 0,
+        },
+    });
+
+    assert!(state.active_remote_jobs.is_empty());
+    assert!(!state.queue_running);
+    assert!(!state.work_item_states.contains_key("img-1"));
+    let history = &state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .output_history;
+    assert_eq!(history.len(), 3);
+    for rec in history {
+        assert_eq!(rec.work_item_id, "img-1");
+        assert_eq!(rec.work_item_snapshot.id, "img-1");
+        assert!(!rec.provenance_blobs.is_empty());
+    }
+    // Restoring variation #2 immediately brings the deleted work item back with its seed & ref!
+    let target_rec_id = history[1].id.clone();
+    let expected_seed = history[1].work_item_snapshot.tuning.seed;
+    state.restore_work_item_from_output(target_rec_id);
+    let restored = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .last()
+        .unwrap();
+    assert_eq!(restored.tuning.seed, expected_seed);
+    assert!(dir.join(&blob_rel).is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

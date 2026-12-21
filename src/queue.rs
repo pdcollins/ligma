@@ -456,6 +456,7 @@ pub fn plan_variations_with_history(
         }
         var_step.item.output_path = out_path;
         var_step.skip_unchanged_output = None;
+        var_step.source_work_item_id = Some(base_step.item.id.clone());
         var_step.variation_of = Some(base_step.item.id.clone());
         steps.push(var_step);
     }

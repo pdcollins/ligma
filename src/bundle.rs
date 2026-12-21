@@ -468,13 +468,11 @@ pub fn pack_job_bundle_to_writer<W: Write>(
             .iter()
             .chain(step.audio_resolved_inputs.iter())
         {
-            // Include every referenced asset file, plus any upstream output that already exists
-            // on disk (either not being regenerated in this batch, or usable when skip_existing is on).
+            // Include every static input file, plus any upstream output not produced or
+            // already staged via `skip_unchanged_output` by an earlier step in this batch.
             let include = match &inp.from_work_item {
                 None => true,
-                Some(upstream_id) => {
-                    !planned_ids.contains(upstream_id.as_str()) || spec.system.skip_existing_outputs
-                }
+                Some(upstream_id) => !planned_ids.contains(upstream_id.as_str()),
             };
             if include && !inp.path.trim().is_empty() {
                 rel_paths.insert(inp.path.trim().to_owned());
@@ -487,15 +485,19 @@ pub fn pack_job_bundle_to_writer<W: Write>(
     for rel in rel_paths {
         let safe = validate_bundle_rel_path(&rel)?;
         let abs = project_root.join(&safe);
-        if abs.is_file() {
-            let (size_bytes, fnv1a_64) = hash_and_size_file(&abs)?;
-            entries.push(BundleFileEntry {
-                rel_path: rel,
-                size_bytes,
-                fnv1a_64,
-            });
-            sources.push(abs);
+        if !abs.is_file() {
+            return Err(BundleError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing required job bundle input file `{rel}`"),
+            )));
         }
+        let (size_bytes, fnv1a_64) = hash_and_size_file(&abs)?;
+        entries.push(BundleFileEntry {
+            rel_path: rel,
+            size_bytes,
+            fnv1a_64,
+        });
+        sources.push(abs);
     }
 
     let manifest = BundleManifest {

@@ -4056,10 +4056,115 @@ pub fn prune_provenance_blobs_except(project_root: &Path, live_blobs: &HashSet<S
     removed
 }
 
+/// Collects every `.provenance/...` relative blob path referenced by a slice of `PlannedStep`s
+/// (including `item` inputs/prompt_file and `resolved_inputs`).
+pub fn collect_provenance_blobs_from_steps(steps: &[crate::queue::PlannedStep]) -> HashSet<String> {
+    let mut live = HashSet::new();
+    for step in steps {
+        if let Some(pf) = &step.item.prompt_file
+            && is_preserved_input_path(pf)
+        {
+            live.insert(pf.clone());
+        }
+        for inp in step.item.inputs.iter().chain(step.item.audio.inputs.iter()) {
+            if let WorkInput::AssetFile { path, .. } = inp
+                && is_preserved_input_path(path)
+            {
+                live.insert(path.clone());
+            }
+        }
+        for res in step
+            .resolved_inputs
+            .iter()
+            .chain(step.audio_resolved_inputs.iter())
+        {
+            if is_preserved_input_path(&res.path) {
+                live.insert(res.path.clone());
+            }
+        }
+    }
+    live
+}
+
+/// Snapshots any non-`.provenance/` static input files referenced by `steps` (direct assets,
+/// `OutputRef` files, external prompt files, or already-existing upstream outputs not being
+/// regenerated in this batch) into `.provenance/` so deleting work items, assets, or outputs
+/// immediately after queuing can never race with bundling or execution.
+pub fn freeze_step_static_inputs_to_provenance(
+    project_root: &Path,
+    steps: &mut [crate::queue::PlannedStep],
+) {
+    let regenerated_ids: HashSet<String> = steps
+        .iter()
+        .filter(|s| s.skip_unchanged_output.is_none())
+        .map(|s| s.item.id.clone())
+        .collect();
+
+    let mut archived_cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut archive_cached = |rel: &str| -> Option<String> {
+        if rel.trim().is_empty() || is_preserved_input_path(rel) {
+            return None;
+        }
+        if let Some(cached) = archived_cache.get(rel) {
+            return Some(cached.clone());
+        }
+        if let Ok(Some(blob)) = archive_work_item_input_to_provenance(project_root, rel) {
+            archived_cache.insert(rel.to_owned(), blob.clone());
+            Some(blob)
+        } else {
+            None
+        }
+    };
+
+    for step in steps.iter_mut() {
+        if let Some(pf) = step.item.prompt_file.clone()
+            && let Some(blob) = archive_cached(&pf)
+        {
+            step.item.prompt_file = Some(blob);
+        }
+        for (inp, res) in step
+            .item
+            .inputs
+            .iter_mut()
+            .zip(step.resolved_inputs.iter_mut())
+            .chain(
+                step.item
+                    .audio
+                    .inputs
+                    .iter_mut()
+                    .zip(step.audio_resolved_inputs.iter_mut()),
+            )
+        {
+            let is_regenerated_upstream = res
+                .from_work_item
+                .as_ref()
+                .is_some_and(|up| regenerated_ids.contains(up));
+            if is_regenerated_upstream {
+                continue;
+            }
+            if let Some(blob) = archive_cached(&res.path) {
+                res.path = blob.clone();
+                if let WorkInput::AssetFile { path, .. } = inp {
+                    *path = blob;
+                }
+            }
+        }
+    }
+}
+
 /// Deletes any files in `<project_root>/.provenance/` no longer referenced by any `OutputRecord`,
-/// live `WorkItem`, or immutable `QueuedWorkItem` in `project`.
-pub fn prune_project_provenance_blobs(project_root: &Path, project: &Project) -> usize {
-    let live = project.collect_live_provenance_blobs();
+/// live `WorkItem`, immutable `QueuedWorkItem`, active in-flight job (`extra_live`), or persisted
+/// `.ligma-remote-job.json` pending remote job.
+pub fn prune_project_provenance_blobs_with_extra(
+    project_root: &Path,
+    project: &Project,
+    extra_live: &HashSet<String>,
+) -> usize {
+    let mut live = project.collect_live_provenance_blobs();
+    live.extend(extra_live.iter().cloned());
+    for pending in crate::network::load_pending_remote_jobs(project_root) {
+        live.extend(collect_provenance_blobs_from_steps(&pending.steps));
+    }
     prune_provenance_blobs_except(project_root, &live)
 }
 
