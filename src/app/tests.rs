@@ -5961,6 +5961,48 @@ fn hf_loras_section_search_support_badges_and_cached_table_work() {
     rt.frame(0.0);
     assert!(rt.find("hf-cached-lora-file-del-0-0").is_some());
     assert!(rt.find("hf-cached-lora-file-del-0-1").is_some());
+
+    // Right-clicking a cached LoRA shows both Show in File Browser and Show in Web Browser.
+    let cached_lora = rt.state.hf_cached_models[1].clone();
+    let mut ctx_state = std::mem::take(&mut rt.state);
+    ctx_state.context_menu = Some(ContextMenuState {
+        target: ContextMenuTarget::HfModel {
+            repo_id: cached_lora.repo_id.clone(),
+            cached_model: Some(Box::new(cached_lora.clone())),
+        },
+        x: 120.0,
+        y: 220.0,
+    });
+    let mut rt_ctx = Runtime::new(ctx_state, view, (1280.0, 2200.0), Env::new(true, 1.0));
+    rt_ctx.frame(0.0);
+    assert!(rt_ctx.find("ctx-hf-show-file-browser").is_some());
+    assert!(rt_ctx.find("ctx-hf-show-browser").is_some());
+    rt_ctx.click("ctx-hf-show-file-browser");
+    rt_ctx.frame(0.0);
+    assert!(rt_ctx.state.context_menu.is_none());
+    assert!(
+        rt_ctx
+            .state
+            .status_text
+            .contains(&cached_lora.path.display().to_string()),
+        "expected status to reference revealed cache path, got: {}",
+        rt_ctx.state.status_text
+    );
+
+    // Uncached search result omits Show in File Browser while keeping Show in Web Browser.
+    let mut uncached_state = std::mem::take(&mut rt_ctx.state);
+    uncached_state.context_menu = Some(ContextMenuState {
+        target: ContextMenuTarget::HfModel {
+            repo_id: "org/not-downloaded-yet".to_owned(),
+            cached_model: None,
+        },
+        x: 120.0,
+        y: 220.0,
+    });
+    let mut rt_uncached = Runtime::new(uncached_state, view, (1280.0, 2200.0), Env::new(true, 1.0));
+    rt_uncached.frame(0.0);
+    assert!(rt_uncached.find("ctx-hf-show-file-browser").is_none());
+    assert!(rt_uncached.find("ctx-hf-show-browser").is_some());
 }
 
 #[test]

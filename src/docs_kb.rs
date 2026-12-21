@@ -374,7 +374,7 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
             KbSection {
                 heading: "Mouse, Drag-and-Drop & Preview Gestures",
                 body: "• **Double-click** (or **Right-click → Rename**) a work item or output in the project tree to rename it inline (`Enter` or **OK** saves; clicking away, `Up`/`Down`, or `Escape` cancels without saving).\n\
-• **Right-click** work items, outputs, assets, the Preview pane, or cached Hugging Face models for contextual actions (Run Item, Generate Variations, Duplicate, Export, Restore, Reveal in File Browser, Inspect Variants & Sizes, Open on Hugging Face, Delete).\n\
+• **Right-click** work items, outputs, assets, the Preview pane, or cached Hugging Face models & LoRAs for contextual actions (Run Item, Generate Variations, Duplicate, Export, Restore, Show in File Browser, Inspect Variants & Sizes, Show in Web Browser, Delete).\n\
 • **Drag from OS File Manager** onto `ASSETS`, any work item, or the Tuning `INPUTS` card to copy reference images/videos/audio directly into `assets/`.\n\
 • **Drag from Preview (at 100% zoom), `OUTPUTS`, or `ASSETS`** onto any work item to attach it as an input (auto-selecting `First Frame`, `Last Frame`, `Reference`, or `Video Clip`).\n\
 • **Scroll Wheel** over an image/video preview zooms smoothly (`100%`–`600%`); **Left-drag** while zoomed pans around the frame.",

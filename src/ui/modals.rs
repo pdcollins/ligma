@@ -1069,6 +1069,16 @@ pub(crate) fn context_menu_overlay(
             let repo_open = repo_id.clone();
             let repo_inspect = repo_id.clone();
             let is_cached_ctx = cached_model.is_some();
+            let local_cache_path = cached_model
+                .as_ref()
+                .map(|m| m.path.clone())
+                .or_else(|| {
+                    s.hf_cached_models
+                        .iter()
+                        .find(|m| m.repo_id == *repo_id)
+                        .map(|m| m.path.clone())
+                })
+                .filter(|p| !p.as_os_str().is_empty());
             let mut c = col()
                 .key("hf-model-context-menu")
                 .w(menu_w)
@@ -1092,14 +1102,23 @@ pub(crate) fn context_menu_overlay(
                             s.toggle_expand_hf_repo(repo_inspect.clone());
                         }
                     },
-                ))
-                .child(context_menu_item(
-                    "ctx-hf-show-browser",
-                    "Show in Browser",
-                    accent,
-                    t.hover,
-                    move |s| s.open_hf_model_in_browser(&repo_open),
                 ));
+            if let Some(local_path) = local_cache_path {
+                c = c.child(context_menu_item(
+                    "ctx-hf-show-file-browser",
+                    "Show in File Browser",
+                    t.text,
+                    t.hover,
+                    move |s| s.spawn_reveal_abs_path_in_file_browser(local_path.clone()),
+                ));
+            }
+            c = c.child(context_menu_item(
+                "ctx-hf-show-browser",
+                "Show in Web Browser",
+                accent,
+                t.hover,
+                move |s| s.open_hf_model_in_browser(&repo_open),
+            ));
             if let Some(model) = cached_model.clone() {
                 c = c.child(hairline(t.separator)).child(context_menu_item(
                     "ctx-hf-delete-cache",

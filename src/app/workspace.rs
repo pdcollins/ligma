@@ -874,11 +874,16 @@ impl State {
     }
 
     pub(crate) fn spawn_reveal_in_file_browser(&mut self, rel_path: String) {
-        self.context_menu = None;
         let Some(handle) = self.active_project.clone() else {
+            self.context_menu = None;
             return;
         };
         let abs_path = handle.root.join(&rel_path);
+        self.spawn_reveal_abs_path_in_file_browser(abs_path);
+    }
+
+    pub(crate) fn spawn_reveal_abs_path_in_file_browser(&mut self, abs_path: PathBuf) {
+        self.context_menu = None;
         let Some(waker) = self.waker.clone() else {
             self.status_text = format!("Reveal in file browser: {}", abs_path.display());
             return;
