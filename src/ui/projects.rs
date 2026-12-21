@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use rune::tok::{Theme, radius, type_};
-use rune::{Color, Cursor, El, FileDialogOptions, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, Tx, col, el, row, text};
 
 use crate::hf::cache;
 use crate::ui::widgets::{field_input, primary_button, secondary_button, secondary_button_tx, tip};
@@ -11,7 +11,9 @@ use crate::{DeleteProjectConfirmState, State, default_projects_parent_dir};
 
 pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
+
     let quick_actions = row()
+        .key("projects-quick-actions")
         .w_full()
         .gap(8.0)
         .child(
@@ -33,28 +35,16 @@ pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El 
         .child(
             tip(
                 secondary_button_tx(
-                    "project-open-browse-btn",
-                    "Open Folder...",
+                    "project-import-bundle-btn",
+                    "Import Bundle...",
                     t,
                     accent,
-                    |s, tx| {
-                        let start_dir = default_projects_parent_dir(s.active_project.as_ref());
-                        let opts = FileDialogOptions {
-                            title: "Open ligma project folder".to_owned(),
-                            directory: Some(start_dir),
-                            ..FileDialogOptions::default()
-                        };
-                        tx.open_folder::<State>(opts, |s, result, _tx| match result {
-                            Ok(Some(path)) => s.spawn_open_project(path),
-                            Ok(None) => {}
-                            Err(err) => {
-                                s.status_text = format!("Folder browser unavailable: {err}");
-                            }
-                        });
+                    |s: &mut State, tx: &mut Tx| {
+                        s.open_import_project_bundle_dialog(tx);
                     },
                 ),
                 tips,
-                "Browse for an existing ligma project directory containing project.json",
+                "Unpack a portable .ligma-bundle archive into a project folder and open it",
             )
             .grow(1.0),
         );
@@ -69,92 +59,50 @@ pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El 
             .fill(t.bg)
             .border(1.0, t.card_border)
             .child(
-                row()
+                col()
                     .w_full()
-                    .justify_between()
-                    .items_center()
-                    .gap(8.0)
+                    .gap(2.0)
                     .child(
-                        col()
-                            .shrink()
-                            .gap(2.0)
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(6.0)
                             .child(
-                                row()
-                                    .items_center()
-                                    .gap(6.0)
-                                    .child(
-                                        text(handle.project.name.clone())
-                                            .shrink()
-                                            .font(type_::LABEL)
-                                            .color(t.text)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        text(cache::format_bytes(
-                                            s.project_files.project_total_bytes,
-                                        ))
-                                        .key("active-project-size")
-                                        .font(type_::MONO_CAPTION)
-                                        .color(t.text_secondary),
-                                    ),
+                                text(handle.project.name.clone())
+                                    .shrink()
+                                    .font(type_::LABEL)
+                                    .color(t.text)
+                                    .truncate(),
                             )
                             .child(
-                                text(handle.root.display().to_string())
-                                    .w_full()
+                                text(cache::format_bytes(s.project_files.project_total_bytes))
+                                    .key("active-project-size")
                                     .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary)
-                                    .truncate(),
+                                    .color(t.text_secondary),
                             ),
                     )
-                    .child(tip(
-                        primary_button(
-                            "project-save-btn",
-                            "Save",
-                            accent,
-                            t.knob,
-                            |s: &mut State| s.spawn_save_project(),
-                        ),
-                        tips,
-                        "Write project.json to disk now",
-                    )),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
                     .child(
-                        tip(
-                            secondary_button_tx(
-                                "project-export-bundle-btn",
-                                "Export Bundle...",
-                                t,
-                                accent,
-                                |s: &mut State, tx: &mut Tx| {
-                                    s.open_export_project_bundle_dialog(tx);
-                                },
-                            ),
-                            tips,
-                            "Package project.json, assets/, prompts/, and outputs/ into a single portable .ligma-bundle file",
-                        )
-                        .grow(1.0),
-                    )
-                    .child(
-                        tip(
-                            secondary_button_tx(
-                                "project-import-bundle-btn",
-                                "Import Bundle...",
-                                t,
-                                accent,
-                                |s: &mut State, tx: &mut Tx| {
-                                    s.open_import_project_bundle_dialog(tx);
-                                },
-                            ),
-                            tips,
-                            "Unpack a portable .ligma-bundle archive into a project folder and open it",
-                        )
-                        .grow(1.0),
+                        text(handle.root.display().to_string())
+                            .w_full()
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .truncate(),
                     ),
-            ),
+            )
+            .child(tip(
+                secondary_button_tx(
+                    "project-export-bundle-btn",
+                    "Export Bundle...",
+                    t,
+                    accent,
+                    |s: &mut State, tx: &mut Tx| {
+                        s.open_export_project_bundle_dialog(tx);
+                    },
+                )
+                .w_full(),
+                tips,
+                "Package project.json, assets/, prompts/, and outputs/ into a single portable .ligma-bundle file",
+            )),
         None => col()
             .key("active-project-card")
             .w_full()
@@ -167,21 +115,7 @@ pub(crate) fn projects_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                 text("No project open")
                     .font(type_::BODY)
                     .color(t.text_secondary),
-            )
-            .child(tip(
-                secondary_button_tx(
-                    "project-import-bundle-btn",
-                    "Import Project Bundle...",
-                    t,
-                    accent,
-                    |s: &mut State, tx: &mut Tx| {
-                        s.open_import_project_bundle_dialog(tx);
-                    },
-                )
-                .w_full(),
-                tips,
-                "Unpack a portable .ligma-bundle archive exported from another machine",
-            )),
+            ),
     };
 
     let mut linked_list = col().key("linked-projects-list").w_full().gap(6.0);

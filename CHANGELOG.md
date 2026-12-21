@@ -25,6 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Replaced manual token paste as the primary sign-in path with a 1-click **Sign in with Hugging Face** desktop OAuth 2.0 Authorization Code + PKCE (`S256`) loopback flow (`http://127.0.0.1:<port>/callback`, scopes `openid profile read-repos gated-repos`), automatic refresh-token rotation stored securely in the OS keychain (`rune::credentials`), and a compact collapsible **Or paste token ▸** fallback for headless/CI or custom tokens (configurable via `HF_OAUTH_CLIENT_ID` or `LIGMA_HF_OAUTH_CLIENT_ID`).
 
 ### Fixed
+- **Projects Drawer Action & Active Card Cleanup:**
+  - Simplified the top action row in the Projects drawer to **New Project...** and **Import Bundle...** (removing **Open Folder...**), and removed the redundant **Save** button from the **Active Project** card so it keeps only **Export Bundle...**.
 - **Tuning Default Selection, Audio Tuning & System Config UX Cleanup:**
   - Fixed Simple Tuning & Audio Tuning so every slider's **Use Default** button and every preset radio group (**Aspect Ratio**, **Output Size**, **Frames**, **FPS**, **Max Ref Dim**, **Audio Merge**) are accurately selected whenever model defaults are loaded (including explicit default values in `project.json` and model-variant step/guidance/dimension defaults for `Ideogram 4.6`, `FLUX.1-schnell`/`Kontext`, `Z-Image`, `SD 3.5 Turbo`, `SDXL Turbo`, `HiDream-I1`, `LTX-Video`/`LTX-2`, `HunyuanVideo`, `Wan 2.2`, and all audio models).
   - Removed the redundant **Enable Audio Generation** toggle from Video `Audio Tuning` (it duplicates the inline toggle on the work item's `Audio` sub-row).

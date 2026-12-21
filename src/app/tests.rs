@@ -157,7 +157,9 @@ fn project_events_update_title_linked_list_and_unlink() {
     assert_eq!(rt.state.title_text(), "ligma - Demo Project");
     assert_eq!(rt.state.config.linked_projects.len(), 1);
     assert!(rt.find("linked-project-0").is_some());
-    assert!(rt.find("project-save-btn").is_some());
+    assert!(rt.find("project-export-bundle-btn").is_some());
+    assert!(rt.find("project-save-btn").is_none());
+    assert!(rt.find("project-open-browse-btn").is_none());
 
     let (ux, uy) = rt.find("project-unlink-0").unwrap();
     rt.pointer_down(ux, uy);
@@ -863,11 +865,28 @@ fn references_dropdown_pending_preview_output_restore_clear_and_disk_sizes_work(
     rt.click("clear-outputs-cancel");
     assert!(rt.find("clear-outputs-modal").is_none());
 
-    // Projects drawer shows active project disk size and bundle export/import buttons.
+    // Projects drawer places New Project + Import Bundle in the top row and keeps only
+    // Export Bundle inside the Active Project card (no Open Folder or Save button).
     rt.click("menu-projects");
     assert!(rt.find("active-project-size").is_some());
-    assert!(rt.find("project-export-bundle-btn").is_some());
-    assert!(rt.find("project-import-bundle-btn").is_some());
+    assert!(rt.find("project-open-browse-btn").is_none());
+    assert!(rt.find("project-save-btn").is_none());
+    let (new_r, _) = rt.presented("project-new-modal-btn").unwrap();
+    let (imp_r, _) = rt.presented("project-import-bundle-btn").unwrap();
+    let (exp_r, _) = rt.presented("project-export-bundle-btn").unwrap();
+    let (active_r, _) = rt.presented("active-project-card").unwrap();
+    assert!(
+        (imp_r[1] - new_r[1]).abs() <= 2.0,
+        "Import Bundle should sit in the same top row beside New Project"
+    );
+    assert!(
+        imp_r[1] + imp_r[3] <= active_r[1],
+        "Import Bundle should sit above the Active Project card"
+    );
+    assert!(
+        exp_r[1] >= active_r[1] && exp_r[1] + exp_r[3] <= active_r[1] + active_r[3] + 1.0,
+        "Export Bundle should live inside the Active Project card"
+    );
 }
 
 #[test]
