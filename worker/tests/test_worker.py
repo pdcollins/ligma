@@ -777,7 +777,9 @@ class WorkerProtocolTests(unittest.TestCase):
                     self.events.append(("unload",))
 
             # Even when user lists LoKr FIRST and LoRA SECOND, worker reorders unfused LoRA first,
-            # bakes it at its exact scale, unloads PEFT wrappers, and loads LoKr cleanly on top!
+            # bakes it at its exact scale, unloads PEFT wrappers, loads LoKr cleanly on top, and
+            # ALSO bakes + unloads the LoKr before `apply_offload` so `sequential_cpu` / `group_leaf`
+            # never leave `nn.ParameterDict` weights on `meta` / CPU!
             pipe = FakeFlux2Pipe()
             maybe_load_lora(
                 pipe,
@@ -799,6 +801,8 @@ class WorkerProtocolTests(unittest.TestCase):
                     ("unload",),
                     ("load", "bfl_lokr.safetensors", "ligma_lora_1"),
                     ("set_adapters", ["ligma_lora_1"], [0.65]),
+                    ("fuse_lora", 1.0, ["ligma_lora_1"]),
+                    ("unload",),
                 ],
             )
 
@@ -824,6 +828,54 @@ class WorkerProtocolTests(unittest.TestCase):
                     ("unload",),
                     ("load", "bfl_lokr.safetensors", "ligma_lora_1"),
                     ("set_adapters", ["ligma_lora_1"], [0.9]),
+                    ("fuse_lora", 1.0, ["ligma_lora_1"]),
+                    ("unload",),
+                ],
+            )
+
+            # Single standalone LoKr checkpoint is ALSO baked + unloaded for offload safety.
+            pipe3 = FakeFlux2Pipe()
+            maybe_load_lora(
+                pipe3,
+                {"loras": [{"repo_id": str(lokr_file), "scale": 0.8}]},
+                {"quantization": "none"},
+            )
+            self.assertEqual(
+                pipe3.events,
+                [
+                    ("load", "bfl_lokr.safetensors", "ligma_lora_0"),
+                    ("set_adapters", ["ligma_lora_0"], [0.8]),
+                    ("fuse_lora", 1.0, ["ligma_lora_0"]),
+                    ("unload",),
+                ],
+            )
+
+            # Post-load ParameterDict detection catches uncached remote LoKr loaded alone!
+            class FakeLoKrMod:
+                base_layer = object()
+                lokr_w1 = {"ligma_lora_0": object()}
+
+                def children(self):
+                    return []
+
+            class FakeTransformer:
+                def modules(self):
+                    return [FakeLoKrMod()]
+
+            pipe4 = FakeFlux2Pipe()
+            pipe4.transformer = FakeTransformer()
+            maybe_load_lora(
+                pipe4,
+                {"loras": [{"repo_id": "remote/uncached-lokr", "weight_name": "weights.safetensors", "scale": 0.75}]},
+                {"quantization": "none"},
+            )
+            self.assertEqual(
+                pipe4.events,
+                [
+                    ("load", "weights.safetensors", "ligma_lora_0"),
+                    ("set_adapters", ["ligma_lora_0"], [0.75]),
+                    ("fuse_lora", 1.0, ["ligma_lora_0"]),
+                    ("unload",),
                 ],
             )
 

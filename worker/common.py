@@ -249,6 +249,17 @@ def save_generated_images(images: list[Any], out_path: Path, tuning: dict[str, A
     saved: list[Path] = []
     for idx, raw_img in enumerate(images):
         img = maybe_resize_output(raw_img.convert("RGB"), tuning)
+        if hasattr(img, "getextrema"):
+            try:
+                extrema = img.getextrema()
+                if extrema and all(isinstance(pair, tuple) and pair[1] == 0 for pair in extrema):
+                    sys.stderr.write(
+                        "[ligma-worker] warning: generated image is completely black (all pixels 0). "
+                        "This usually indicates NaN/Inf overflow during denoising or VAE decode — "
+                        "verify `bfloat16` precision, try lowering stacked LoRA strengths, or test LoRAs individually.\n"
+                    )
+            except Exception:
+                pass
         if idx == 0:
             target = out_path
         else:
@@ -595,22 +606,115 @@ def _is_lokr_safetensors(source: str, weight_name: str | None) -> bool:
     return False
 
 
+def _iter_lora_loadable_components(pipe: Any) -> list[tuple[str, Any]]:
+    names = getattr(pipe, "_lora_loadable_modules", None)
+    if names:
+        out: list[tuple[str, Any]] = []
+        for name in names:
+            comp = getattr(pipe, name, None)
+            if comp is not None:
+                out.append((str(name), comp))
+        return out
+    out = []
+    for name in ("transformer", "transformer_2", "unet", "text_encoder", "text_encoder_2", "connectors"):
+        comp = getattr(pipe, name, None)
+        if comp is not None:
+            out.append((name, comp))
+    return out
+
+
+def _is_pipeline_quantized(pipe: Any, tuning: dict[str, Any], system: dict[str, Any] | None) -> bool:
+    if str((system or {}).get("quantization", "none")).lower() != "none":
+        return True
+    if tuning.get("gguf_file"):
+        return True
+    for _, comp in _iter_lora_loadable_components(pipe):
+        if getattr(comp, "is_quantized", False):
+            return True
+        if hasattr(comp, "parameters"):
+            try:
+                for idx, param in enumerate(comp.parameters()):
+                    cls_name = type(param).__name__.lower()
+                    if "gguf" in cls_name or "4bit" in cls_name or "8bit" in cls_name:
+                        return True
+                    if idx >= 16:
+                        break
+            except Exception:
+                pass
+    return False
+
+
+def _has_parameter_dict_peft_layers(pipe: Any) -> bool:
+    """Returns True when any loaded PEFT adapter stores weights directly inside an `nn.ParameterDict`
+    (e.g. `LoKrLayer`, `LoHaLayer`, `OFTLayer`). Because `nn.ParameterDict.__getitem__` bypasses
+    `Module.forward()`, `accelerate.cpu_offload` (`sequential_cpu`) leaves those tensors on `meta`
+    device — causing `F.linear(cuda, meta)` to read uninitialized GPU memory / `NaN` (all-black
+    outputs) — and `enable_group_offload(leaf_level)` leaves them on CPU (device mismatch crash)."""
+    for _, comp in _iter_lora_loadable_components(pipe):
+        if not hasattr(comp, "modules"):
+            continue
+        try:
+            for mod in comp.modules():
+                if not hasattr(mod, "base_layer"):
+                    continue
+                if any(hasattr(mod, attr) for attr in ("lokr_w1", "lokr_w2", "hada_w1_a", "oft_R")):
+                    return True
+                for child in mod.children():
+                    if type(child).__name__ == "ParameterDict" and len(child) > 0:
+                        return True
+        except Exception:
+            continue
+    return False
+
+
 def _bake_and_unload_active_adapters(
     pipe: Any,
     adapter_names: list[str],
     adapter_scales: list[float],
+    *,
+    safe_fusing: bool = True,
 ) -> None:
     """Merges currently loaded PEFT adapters into base weights at their exact `adapter_scales`
-    and unwraps the PEFT layers back to plain `nn.Linear` modules so a subsequent fused-QKV LoKr
-    checkpoint can safely call `fuse_qkv_projections()` while keeping all prior LoRA effects."""
+    and unwraps the PEFT layers back to plain `nn.Linear`/`nn.Conv` modules.
+    Required both before loading fused-QKV LoKr checkpoints on top of unfused LoRAs AND before
+    `apply_offload()` whenever `ParameterDict`-backed adapters (like LoKr) are loaded."""
     if not adapter_names:
         return
     if hasattr(pipe, "set_adapters"):
         pipe.set_adapters(list(adapter_names), adapter_weights=list(adapter_scales))
-    try:
-        pipe.fuse_lora(lora_scale=1.0, adapter_names=list(adapter_names))
-    except TypeError:
-        pipe.fuse_lora(lora_scale=1.0)
+
+    loadable_names = [
+        name
+        for name, _ in _iter_lora_loadable_components(pipe)
+        if name in set(getattr(pipe, "_lora_loadable_modules", ()))
+    ]
+    attempts: list[dict[str, Any]] = []
+    if loadable_names:
+        attempts.append(
+            {
+                "components": loadable_names,
+                "lora_scale": 1.0,
+                "safe_fusing": safe_fusing,
+                "adapter_names": list(adapter_names),
+            }
+        )
+    attempts.append(
+        {"lora_scale": 1.0, "safe_fusing": safe_fusing, "adapter_names": list(adapter_names)}
+    )
+    attempts.append({"lora_scale": 1.0, "adapter_names": list(adapter_names)})
+    attempts.append({"lora_scale": 1.0})
+
+    last_type_err: TypeError | None = None
+    for kwargs in attempts:
+        try:
+            pipe.fuse_lora(**kwargs)
+            last_type_err = None
+            break
+        except TypeError as exc:
+            last_type_err = exc
+    if last_type_err is not None:
+        raise last_type_err
+
     pipe.unload_lora_weights()
 
 
@@ -624,7 +728,9 @@ def maybe_load_lora(
     """Loads one or more LoRA/LoKr adapters onto `pipe` (supporting multi-LoRA stacking,
     mixed LoRA + fused-QKV LoKr stacking via automatic weight baking, custom `.safetensors`
     `weight_name`, per-LoRA `scale`, and Wan 2.2 dual-transformer routing).
-    Call BEFORE `apply_offload` so PEFT layers receive proper offload hooks."""
+    Automatically bakes & unloads `ParameterDict`-backed adapters (like LoKr) on unquantized
+    pipelines before `apply_offload` so `sequential_cpu` (`meta`-device bug) and `group_leaf`
+    (CPU/CUDA mismatch) work with exact bit-for-bit parity."""
     loras = normalize_lora_configs(tuning)
     if not loras:
         return
@@ -633,7 +739,7 @@ def maybe_load_lora(
             f"Pipeline `{type(pipe).__name__}` does not support Diffusers LoRA loading."
         )
 
-    quant = str((system or {}).get("quantization", "none")).lower()
+    is_quantized = _is_pipeline_quantized(pipe, tuning, system)
     has_transformer_2 = hasattr(pipe, "transformer_2")
     used_transformer_2 = False
 
@@ -655,6 +761,7 @@ def maybe_load_lora(
     adapter_names: list[str] = []
     adapter_scales: list[float] = []
     baked_non_lokr = False
+    loaded_lokr = False
 
     for idx, (entry, source, weight_name, is_lokr) in enumerate(resolved_entries):
         # Transitioning from unfused LoRAs -> fused-QKV LoKr: bake prior LoRAs into base weights.
@@ -662,7 +769,7 @@ def maybe_load_lora(
             is_lokr
             and adapter_names
             and not baked_non_lokr
-            and quant == "none"
+            and not is_quantized
             and hasattr(pipe, "fuse_lora")
             and hasattr(pipe, "unload_lora_weights")
         ):
@@ -697,6 +804,8 @@ def maybe_load_lora(
 
         try:
             _invoke_load(load_kwargs)
+            if is_lokr:
+                loaded_lokr = True
         except Exception as exc:
             msg = str(exc)
             if "peft" in msg.lower():
@@ -708,7 +817,7 @@ def maybe_load_lora(
             if (
                 "fused qkv" in msg.lower()
                 and adapter_names
-                and quant == "none"
+                and not is_quantized
                 and hasattr(pipe, "fuse_lora")
                 and hasattr(pipe, "unload_lora_weights")
             ):
@@ -717,16 +826,40 @@ def maybe_load_lora(
                 adapter_scales.clear()
                 baked_non_lokr = True
                 _invoke_load(load_kwargs)
+                loaded_lokr = True
             else:
                 raise
 
         adapter_names.append(adapter_name)
         adapter_scales.append(float(entry.get("scale", 1.0)))
 
+    # Always bake & unload `ParameterDict`-backed adapters (LoKr/LoHa/OFT) on unquantized pipelines
+    # before `apply_offload()`: `sequential_cpu` moves `nn.ParameterDict` tensors to `meta` device
+    # without firing hooks (producing NaN/black outputs) and `group_leaf` leaves them on CPU.
+    has_param_dict_peft = loaded_lokr or _has_parameter_dict_peft_layers(pipe)
+    if (
+        has_param_dict_peft
+        and adapter_names
+        and not is_quantized
+        and hasattr(pipe, "fuse_lora")
+        and hasattr(pipe, "unload_lora_weights")
+    ):
+        _bake_and_unload_active_adapters(pipe, adapter_names, adapter_scales, safe_fusing=True)
+        return
+
+    if has_param_dict_peft and is_quantized:
+        offload_mode = str((system or {}).get("offload_mode", "sequential_cpu")).lower()
+        if offload_mode in ("sequential_cpu", "group_leaf"):
+            sys.stderr.write(
+                f"[ligma-worker] warning: LoKr/ParameterDict adapter loaded on a quantized model with "
+                f"`offload_mode={offload_mode}`; switch offload mode to `model_cpu` or `none` if "
+                f"outputs fail or turn black.\n"
+            )
+
     if (
         fuse_if_unquantized
         and len(adapter_names) == 1
-        and quant == "none"
+        and not is_quantized
         and not used_transformer_2
         and hasattr(pipe, "fuse_lora")
     ):
