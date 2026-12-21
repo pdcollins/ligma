@@ -361,7 +361,7 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                                         "Items added while running wait for the next Run Queue (better pipeline loading & reuse)."
                                     }
                                     QueueBehavior::Continuous => {
-                                        "Items added after starting auto-run next (trade-off: pipelines are not reused across runs)."
+                                        "Items added after starting auto-run next locally or stream immediately to a LAN server (pipelines are not reused across runs)."
                                     }
                                 })
                                 .font(type_::MONO_CAPTION)
@@ -494,7 +494,7 @@ fn restore_behavior_pill(
 ) -> El {
     let help = match behavior {
         RestoreBehavior::Ask => {
-            "Show a dialog asking whether to restore the entire chain or a single work item"
+            "Standalone outputs restore immediately in one click; chained outputs open a dialog asking whether to restore the entire chain or a single work item"
         }
         RestoreBehavior::EntireChain => {
             "Always restore the target work item plus all upstream work items in its chain"
@@ -546,7 +546,7 @@ fn queue_behavior_pill(
             "Default: items added while a queue is running stay queued until you click Run Queue again. More efficient because ligma can group items by model to reuse loaded pipelines and run Vision/LLM expansion once per batch."
         }
         QueueBehavior::Continuous => {
-            "Continuous: items added after the queue was started are automatically picked up and begin generating as soon as the active batch finishes. Trade-off: pipelines are not reused across the boundary between runs (models may reload) and newly added items cannot be grouped with already-running items."
+            "Continuous: items added after the queue was started automatically begin generating as soon as the active local run finishes—or immediately bundle and stream to a connected LAN server. Trade-off: pipelines are not reused across run boundaries and newly added items cannot be grouped with already-running items."
         }
     };
     tip(

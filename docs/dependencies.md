@@ -165,7 +165,8 @@ Keep weights outside Git (default `~/.cache/huggingface` or custom `HF_HOME`).
 | Variable | Status | Purpose |
 | --- | --- | --- |
 | `HF_HOME` | Optional | Override Hugging Face model cache directory |
-| `HF_TOKEN` | Optional (gated models) | Auth token for gated checkpoints (prefer `rune::credentials::Credentials::system()` via Hugging Face drawer; never commit) |
+| `HF_TOKEN` | Optional (gated models) | Auth token for gated checkpoints (prefer 1-click OAuth 2.0 PKCE sign-in stored in `rune::credentials::Credentials::system()` via the Hugging Face drawer; never commit) |
+| `HF_OAUTH_CLIENT_ID` / `LIGMA_HF_OAUTH_CLIENT_ID` | Optional (HF OAuth) | Override the Hugging Face OAuth 2.0 PKCE application client ID used by browser sign-in |
 | `LLAMA_SERVER_BIN` | Optional | Override path to `llama-server` binary if not on `PATH` |
 | `PYTORCH_CUDA_ALLOC_CONF` | Optional (CUDA) | Set `expandable_segments:True` (default in `SystemConfig`) to reduce VRAM fragmentation across changing resolutions/ref counts |
 
@@ -177,7 +178,7 @@ No extra crates or daemons are required for LAN Server Mode or `.ligma-bundle` p
 
 | Port / Tool | Protocol | Default | Purpose |
 | --- | --- | --- | --- |
-| LAN Execution API | TCP | `47820` (configurable) | Authenticated HTTP/1.1 API (`0.0.0.0:<port>`, `Authorization: Bearer <token>`) serving `/api/v1/info`, `/api/v1/queue`, `/api/v1/vision-describe`, `/api/v1/expand-prompt`, `POST /api/v1/jobs`, `GET /api/v1/jobs/<id>`, `POST /api/v1/jobs/<id>/cancel`, and `GET /api/v1/jobs/<id>/outputs?path=<rel>`. |
+| LAN Execution API | TCP | `47820` (configurable) | Authenticated HTTP/1.1 API (`0.0.0.0:<port>`, `Authorization: Bearer <token>`) serving `/api/v1/info`, `/api/v1/queue`, `/api/v1/vision-describe`, `/api/v1/expand-prompt`, `POST /api/v1/jobs`, `GET /api/v1/jobs/<id>`, `POST /api/v1/jobs/<id>/cancel`, `DELETE /api/v1/jobs/<id>`, and `GET /api/v1/jobs/<id>/output?path=<rel>`. |
 | LAN Auto-Discovery | UDP | `47821` | Broadcast discovery beacon (`LIGMA_DISCOVER_V1`) so laptops automatically find desktop servers on the local network. |
 | `ufw` / `firewalld` + `pkexec` | Optional (Linux) | — | Used by Settings → **Initialize LAN** to open TCP `47820` & UDP `47821` if a local Linux firewall is active (Windows Firewall / macOS prompts are checked automatically). |
 

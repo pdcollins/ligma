@@ -20,6 +20,17 @@ Load this file whenever adding features, changing UI layout/behavior, adding dep
 
 ---
 
+## README Writing Standards
+
+Keep [`README.md`](../../README.md) concise, scannable, and focused on **what an end user cares about**:
+
+- **Simple, user-facing prose**: Highlight core workflows — multi-modal generation (image, video, audio), guided editing, local AI prompt expansion & reference understanding, immutable queue/variations/history restore, built-in Hugging Face integration, and LAN client/server offloading.
+- **No implementation noise**: Avoid dense parenthetical technical details in `README.md` (polling intervals, token bit-lengths, internal filenames like `.ligma-remote-job.json`, media backend names, raw 20-package Python lists, or pipeline class names). Put those details in [`docs/architecture.md`](../architecture.md), [`docs/dependencies.md`](../dependencies.md), [`CHANGELOG.md`](../../CHANGELOG.md), and [`src/docs_kb.rs`](../../src/docs_kb.rs).
+- **Skip obvious baseline capabilities**: Don't spend top-level bullets on features users naturally expect and can already see in screenshots (e.g., built-in image/video/audio previews).
+- **Supported Models collapsed & categorized**: Keep the Supported Models list inside a collapsed `<details>` block organized cleanly by category (**Image**, **Video**, **Audio**, **Local LLMs**).
+
+---
+
 ## Refreshing Screenshots & `docs/media/tour.gif`
 
 Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use the `"Orange Cat by the Fireplace"` demo project + [`docs/media/demo-orange-cat.jpg`](../media/demo-orange-cat.jpg) so screenshots stay cohesive, visually populated, and free of personal paths, usernames, or hostnames.

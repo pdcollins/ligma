@@ -569,19 +569,27 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                     row()
                                         .pt(4.0)
                                         .gap(8.0)
-                                        .child(secondary_button(
-                                            "preview-retry-video-btn",
-                                            "Retry Preview",
-                                            t,
-                                            accent,
-                                            |s| s.retry_current_media_preview(),
+                                        .child(tip(
+                                            secondary_button(
+                                                "preview-retry-video-btn",
+                                                "Retry Preview",
+                                                t,
+                                                accent,
+                                                |s| s.retry_current_media_preview(),
+                                            ),
+                                            tips,
+                                            "Reload the built-in video player for this file",
                                         ))
-                                        .child(secondary_button(
-                                            "preview-open-system-player-btn",
-                                            "Open in System Player",
-                                            t,
-                                            accent,
-                                            |s| s.open_current_preview_in_system_player(),
+                                        .child(tip(
+                                            secondary_button(
+                                                "preview-open-system-player-btn",
+                                                "Open in System Player",
+                                                t,
+                                                accent,
+                                                |s| s.open_current_preview_in_system_player(),
+                                            ),
+                                            tips,
+                                            "Open this video in your OS default media player",
                                         )),
                                 ),
                         );
@@ -660,8 +668,8 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                 .color(t.text_secondary),
                             )
                             .child(
-                                text(if let Some(err) = audio_failed_msg {
-                                    format!("Could not decode this audio format natively ({err}). Open it in your system player.")
+                                text(if let Some(err) = audio_failed_msg.as_ref() {
+                                    format!("Could not decode this audio format natively ({err}). Retry or open it in your system player.")
                                 } else {
                                     "Click Play below to listen · Drag onto a video or audio work item to attach as a reference".to_owned()
                                 })
@@ -669,15 +677,33 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                 .color(t.text_secondary)
                                 .wrap(),
                             )
-                            .child(
-                                row().pt(2.0).child(secondary_button(
-                                    "preview-open-system-player-btn",
-                                    "Open in System Player",
-                                    t,
-                                    accent,
-                                    |s| s.open_current_preview_in_system_player(),
-                                )),
-                            ),
+                            .child({
+                                let mut actions = row().pt(2.0).gap(8.0);
+                                if audio_failed_msg.is_some() {
+                                    actions = actions.child(tip(
+                                        secondary_button(
+                                            "preview-retry-audio-btn",
+                                            "Retry Preview",
+                                            t,
+                                            accent,
+                                            |s| s.retry_current_media_preview(),
+                                        ),
+                                        tips,
+                                        "Reload the built-in audio player for this file",
+                                    ));
+                                }
+                                actions.child(tip(
+                                    secondary_button(
+                                        "preview-open-system-player-btn",
+                                        "Open in System Player",
+                                        t,
+                                        accent,
+                                        |s| s.open_current_preview_in_system_player(),
+                                    ),
+                                    tips,
+                                    "Open this audio file in your OS default media player",
+                                ))
+                            }),
                     );
 
                 let is_renaming =
