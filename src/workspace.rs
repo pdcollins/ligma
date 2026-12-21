@@ -45,6 +45,129 @@ pub enum TreeSelection {
     OutputFile(String),
 }
 
+/// Identifies a specific navigable row in the Workspace tree for keyboard navigation
+/// (`Up` / `Down` / `Left` / `Right` / `Home` / `End`), distinguishing collapsible
+/// headers and disambiguating shared output paths across Work Items, Assets, and Outputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeNavNode {
+    SystemConfig,
+    WorkItemsSection,
+    WorkItemHeader(String),
+    WorkItemPrompt(String),
+    WorkItemNegative(String),
+    WorkItemPromptExpansion(String),
+    WorkItemExpandedPrompt(String),
+    WorkItemExpandedNegativePrompt(String),
+    WorkItemConfig(String),
+    WorkItemInput {
+        work_item_id: String,
+        input_idx: usize,
+    },
+    WorkItemAudioSection(String),
+    WorkItemAudioPrompt(String),
+    WorkItemAudioNegative(String),
+    WorkItemAudioPromptExpansion(String),
+    WorkItemAudioExpandedPrompt(String),
+    WorkItemAudioExpandedNegativePrompt(String),
+    WorkItemAudioConfig(String),
+    WorkItemAudioInput {
+        work_item_id: String,
+        input_idx: usize,
+    },
+    WorkItemOutput(String),
+    PromptFile(String),
+    AssetsSection,
+    AssetFile(String),
+    OutputsSection,
+    OutputFile(String),
+}
+
+impl TreeNavNode {
+    pub fn parent(&self) -> Option<TreeNavNode> {
+        match self {
+            TreeNavNode::SystemConfig
+            | TreeNavNode::WorkItemsSection
+            | TreeNavNode::PromptFile(_)
+            | TreeNavNode::AssetsSection
+            | TreeNavNode::OutputsSection => None,
+            TreeNavNode::WorkItemHeader(_) => Some(TreeNavNode::WorkItemsSection),
+            TreeNavNode::WorkItemPrompt(id)
+            | TreeNavNode::WorkItemNegative(id)
+            | TreeNavNode::WorkItemPromptExpansion(id)
+            | TreeNavNode::WorkItemConfig(id)
+            | TreeNavNode::WorkItemInput {
+                work_item_id: id, ..
+            }
+            | TreeNavNode::WorkItemAudioSection(id)
+            | TreeNavNode::WorkItemOutput(id) => Some(TreeNavNode::WorkItemHeader(id.clone())),
+            TreeNavNode::WorkItemExpandedPrompt(id)
+            | TreeNavNode::WorkItemExpandedNegativePrompt(id) => {
+                Some(TreeNavNode::WorkItemPromptExpansion(id.clone()))
+            }
+            TreeNavNode::WorkItemAudioPrompt(id)
+            | TreeNavNode::WorkItemAudioNegative(id)
+            | TreeNavNode::WorkItemAudioPromptExpansion(id)
+            | TreeNavNode::WorkItemAudioConfig(id)
+            | TreeNavNode::WorkItemAudioInput {
+                work_item_id: id, ..
+            } => Some(TreeNavNode::WorkItemAudioSection(id.clone())),
+            TreeNavNode::WorkItemAudioExpandedPrompt(id)
+            | TreeNavNode::WorkItemAudioExpandedNegativePrompt(id) => {
+                Some(TreeNavNode::WorkItemAudioPromptExpansion(id.clone()))
+            }
+            TreeNavNode::AssetFile(_) => Some(TreeNavNode::AssetsSection),
+            TreeNavNode::OutputFile(_) => Some(TreeNavNode::OutputsSection),
+        }
+    }
+
+    pub fn from_selection(sel: &TreeSelection) -> Option<TreeNavNode> {
+        match sel {
+            TreeSelection::None => None,
+            TreeSelection::SystemConfig => Some(TreeNavNode::SystemConfig),
+            TreeSelection::WorkItemPrompt(id) => Some(TreeNavNode::WorkItemPrompt(id.clone())),
+            TreeSelection::WorkItemExpandedPrompt(id) => {
+                Some(TreeNavNode::WorkItemExpandedPrompt(id.clone()))
+            }
+            TreeSelection::WorkItemNegative(id) => Some(TreeNavNode::WorkItemNegative(id.clone())),
+            TreeSelection::WorkItemExpandedNegativePrompt(id) => {
+                Some(TreeNavNode::WorkItemExpandedNegativePrompt(id.clone()))
+            }
+            TreeSelection::WorkItemConfig(id) => Some(TreeNavNode::WorkItemConfig(id.clone())),
+            TreeSelection::WorkItemInput {
+                work_item_id,
+                input_idx,
+            } => Some(TreeNavNode::WorkItemInput {
+                work_item_id: work_item_id.clone(),
+                input_idx: *input_idx,
+            }),
+            TreeSelection::WorkItemAudioPrompt(id) => {
+                Some(TreeNavNode::WorkItemAudioPrompt(id.clone()))
+            }
+            TreeSelection::WorkItemAudioExpandedPrompt(id) => {
+                Some(TreeNavNode::WorkItemAudioExpandedPrompt(id.clone()))
+            }
+            TreeSelection::WorkItemAudioNegative(id) => {
+                Some(TreeNavNode::WorkItemAudioNegative(id.clone()))
+            }
+            TreeSelection::WorkItemAudioExpandedNegativePrompt(id) => {
+                Some(TreeNavNode::WorkItemAudioExpandedNegativePrompt(id.clone()))
+            }
+            TreeSelection::WorkItemAudioConfig(id) => {
+                Some(TreeNavNode::WorkItemAudioConfig(id.clone()))
+            }
+            TreeSelection::WorkItemAudioInput {
+                work_item_id,
+                input_idx,
+            } => Some(TreeNavNode::WorkItemAudioInput {
+                work_item_id: work_item_id.clone(),
+                input_idx: *input_idx,
+            }),
+            TreeSelection::PromptFile(rel) => Some(TreeNavNode::PromptFile(rel.clone())),
+            TreeSelection::OutputFile(rel) => Some(TreeNavNode::OutputFile(rel.clone())),
+        }
+    }
+}
+
 impl TreeSelection {
     pub fn work_item_id(&self) -> Option<&str> {
         match self {

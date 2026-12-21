@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Workspace Tree Keyboard Navigation (`Up` / `Down` / `Left` / `Right` / `Home` / `End`):**
+  - Added full arrow-key navigation across `System Config`, `WORK ITEMS` (headers, work items, prompts, collapsible Prompt Expansion, tuning, references, collapsible Audio sub-sections, and work-item outputs), `PROMPTS`, `ASSETS`, and `OUTPUTS`, with automatic scroll-into-view and distinct focus highlights.
+  - Collapsed sections and work items stay collapsed on `Up`/`Down` (expand with `Right`, collapse or jump to parent with `Left`), stepping onto a work item header or output previews it while respecting the global **Preview: On/Off** toggle (and discarding stale out-of-order async preview loads), and arrow keys never hijack focused text editors, inline renames, dropdowns, modals, or sidebar drawers.
 - **Ephemeral Seed Variations (`Generate Variations...`):**
   - Added **Generate Variations...** to the work-item right-click context menu for all seeded Image, Video, and Audio work items (omitted for deterministic `VideoConcat`), opening a compact dialog to enter a variation count (`1–100`).
   - Queues `N` ephemeral variations with unique random seeds (excluding the base item's current seed, and also randomizing attached audio seeds when enabled on video items) without adding duplicate work items to `project.json`; upstream dependencies run once, Vision I2T and Local LLM prompt expansion deduplicate across the batch so only seeds vary, named outputs append `-{seed}` while UUID outputs keep unique UUID filenames, and each completed variation is recorded in `Outputs` with full provenance for one-click **Restore**.

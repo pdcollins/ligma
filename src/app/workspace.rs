@@ -1,14 +1,15 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rune::{FileDialogOptions, TextEdit, Tx};
+use rune::{FileDialogOptions, Key, KeyEvent, TextEdit, Tx};
 
 use crate::bundle;
 use crate::config::RestoreBehavior;
 use crate::project::{self, InputRole, ProjectHandle, WorkInput, WorkItem, WorkItemKind};
 use crate::queue::WorkItemRunState;
 use crate::workspace::{
-    self, ConfigEditMode, ExecutionReport, PreviewContent, ProjectFilesSnapshot, TreeSelection,
+    self, ConfigEditMode, ExecutionReport, PreviewContent, ProjectFilesSnapshot, TreeNavNode,
+    TreeSelection,
 };
 use crate::{
     AppEvent, DeleteAssetConfirmState, DeleteOutputConfirmState, DeleteWorkItemConfirmState,
@@ -126,6 +127,8 @@ impl State {
         self.open_dropdown = None;
         self.project_dirty = false;
         self.preview = PreviewContent::Empty;
+        self.pending_preview_path = None;
+        self.tree_nav_focus = None;
         self.config.link_project(name.clone(), root.clone());
         self.config.last_project_path = Some(root);
         self.sync_settings_edits();
@@ -253,6 +256,11 @@ impl State {
         self.editor_config_mode = mode;
     }
 
+    pub(crate) fn select_tree_node_with_nav(&mut self, sel: TreeSelection, nav: TreeNavNode) {
+        self.select_tree_node(sel);
+        self.tree_nav_focus = Some(nav);
+    }
+
     pub(crate) fn select_tree_node(&mut self, sel: TreeSelection) {
         // Persist in-flight prompt, prompt-file, or simple form edits before switching selection (#7, #18).
         let prev_sel = self.tree_selection.clone();
@@ -266,16 +274,23 @@ impl State {
         self.open_dropdown = None;
         self.context_menu = None;
         self.tree_selection = sel.clone();
+        self.tree_nav_focus = TreeNavNode::from_selection(&sel);
 
         let editor_and_preview = self.active_project.as_ref().and_then(|handle| {
             let text = workspace::serialize_selection_for_editor(&handle.project, &sel)?;
             let out_path = sel.work_item_id().and_then(|id| {
                 handle
                     .project
-                    .work_items
-                    .iter()
-                    .find(|w| w.id == id)
-                    .map(|w| w.output_path.clone())
+                    .latest_output_for_work_item(id)
+                    .map(|r| r.path.clone())
+                    .or_else(|| {
+                        handle
+                            .project
+                            .work_items
+                            .iter()
+                            .find(|w| w.id == id)
+                            .map(|w| w.output_path.clone())
+                    })
             });
             Some((text, out_path))
         });
@@ -1472,6 +1487,9 @@ impl State {
         self.config.preview_enabled = !self.config.preview_enabled;
         if self.config.preview_enabled {
             self.status_text = "Previews enabled".to_owned();
+            if let Some(rel) = self.pending_preview_path.clone() {
+                self.spawn_load_preview(rel);
+            }
         } else {
             self.status_text = "Previews disabled".to_owned();
             if let Some(player) = self.media_player.as_ref() {
@@ -1479,6 +1497,522 @@ impl State {
             }
         }
         self.spawn_save_config();
+    }
+
+    pub(crate) fn is_tree_nav_focused(&self, node: &TreeNavNode) -> bool {
+        self.tree_nav_focus.as_ref() == Some(node)
+    }
+
+    pub(crate) fn is_tree_leaf_selected(&self, node: &TreeNavNode, sel: &TreeSelection) -> bool {
+        if self.tree_nav_focus.is_some() {
+            self.tree_nav_focus.as_ref() == Some(node)
+        } else {
+            &self.tree_selection == sel
+        }
+    }
+
+    /// Returns every currently visible, navigable workspace tree node alongside its Rune element key
+    /// in exact top-to-bottom visual order (matching `workspace_tree_view`).
+    pub(crate) fn visible_tree_nodes(&self) -> Vec<(TreeNavNode, String)> {
+        let Some(handle) = &self.active_project else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        out.push((TreeNavNode::SystemConfig, "tree-system-config".to_owned()));
+        out.push((
+            TreeNavNode::WorkItemsSection,
+            "toggle-work-items-section".to_owned(),
+        ));
+
+        let llm_on = handle.project.system.local_llm.enabled
+            && !handle.project.system.local_llm.model_id.trim().is_empty();
+
+        if !self.work_items_collapsed {
+            for (idx, item) in handle.project.work_items.iter().enumerate() {
+                out.push((
+                    TreeNavNode::WorkItemHeader(item.id.clone()),
+                    format!("tree-wi-expand-{idx}"),
+                ));
+                if !self.expanded_items.contains(&item.id) {
+                    continue;
+                }
+                let caps = item.adapter.capabilities(&item.model_id);
+                let model_selected = item.has_model_selected();
+
+                if caps.uses_prompt {
+                    out.push((
+                        TreeNavNode::WorkItemPrompt(item.id.clone()),
+                        format!("tree-wi-{idx}-prompt"),
+                    ));
+                    if model_selected && caps.uses_negative_prompt {
+                        out.push((
+                            TreeNavNode::WorkItemNegative(item.id.clone()),
+                            format!("tree-wi-{idx}-neg"),
+                        ));
+                    }
+                    if llm_on {
+                        out.push((
+                            TreeNavNode::WorkItemPromptExpansion(item.id.clone()),
+                            format!("tree-wi-{idx}-expand-section"),
+                        ));
+                        if self.expanded_prompt_sections.contains(&item.id) {
+                            if item.expand_prompt || item.expanded_prompt.is_some() {
+                                out.push((
+                                    TreeNavNode::WorkItemExpandedPrompt(item.id.clone()),
+                                    format!("tree-wi-{idx}-expanded"),
+                                ));
+                            }
+                            if model_selected
+                                && caps.uses_negative_prompt
+                                && ((item.expand_prompt && item.expand_negative_prompt)
+                                    || item.expanded_negative_prompt.is_some())
+                            {
+                                out.push((
+                                    TreeNavNode::WorkItemExpandedNegativePrompt(item.id.clone()),
+                                    format!("tree-wi-{idx}-expanded-neg"),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if model_selected {
+                    out.push((
+                        TreeNavNode::WorkItemConfig(item.id.clone()),
+                        format!("tree-wi-{idx}-config"),
+                    ));
+                }
+
+                for inp_idx in 0..item.inputs.len() {
+                    out.push((
+                        TreeNavNode::WorkItemInput {
+                            work_item_id: item.id.clone(),
+                            input_idx: inp_idx,
+                        },
+                        format!("tree-wi-{idx}-ref-{inp_idx}"),
+                    ));
+                }
+
+                if item.kind == WorkItemKind::VideoGenerate {
+                    out.push((
+                        TreeNavNode::WorkItemAudioSection(item.id.clone()),
+                        format!("tree-wi-{idx}-audio-expand"),
+                    ));
+                    if self.expanded_audio_sections.contains(&item.id) {
+                        let audio_model_selected = item.audio.has_model_selected();
+                        let audio_caps = item.audio.capabilities();
+                        out.push((
+                            TreeNavNode::WorkItemAudioPrompt(item.id.clone()),
+                            format!("tree-wi-{idx}-audio-prompt"),
+                        ));
+                        if audio_model_selected && audio_caps.uses_negative_prompt {
+                            out.push((
+                                TreeNavNode::WorkItemAudioNegative(item.id.clone()),
+                                format!("tree-wi-{idx}-audio-neg"),
+                            ));
+                        }
+                        if llm_on {
+                            out.push((
+                                TreeNavNode::WorkItemAudioPromptExpansion(item.id.clone()),
+                                format!("tree-wi-{idx}-audio-expand-section"),
+                            ));
+                            if self.expanded_audio_prompt_sections.contains(&item.id) {
+                                if item.audio.expand_prompt || item.audio.expanded_prompt.is_some()
+                                {
+                                    out.push((
+                                        TreeNavNode::WorkItemAudioExpandedPrompt(item.id.clone()),
+                                        format!("tree-wi-{idx}-audio-expanded"),
+                                    ));
+                                }
+                                if audio_model_selected
+                                    && audio_caps.uses_negative_prompt
+                                    && ((item.audio.expand_prompt
+                                        && item.audio.expand_negative_prompt)
+                                        || item.audio.expanded_negative_prompt.is_some())
+                                {
+                                    out.push((
+                                        TreeNavNode::WorkItemAudioExpandedNegativePrompt(
+                                            item.id.clone(),
+                                        ),
+                                        format!("tree-wi-{idx}-audio-expanded-neg"),
+                                    ));
+                                }
+                            }
+                        }
+                        if audio_model_selected {
+                            out.push((
+                                TreeNavNode::WorkItemAudioConfig(item.id.clone()),
+                                format!("tree-wi-{idx}-audio-config"),
+                            ));
+                        }
+                        for a_idx in 0..item.audio.inputs.len() {
+                            out.push((
+                                TreeNavNode::WorkItemAudioInput {
+                                    work_item_id: item.id.clone(),
+                                    input_idx: a_idx,
+                                },
+                                format!("tree-wi-{idx}-audio-ref-{a_idx}"),
+                            ));
+                        }
+                    }
+                }
+
+                let latest_rec = handle.project.latest_output_for_work_item(&item.id);
+                let out_rel = latest_rec
+                    .map(|r| r.path.clone())
+                    .unwrap_or_else(|| item.output_path.clone());
+                let out_exists = self.project_files.file_sizes.contains_key(&out_rel)
+                    || handle.root.join(&out_rel).is_file()
+                    || latest_rec.is_some();
+                if out_exists {
+                    out.push((
+                        TreeNavNode::WorkItemOutput(item.id.clone()),
+                        format!("tree-wi-{idx}-output"),
+                    ));
+                }
+            }
+        }
+
+        for (idx, rel) in self.project_files.prompts.iter().enumerate() {
+            out.push((
+                TreeNavNode::PromptFile(rel.clone()),
+                format!("tree-prompt-file-{idx}"),
+            ));
+        }
+
+        out.push((
+            TreeNavNode::AssetsSection,
+            "toggle-assets-section".to_owned(),
+        ));
+        if !self.assets_collapsed {
+            for (idx, rel) in self.project_files.assets.iter().enumerate() {
+                out.push((
+                    TreeNavNode::AssetFile(rel.clone()),
+                    format!("tree-asset-{idx}"),
+                ));
+            }
+        }
+
+        out.push((
+            TreeNavNode::OutputsSection,
+            "toggle-outputs-section".to_owned(),
+        ));
+        if !self.outputs_collapsed {
+            let mut seen_out_paths = std::collections::BTreeSet::new();
+            let mut out_idx = 0usize;
+            for rec in &handle.project.output_history {
+                if seen_out_paths.insert(rec.path.clone()) {
+                    out.push((
+                        TreeNavNode::OutputFile(rec.path.clone()),
+                        format!("tree-output-{out_idx}"),
+                    ));
+                    out_idx += 1;
+                }
+            }
+            for rel in &self.project_files.outputs {
+                if seen_out_paths.insert(rel.clone()) {
+                    out.push((
+                        TreeNavNode::OutputFile(rel.clone()),
+                        format!("tree-output-{out_idx}"),
+                    ));
+                    out_idx += 1;
+                }
+            }
+        }
+
+        out
+    }
+
+    fn current_tree_nav_node(&self) -> Option<TreeNavNode> {
+        self.tree_nav_focus
+            .clone()
+            .or_else(|| TreeNavNode::from_selection(&self.tree_selection))
+    }
+
+    fn is_tree_node_expanded(&self, node: &TreeNavNode) -> Option<bool> {
+        match node {
+            TreeNavNode::WorkItemsSection => Some(!self.work_items_collapsed),
+            TreeNavNode::WorkItemHeader(id) => Some(self.expanded_items.contains(id)),
+            TreeNavNode::WorkItemPromptExpansion(id) => {
+                Some(self.expanded_prompt_sections.contains(id))
+            }
+            TreeNavNode::WorkItemAudioSection(id) => {
+                Some(self.expanded_audio_sections.contains(id))
+            }
+            TreeNavNode::WorkItemAudioPromptExpansion(id) => {
+                Some(self.expanded_audio_prompt_sections.contains(id))
+            }
+            TreeNavNode::AssetsSection => Some(!self.assets_collapsed),
+            TreeNavNode::OutputsSection => Some(!self.outputs_collapsed),
+            _ => None,
+        }
+    }
+
+    fn set_tree_node_expanded(&mut self, node: &TreeNavNode, expanded: bool) {
+        match node {
+            TreeNavNode::WorkItemsSection => self.work_items_collapsed = !expanded,
+            TreeNavNode::WorkItemHeader(id) => {
+                if expanded {
+                    self.expanded_items.insert(id.clone());
+                } else {
+                    self.expanded_items.remove(id);
+                }
+            }
+            TreeNavNode::WorkItemPromptExpansion(id) => {
+                if expanded {
+                    self.expanded_prompt_sections.insert(id.clone());
+                } else {
+                    self.expanded_prompt_sections.remove(id);
+                }
+            }
+            TreeNavNode::WorkItemAudioSection(id) => {
+                if expanded {
+                    self.expanded_audio_sections.insert(id.clone());
+                } else {
+                    self.expanded_audio_sections.remove(id);
+                }
+            }
+            TreeNavNode::WorkItemAudioPromptExpansion(id) => {
+                if expanded {
+                    self.expanded_audio_prompt_sections.insert(id.clone());
+                } else {
+                    self.expanded_audio_prompt_sections.remove(id);
+                }
+            }
+            TreeNavNode::AssetsSection => self.assets_collapsed = !expanded,
+            TreeNavNode::OutputsSection => self.outputs_collapsed = !expanded,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn activate_tree_nav_node(&mut self, node: TreeNavNode) {
+        match node.clone() {
+            TreeNavNode::SystemConfig => self.select_tree_node(TreeSelection::SystemConfig),
+            TreeNavNode::WorkItemPrompt(id) => {
+                self.select_tree_node(TreeSelection::WorkItemPrompt(id))
+            }
+            TreeNavNode::WorkItemNegative(id) => {
+                self.select_tree_node(TreeSelection::WorkItemNegative(id))
+            }
+            TreeNavNode::WorkItemExpandedPrompt(id) => {
+                self.select_tree_node(TreeSelection::WorkItemExpandedPrompt(id))
+            }
+            TreeNavNode::WorkItemExpandedNegativePrompt(id) => {
+                self.select_tree_node(TreeSelection::WorkItemExpandedNegativePrompt(id))
+            }
+            TreeNavNode::WorkItemConfig(id) => {
+                self.select_tree_node(TreeSelection::WorkItemConfig(id))
+            }
+            TreeNavNode::WorkItemInput {
+                work_item_id,
+                input_idx,
+            } => self.select_tree_node(TreeSelection::WorkItemInput {
+                work_item_id,
+                input_idx,
+            }),
+            TreeNavNode::WorkItemAudioPrompt(id) => {
+                self.select_tree_node(TreeSelection::WorkItemAudioPrompt(id))
+            }
+            TreeNavNode::WorkItemAudioNegative(id) => {
+                self.select_tree_node(TreeSelection::WorkItemAudioNegative(id))
+            }
+            TreeNavNode::WorkItemAudioExpandedPrompt(id) => {
+                self.select_tree_node(TreeSelection::WorkItemAudioExpandedPrompt(id))
+            }
+            TreeNavNode::WorkItemAudioExpandedNegativePrompt(id) => {
+                self.select_tree_node(TreeSelection::WorkItemAudioExpandedNegativePrompt(id))
+            }
+            TreeNavNode::WorkItemAudioConfig(id) => {
+                self.select_tree_node(TreeSelection::WorkItemAudioConfig(id))
+            }
+            TreeNavNode::WorkItemAudioInput {
+                work_item_id,
+                input_idx,
+            } => self.select_tree_node(TreeSelection::WorkItemAudioInput {
+                work_item_id,
+                input_idx,
+            }),
+            TreeNavNode::WorkItemOutput(id) => {
+                if let Some(rel) = self.active_project.as_ref().and_then(|h| {
+                    h.project
+                        .latest_output_for_work_item(&id)
+                        .map(|r| r.path.clone())
+                        .or_else(|| {
+                            h.project
+                                .work_items
+                                .iter()
+                                .find(|w| w.id == id)
+                                .map(|w| w.output_path.clone())
+                        })
+                }) {
+                    self.select_tree_node_with_nav(TreeSelection::OutputFile(rel), node);
+                } else {
+                    self.tree_nav_focus = Some(node);
+                }
+            }
+            TreeNavNode::PromptFile(rel) => {
+                self.select_tree_node(TreeSelection::PromptFile(rel));
+            }
+            TreeNavNode::AssetFile(rel) => {
+                self.select_tree_node_with_nav(TreeSelection::OutputFile(rel), node);
+            }
+            TreeNavNode::OutputFile(rel) => {
+                self.select_tree_node_with_nav(TreeSelection::OutputFile(rel), node);
+            }
+            TreeNavNode::WorkItemHeader(id) => {
+                // Flush any active editor changes without auto-expanding the work item.
+                let prev_sel = self.tree_selection.clone();
+                self.flush_active_editor_into_project();
+                if matches!(prev_sel, TreeSelection::PromptFile(_)) && self.project_dirty {
+                    self.save_active_prompt_file();
+                } else if self.project_dirty {
+                    self.spawn_save_project_inner(true);
+                }
+                self.open_dropdown = None;
+                self.context_menu = None;
+                self.tree_nav_focus = Some(node);
+                if let Some(report) = self.work_item_reports.get(&id).cloned() {
+                    self.preview = PreviewContent::Report(report);
+                } else if let Some(out_rel) = self.active_project.as_ref().and_then(|h| {
+                    h.project
+                        .latest_output_for_work_item(&id)
+                        .map(|r| r.path.clone())
+                        .or_else(|| {
+                            h.project
+                                .work_items
+                                .iter()
+                                .find(|w| w.id == id)
+                                .map(|w| w.output_path.clone())
+                        })
+                }) {
+                    self.spawn_load_preview(out_rel);
+                }
+            }
+            TreeNavNode::WorkItemsSection
+            | TreeNavNode::WorkItemPromptExpansion(_)
+            | TreeNavNode::WorkItemAudioSection(_)
+            | TreeNavNode::WorkItemAudioPromptExpansion(_)
+            | TreeNavNode::AssetsSection
+            | TreeNavNode::OutputsSection => {
+                self.open_dropdown = None;
+                self.context_menu = None;
+                self.tree_nav_focus = Some(node);
+            }
+        }
+    }
+
+    pub(crate) fn handle_workspace_tree_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.active_project.is_none()
+            || crate::has_blocking_modal(self)
+            || self.context_menu.is_some()
+            || self.open_dropdown.is_some()
+            || self.active_menu.is_some()
+            || self.renaming_work_item_id.is_some()
+            || self.renaming_output_rel_path.is_some()
+            || ev.mods.cmd
+            || ev.mods.ctrl
+            || ev.mods.alt
+        {
+            return false;
+        }
+
+        let visible = self.visible_tree_nodes();
+        if visible.is_empty() {
+            return false;
+        }
+        let current = self.current_tree_nav_node();
+        let current_idx = current
+            .as_ref()
+            .and_then(|cur| visible.iter().position(|(n, _)| n == cur));
+
+        match ev.key {
+            Key::Down => {
+                let next_idx = current_idx
+                    .map(|i| (i + 1).min(visible.len() - 1))
+                    .unwrap_or(0);
+                let (target, key) = visible[next_idx].clone();
+                self.activate_tree_nav_node(target);
+                tx.scroll_into_view(key.clone());
+                tx.focus(key, false);
+                true
+            }
+            Key::Up => {
+                let prev_idx = current_idx.map(|i| i.saturating_sub(1)).unwrap_or(0);
+                let (target, key) = visible[prev_idx].clone();
+                self.activate_tree_nav_node(target);
+                tx.scroll_into_view(key.clone());
+                tx.focus(key, false);
+                true
+            }
+            Key::Home => {
+                let (target, key) = visible[0].clone();
+                self.activate_tree_nav_node(target);
+                tx.scroll_into_view(key.clone());
+                tx.focus(key, false);
+                true
+            }
+            Key::End => {
+                let (target, key) = visible[visible.len() - 1].clone();
+                self.activate_tree_nav_node(target);
+                tx.scroll_into_view(key.clone());
+                tx.focus(key, false);
+                true
+            }
+            Key::Right => {
+                let Some(idx) = current_idx else {
+                    let (target, key) = visible[0].clone();
+                    self.activate_tree_nav_node(target);
+                    tx.scroll_into_view(key.clone());
+                    tx.focus(key, false);
+                    return true;
+                };
+                let (cur_node, cur_key) = visible[idx].clone();
+                match self.is_tree_node_expanded(&cur_node) {
+                    Some(false) => {
+                        self.set_tree_node_expanded(&cur_node, true);
+                        self.tree_nav_focus = Some(cur_node);
+                        tx.scroll_into_view(cur_key.clone());
+                        tx.focus(cur_key, false);
+                    }
+                    Some(true) => {
+                        if let Some((next_node, next_key)) = visible.get(idx + 1).cloned()
+                            && next_node.parent().as_ref() == Some(&cur_node)
+                        {
+                            self.activate_tree_nav_node(next_node);
+                            tx.scroll_into_view(next_key.clone());
+                            tx.focus(next_key, false);
+                        }
+                    }
+                    None => {}
+                }
+                true
+            }
+            Key::Left => {
+                let Some(idx) = current_idx else {
+                    let (target, key) = visible[0].clone();
+                    self.activate_tree_nav_node(target);
+                    tx.scroll_into_view(key.clone());
+                    tx.focus(key, false);
+                    return true;
+                };
+                let (cur_node, cur_key) = visible[idx].clone();
+                if self.is_tree_node_expanded(&cur_node) == Some(true) {
+                    self.set_tree_node_expanded(&cur_node, false);
+                    self.tree_nav_focus = Some(cur_node);
+                    tx.scroll_into_view(cur_key.clone());
+                    tx.focus(cur_key, false);
+                } else if let Some(parent) = cur_node.parent()
+                    && let Some((_, parent_key)) = visible.iter().find(|(n, _)| *n == parent)
+                {
+                    let parent_key = parent_key.clone();
+                    self.activate_tree_nav_node(parent);
+                    tx.scroll_into_view(parent_key.clone());
+                    tx.focus(parent_key, false);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn is_likely_vision_llm_repo(repo_id: &str) -> bool {

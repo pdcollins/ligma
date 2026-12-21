@@ -3189,3 +3189,242 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_tree_arrow_navigation_respects_collapse_preview_and_text_inputs() {
+    use crate::workspace::{PreviewContent, TreeNavNode};
+    use rune::{Key, KeyEvent};
+
+    let dir = std::env::temp_dir().join(format!("ligma-tree-nav-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("outputs")).unwrap();
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    std::fs::write(dir.join("outputs/cat.png"), b"cat1").unwrap();
+    std::fs::write(dir.join("outputs/cat-2.png"), b"cat2").unwrap();
+    std::fs::write(dir.join("assets/ref.png"), b"ref1").unwrap();
+    std::fs::write(dir.join("prompts/notes.txt"), b"hello").unwrap();
+
+    let mut proj = Project::new("Tree Nav");
+    let mut img = WorkItem::new_image("img-1", "Orange Cat");
+    img.adapter = ModelAdapter::Flux2KleinKv;
+    img.model_id = "black-forest-labs/FLUX.2-klein-9b-kv".to_owned();
+    img.prompt = "line 1\nline 2".to_owned();
+    img.output_path = "outputs/cat.png".to_owned();
+
+    let mut vid = WorkItem::new_video("vid-1", "Firelight Clip");
+    vid.adapter = ModelAdapter::Wan22;
+    vid.model_id = "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned();
+    vid.output_path = "outputs/clip.mp4".to_owned();
+
+    proj.record_output("outputs/cat.png".to_owned(), 4, img.clone(), Vec::new());
+    let mut img_var = img.clone();
+    img_var.id = "img-1::var-1".to_owned();
+    img_var.name = "Orange Cat (seed 99)".to_owned();
+    img_var.output_path = "outputs/cat-2.png".to_owned();
+    proj.record_output("outputs/cat-2.png".to_owned(), 4, img_var, Vec::new());
+    proj.work_items = vec![img, vid];
+
+    let mut files = ProjectFilesSnapshot::default();
+    files.prompts.push("prompts/notes.txt".to_owned());
+    files.assets.push("assets/ref.png".to_owned());
+    files.outputs.push("outputs/cat.png".to_owned());
+    files.outputs.push("outputs/cat-2.png".to_owned());
+    files.file_sizes.insert("outputs/cat.png".to_owned(), 4);
+    files.file_sizes.insert("outputs/cat-2.png".to_owned(), 4);
+    files.file_sizes.insert("assets/ref.png".to_owned(), 4);
+
+    let st = State {
+        active_project: Some(ProjectHandle {
+            root: dir.clone(),
+            project: proj,
+        }),
+        project_files: files,
+        ..State::default()
+    };
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut rt = Runtime::new(st, view, (1200.0, 800.0), env);
+    rt.frame(0.0);
+
+    let send_key = |rt: &mut Runtime<State>, key: Key| {
+        rt.key(KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        rt.frame(0.016);
+    };
+
+    // Click System Config to put focus inside the workspace tree.
+    let (sx, sy) = rt
+        .find("tree-system-config")
+        .expect("System Config row should exist");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.tree_nav_focus, Some(TreeNavNode::SystemConfig));
+
+    // Down steps cleanly through section headers, collapsed work items (without expanding!),
+    // prompt files, assets, and outputs (newest first).
+    let expected_walk = [
+        TreeNavNode::WorkItemsSection,
+        TreeNavNode::WorkItemHeader("img-1".to_owned()),
+        TreeNavNode::WorkItemHeader("vid-1".to_owned()),
+        TreeNavNode::PromptFile("prompts/notes.txt".to_owned()),
+        TreeNavNode::AssetsSection,
+        TreeNavNode::AssetFile("assets/ref.png".to_owned()),
+        TreeNavNode::OutputsSection,
+        TreeNavNode::OutputFile("outputs/cat-2.png".to_owned()),
+        TreeNavNode::OutputFile("outputs/cat.png".to_owned()),
+    ];
+    for expected in expected_walk {
+        send_key(&mut rt, Key::Down);
+        assert_eq!(rt.state.tree_nav_focus.as_ref(), Some(&expected));
+        if expected == TreeNavNode::WorkItemHeader("img-1".to_owned()) {
+            assert!(
+                !rt.state.expanded_items.contains("img-1"),
+                "ArrowDown must NOT auto-expand collapsed work items"
+            );
+            assert_eq!(
+                rt.state.pending_preview_path.as_deref(),
+                Some("outputs/cat.png")
+            );
+        }
+    }
+    // Clamped at the last item.
+    send_key(&mut rt, Key::Down);
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::OutputFile("outputs/cat.png".to_owned()))
+    );
+
+    // Left on an output jumps to OutputsSection; Left again collapses OutputsSection;
+    // Right expands it; Right again steps to the first output.
+    send_key(&mut rt, Key::Left);
+    assert_eq!(rt.state.tree_nav_focus, Some(TreeNavNode::OutputsSection));
+    assert!(!rt.state.outputs_collapsed);
+
+    send_key(&mut rt, Key::Left);
+    assert_eq!(rt.state.tree_nav_focus, Some(TreeNavNode::OutputsSection));
+    assert!(rt.state.outputs_collapsed);
+
+    send_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.tree_nav_focus, Some(TreeNavNode::OutputsSection));
+    assert!(!rt.state.outputs_collapsed);
+
+    send_key(&mut rt, Key::Right);
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::OutputFile("outputs/cat-2.png".to_owned()))
+    );
+
+    // Home jumps to SystemConfig, then navigate to img-1, expand with Right, walk into
+    // Prompt -> Config -> WorkItemOutput (disambiguated from Outputs section!), then collapse.
+    send_key(&mut rt, Key::Home);
+    assert_eq!(rt.state.tree_nav_focus, Some(TreeNavNode::SystemConfig));
+
+    send_key(&mut rt, Key::Down); // WorkItemsSection
+    send_key(&mut rt, Key::Down); // WorkItemHeader("img-1")
+    send_key(&mut rt, Key::Right); // Expand img-1
+    assert!(rt.state.expanded_items.contains("img-1"));
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemHeader("img-1".to_owned()))
+    );
+
+    send_key(&mut rt, Key::Right); // Step into Prompt
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemPrompt("img-1".to_owned()))
+    );
+    send_key(&mut rt, Key::Down); // Tuning (FLUX.2-klein has no negative prompt, LLM is off)
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemConfig("img-1".to_owned()))
+    );
+    send_key(&mut rt, Key::Down); // WorkItemOutput("img-1")
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemOutput("img-1".to_owned()))
+    );
+    // Left jumps to WorkItemHeader("img-1"), second Left collapses it.
+    send_key(&mut rt, Key::Left);
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemHeader("img-1".to_owned()))
+    );
+    send_key(&mut rt, Key::Left);
+    assert!(!rt.state.expanded_items.contains("img-1"));
+
+    // End jumps to the last visible output.
+    send_key(&mut rt, Key::End);
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::OutputFile("outputs/cat.png".to_owned()))
+    );
+
+    // Global show/hide preview setting is respected AND stale PreviewLoaded events are ignored.
+    rt.state.preview = PreviewContent::Empty;
+    rt.state.config.preview_enabled = false;
+    send_key(&mut rt, Key::Up); // OutputFile("outputs/cat-2.png")
+    assert_eq!(
+        rt.state.pending_preview_path.as_deref(),
+        Some("outputs/cat-2.png")
+    );
+    let applied_hidden = rt.state.apply_event(AppEvent::PreviewLoaded {
+        rel_path: "outputs/cat-2.png".to_owned(),
+        abs_path: dir.join("outputs/cat-2.png"),
+        result: Ok(None),
+    });
+    assert!(
+        !applied_hidden,
+        "PreviewLoaded must be ignored while previews are globally disabled"
+    );
+    assert!(matches!(rt.state.preview, PreviewContent::Empty));
+
+    rt.state.config.preview_enabled = true;
+    let applied_stale = rt.state.apply_event(AppEvent::PreviewLoaded {
+        rel_path: "outputs/cat.png".to_owned(),
+        abs_path: dir.join("outputs/cat.png"),
+        result: Ok(None),
+    });
+    assert!(
+        !applied_stale,
+        "Out-of-order stale PreviewLoaded for an older selection must be ignored"
+    );
+
+    // Text input focus safety: clicking into the Prompt editor keeps Arrow keys in the text field.
+    rt.state.expanded_items.insert("img-1".to_owned());
+    rt.state
+        .select_tree_node(TreeSelection::WorkItemPrompt("img-1".to_owned()));
+    // Trigger a frame via harmless click on prompt row, then focus workspace-text-editor.
+    let (px, py) = rt
+        .find("tree-system-config")
+        .expect("System Config row should exist");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(0.016);
+    send_key(&mut rt, Key::Down); // WorkItemsSection
+    send_key(&mut rt, Key::Down); // WorkItemHeader("img-1")
+    send_key(&mut rt, Key::Right); // WorkItemPrompt("img-1")
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemPrompt("img-1".to_owned()))
+    );
+    let (ex, ey) = rt
+        .find("workspace-text-editor")
+        .expect("Prompt text editor should be visible");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(0.016);
+    send_key(&mut rt, Key::Down);
+    assert_eq!(
+        rt.state.tree_nav_focus,
+        Some(TreeNavNode::WorkItemPrompt("img-1".to_owned())),
+        "ArrowDown inside a focused text editor must NOT hijack tree selection"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

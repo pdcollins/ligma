@@ -366,6 +366,14 @@ impl State {
                 abs_path,
                 result,
             } => {
+                if !self.config.preview_enabled {
+                    return false;
+                }
+                if let Some(expected) = self.pending_preview_path.as_deref()
+                    && expected != rel_path.as_str()
+                {
+                    return false;
+                }
                 let prev_rel = match &self.preview {
                     PreviewContent::Image { rel_path, .. }
                     | PreviewContent::Video { rel_path, .. }

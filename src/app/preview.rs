@@ -80,6 +80,11 @@ impl State {
     }
 
     pub(crate) fn spawn_load_preview(&mut self, rel_path: String) {
+        self.pending_preview_path = Some(rel_path.clone());
+        if !self.config.preview_enabled {
+            self.clear_media_preview();
+            return;
+        }
         let Some(handle) = self.active_project.clone() else {
             return;
         };

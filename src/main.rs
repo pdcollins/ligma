@@ -218,7 +218,7 @@ fn poll(s: &mut State, dt: f64, _tx: &mut Tx) -> bool {
     changed
 }
 
-fn has_blocking_modal(s: &State) -> bool {
+pub(crate) fn has_blocking_modal(s: &State) -> bool {
     s.notice_modal.is_some()
         || s.delete_project_confirm.is_some()
         || s.delete_work_item_confirm.is_some()
@@ -234,7 +234,7 @@ fn has_blocking_modal(s: &State) -> bool {
         || s.tour_open
 }
 
-pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if (ev.mods.cmd || ev.mods.ctrl)
         && matches!(&ev.key, Key::Text(ch) if ch.eq_ignore_ascii_case("s"))
     {
@@ -337,7 +337,9 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             return true;
         }
     }
-    false
+    // Window-level fallback: allow arrow navigation of the workspace tree when nothing else
+    // (such as a text input, modal, drawer, or dropdown) holds keyboard focus.
+    tx.focused().is_none() && s.handle_workspace_tree_key(ev, tx)
 }
 
 fn main() {

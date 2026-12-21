@@ -23,7 +23,7 @@ use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
 use crate::workspace::{
     ConfigEditMode, ExecutionReport, ExpandedWorkItems, PreviewContent, ProjectFilesSnapshot,
-    TreeSelection,
+    TreeNavNode, TreeSelection,
 };
 use crate::{DEFAULT_DRAWER_W, DEFAULT_SIZE_COL_W};
 
@@ -506,6 +506,7 @@ pub(crate) struct State {
     pub(crate) autosave_deadline: Option<std::time::Instant>,
     pub(crate) prompt_file_loaded_text: String,
     pub(crate) tree_selection: TreeSelection,
+    pub(crate) tree_nav_focus: Option<TreeNavNode>,
     pub(crate) expanded_items: ExpandedWorkItems,
     pub(crate) expanded_prompt_sections: BTreeSet<String>,
     pub(crate) expanded_audio_sections: BTreeSet<String>,
@@ -561,6 +562,7 @@ pub(crate) struct State {
     pub(crate) image_cache: Option<ImageCache>,
     pub(crate) preview_image_lru: VecDeque<PreviewCacheEntry>,
     pub(crate) preview: PreviewContent,
+    pub(crate) pending_preview_path: Option<String>,
     pub(crate) preview_zoom: f32,
     pub(crate) preview_pan: (f32, f32),
     pub(crate) preview_pan_start: (f32, f32),
@@ -657,6 +659,7 @@ impl Default for State {
             autosave_deadline: None,
             prompt_file_loaded_text: String::new(),
             tree_selection: TreeSelection::None,
+            tree_nav_focus: None,
             expanded_items: ExpandedWorkItems::new(),
             expanded_prompt_sections: BTreeSet::new(),
             expanded_audio_sections: BTreeSet::new(),
@@ -712,6 +715,7 @@ impl Default for State {
             image_cache: None,
             preview_image_lru: VecDeque::new(),
             preview: PreviewContent::Empty,
+            pending_preview_path: None,
             preview_zoom: 1.0,
             preview_pan: (0.0, 0.0),
             preview_pan_start: (0.0, 0.0),

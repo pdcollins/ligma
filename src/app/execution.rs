@@ -1420,6 +1420,7 @@ impl State {
             self.project_files = crate::workspace::ProjectFilesSnapshot::default();
             self.project_dirty = false;
             self.preview = crate::workspace::PreviewContent::Empty;
+            self.pending_preview_path = None;
             self.expanded_items.clear();
             self.expanded_audio_sections.clear();
             self.work_item_states.clear();
@@ -1427,6 +1428,7 @@ impl State {
             self.active_variation_run = None;
             self.variations_modal = None;
             self.tree_selection = TreeSelection::None;
+            self.tree_nav_focus = None;
             self.renaming_work_item_id = None;
             self.context_menu = None;
             self.open_dropdown = None;

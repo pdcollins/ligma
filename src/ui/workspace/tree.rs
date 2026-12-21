@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use rune::tok::{self, Theme, motion, radius, type_};
 use rune::{
-    Color, Cursor, El, PayloadHoverPhase, PointerPress, ScrollSpec, Tx, col, el, row, text,
-    text_input,
+    Color, Cursor, El, KeyEvent, PayloadHoverPhase, PointerPress, ScrollSpec, Tx, col, el, row,
+    text, text_input,
 };
 
 use crate::hf::cache::{self, ModelCategory};
@@ -13,7 +13,7 @@ use crate::models::model_option_tooltip;
 use crate::project::{self, ModelAdapter, WorkInput, WorkItem, WorkItemKind};
 use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{compact_button, tip, tree_row, tree_row_owned};
-use crate::workspace::TreeSelection;
+use crate::workspace::{TreeNavNode, TreeSelection};
 use crate::{
     ContextMenuState, ContextMenuTarget, LigmaDragItem, MenuTab, RenameOutputSource, State,
 };
@@ -26,6 +26,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         .w_full()
         .min_h(110.0)
         .scroll(ScrollSpec::default())
+        .scroll_margin(16.0)
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| s.handle_workspace_tree_key(ev, tx))
         .padding(12.0)
         .gap(8.0);
 
@@ -48,7 +50,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         );
     };
 
-    let sys_selected = s.tree_selection == TreeSelection::SystemConfig;
+    let sys_selected =
+        s.is_tree_leaf_selected(&TreeNavNode::SystemConfig, &TreeSelection::SystemConfig);
     let sys_card = col()
         .key("section-system-config")
         .w_full()
@@ -75,6 +78,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
 
     let work_items_bytes = s.project_files.total_work_items_bytes();
     let wi_chevron = if s.work_items_collapsed { "▸" } else { "▾" };
+    let wi_sec_focused = s.is_tree_nav_focused(&TreeNavNode::WorkItemsSection);
     let wi_header = row()
         .w_full()
         .flex_wrap()
@@ -94,15 +98,35 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         .px(4.0)
                         .py(2.0)
                         .radius(4.0)
+                        .fill(if wi_sec_focused {
+                            t.hover
+                        } else {
+                            t.bg.alpha(0.0)
+                        })
+                        .border(
+                            1.0,
+                            if wi_sec_focused {
+                                accent
+                            } else {
+                                t.bg.alpha(0.0)
+                            },
+                        )
                         .hover_fill(t.hover)
-                        .on_press(|s: &mut State| s.work_items_collapsed = !s.work_items_collapsed)
+                        .on_press(|s: &mut State| {
+                            s.work_items_collapsed = !s.work_items_collapsed;
+                            s.tree_nav_focus = Some(TreeNavNode::WorkItemsSection);
+                        })
                         .child(
                             text(format!(
                                 "{wi_chevron} WORK ITEMS ({})",
                                 handle.project.work_items.len()
                             ))
                             .font(type_::SECTION)
-                            .color(t.text_secondary),
+                            .color(if wi_sec_focused {
+                                t.text
+                            } else {
+                                t.text_secondary
+                            }),
                         ),
                     tips,
                     "Expand or collapse the Work Items section",
@@ -314,6 +338,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 let drop_key_p = drop_key.clone();
                 let drop_key_f = drop_key.clone();
                 let is_drop_hovered = s.drag_hover_target.as_deref() == Some(drop_key.as_str());
+                let header_nav_focused =
+                    s.is_tree_nav_focused(&TreeNavNode::WorkItemHeader(item.id.clone()));
                 let caps = item.adapter.capabilities(&item.model_id);
 
                 let mut header_row = row()
@@ -327,14 +353,16 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     .radius(radius::SM)
                     .fill(if is_drop_hovered {
                         accent.alpha(0.22)
-                    } else if s.tree_selection.work_item_id() == Some(item.id.as_str()) {
+                    } else if header_nav_focused
+                        || s.tree_selection.work_item_id() == Some(item.id.as_str())
+                    {
                         t.hover
                     } else {
                         t.card
                     })
                     .border(
                         1.0,
-                        if is_drop_hovered {
+                        if is_drop_hovered || header_nav_focused {
                             accent
                         } else {
                             t.card_border
@@ -487,6 +515,8 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 if !s.expanded_items.remove(&item_id_toggle) {
                                     s.expanded_items.insert(item_id_toggle.clone());
                                 }
+                                s.tree_nav_focus =
+                                    Some(TreeNavNode::WorkItemHeader(item_id_toggle.clone()));
                             })
                             .child(
                                 text(if expanded { "v" } else { ">" })
@@ -733,7 +763,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             format!("tree-wi-{idx}-prompt"),
                             "Prompt".to_owned(),
                             None,
-                            s.tree_selection == TreeSelection::WorkItemPrompt(item.id.clone()),
+                            s.is_tree_leaf_selected(
+                                &TreeNavNode::WorkItemPrompt(item.id.clone()),
+                                &TreeSelection::WorkItemPrompt(item.id.clone()),
+                            ),
                             18.0,
                             t,
                             accent,
@@ -752,8 +785,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     format!("tree-wi-{idx}-neg"),
                                     "Negative Prompt".to_owned(),
                                     None,
-                                    s.tree_selection
-                                        == TreeSelection::WorkItemNegative(item.id.clone()),
+                                    s.is_tree_leaf_selected(
+                                        &TreeNavNode::WorkItemNegative(item.id.clone()),
+                                        &TreeSelection::WorkItemNegative(item.id.clone()),
+                                    ),
                                     18.0,
                                     t,
                                     accent,
@@ -817,6 +852,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 }
                             });
                         }
+                        let exp_nav_focused = s.is_tree_nav_focused(
+                            &TreeNavNode::WorkItemPromptExpansion(item.id.clone()),
+                        );
                         let mut exp_label_btn = el()
                             .key(format!("tree-wi-{idx}-expand-section"))
                             .role("button")
@@ -829,12 +867,32 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             })
                             .grow(1.0)
                             .min_w(0.0)
+                            .px(4.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(if exp_nav_focused {
+                                t.hover
+                            } else {
+                                t.bg.alpha(0.0)
+                            })
+                            .border(
+                                1.0,
+                                if exp_nav_focused {
+                                    accent
+                                } else {
+                                    t.bg.alpha(0.0)
+                                },
+                            )
                             .child(
                                 text(format!("{exp_chevron} Prompt Expansion"))
                                     .shrink()
                                     .min_w(0.0)
                                     .font(type_::MONO_CAPTION)
-                                    .color(if toggle_on { t.text } else { t.text_secondary })
+                                    .color(if toggle_on || exp_nav_focused {
+                                        t.text
+                                    } else {
+                                        t.text_secondary
+                                    })
                                     .truncate(),
                             );
                         if llm_on {
@@ -842,6 +900,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 if !s.expanded_prompt_sections.remove(&id_exp_section) {
                                     s.expanded_prompt_sections.insert(id_exp_section.clone());
                                 }
+                                s.tree_nav_focus = Some(TreeNavNode::WorkItemPromptExpansion(
+                                    id_exp_section.clone(),
+                                ));
                             });
                         }
                         wi_section = wi_section.child(tip(
@@ -885,8 +946,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     format!("tree-wi-{idx}-expanded"),
                                     "Expanded Prompt".to_owned(),
                                     exp_meta,
-                                    s.tree_selection
-                                        == TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
+                                    s.is_tree_leaf_selected(
+                                        &TreeNavNode::WorkItemExpandedPrompt(item.id.clone()),
+                                        &TreeSelection::WorkItemExpandedPrompt(item.id.clone()),
+                                    ),
                                     32.0,
                                     t,
                                     accent,
@@ -938,10 +1001,14 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         format!("tree-wi-{idx}-expanded-neg"),
                                         "Expanded Negative Prompt".to_owned(),
                                         exp_neg_meta,
-                                        s.tree_selection
-                                            == TreeSelection::WorkItemExpandedNegativePrompt(
+                                        s.is_tree_leaf_selected(
+                                            &TreeNavNode::WorkItemExpandedNegativePrompt(
                                                 item.id.clone(),
                                             ),
+                                            &TreeSelection::WorkItemExpandedNegativePrompt(
+                                                item.id.clone(),
+                                            ),
+                                        ),
                                         32.0,
                                         t,
                                         accent,
@@ -978,7 +1045,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 format!("tree-wi-{idx}-config"),
                                 "Tuning".to_owned(),
                                 Some(inputs_meta),
-                                s.tree_selection == TreeSelection::WorkItemConfig(item.id.clone()),
+                                s.is_tree_leaf_selected(
+                                    &TreeNavNode::WorkItemConfig(item.id.clone()),
+                                    &TreeSelection::WorkItemConfig(item.id.clone()),
+                                ),
                                 18.0,
                                 t,
                                 accent,
@@ -1185,11 +1255,16 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             (None, true) => Some("desc".to_owned()),
                             (None, false) => None,
                         };
-                        let selected_ref = s.tree_selection
-                            == TreeSelection::WorkItemInput {
+                        let selected_ref = s.is_tree_leaf_selected(
+                            &TreeNavNode::WorkItemInput {
                                 work_item_id: item.id.clone(),
                                 input_idx: inp_idx,
-                            };
+                            },
+                            &TreeSelection::WorkItemInput {
+                                work_item_id: item.id.clone(),
+                                input_idx: inp_idx,
+                            },
+                        );
                         wi_section = wi_section.child(
                             row()
                                 .w_full()
@@ -1327,6 +1402,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             },
                         );
 
+                        let audio_nav_focused = s.is_tree_nav_focused(
+                            &TreeNavNode::WorkItemAudioSection(item.id.clone()),
+                        );
                         wi_section = wi_section.child(
                             row()
                                 .key(format!("tree-wi-{idx}-audio-header"))
@@ -1338,11 +1416,21 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 .items_center()
                                 .justify_between()
                                 .gap(6.0)
-                                .fill(if audio_expanded {
+                                .fill(if audio_nav_focused {
+                                    t.hover
+                                } else if audio_expanded {
                                     t.card.alpha(0.75)
                                 } else {
                                     t.bg.alpha(0.0)
                                 })
+                                .border(
+                                    1.0,
+                                    if audio_nav_focused {
+                                        accent
+                                    } else {
+                                        t.bg.alpha(0.0)
+                                    },
+                                )
                                 .hover_fill(t.hover)
                                 .child(
                                     tip(
@@ -1361,6 +1449,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                                     s.expanded_audio_sections
                                                         .insert(id_aud_toggle_exp.clone());
                                                 }
+                                                s.tree_nav_focus =
+                                                    Some(TreeNavNode::WorkItemAudioSection(
+                                                        id_aud_toggle_exp.clone(),
+                                                    ));
                                             })
                                             .child(
                                                 row()
@@ -1457,8 +1549,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     format!("tree-wi-{idx}-audio-prompt"),
                                     "Prompt".to_owned(),
                                     None,
-                                    s.tree_selection
-                                        == TreeSelection::WorkItemAudioPrompt(item.id.clone()),
+                                    s.is_tree_leaf_selected(
+                                        &TreeNavNode::WorkItemAudioPrompt(item.id.clone()),
+                                        &TreeSelection::WorkItemAudioPrompt(item.id.clone()),
+                                    ),
                                     32.0,
                                     t,
                                     accent,
@@ -1479,10 +1573,12 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         format!("tree-wi-{idx}-audio-neg"),
                                         "Negative Prompt".to_owned(),
                                         None,
-                                        s.tree_selection
-                                            == TreeSelection::WorkItemAudioNegative(
+                                        s.is_tree_leaf_selected(
+                                            &TreeNavNode::WorkItemAudioNegative(item.id.clone()),
+                                            &TreeSelection::WorkItemAudioNegative(
                                                 item.id.clone(),
                                             ),
+                                        ),
                                         32.0,
                                         t,
                                         accent,
@@ -1548,6 +1644,9 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     }
                                 });
                             }
+                            let a_exp_nav_focused = s.is_tree_nav_focused(
+                                &TreeNavNode::WorkItemAudioPromptExpansion(item.id.clone()),
+                            );
                             let mut a_exp_label_btn = el()
                                 .key(format!("tree-wi-{idx}-audio-expand-section"))
                                 .role("button")
@@ -1563,12 +1662,28 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                 })
                                 .grow(1.0)
                                 .min_w(0.0)
+                                .px(4.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(if a_exp_nav_focused {
+                                    t.hover
+                                } else {
+                                    t.bg.alpha(0.0)
+                                })
+                                .border(
+                                    1.0,
+                                    if a_exp_nav_focused {
+                                        accent
+                                    } else {
+                                        t.bg.alpha(0.0)
+                                    },
+                                )
                                 .child(
                                     text(format!("{a_exp_chevron} Prompt Expansion"))
                                         .shrink()
                                         .min_w(0.0)
                                         .font(type_::MONO_CAPTION)
-                                        .color(if a_toggle_on {
+                                        .color(if a_toggle_on || a_exp_nav_focused {
                                             t.text
                                         } else {
                                             t.text_secondary
@@ -1581,6 +1696,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         s.expanded_audio_prompt_sections
                                             .insert(id_a_exp_section.clone());
                                     }
+                                    s.tree_nav_focus =
+                                        Some(TreeNavNode::WorkItemAudioPromptExpansion(
+                                            id_a_exp_section.clone(),
+                                        ));
                                 });
                             }
                             wi_section = wi_section.child(tip(
@@ -1617,10 +1736,14 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         format!("tree-wi-{idx}-audio-expanded"),
                                         "Expanded Prompt".to_owned(),
                                         a_exp_meta,
-                                        s.tree_selection
-                                            == TreeSelection::WorkItemAudioExpandedPrompt(
+                                        s.is_tree_leaf_selected(
+                                            &TreeNavNode::WorkItemAudioExpandedPrompt(
                                                 item.id.clone(),
                                             ),
+                                            &TreeSelection::WorkItemAudioExpandedPrompt(
+                                                item.id.clone(),
+                                            ),
+                                        ),
                                         46.0,
                                         t,
                                         accent,
@@ -1675,10 +1798,14 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                             format!("tree-wi-{idx}-audio-expanded-neg"),
                                             "Expanded Negative Prompt".to_owned(),
                                             a_exp_neg_meta,
-                                            s.tree_selection
-                                                == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                            s.is_tree_leaf_selected(
+                                                &TreeNavNode::WorkItemAudioExpandedNegativePrompt(
                                                     item.id.clone(),
                                                 ),
+                                                &TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                                    item.id.clone(),
+                                                ),
+                                            ),
                                             46.0,
                                             t,
                                             accent,
@@ -1728,8 +1855,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                         format!("tree-wi-{idx}-audio-config"),
                                         "Tuning".to_owned(),
                                         Some(audio_inputs_meta),
-                                        s.tree_selection
-                                            == TreeSelection::WorkItemAudioConfig(item.id.clone()),
+                                        s.is_tree_leaf_selected(
+                                            &TreeNavNode::WorkItemAudioConfig(item.id.clone()),
+                                            &TreeSelection::WorkItemAudioConfig(item.id.clone()),
+                                        ),
                                         32.0,
                                         t,
                                         accent,
@@ -1925,11 +2054,16 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     (None, true) => Some("desc".to_owned()),
                                     (None, false) => None,
                                 };
-                                let sel_aref = s.tree_selection
-                                    == TreeSelection::WorkItemAudioInput {
+                                let sel_aref = s.is_tree_leaf_selected(
+                                    &TreeNavNode::WorkItemAudioInput {
                                         work_item_id: item.id.clone(),
                                         input_idx: a_idx,
-                                    };
+                                    },
+                                    &TreeSelection::WorkItemAudioInput {
+                                        work_item_id: item.id.clone(),
+                                        input_idx: a_idx,
+                                    },
+                                );
                                 wi_section = wi_section.child(
                                     row()
                                         .w_full()
@@ -2110,17 +2244,25 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     } else {
                         let out_rel_dbl = out_rel.clone();
                         let wi_id_dbl = item.id.clone();
+                        let wi_id_out_sel = item.id.clone();
+                        let wi_out_selected = s.is_tree_leaf_selected(
+                            &TreeNavNode::WorkItemOutput(item.id.clone()),
+                            &TreeSelection::OutputFile(out_rel.clone()),
+                        );
                         wi_section = wi_section.child(tip(
                         tree_row_owned(
                             format!("tree-wi-{idx}-output"),
                             format!("Output: {out_rel}"),
                             out_size_meta,
-                            s.tree_selection == TreeSelection::OutputFile(out_rel.clone()),
+                            wi_out_selected,
                             18.0,
                             t,
                             accent,
                             move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::OutputFile(out_rel.clone()));
+                                s.select_tree_node_with_nav(
+                                    TreeSelection::OutputFile(out_rel.clone()),
+                                    TreeNavNode::WorkItemOutput(wi_id_out_sel.clone()),
+                                );
                             },
                         )
                         .on_double_press(move |s: &mut State| {
@@ -2182,7 +2324,10 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                     format!("tree-prompt-file-{idx}"),
                     rel.clone(),
                     None,
-                    s.tree_selection == TreeSelection::PromptFile(rel.clone()),
+                    s.is_tree_leaf_selected(
+                        &TreeNavNode::PromptFile(rel.clone()),
+                        &TreeSelection::PromptFile(rel.clone()),
+                    ),
                     8.0,
                     t,
                     accent,
@@ -2198,6 +2343,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
 
     let assets_drop_hovered = s.drag_hover_target.as_deref() == Some("assets-section");
     let assets_chevron = if s.assets_collapsed { "▸" } else { "▾" };
+    let assets_sec_focused = s.is_tree_nav_focused(&TreeNavNode::AssetsSection);
     let mut assets_section = col()
         .key("section-assets")
         .w_full()
@@ -2246,15 +2392,35 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                         .px(4.0)
                         .py(2.0)
                         .radius(4.0)
+                        .fill(if assets_sec_focused {
+                            t.hover
+                        } else {
+                            t.bg.alpha(0.0)
+                        })
+                        .border(
+                            1.0,
+                            if assets_sec_focused {
+                                accent
+                            } else {
+                                t.bg.alpha(0.0)
+                            },
+                        )
                         .hover_fill(t.hover)
-                        .on_press(|s: &mut State| s.assets_collapsed = !s.assets_collapsed)
+                        .on_press(|s: &mut State| {
+                            s.assets_collapsed = !s.assets_collapsed;
+                            s.tree_nav_focus = Some(TreeNavNode::AssetsSection);
+                        })
                         .child(
                             text(format!(
                                 "{assets_chevron} ASSETS ({})",
                                 s.project_files.assets.len()
                             ))
                             .font(type_::SECTION)
-                            .color(t.text_secondary),
+                            .color(if assets_sec_focused {
+                                t.text
+                            } else {
+                                t.text_secondary
+                            }),
                         ),
                     tips,
                     "External reference images/videos copied into this project's assets/ folder. Click to expand or collapse.",
@@ -2331,14 +2497,18 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                                     format!("tree-asset-{idx}"),
                                     fname.clone(),
                                     meta,
-                                    s.tree_selection == TreeSelection::OutputFile(rel.clone()),
+                                    s.is_tree_leaf_selected(
+                                        &TreeNavNode::AssetFile(rel.clone()),
+                                        &TreeSelection::OutputFile(rel.clone()),
+                                    ),
                                     8.0,
                                     t,
                                     accent,
                                     move |s: &mut State| {
-                                        s.select_tree_node(TreeSelection::OutputFile(
-                                            rel_prev.clone(),
-                                        ));
+                                        s.select_tree_node_with_nav(
+                                            TreeSelection::OutputFile(rel_prev.clone()),
+                                            TreeNavNode::AssetFile(rel_prev.clone()),
+                                        );
                                     },
                                 )
                                 .grow(1.0)
@@ -2419,6 +2589,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
 
     let danger = tok::accent(2, s.config.dark_mode);
     let outputs_chevron = if s.outputs_collapsed { "▸" } else { "▾" };
+    let outputs_sec_focused = s.is_tree_nav_focused(&TreeNavNode::OutputsSection);
     let mut outputs_header = row()
         .w_full()
         .justify_between()
@@ -2433,15 +2604,35 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                 .px(4.0)
                 .py(2.0)
                 .radius(4.0)
+                .fill(if outputs_sec_focused {
+                    t.hover
+                } else {
+                    t.bg.alpha(0.0)
+                })
+                .border(
+                    1.0,
+                    if outputs_sec_focused {
+                        accent
+                    } else {
+                        t.bg.alpha(0.0)
+                    },
+                )
                 .hover_fill(t.hover)
-                .on_press(|s: &mut State| s.outputs_collapsed = !s.outputs_collapsed)
+                .on_press(|s: &mut State| {
+                    s.outputs_collapsed = !s.outputs_collapsed;
+                    s.tree_nav_focus = Some(TreeNavNode::OutputsSection);
+                })
                 .child(
                     text(format!(
                         "{outputs_chevron} OUTPUTS ({})",
                         output_entries.len()
                     ))
                     .font(type_::SECTION)
-                    .color(t.text_secondary),
+                    .color(if outputs_sec_focused {
+                        t.text
+                    } else {
+                        t.text_secondary
+                    }),
                 ),
             tips,
             "Expand or collapse the retained Outputs history section",
@@ -2589,12 +2780,18 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             format!("tree-output-{idx}"),
                             label,
                             meta,
-                            s.tree_selection == TreeSelection::OutputFile(rel),
+                            s.is_tree_leaf_selected(
+                                &TreeNavNode::OutputFile(rel.clone()),
+                                &TreeSelection::OutputFile(rel),
+                            ),
                             8.0,
                             t,
                             accent,
                             move |s: &mut State| {
-                                s.select_tree_node(TreeSelection::OutputFile(rel_sel.clone()))
+                                s.select_tree_node_with_nav(
+                                    TreeSelection::OutputFile(rel_sel.clone()),
+                                    TreeNavNode::OutputFile(rel_sel.clone()),
+                                );
                             },
                         )
                         .grow(1.0)

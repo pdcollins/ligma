@@ -290,6 +290,7 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
             KbSection {
                 heading: "Global Keyboard Shortcuts",
                 body: "• `Ctrl+S` / `Cmd+S`: Save the active project (`project.json`, prompt file, or active Settings form) immediately.\n\
+• `Up` / `Down` / `Left` / `Right` / `Home` / `End`: Navigate the Workspace tree (`System Config`, `WORK ITEMS`, work items & sub-items, `PROMPTS`, `ASSETS`, and `OUTPUTS`) when the tree is focused (or no text input is focused). `Up`/`Down` move across visible rows without auto-expanding collapsed items, `Right` expands or steps into the first child, `Left` collapses or jumps to the parent, and stepping across work items or `OUTPUTS` updates the Preview pane (respecting the global Preview On/Off toggle).\n\
 • `Escape`: Dismisses the topmost visible overlay in strict visual order (Notice -> Confirmation Modal -> Preflight -> Welcome Tour -> Context Menu -> Dropdown -> Inline Rename -> Open Sidebar Drawer).\n\
 • `Enter`: Commits an active inline work-item or output rename (or inserts a newline inside multi-line prompt/JSON editors).",
             },
