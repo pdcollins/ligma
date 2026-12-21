@@ -7,10 +7,98 @@ use crate::hf::hub::{DownloadEvent, DownloadState};
 use crate::project::WorkInput;
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
-use crate::workspace::{self, PreviewContent, ProjectFilesSnapshot, TreeSelection};
+use crate::workspace::{self, PreviewContent, ProjectFilesSnapshot, TreeNavNode, TreeSelection};
 use crate::{AppEvent, PreviewMediaKind, RemoteServerState, State};
 
 impl State {
+    /// Returns the work item ID currently focused in the tree, excluding reference input
+    /// selections (`WorkItemInput` / `WorkItemAudioInput`) which preview an attached input
+    /// rather than the work item's own output.
+    fn selected_non_input_work_item_id(&self) -> Option<&str> {
+        match &self.tree_selection {
+            TreeSelection::WorkItemInput { .. } | TreeSelection::WorkItemAudioInput { .. } => None,
+            other => other.work_item_id().or(match self.tree_nav_focus.as_ref() {
+                Some(TreeNavNode::WorkItemHeader(id) | TreeNavNode::WorkItemOutput(id)) => {
+                    Some(id.as_str())
+                }
+                _ => None,
+            }),
+        }
+    }
+
+    /// Returns `true` only when a newly completed output should populate the Preview pane
+    /// without hijacking whatever the user is currently previewing or focusing.
+    fn should_auto_preview_completed_item(
+        &self,
+        source_work_item_id: &str,
+        output_path: &str,
+    ) -> bool {
+        match &self.preview {
+            PreviewContent::Image { .. }
+            | PreviewContent::Video { .. }
+            | PreviewContent::Audio { .. }
+            | PreviewContent::Report(_) => false,
+            PreviewContent::Empty => {
+                (self.tree_selection == TreeSelection::None && self.tree_nav_focus.is_none())
+                    || self.selected_non_input_work_item_id() == Some(source_work_item_id)
+            }
+            PreviewContent::Missing(missing_path) => {
+                missing_path == output_path
+                    || self.selected_non_input_work_item_id() == Some(source_work_item_id)
+            }
+            PreviewContent::PendingUpstream { .. } => {
+                let Some(handle) = self.active_project.as_ref() else {
+                    return false;
+                };
+                match &self.tree_selection {
+                    TreeSelection::WorkItemInput {
+                        work_item_id,
+                        input_idx,
+                    } => handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| w.id == *work_item_id)
+                        .and_then(|w| w.inputs.get(*input_idx))
+                        .is_some_and(|inp| {
+                            matches!(
+                                inp,
+                                WorkInput::WorkItemOutput { work_item_id: up_id, .. }
+                                    if up_id == source_work_item_id
+                            )
+                        }),
+                    TreeSelection::WorkItemAudioInput {
+                        work_item_id,
+                        input_idx,
+                    } => handle
+                        .project
+                        .work_items
+                        .iter()
+                        .find(|w| w.id == *work_item_id)
+                        .and_then(|w| w.audio.inputs.get(*input_idx))
+                        .is_some_and(|inp| {
+                            matches!(
+                                inp,
+                                WorkInput::WorkItemOutput { work_item_id: up_id, .. }
+                                    if up_id == source_work_item_id
+                            )
+                        }),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// Returns `true` only when a failed work item's report should appear automatically in
+    /// the Preview pane without displacing an active media/report preview.
+    fn should_auto_preview_failed_item(&self, source_work_item_id: &str) -> bool {
+        matches!(
+            self.preview,
+            PreviewContent::Empty | PreviewContent::Missing(_)
+        ) && ((self.tree_selection == TreeSelection::None && self.tree_nav_focus.is_none())
+            || self.selected_non_input_work_item_id() == Some(source_work_item_id))
+    }
+
     pub(crate) fn apply_event(&mut self, event: AppEvent) -> bool {
         match event {
             AppEvent::ConfigLoaded(Ok(cfg)) => {
@@ -943,8 +1031,17 @@ impl State {
                                 )
                             };
                         }
+                        let preview_owner_id = self
+                            .active_variation_run
+                            .as_ref()
+                            .filter(|r| r.step_indices.contains_key(&work_item_id))
+                            .map(|r| r.base_work_item_id.clone())
+                            .unwrap_or_else(|| source_id.clone());
                         self.spawn_scan_project_files();
-                        self.spawn_load_preview(output_path);
+                        if self.should_auto_preview_completed_item(&preview_owner_id, &output_path)
+                        {
+                            self.spawn_load_preview(output_path);
+                        }
                         true
                     }
                     QueueRunEvent::ItemFailed {
@@ -961,12 +1058,7 @@ impl State {
                             let var_total = run.total;
                             self.work_item_reports
                                 .insert(base_id.clone(), report.clone());
-                            if self.tree_selection.work_item_id() == Some(base_id.as_str())
-                                || matches!(
-                                    self.preview,
-                                    PreviewContent::Empty | PreviewContent::Missing(_)
-                                )
-                            {
+                            if self.should_auto_preview_failed_item(&base_id) {
                                 self.preview = PreviewContent::Report(report);
                             }
                             self.status_text = format!(
@@ -990,12 +1082,7 @@ impl State {
                             );
                             self.work_item_reports
                                 .insert(work_item_id.clone(), report.clone());
-                            if self.tree_selection.work_item_id() == Some(source_id.as_str())
-                                || matches!(
-                                    self.preview,
-                                    PreviewContent::Empty | PreviewContent::Missing(_)
-                                )
-                            {
+                            if self.should_auto_preview_failed_item(&source_id) {
                                 self.preview = PreviewContent::Report(report);
                             }
                             self.status_text =

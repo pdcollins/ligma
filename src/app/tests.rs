@@ -4004,3 +4004,170 @@ fn immutable_queue_plus_minus_batching_and_continuous_modes_work() {
         1
     );
 }
+
+#[test]
+fn completed_and_failed_outputs_do_not_hijack_active_preview() {
+    use crate::worker::QueueRunEvent;
+    use crate::workspace::{PreviewContent, TreeNavNode};
+
+    let root = PathBuf::from("/tmp/ligma-preview-no-hijack-test");
+    let mut proj = Project::new("Preview No Hijack");
+    let mut img1 = WorkItem::new_image("img-1", "Hero Cat");
+    img1.output_path = "outputs/img-1.png".to_owned();
+    img1.inputs.push(WorkInput::AssetFile {
+        path: "assets/ref.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    let mut vid1 = WorkItem::new_video("vid-1", "Cat Clip");
+    vid1.output_path = "outputs/vid-1.mp4".to_owned();
+    vid1.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-1".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+    proj.work_items = vec![img1.clone(), vid1.clone()];
+
+    let mut st = State::default();
+    st.apply_event(AppEvent::ProjectOpened(Ok(ProjectHandle {
+        root: root.clone(),
+        project: proj,
+    })));
+
+    let emit_done = |st: &mut State, wi_id: &str, out: &str, item: &WorkItem| {
+        st.apply_event(AppEvent::QueueEvent {
+            project_root: root.clone(),
+            event: QueueRunEvent::ItemDone {
+                work_item_id: wi_id.to_owned(),
+                output_path: out.to_owned(),
+                size_bytes: 123,
+                skipped: false,
+                elapsed_ms: 500,
+                produced_item: Box::new(item.clone()),
+                upstream_items: Vec::new(),
+                provenance_blobs: Vec::new(),
+            },
+        });
+    };
+
+    // 1. Actively previewing an asset/output -> new output must NOT hijack preview or selection.
+    st.tree_selection = TreeSelection::OutputFile("assets/ref.png".to_owned());
+    st.tree_nav_focus = Some(TreeNavNode::AssetFile("assets/ref.png".to_owned()));
+    st.pending_preview_path = Some("assets/ref.png".to_owned());
+    st.preview = PreviewContent::Video {
+        rel_path: "assets/ref.mp4".to_owned(),
+        bytes_len: 999,
+    };
+    emit_done(&mut st, "img-1", "outputs/img-1.png", &img1);
+    assert_eq!(st.pending_preview_path.as_deref(), Some("assets/ref.png"));
+    assert!(matches!(
+        &st.preview,
+        PreviewContent::Video { rel_path, .. } if rel_path == "assets/ref.mp4"
+    ));
+    assert_eq!(
+        st.tree_selection,
+        TreeSelection::OutputFile("assets/ref.png".to_owned())
+    );
+
+    // 2. Actively previewing an existing output of the SAME work item -> new output must NOT hijack.
+    st.tree_selection = TreeSelection::WorkItemPrompt("img-1".to_owned());
+    st.tree_nav_focus = Some(TreeNavNode::WorkItemPrompt("img-1".to_owned()));
+    st.pending_preview_path = Some("outputs/img-1.png".to_owned());
+    st.preview = PreviewContent::Audio {
+        rel_path: "outputs/img-1.wav".to_owned(),
+        bytes_len: 500,
+    };
+    emit_done(&mut st, "img-1", "outputs/img-1_r2.png", &img1);
+    assert_eq!(
+        st.pending_preview_path.as_deref(),
+        Some("outputs/img-1.png")
+    );
+    assert!(matches!(
+        &st.preview,
+        PreviewContent::Audio { rel_path, .. } if rel_path == "outputs/img-1.wav"
+    ));
+
+    // 3. Actively previewing a reference input of img-1 -> ItemFailed for img-1 must NOT hijack.
+    st.tree_selection = TreeSelection::WorkItemInput {
+        work_item_id: "img-1".to_owned(),
+        input_idx: 0,
+    };
+    st.tree_nav_focus = Some(TreeNavNode::WorkItemInput {
+        work_item_id: "img-1".to_owned(),
+        input_idx: 0,
+    });
+    st.preview = PreviewContent::Video {
+        rel_path: "assets/ref.mp4".to_owned(),
+        bytes_len: 999,
+    };
+    st.apply_event(AppEvent::QueueEvent {
+        project_root: root.clone(),
+        event: QueueRunEvent::ItemFailed {
+            work_item_id: "img-1".to_owned(),
+            message: "OOM".to_owned(),
+            report: ExecutionReport {
+                work_item_id: "img-1".to_owned(),
+                work_item_name: "Hero Cat".to_owned(),
+                stage: "worker".to_owned(),
+                summary: "OOM".to_owned(),
+                details: String::new(),
+                exit_code: None,
+            },
+        },
+    });
+    assert!(matches!(
+        &st.preview,
+        PreviewContent::Video { rel_path, .. } if rel_path == "assets/ref.mp4"
+    ));
+
+    // 4. Viewing an unrelated Missing work item (vid-1) -> img-1 finishing must NOT hijack.
+    st.tree_selection = TreeSelection::WorkItemPrompt("vid-1".to_owned());
+    st.tree_nav_focus = Some(TreeNavNode::WorkItemPrompt("vid-1".to_owned()));
+    st.pending_preview_path = Some("outputs/vid-1.mp4".to_owned());
+    st.preview = PreviewContent::Missing("outputs/vid-1.mp4".to_owned());
+    emit_done(&mut st, "img-1", "outputs/img-1_r3.png", &img1);
+    assert_eq!(
+        st.pending_preview_path.as_deref(),
+        Some("outputs/vid-1.mp4")
+    );
+
+    // 5. Viewing Missing placeholder for the EXACT work item that finished -> DOES auto-preview.
+    st.tree_selection = TreeSelection::WorkItemPrompt("img-1".to_owned());
+    st.tree_nav_focus = Some(TreeNavNode::WorkItemPrompt("img-1".to_owned()));
+    st.pending_preview_path = Some("outputs/img-1.png".to_owned());
+    st.preview = PreviewContent::Missing("outputs/img-1.png".to_owned());
+    emit_done(&mut st, "img-1", "outputs/img-1_r4.png", &img1);
+    assert_eq!(
+        st.pending_preview_path.as_deref(),
+        Some("outputs/img-1_r4.png")
+    );
+
+    // 6. Viewing PendingUpstream placeholder for vid-1's input referencing img-1 -> DOES auto-preview.
+    st.tree_selection = TreeSelection::WorkItemInput {
+        work_item_id: "vid-1".to_owned(),
+        input_idx: 0,
+    };
+    st.tree_nav_focus = Some(TreeNavNode::WorkItemInput {
+        work_item_id: "vid-1".to_owned(),
+        input_idx: 0,
+    });
+    st.pending_preview_path = None;
+    st.preview = PreviewContent::PendingUpstream {
+        upstream_name: "Hero Cat".to_owned(),
+        expected_path: "outputs/img-1.png".to_owned(),
+    };
+    emit_done(&mut st, "img-1", "outputs/img-1_r5.png", &img1);
+    assert_eq!(
+        st.pending_preview_path.as_deref(),
+        Some("outputs/img-1_r5.png")
+    );
+
+    // 7. Completely empty preview with nothing selected -> DOES auto-preview.
+    st.tree_selection = TreeSelection::None;
+    st.tree_nav_focus = None;
+    st.pending_preview_path = None;
+    st.preview = PreviewContent::Empty;
+    emit_done(&mut st, "img-1", "outputs/img-1_r6.png", &img1);
+    assert_eq!(
+        st.pending_preview_path.as_deref(),
+        Some("outputs/img-1_r6.png")
+    );
+}
