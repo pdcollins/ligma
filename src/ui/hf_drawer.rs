@@ -1043,6 +1043,7 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                         ModelCategory::AudioGeneration => "Audio",
                         ModelCategory::ImageGeneration => "Image",
                         ModelCategory::LocalInference => "Local",
+                        ModelCategory::Lora => "LoRA",
                         ModelCategory::Other => "Other",
                     })
                     .collect::<Vec<_>>()
@@ -1965,6 +1966,7 @@ fn hf_category_group(
         ModelCategory::ImageGeneration => "hf-cat-image",
         ModelCategory::VideoGeneration => "hf-cat-video",
         ModelCategory::AudioGeneration => "hf-cat-audio",
+        ModelCategory::Lora => "hf-cat-lora",
         ModelCategory::Other => "hf-cat-other",
     };
 
@@ -2138,6 +2140,7 @@ fn hf_category_group(
                             ModelCategory::AudioGeneration => "Aud",
                             ModelCategory::ImageGeneration => "Img",
                             ModelCategory::LocalInference => "LLM",
+                            ModelCategory::Lora => "LoRA",
                             ModelCategory::Other => "Other",
                         })
                         .collect::<Vec<_>>()

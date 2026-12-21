@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::hf::auth::default_hf_home;
-use crate::hf::cache::{self, ModelCategory};
+use crate::hf::cache::{self, LoraMetadata, ModelCategory};
 use crate::hf::variants::{self, RepoFileEntry, RepoManifest};
+use crate::project::ModelAdapter;
 
 const HF_API_MODELS: &str = "https://huggingface.co/api/models";
 
@@ -26,10 +27,12 @@ pub struct HubModelResult {
     pub downloads: u64,
     pub likes: u64,
     pub gated: bool,
-    /// True when ligma recognizes a compatible diffusion/audio adapter or GGUF LLM support.
+    /// True when ligma recognizes a compatible diffusion/audio adapter, LoRA target, or GGUF LLM support.
     pub supported: bool,
     /// All categories this model can serve (e.g. `[VideoGeneration, AudioGeneration]` for MiniMax-H3 & LTX-2).
     pub supported_categories: Vec<ModelCategory>,
+    /// Populated when this Hub repo is a LoRA adapter.
+    pub lora: Option<LoraMetadata>,
 }
 
 impl HubModelResult {
@@ -286,6 +289,21 @@ pub fn build_search_url(query: &str, limit: usize) -> String {
     format!("{HF_API_MODELS}?search={encoded}&limit={limit}&sort=downloads&direction=-1")
 }
 
+#[allow(dead_code)]
+pub fn build_lora_search_url(query: &str, limit: usize) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        format!(
+            "{HF_API_MODELS}?filter=lora&cardData=true&limit={limit}&sort=downloads&direction=-1"
+        )
+    } else {
+        let encoded = encode_query_component(trimmed);
+        format!(
+            "{HF_API_MODELS}?filter=lora&cardData=true&search={encoded}&limit={limit}&sort=downloads&direction=-1"
+        )
+    }
+}
+
 /// Normalizes a user search query (supporting pasted `https://huggingface.co/org/repo/...` URLs)
 /// and returns `(search_query, exact_repo_id_if_detected)`.
 pub fn normalize_repo_query(raw: &str) -> (String, Option<String>) {
@@ -343,40 +361,100 @@ fn encode_repo_path(repo_id: &str) -> String {
 }
 
 /// Evaluates whether a Hugging Face Hub search result is compatible with ligma's supported
-/// diffusion/audio adapters or `llama-server` GGUF inference, returning
-/// `(primary_category, supported, supported_categories)`.
-pub fn classify_hub_model(
+/// diffusion/audio adapters, LoRA targets, or `llama-server` GGUF inference, returning
+/// `(primary_category, supported, supported_categories, lora_metadata)`.
+fn classify_hub_model_with_card(
     repo_id: &str,
     pipeline_tag: Option<&str>,
     library_name: Option<&str>,
     tags: &[String],
-) -> (ModelCategory, bool, Vec<ModelCategory>) {
+    card_base_models: &[String],
+    card_triggers: &[String],
+) -> (
+    ModelCategory,
+    bool,
+    Vec<ModelCategory>,
+    Option<LoraMetadata>,
+) {
     let base_cat = classify_pipeline_tag(pipeline_tag, repo_id);
 
-    // 1. Authoritative Diffusers pipeline tag (`diffusers:StableDiffusionXLPipeline`, etc.).
+    // Collect explicit base_model references from both cardData and HF Hub tags.
+    let mut base_models: Vec<String> = card_base_models.to_vec();
+    let mut has_lora_tag = library_name.is_some_and(|l| l.eq_ignore_ascii_case("peft"));
+    let mut has_adapter_rel_tag = false;
     let mut saw_diffusers_pipeline_tag = false;
+    let mut matched_pipeline_class: Option<(ModelCategory, ModelAdapter)> = None;
+
     for tag in tags {
         let lower_tag = tag.to_ascii_lowercase();
         if let Some(cls) = lower_tag.strip_prefix("diffusers:") {
             saw_diffusers_pipeline_tag = true;
-            if let Some((cat, adapter)) = cache::adapter_from_pipeline_class(cls) {
-                return (cat, true, adapter.supported_categories(repo_id));
+            if matched_pipeline_class.is_none() {
+                matched_pipeline_class = cache::adapter_from_pipeline_class(cls);
+            }
+        }
+        if matches!(
+            lower_tag.as_str(),
+            "lora" | "peft" | "lycoris" | "lokr" | "loha" | "template:sd-lora"
+        ) {
+            has_lora_tag = true;
+        }
+        if let Some(bm) = tag.strip_prefix("base_model:adapter:") {
+            has_adapter_rel_tag = true;
+            let clean = bm.trim();
+            if !clean.is_empty() && !base_models.iter().any(|b| b.eq_ignore_ascii_case(clean)) {
+                base_models.push(clean.to_owned());
+            }
+        } else if let Some(bm) = tag.strip_prefix("base_model:") {
+            let clean = bm.trim();
+            if !clean.is_empty()
+                && !clean.contains(':')
+                && !base_models.iter().any(|b| b.eq_ignore_ascii_case(clean))
+            {
+                base_models.push(clean.to_owned());
             }
         }
     }
 
-    // 2. Known supported image / video / audio model family by repo ID (covers GGUF diffusion,
+    // 1. LoRA adapter detection runs BEFORE base-model repo-ID heuristics so repos like
+    //    `user/FLUX.2-klein-9b-watercolor-lora` classify as LoRAs instead of full base models!
+    let is_lora = has_lora_tag
+        || has_adapter_rel_tag
+        || (!saw_diffusers_pipeline_tag && cache::repo_id_looks_like_lora(repo_id));
+    if is_lora {
+        let (lora_meta, lora_supported) = crate::models::detect_lora_target(
+            &base_models,
+            repo_id,
+            tags,
+            None,
+            card_triggers.to_vec(),
+            Vec::new(),
+        );
+        return (
+            ModelCategory::Lora,
+            lora_supported,
+            vec![ModelCategory::Lora],
+            Some(lora_meta),
+        );
+    }
+
+    // 2. Authoritative Diffusers pipeline tag (`diffusers:StableDiffusionXLPipeline`, etc.).
+    if let Some((cat, adapter)) = matched_pipeline_class {
+        return (cat, true, adapter.supported_categories(repo_id), None);
+    }
+
+    // 3. Known supported image / video / audio model family by repo ID (covers GGUF diffusion,
     //    V2A Foley repos, ModularPipeline repos like MiniMax-H3, custom pipeline subclasses,
     //    and Transformers audio like MusicGen/Bark).
     if let Some((cat, adapter)) = cache::detect_supported_repo_id(repo_id) {
-        return (cat, true, adapter.supported_categories(repo_id));
+        return (cat, true, adapter.supported_categories(repo_id), None);
     }
     if saw_diffusers_pipeline_tag {
         // Explicit Diffusers pipeline class tag that doesn't match any supported adapter.
-        return (base_cat, false, vec![base_cat]);
+        return (base_cat, false, vec![base_cat], None);
     }
 
-    // 3. Local GGUF LLMs / Vision LLMs runnable via `llama-server`.
+    // 4. Local GGUF LLMs / Vision LLMs runnable via `llama-server`.
     let has_gguf = library_name.is_some_and(|l| l.eq_ignore_ascii_case("gguf"))
         || tags.iter().any(|t| t.eq_ignore_ascii_case("gguf"))
         || repo_id.to_ascii_lowercase().contains("gguf");
@@ -401,11 +479,35 @@ pub fn classify_hub_model(
                 ModelCategory::LocalInference,
                 true,
                 vec![ModelCategory::LocalInference],
+                None,
             );
         }
     }
 
-    (base_cat, false, vec![base_cat])
+    (base_cat, false, vec![base_cat], None)
+}
+
+fn extract_card_strings(card: &serde_json::Value, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match card.get(key) {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(s))
+                {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn parse_model_item(item: &serde_json::Value) -> Option<HubModelResult> {
@@ -430,6 +532,18 @@ fn parse_model_item(item: &serde_json::Value) -> Option<HubModelResult> {
                 .collect()
         })
         .unwrap_or_default();
+    let mut card_base_models: Vec<String> = Vec::new();
+    let mut card_triggers: Vec<String> = Vec::new();
+    if let Some(card) = item.get("cardData") {
+        card_base_models.extend(extract_card_strings(card, "base_model"));
+        for k in ["instance_prompt", "trigger_word", "trigger_words"] {
+            for t in extract_card_strings(card, k) {
+                if !card_triggers.iter().any(|e| e.eq_ignore_ascii_case(&t)) {
+                    card_triggers.push(t);
+                }
+            }
+        }
+    }
     let downloads = item.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0);
     let likes = item.get("likes").and_then(|v| v.as_u64()).unwrap_or(0);
     let gated = match item.get("gated") {
@@ -437,8 +551,14 @@ fn parse_model_item(item: &serde_json::Value) -> Option<HubModelResult> {
         Some(serde_json::Value::String(s)) => !s.is_empty() && s != "false",
         _ => false,
     };
-    let (category, supported, supported_categories) =
-        classify_hub_model(repo_id, pipeline_tag.as_deref(), library_name, &tags);
+    let (category, supported, supported_categories, lora) = classify_hub_model_with_card(
+        repo_id,
+        pipeline_tag.as_deref(),
+        library_name,
+        &tags,
+        &card_base_models,
+        &card_triggers,
+    );
 
     Some(HubModelResult {
         repo_id: repo_id.to_owned(),
@@ -449,6 +569,7 @@ fn parse_model_item(item: &serde_json::Value) -> Option<HubModelResult> {
         gated,
         supported,
         supported_categories,
+        lora,
     })
 }
 
@@ -477,6 +598,112 @@ pub fn filter_search_results(
         .filter(|r| filter.is_none_or(|cat| r.supports_category(cat)))
         .cloned()
         .collect()
+}
+
+#[allow(dead_code)]
+pub fn filter_lora_results(
+    results: &[HubModelResult],
+    adapter_filter: Option<ModelAdapter>,
+    supported_only: bool,
+) -> Vec<HubModelResult> {
+    results
+        .iter()
+        .filter(|r| !supported_only || r.supported)
+        .filter(|r| {
+            adapter_filter.is_none_or(|a| {
+                r.lora
+                    .as_ref()
+                    .and_then(|l| l.target_adapter)
+                    .is_some_and(|t| t == a)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Queries Hugging Face Hub specifically for LoRA adapters (`filter=lora&cardData=true`),
+/// also accepting pasted HF URLs and exact `org/repo` lookups. Blocks; call off the UI thread.
+#[allow(dead_code)]
+pub fn search_loras(
+    query: &str,
+    token: Option<&str>,
+    limit: usize,
+) -> Result<Vec<HubModelResult>, HubError> {
+    let (normalized, exact_repo) = normalize_repo_query(query);
+    if normalized.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let url = build_lora_search_url(&normalized, limit);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+    if let Some(tok) = token {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+
+    let mut resp = req.call().map_err(|e| HubError::Network(e.to_string()))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(HubError::Network(format!("HTTP {status}")));
+    }
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| HubError::Parse(e.to_string()))?;
+    let mut results = parse_search_results(&body)?;
+
+    // Ensure every result returned from the `filter=lora` endpoint carries `LoraMetadata`
+    // (even if a community repo omitted `lora` in its returned tags array).
+    for r in &mut results {
+        if r.lora.is_none() {
+            let (meta, sup) = crate::models::detect_lora_target(
+                &[],
+                &r.repo_id,
+                &[],
+                None,
+                Vec::new(),
+                Vec::new(),
+            );
+            r.category = ModelCategory::Lora;
+            r.supported = sup;
+            r.supported_categories = vec![ModelCategory::Lora];
+            r.lora = Some(meta);
+        }
+    }
+
+    if let Some(exact) = exact_repo {
+        if let Some(pos) = results
+            .iter()
+            .position(|r| r.repo_id.eq_ignore_ascii_case(&exact))
+        {
+            if pos > 0 {
+                let item = results.remove(pos);
+                results.insert(0, item);
+            }
+        } else if let Some(mut found) = fetch_model_summary(&agent, &exact, token) {
+            if found.lora.is_none() {
+                let (meta, sup) = crate::models::detect_lora_target(
+                    &[],
+                    &found.repo_id,
+                    &[],
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                );
+                found.category = ModelCategory::Lora;
+                found.supported = sup;
+                found.supported_categories = vec![ModelCategory::Lora];
+                found.lora = Some(meta);
+            }
+            results.insert(0, found);
+        }
+    }
+
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -1498,5 +1725,51 @@ mod tests {
             normalize_repo_query("flux klein"),
             ("flux klein".to_owned(), None)
         );
+    }
+
+    #[test]
+    fn parse_search_results_classifies_supported_and_unsupported_loras() {
+        let payload = r#"[
+            {
+                "id": "studio/FLUX.2-klein-9B-anime-lora",
+                "pipeline_tag": "text-to-image",
+                "tags": ["diffusers", "lora", "base_model:adapter:black-forest-labs/FLUX.2-klein-9B"],
+                "cardData": {"base_model": "black-forest-labs/FLUX.2-klein-9B", "instance_prompt": "anime ink style"},
+                "downloads": 4200,
+                "likes": 180,
+                "gated": false
+            },
+            {
+                "id": "community/auraflow-sketch-lora",
+                "pipeline_tag": "text-to-image",
+                "tags": ["lora", "base_model:fal/AuraFlow-v0.3"],
+                "downloads": 900,
+                "likes": 45,
+                "gated": false
+            }
+        ]"#;
+        let parsed = parse_search_results(payload).unwrap();
+        assert_eq!(parsed.len(), 2);
+
+        // Supported FLUX.2-klein 9B LoRA — NOT misclassified as ImageGeneration base model!
+        assert_eq!(parsed[0].category, ModelCategory::Lora);
+        assert!(parsed[0].supported);
+        let lora0 = parsed[0].lora.as_ref().unwrap();
+        assert_eq!(lora0.target_adapter, Some(ModelAdapter::Flux2KleinKv));
+        assert_eq!(lora0.target_variant.as_deref(), Some("klein-9b"));
+        assert_eq!(lora0.trigger_words, vec!["anime ink style".to_owned()]);
+
+        // Unsupported AuraFlow LoRA
+        assert_eq!(parsed[1].category, ModelCategory::Lora);
+        assert!(!parsed[1].supported);
+        assert_eq!(parsed[1].lora.as_ref().unwrap().target_adapter, None);
+
+        let sup_only = filter_lora_results(&parsed, None, true);
+        assert_eq!(sup_only.len(), 1);
+        assert_eq!(sup_only[0].repo_id, "studio/FLUX.2-klein-9B-anime-lora");
+        let klein_only = filter_lora_results(&parsed, Some(ModelAdapter::Flux2KleinKv), true);
+        assert_eq!(klein_only.len(), 1);
+        let sdxl_only = filter_lora_results(&parsed, Some(ModelAdapter::Sdxl), true);
+        assert!(sdxl_only.is_empty());
     }
 }

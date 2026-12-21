@@ -19,6 +19,7 @@ pub enum ModelCategory {
     ImageGeneration,
     VideoGeneration,
     AudioGeneration,
+    Lora,
     Other,
 }
 
@@ -36,9 +37,65 @@ impl ModelCategory {
             ModelCategory::ImageGeneration => "Image Generation",
             ModelCategory::VideoGeneration => "Video Generation",
             ModelCategory::AudioGeneration => "Audio Generation",
+            ModelCategory::Lora => "LoRA Adapters",
             ModelCategory::Other => "Other",
         }
     }
+}
+
+/// Compatibility and metadata parsed for a LoRA adapter repository (from Hub API `cardData`/tags,
+/// cached `README.md` frontmatter, `adapter_config.json`, `.ligma-lora-meta.json`, or safetensors header).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoraMetadata {
+    /// Raw `base_model` repo ID(s) declared for this LoRA.
+    #[serde(default)]
+    pub base_models: Vec<String>,
+    /// Target ligma diffusion/video adapter (when supported for LoRA inference).
+    #[serde(default)]
+    pub target_adapter: Option<ModelAdapter>,
+    /// Optional sub-variant constraint preventing dimension mismatches (e.g. `klein-9b` vs `klein-4b`).
+    #[serde(default)]
+    pub target_variant: Option<String>,
+    /// Human-readable target model label shown in UI badges.
+    #[serde(default)]
+    pub target_label: String,
+    /// Trigger word(s) / `instance_prompt` parsed from model card frontmatter.
+    #[serde(default)]
+    pub trigger_words: Vec<String>,
+    /// Cached `.safetensors` / `.bin` LoRA weight files inside this repo.
+    #[serde(default)]
+    pub weight_files: Vec<CachedFileEntry>,
+}
+
+/// Sidecar filename saved inside `models--<org>--<repo>/` when downloading a LoRA from the HF drawer
+/// so Hub API metadata (`base_model`, `instance_prompt`) survives even if the repo has no `README.md`.
+pub const LORA_META_FILE: &str = ".ligma-lora-meta.json";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoraMetaSidecar {
+    #[serde(default)]
+    pub base_models: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub trigger_words: Vec<String>,
+}
+
+#[allow(dead_code)]
+pub fn save_lora_meta_sidecar(hf_home: &Path, repo_id: &str, sidecar: &LoraMetaSidecar) {
+    let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
+    let model_dir = hf_home.join("hub").join(cache_dir_name);
+    if fs::create_dir_all(&model_dir).is_err() {
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(sidecar) {
+        let _ = fs::write(model_dir.join(LORA_META_FILE), json);
+    }
+}
+
+pub fn load_lora_meta_sidecar(model_dir: &Path) -> Option<LoraMetaSidecar> {
+    let raw = fs::read_to_string(model_dir.join(LORA_META_FILE)).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 fn default_supported() -> bool {
@@ -107,6 +164,9 @@ pub struct CachedModel {
     /// Persisted download selection (`.ligma-download.json`) from an interrupted download, if any.
     #[serde(default)]
     pub pending_download_selection: Option<DownloadSelection>,
+    /// Parsed LoRA adapter metadata when `category == ModelCategory::Lora`.
+    #[serde(default)]
+    pub lora: Option<LoraMetadata>,
 }
 
 impl CachedModel {
@@ -148,6 +208,9 @@ impl CachedModel {
 
     /// Returns all media categories this cached model can serve.
     pub fn effective_categories(&self) -> Vec<ModelCategory> {
+        if self.category == ModelCategory::Lora {
+            return vec![ModelCategory::Lora];
+        }
         if !self.supported_categories.is_empty() {
             return self.supported_categories.clone();
         }
@@ -163,6 +226,9 @@ impl CachedModel {
 
     /// Returns true if this model can be used for `cat` (supports multi-function models like Video+Audio).
     pub fn supports_category(&self, cat: ModelCategory) -> bool {
+        if self.category == ModelCategory::Lora {
+            return cat == ModelCategory::Lora;
+        }
         if !self.supported_categories.is_empty() {
             return self.supported_categories.contains(&cat);
         }
@@ -339,6 +405,244 @@ pub fn detect_supported_repo_id(repo_id: &str) -> Option<(ModelCategory, ModelAd
 }
 
 #[derive(Default)]
+struct ReadmeFrontmatter {
+    base_models: Vec<String>,
+    tags: Vec<String>,
+    trigger_words: Vec<String>,
+    has_lora_tag: bool,
+}
+
+/// Parses lightweight YAML frontmatter (`--- ... ---`) at the top of a Hugging Face `README.md`.
+fn parse_readme_frontmatter(raw: &str) -> Option<ReadmeFrontmatter> {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let rest = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))?;
+    let end_idx = rest.find("\n---").or_else(|| rest.find("\r\n---"))?;
+    let yaml = &rest[..end_idx];
+
+    let mut out = ReadmeFrontmatter::default();
+    let mut active_list: Option<&str> = None;
+
+    for raw_line in yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+            continue;
+        }
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if is_indented && trimmed_line.starts_with("- ") {
+            let val = unquote_yaml_scalar(trimmed_line.trim_start_matches("- ").trim());
+            if val.is_empty() {
+                continue;
+            }
+            match active_list {
+                Some("base_model") => push_unique(&mut out.base_models, val),
+                Some("tags") => {
+                    check_lora_tag(&val, &mut out);
+                    push_unique(&mut out.tags, val);
+                }
+                Some("trigger_words" | "instance_prompt") => {
+                    push_unique(&mut out.trigger_words, val)
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        active_list = None;
+        let Some((key_raw, val_raw)) = trimmed_line.split_once(':') else {
+            continue;
+        };
+        let key = key_raw.trim().to_ascii_lowercase();
+        let val = val_raw.trim();
+        match key.as_str() {
+            "base_model" => {
+                if val.is_empty() {
+                    active_list = Some("base_model");
+                } else {
+                    for item in parse_yaml_inline_or_scalar(val) {
+                        push_unique(&mut out.base_models, item);
+                    }
+                }
+            }
+            "tags" => {
+                if val.is_empty() {
+                    active_list = Some("tags");
+                } else {
+                    for item in parse_yaml_inline_or_scalar(val) {
+                        check_lora_tag(&item, &mut out);
+                        push_unique(&mut out.tags, item);
+                    }
+                }
+            }
+            "instance_prompt" | "trigger_word" | "trigger_words" => {
+                if val.is_empty() {
+                    active_list = Some("trigger_words");
+                } else {
+                    for item in parse_yaml_inline_or_scalar(val) {
+                        push_unique(&mut out.trigger_words, item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn check_lora_tag(tag: &str, out: &mut ReadmeFrontmatter) {
+    let lower = tag.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "lora" | "peft" | "lycoris" | "lokr" | "loha" | "template:sd-lora" | "diffusers-training"
+    ) || lower.starts_with("base_model:adapter:")
+    {
+        out.has_lora_tag = true;
+    }
+    if let Some(bm) = tag
+        .strip_prefix("base_model:adapter:")
+        .or_else(|| tag.strip_prefix("base_model:"))
+    {
+        let clean = bm.trim();
+        if !clean.is_empty() && !clean.contains(':') {
+            push_unique(&mut out.base_models, clean.to_owned());
+        }
+    }
+}
+
+fn parse_yaml_inline_or_scalar(val: &str) -> Vec<String> {
+    let trimmed = val.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .split(',')
+            .map(|part| unquote_yaml_scalar(part.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let scalar = unquote_yaml_scalar(trimmed);
+    if scalar.is_empty() {
+        Vec::new()
+    } else {
+        vec![scalar]
+    }
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].trim().to_owned();
+    }
+    if trimmed.eq_ignore_ascii_case("null") || trimmed == "~" {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+fn push_unique(vec: &mut Vec<String>, val: String) {
+    if !val.is_empty()
+        && !vec
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&val))
+    {
+        vec.push(val);
+    }
+}
+
+/// Checks if a repo ID itself strongly signals a LoRA adapter (e.g., `-lora`, `_lora`, `/lora-`).
+pub(crate) fn repo_id_looks_like_lora(repo_id: &str) -> bool {
+    let lower = repo_id.to_ascii_lowercase();
+    if lower.contains("gguf") {
+        return false;
+    }
+    let bytes = lower.as_bytes();
+    for needle in ["lora", "lokr", "lycoris", "turbotime"] {
+        let mut start = 0;
+        while let Some(rel) = lower[start..].find(needle) {
+            let idx = start + rel;
+            let end = idx + needle.len();
+            let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    false
+}
+
+/// Reads the small JSON header of a `.safetensors` file (pure Rust, capped at 512 KB) to detect
+/// whether it contains LoRA tensors and extract optional architecture/trigger metadata.
+fn inspect_safetensors_lora_header(path: &Path) -> Option<(bool, Option<String>, Vec<String>)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf).ok()?;
+    let header_len = u64::from_le_bytes(len_buf);
+    if header_len == 0 || header_len > 512 * 1024 {
+        return None;
+    }
+    let mut header_bytes = vec![0u8; header_len as usize];
+    file.read_exact(&mut header_bytes).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&header_bytes).ok()?;
+    let obj = val.as_object()?;
+
+    let mut tensor_keys = 0usize;
+    let mut lora_keys = 0usize;
+    for k in obj.keys() {
+        if k == "__metadata__" {
+            continue;
+        }
+        tensor_keys += 1;
+        let lk = k.to_ascii_lowercase();
+        if lk.contains("lora_a")
+            || lk.contains("lora_b")
+            || lk.contains("lora_down")
+            || lk.contains("lora_up")
+            || lk.contains(".lora.")
+            || lk.contains("lokr_")
+        {
+            lora_keys += 1;
+        }
+        if tensor_keys >= 64 {
+            break;
+        }
+    }
+    let is_lora = tensor_keys > 0 && lora_keys * 2 >= tensor_keys;
+
+    let mut arch: Option<String> = None;
+    let mut triggers: Vec<String> = Vec::new();
+    if let Some(meta) = obj.get("__metadata__").and_then(|v| v.as_object()) {
+        for key in [
+            "base_model",
+            "ss_base_model_version",
+            "modelspec.architecture",
+            "ss_sd_model_name",
+        ] {
+            if let Some(s) = meta.get(key).and_then(|v| v.as_str()).map(str::trim)
+                && !s.is_empty()
+            {
+                arch = Some(s.to_owned());
+                break;
+            }
+        }
+        for key in ["instance_prompt", "trigger_word", "trigger_words"] {
+            if let Some(s) = meta.get(key).and_then(|v| v.as_str()).map(str::trim)
+                && !s.is_empty()
+            {
+                push_unique(&mut triggers, s.to_owned());
+            }
+        }
+    }
+
+    Some((is_lora, arch, triggers))
+}
+
+#[derive(Default)]
 struct SnapshotMeta {
     pipeline_class: Option<String>,
     config_classes: Vec<String>,
@@ -346,6 +650,13 @@ struct SnapshotMeta {
     gguf_variants: Vec<CachedGgufVariant>,
     mmproj_files: Vec<CachedFileEntry>,
     cached_weight_files: Vec<String>,
+    lora_weight_entries: Vec<CachedFileEntry>,
+    readme_meta: Option<ReadmeFrontmatter>,
+    adapter_config_peft: bool,
+    adapter_config_base_model: Option<String>,
+    safetensors_is_lora: bool,
+    safetensors_arch: Option<String>,
+    safetensors_triggers: Vec<String>,
 }
 
 fn resolve_cached_model_support(
@@ -353,47 +664,122 @@ fn resolve_cached_model_support(
     snapshot_files: &[String],
     gguf_files: &[String],
     meta: &SnapshotMeta,
+    sidecar: Option<&LoraMetaSidecar>,
     override_cat: Option<ModelCategory>,
-) -> (ModelCategory, bool, Option<ModelAdapter>) {
+) -> (
+    ModelCategory,
+    bool,
+    Option<ModelAdapter>,
+    Option<LoraMetadata>,
+) {
     // 1. Authoritative Diffusers `model_index.json` `_class_name` — supports custom-named fine-tunes!
     if let Some(ref cls) = meta.pipeline_class {
         if let Some((cat, adapter)) = adapter_from_pipeline_class(cls) {
-            return (override_cat.unwrap_or(cat), true, Some(adapter));
+            return (override_cat.unwrap_or(cat), true, Some(adapter), None);
         }
         // Fall through to strict repo-ID detection for custom subclasses / `ModularPipeline`
         // (e.g., `MiniMax-H3`, community wrappers) while still rejecting unsupported architectures
         // like AuraFlow or Kandinsky.
         if let Some((cat, adapter)) = detect_supported_repo_id(repo_id) {
-            return (override_cat.unwrap_or(cat), true, Some(adapter));
+            return (override_cat.unwrap_or(cat), true, Some(adapter), None);
         }
         let fallback_cat = override_cat.unwrap_or_else(|| classify_model(repo_id, snapshot_files));
-        return (fallback_cat, false, None);
+        return (fallback_cat, false, None, None);
     }
 
     // 2. Transformers `config.json` `architectures` / `model_type` (e.g., MusicGen, Bark).
     for cls in &meta.config_classes {
         if let Some((cat, adapter)) = adapter_from_pipeline_class(cls) {
-            return (override_cat.unwrap_or(cat), true, Some(adapter));
+            return (override_cat.unwrap_or(cat), true, Some(adapter), None);
         }
     }
 
-    // 3. Repo ID matches a known supported non-`model_index.json` family (GGUF diffusion, V2A Foley).
-    if let Some((cat, adapter)) = detect_supported_repo_id(repo_id) {
-        return (override_cat.unwrap_or(cat), true, Some(adapter));
+    // 3. LoRA adapter detection (BEFORE base-model substring fallback so `FLUX.2-klein-9b-style-lora`
+    //    is recognized as a LoRA rather than misclassified as a full base model!).
+    let has_lora_weights = !meta.lora_weight_entries.is_empty();
+    let is_lora_repo = gguf_files.is_empty()
+        && (sidecar.is_some()
+            || meta.adapter_config_peft
+            || meta.safetensors_is_lora
+            || meta.readme_meta.as_ref().is_some_and(|r| r.has_lora_tag)
+            || (has_lora_weights
+                && meta.config_classes.is_empty()
+                && (meta
+                    .readme_meta
+                    .as_ref()
+                    .is_some_and(|r| !r.base_models.is_empty())
+                    || repo_id_looks_like_lora(repo_id)))
+            || repo_id_looks_like_lora(repo_id));
+
+    if is_lora_repo {
+        let mut base_models = Vec::new();
+        let mut tags = Vec::new();
+        let mut triggers = Vec::new();
+
+        if let Some(sc) = sidecar {
+            for bm in &sc.base_models {
+                push_unique(&mut base_models, bm.clone());
+            }
+            for tag in &sc.tags {
+                push_unique(&mut tags, tag.clone());
+            }
+            for tr in &sc.trigger_words {
+                push_unique(&mut triggers, tr.clone());
+            }
+        }
+        if let Some(ref bm) = meta.adapter_config_base_model {
+            push_unique(&mut base_models, bm.clone());
+        }
+        if let Some(ref rm) = meta.readme_meta {
+            for bm in &rm.base_models {
+                push_unique(&mut base_models, bm.clone());
+            }
+            for tag in &rm.tags {
+                push_unique(&mut tags, tag.clone());
+            }
+            for tr in &rm.trigger_words {
+                push_unique(&mut triggers, tr.clone());
+            }
+        }
+        for tr in &meta.safetensors_triggers {
+            push_unique(&mut triggers, tr.clone());
+        }
+
+        let (lora_meta, lora_supported) = crate::models::detect_lora_target(
+            &base_models,
+            repo_id,
+            &tags,
+            meta.safetensors_arch.as_deref(),
+            triggers,
+            meta.lora_weight_entries.clone(),
+        );
+        let adapter = lora_meta.target_adapter;
+        return (
+            override_cat.unwrap_or(ModelCategory::Lora),
+            lora_supported,
+            adapter,
+            Some(lora_meta),
+        );
     }
 
-    // 4. Local GGUF LLM / Vision LLM (`llama-server` runs any GGUF repo).
+    // 4. Repo ID matches a known supported non-`model_index.json` family (GGUF diffusion, V2A Foley).
+    if let Some((cat, adapter)) = detect_supported_repo_id(repo_id) {
+        return (override_cat.unwrap_or(cat), true, Some(adapter), None);
+    }
+
+    // 5. Local GGUF LLM / Vision LLM (`llama-server` runs any GGUF repo).
     if !gguf_files.is_empty() {
         return (
             override_cat.unwrap_or(ModelCategory::LocalInference),
             true,
             None,
+            None,
         );
     }
 
-    // 5. Unrecognized / incompatible checkpoint (kept visible in HF cache so user can inspect/delete).
+    // 6. Unrecognized / incompatible checkpoint (kept visible in HF cache so user can inspect/delete).
     let cat = override_cat.unwrap_or_else(|| classify_model(repo_id, snapshot_files));
-    (cat, false, None)
+    (cat, false, None, None)
 }
 
 /// Scans `hub_dir` for cached `models--*` entries. Returns an empty list if `hub_dir` does not exist.
@@ -429,25 +815,31 @@ pub fn scan_hf_cache(
             inspect_incomplete_blobs(&path.join("blobs"));
         let incomplete = incomplete_blob_count > 0 || meta.missing_weights;
         let pending_download_selection = hub::load_pending_download_selection(&path);
+        let lora_sidecar = load_lora_meta_sidecar(&path);
 
         let (_, size_bytes) = collect_model_files(&path);
 
-        let (category, supported, detected_adapter) = resolve_cached_model_support(
+        let (category, supported, detected_adapter, lora) = resolve_cached_model_support(
             &repo_id,
             &snapshot_files,
             &gguf_files,
             &meta,
+            lora_sidecar.as_ref(),
             overrides.get(&repo_id).copied(),
         );
-        let supported_categories = match detected_adapter {
-            Some(adapter) => {
-                let mut cats = adapter.supported_categories(&repo_id);
-                if !cats.contains(&category) {
-                    cats.insert(0, category);
+        let supported_categories = if category == ModelCategory::Lora {
+            vec![ModelCategory::Lora]
+        } else {
+            match detected_adapter {
+                Some(adapter) => {
+                    let mut cats = adapter.supported_categories(&repo_id);
+                    if !cats.contains(&category) {
+                        cats.insert(0, category);
+                    }
+                    cats
                 }
-                cats
+                None => vec![category],
             }
-            None => vec![category],
         };
 
         models.push(CachedModel {
@@ -467,6 +859,7 @@ pub fn scan_hf_cache(
             incomplete_bytes,
             incomplete_blob_count,
             pending_download_selection,
+            lora,
         });
     }
 
@@ -593,23 +986,42 @@ pub fn delete_cached_gguf_variant(
         }
     }
 
-    // Check if any selectable GGUF weight files remain across snapshots.
-    let mut remaining_ggufs = Vec::new();
-    let mut seen_remaining = HashSet::new();
+    // Check if any selectable weight files (GGUF or safetensors/bin for LoRA repos) remain across snapshots.
+    let mut remaining_weights = false;
     if let Ok(snaps) = fs::read_dir(&snapshots_dir) {
-        for snap in snaps.flatten() {
+        'outer: for snap in snaps.flatten() {
             if snap.file_type().is_ok_and(|ft| ft.is_dir()) {
                 let snap_root = snap.path();
-                collect_gguf_entries(
-                    &snap_root,
-                    &snap_root,
-                    &mut seen_remaining,
-                    &mut remaining_ggufs,
-                );
+                let mut stack = vec![snap_root.clone()];
+                while let Some(dir) = stack.pop() {
+                    let Ok(rd) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for item in rd.flatten() {
+                        let p = item.path();
+                        let Ok(smeta) = fs::symlink_metadata(&p) else {
+                            continue;
+                        };
+                        if smeta.file_type().is_dir() {
+                            stack.push(p);
+                            continue;
+                        }
+                        if let Ok(rel) = p.strip_prefix(&snap_root) {
+                            let rel_str = rel.to_string_lossy().replace('\\', "/");
+                            if is_selectable_gguf_entry(&rel_str)
+                                || (is_weight_file_path(&rel_str)
+                                    && !rel_str.to_ascii_lowercase().ends_with(".gguf"))
+                            {
+                                remaining_weights = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    if remaining_ggufs.is_empty() {
+    if !remaining_weights {
         delete_cached_model(hub_dir, model_path)?;
         return Ok(true);
     }
@@ -829,9 +1241,11 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
     let mut seen_gguf = HashSet::new();
     let mut meta = SnapshotMeta::default();
 
-    // Collect every weight file and detailed GGUF/mmproj entry across snapshots.
+    // Collect every weight file and detailed GGUF/mmproj/LoRA entry across snapshots.
     let mut weight_file_set: HashSet<String> = HashSet::new();
     let mut mmproj_map: BTreeMap<String, u64> = BTreeMap::new();
+    let mut lora_weight_map: BTreeMap<String, u64> = BTreeMap::new();
+    let mut first_safetensors_path: Option<PathBuf> = None;
     struct GgufGroup {
         parent_dir: String,
         stem: String,
@@ -876,12 +1290,42 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
                     meta.config_classes.push(mt.to_owned());
                 }
             }
+            if !meta.adapter_config_peft
+                && let Some(val) = read_json_small(&snap_root.join("adapter_config.json"))
+            {
+                if let Some(pt) = val.get("peft_type").and_then(|v| v.as_str())
+                    && matches!(
+                        pt.to_ascii_uppercase().as_str(),
+                        "LORA" | "LOHA" | "LOKR" | "OFT" | "BOFT"
+                    )
+                {
+                    meta.adapter_config_peft = true;
+                }
+                if let Some(bm) = val
+                    .get("base_model_name_or_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    meta.adapter_config_base_model = Some(bm.to_owned());
+                }
+            }
+            if meta.readme_meta.is_none() {
+                let readme_path = snap_root.join("README.md");
+                if let Ok(rmeta) = fs::metadata(&readme_path)
+                    && rmeta.is_file()
+                    && rmeta.len() <= 256 * 1024
+                    && let Ok(raw) = fs::read_to_string(&readme_path)
+                {
+                    meta.readme_meta = parse_readme_frontmatter(&raw);
+                }
+            }
             if !meta.missing_weights && snapshot_has_missing_weights(&snap_root) {
                 meta.missing_weights = true;
             }
             collect_gguf_entries(&snap_root, &snap_root, &mut seen_gguf, &mut gguf_files);
 
-            // Walk snapshot recursively for weight files, mmproj, and GGUF shard details.
+            // Walk snapshot recursively for weight files, mmproj, LoRA files, and GGUF shard details.
             let mut stack = vec![snap_root.clone()];
             while let Some(dir) = stack.pop() {
                 let Ok(rd) = fs::read_dir(&dir) else {
@@ -950,10 +1394,28 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
                                 grp.shards.entry(rel_str).or_insert((shard_idx, 0));
                             }
                         }
+                    } else if lower.ends_with(".safetensors")
+                        || lower.ends_with(".bin")
+                        || lower.ends_with(".pt")
+                    {
+                        if lower.ends_with(".safetensors") && first_safetensors_path.is_none() {
+                            first_safetensors_path = Some(canon);
+                        }
+                        lora_weight_map.entry(rel_str).or_insert(fsize);
                     }
                 }
             }
         }
+    }
+
+    if meta.pipeline_class.is_none()
+        && gguf_files.is_empty()
+        && let Some(ref st_path) = first_safetensors_path
+        && let Some((is_lora, arch, triggers)) = inspect_safetensors_lora_header(st_path)
+    {
+        meta.safetensors_is_lora = is_lora;
+        meta.safetensors_arch = arch;
+        meta.safetensors_triggers = triggers;
     }
 
     // Build `CachedGgufVariant` list and flag missing GGUF shards.
@@ -988,6 +1450,10 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
 
     meta.gguf_variants = gguf_variants;
     meta.mmproj_files = mmproj_map
+        .into_iter()
+        .map(|(path, size_bytes)| CachedFileEntry { path, size_bytes })
+        .collect();
+    meta.lora_weight_entries = lora_weight_map
         .into_iter()
         .map(|(path, size_bytes)| CachedFileEntry { path, size_bytes })
         .collect();
@@ -1766,6 +2232,63 @@ mod tests {
         assert!(models2[0].pending_download_selection.is_none());
         // Still flagged incomplete because shard 1 of 2 is missing!
         assert!(models2[0].incomplete);
+
+        let _ = fs::remove_dir_all(&hub);
+    }
+
+    #[test]
+    fn scans_cached_loras_from_readme_and_safetensors_without_leaking_to_base_models() {
+        let hub = temp_hub("lora-scan");
+
+        // 1. Supported FLUX.2-klein 9B LoRA with README YAML frontmatter + custom .safetensors filename.
+        let klein_dir = hub.join("models--studio--flux2-klein-watercolor-lora");
+        let klein_snap = klein_dir.join("snapshots").join("rev1");
+        fs::create_dir_all(&klein_snap).unwrap();
+        fs::write(
+            klein_snap.join("README.md"),
+            "---\nbase_model: black-forest-labs/FLUX.2-klein-9B\ntags:\n  - lora\n  - diffusers\ninstance_prompt: \"wtrclr style\"\n---\n# Watercolor LoRA\n",
+        )
+        .unwrap();
+        fs::write(
+            klein_snap.join("watercolor_v1.safetensors"),
+            vec![0u8; 4096],
+        )
+        .unwrap();
+
+        // 2. Unsupported AuraFlow LoRA detected via safetensors header (no README!).
+        let af_dir = hub.join("models--community--mystery-weights");
+        let af_snap = af_dir.join("snapshots").join("rev1");
+        fs::create_dir_all(&af_snap).unwrap();
+        let header = br#"{"__metadata__":{"base_model":"fal/AuraFlow-v0.3"},"transformer.blocks.0.attn.to_q.lora_A.weight":{"dtype":"F16","shape":[16,64],"data_offsets":[0,2048]}}"#;
+        let mut st_bytes = (header.len() as u64).to_le_bytes().to_vec();
+        st_bytes.extend_from_slice(header);
+        fs::write(af_snap.join("weights.safetensors"), st_bytes).unwrap();
+
+        let models = scan_hf_cache(&hub, &BTreeMap::new()).unwrap();
+        assert_eq!(models.len(), 2);
+
+        let klein = models
+            .iter()
+            .find(|m| m.repo_id == "studio/flux2-klein-watercolor-lora")
+            .unwrap();
+        assert_eq!(klein.category, ModelCategory::Lora);
+        assert!(klein.supported);
+        assert!(klein.supports_category(ModelCategory::Lora));
+        assert!(!klein.supports_category(ModelCategory::ImageGeneration));
+        let km = klein.lora.as_ref().unwrap();
+        assert_eq!(km.target_adapter, Some(ModelAdapter::Flux2KleinKv));
+        assert_eq!(km.target_variant.as_deref(), Some("klein-9b"));
+        assert_eq!(km.trigger_words, vec!["wtrclr style".to_owned()]);
+        assert_eq!(km.weight_files.len(), 1);
+        assert_eq!(km.weight_files[0].path, "watercolor_v1.safetensors");
+
+        let af = models
+            .iter()
+            .find(|m| m.repo_id == "community/mystery-weights")
+            .unwrap();
+        assert_eq!(af.category, ModelCategory::Lora);
+        assert!(!af.supported);
+        assert_eq!(af.lora.as_ref().unwrap().target_label, "AuraFlow-v0.3");
 
         let _ = fs::remove_dir_all(&hub);
     }

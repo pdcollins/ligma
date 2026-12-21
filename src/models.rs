@@ -4,7 +4,7 @@
 //! temporal grid rules, and user-facing model tooltips so `project.rs`, `hf/cache.rs`, `hf/hub.rs`,
 //! `hardware.rs`, `prompt_expand/`, and UI dropdowns never drift out of sync.
 
-use crate::hf::cache::{self, ModelCategory};
+use crate::hf::cache::{self, CachedFileEntry, LoraMetadata, ModelCategory};
 use crate::project::{ModelAdapter, WorkItemKind};
 
 /// Returns true if `lower` identifies a `MiniMax-H3` omni-modal video + audio repo.
@@ -454,6 +454,367 @@ pub fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
     }
 }
 
+/// Returns true if `(adapter, model_id)` supports Diffusers PEFT LoRA loading.
+/// Verified against `diffusers` pipelines (`HunyuanVideo15Pipeline` and audio/concat pipelines
+/// do not implement `load_lora_weights`).
+pub fn adapter_supports_lora(adapter: ModelAdapter, model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    match adapter {
+        ModelAdapter::Flux2KleinKv
+        | ModelAdapter::Flux2Dev
+        | ModelAdapter::Flux1
+        | ModelAdapter::Ideogram46
+        | ModelAdapter::QwenImageEdit
+        | ModelAdapter::QwenImage
+        | ModelAdapter::ZImage
+        | ModelAdapter::Sdxl
+        | ModelAdapter::Sd35
+        | ModelAdapter::Sd15
+        | ModelAdapter::HiDreamI1
+        | ModelAdapter::Wan22
+        | ModelAdapter::MiniMaxH3
+        | ModelAdapter::LtxVideo
+        | ModelAdapter::CogVideoX => true,
+        ModelAdapter::HunyuanVideo => !(lower.contains("1.5") || lower.contains("1_5")),
+        ModelAdapter::StableAudio
+        | ModelAdapter::AudioLdm2
+        | ModelAdapter::MusicGen
+        | ModelAdapter::MmAudio
+        | ModelAdapter::HunyuanFoley
+        | ModelAdapter::TangoFlux
+        | ModelAdapter::Bark
+        | ModelAdapter::VideoConcat
+        | ModelAdapter::Mock => false,
+    }
+}
+
+/// Extracts a size/architecture sub-variant constraint when a model family has incompatible
+/// hidden dimensions across checkpoints (e.g. `FLUX.2-klein 9B` vs `4B`, `Wan 2.2 5B` vs `14B`,
+/// `SD 3.5 Medium` vs `Large`).
+pub fn model_architecture_variant(adapter: ModelAdapter, text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    match adapter {
+        ModelAdapter::Flux2KleinKv => {
+            let has_9b = has_arch_token(&lower, "9b");
+            let has_4b = has_arch_token(&lower, "4b");
+            if has_9b && !has_4b {
+                Some("klein-9b")
+            } else if has_4b && !has_9b {
+                Some("klein-4b")
+            } else {
+                None
+            }
+        }
+        ModelAdapter::Wan22 => {
+            let has_14b = lower.contains("a14b") || has_arch_token(&lower, "14b");
+            let has_5b = has_arch_token(&lower, "5b") || lower.contains("ti2v");
+            if has_14b && !has_5b {
+                Some("wan-14b")
+            } else if has_5b && !has_14b {
+                Some("wan-5b")
+            } else {
+                None
+            }
+        }
+        ModelAdapter::Sd35 => {
+            let has_med = lower.contains("medium");
+            let has_large = lower.contains("large");
+            if has_med && !has_large {
+                Some("sd35-medium")
+            } else if has_large && !has_med {
+                Some("sd35-large")
+            } else {
+                None
+            }
+        }
+        ModelAdapter::LtxVideo => {
+            if is_ltx2_repo(&lower) {
+                Some("ltx-2")
+            } else if lower.contains("ltx-video") || lower.contains("ltx_video") {
+                Some("ltx-1")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn has_arch_token(lower: &str, token: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Human-readable label for a LoRA's target adapter and optional sub-variant.
+pub fn format_lora_target_label(adapter: ModelAdapter, variant: Option<&str>) -> String {
+    match variant {
+        Some("klein-9b") => "FLUX.2-klein 9B".to_owned(),
+        Some("klein-4b") => "FLUX.2-klein 4B".to_owned(),
+        Some("wan-5b") => "Wan 2.2 5B".to_owned(),
+        Some("wan-14b") => "Wan 2.2 14B".to_owned(),
+        Some("sd35-medium") => "SD 3.5 Medium".to_owned(),
+        Some("sd35-large") => "SD 3.5 Large".to_owned(),
+        Some("ltx-2") => "LTX-2".to_owned(),
+        Some("ltx-1") => "LTX-Video".to_owned(),
+        _ => adapter.label().to_owned(),
+    }
+}
+
+/// Detects a LoRA's target base model adapter, sub-variant, and whether ligma supports it.
+/// Inspects explicit `base_models` first, then safetensors header metadata, then repo ID / tags.
+pub fn detect_lora_target(
+    base_models: &[String],
+    repo_id: &str,
+    tags: &[String],
+    safetensors_arch: Option<&str>,
+    trigger_words: Vec<String>,
+    weight_files: Vec<CachedFileEntry>,
+) -> (LoraMetadata, bool) {
+    // 1. Authoritative `base_model` declarations from HF cardData, tags, or adapter_config.json.
+    for bm in base_models {
+        if let Some((_, adapter)) = detect_supported_repo_id(bm) {
+            let variant = model_architecture_variant(adapter, bm)
+                .or_else(|| model_architecture_variant(adapter, repo_id))
+                .map(str::to_owned);
+            let supported = adapter_supports_lora(adapter, bm);
+            let target_label = if supported {
+                format_lora_target_label(adapter, variant.as_deref())
+            } else {
+                format!("{} (no LoRA)", adapter.label())
+            };
+            return (
+                LoraMetadata {
+                    base_models: base_models.to_vec(),
+                    target_adapter: if supported { Some(adapter) } else { None },
+                    target_variant: variant,
+                    target_label,
+                    trigger_words,
+                    weight_files,
+                },
+                supported,
+            );
+        }
+    }
+
+    // If explicit base_model(s) were declared and none matched a supported diffusion/video model
+    // (e.g., AuraFlow, Kolors, PixArt, Qwen3 LLM PEFT), mark explicitly unsupported!
+    if let Some(first_bm) = base_models.first() {
+        let short = first_bm.rsplit('/').next().unwrap_or(first_bm);
+        return (
+            LoraMetadata {
+                base_models: base_models.to_vec(),
+                target_adapter: None,
+                target_variant: None,
+                target_label: short.to_owned(),
+                trigger_words,
+                weight_files,
+            },
+            false,
+        );
+    }
+
+    // 2. Safetensors metadata header (`ss_base_model_version` / `modelspec.architecture`).
+    if let Some(arch) = safetensors_arch {
+        if let Some((adapter, variant)) = detect_adapter_from_hint(arch) {
+            let variant = variant
+                .or_else(|| model_architecture_variant(adapter, repo_id))
+                .map(str::to_owned);
+            let supported = adapter_supports_lora(adapter, arch);
+            let target_label = if supported {
+                format_lora_target_label(adapter, variant.as_deref())
+            } else {
+                format!("{} (no LoRA)", adapter.label())
+            };
+            return (
+                LoraMetadata {
+                    base_models: base_models.to_vec(),
+                    target_adapter: if supported { Some(adapter) } else { None },
+                    target_variant: variant,
+                    target_label,
+                    trigger_words,
+                    weight_files,
+                },
+                supported,
+            );
+        }
+        let short = arch.rsplit('/').next().unwrap_or(arch).trim();
+        if !short.is_empty() {
+            return (
+                LoraMetadata {
+                    base_models: base_models.to_vec(),
+                    target_adapter: None,
+                    target_variant: None,
+                    target_label: short.to_owned(),
+                    trigger_words,
+                    weight_files,
+                },
+                false,
+            );
+        }
+    }
+
+    // 3. Repo ID + tags fallback (for community LoRAs missing `base_model` frontmatter).
+    if let Some((_, adapter)) = detect_supported_repo_id(repo_id) {
+        let supported = adapter_supports_lora(adapter, repo_id);
+        let variant = model_architecture_variant(adapter, repo_id).map(str::to_owned);
+        let target_label = if supported {
+            format_lora_target_label(adapter, variant.as_deref())
+        } else {
+            format!("{} (no LoRA)", adapter.label())
+        };
+        return (
+            LoraMetadata {
+                base_models: base_models.to_vec(),
+                target_adapter: if supported { Some(adapter) } else { None },
+                target_variant: variant,
+                target_label,
+                trigger_words,
+                weight_files,
+            },
+            supported,
+        );
+    }
+
+    let joined_tags = tags.join(" ");
+    if let Some((adapter, variant)) = detect_adapter_from_hint(&joined_tags) {
+        let variant = variant
+            .or_else(|| model_architecture_variant(adapter, repo_id))
+            .map(str::to_owned);
+        let supported = adapter_supports_lora(adapter, &joined_tags);
+        let target_label = if supported {
+            format_lora_target_label(adapter, variant.as_deref())
+        } else {
+            format!("{} (no LoRA)", adapter.label())
+        };
+        return (
+            LoraMetadata {
+                base_models: base_models.to_vec(),
+                target_adapter: if supported { Some(adapter) } else { None },
+                target_variant: variant,
+                target_label,
+                trigger_words,
+                weight_files,
+            },
+            supported,
+        );
+    }
+
+    (
+        LoraMetadata {
+            base_models: base_models.to_vec(),
+            target_adapter: None,
+            target_variant: None,
+            target_label: "Unknown base model".to_owned(),
+            trigger_words,
+            weight_files,
+        },
+        false,
+    )
+}
+
+fn detect_adapter_from_hint(text: &str) -> Option<(ModelAdapter, Option<&'static str>)> {
+    let lower = text.to_ascii_lowercase();
+    if let Some((_, adapter)) = detect_supported_repo_id(text) {
+        let variant = model_architecture_variant(adapter, text);
+        return Some((adapter, variant));
+    }
+    if lower.contains("flux") {
+        if lower.contains("klein") {
+            let v = model_architecture_variant(ModelAdapter::Flux2KleinKv, &lower);
+            return Some((ModelAdapter::Flux2KleinKv, v));
+        }
+        if lower.contains("flux2") || lower.contains("flux.2") || lower.contains("flux-2") {
+            return Some((ModelAdapter::Flux2Dev, None));
+        }
+        return Some((ModelAdapter::Flux1, None));
+    }
+    if lower.contains("stable-diffusion-xl") || lower.contains("sdxl") {
+        return Some((ModelAdapter::Sdxl, None));
+    }
+    if lower.contains("sd3") || lower.contains("stable-diffusion-3") {
+        let v = model_architecture_variant(ModelAdapter::Sd35, &lower);
+        return Some((ModelAdapter::Sd35, v));
+    }
+    if lower.contains("sd_v1") || lower.contains("sd-1.5") || lower.contains("stable-diffusion-v1")
+    {
+        return Some((ModelAdapter::Sd15, None));
+    }
+    None
+}
+
+/// Returns true when `lora` can be loaded onto `(adapter, model_id)` without architecture mismatch.
+#[allow(dead_code)]
+pub fn is_lora_compatible_with_model(
+    lora: &LoraMetadata,
+    adapter: ModelAdapter,
+    model_id: &str,
+) -> bool {
+    if !adapter_supports_lora(adapter, model_id) {
+        return false;
+    }
+    if lora.target_adapter != Some(adapter) {
+        return false;
+    }
+    if let (Some(lora_var), Some(model_var)) = (
+        lora.target_variant.as_deref(),
+        model_architecture_variant(adapter, model_id),
+    ) && lora_var != model_var
+    {
+        return false;
+    }
+    true
+}
+
+/// Short Hub search prefix hint when clicking "Browse LoRAs" for a given adapter & model ID.
+#[allow(dead_code)]
+pub fn lora_search_hint_for_model(adapter: ModelAdapter, model_id: &str) -> String {
+    match adapter {
+        ModelAdapter::Flux2KleinKv => match model_architecture_variant(adapter, model_id) {
+            Some("klein-4b") => "FLUX.2-klein-4B".to_owned(),
+            _ => "FLUX.2-klein-9B".to_owned(),
+        },
+        ModelAdapter::Flux2Dev => "FLUX.2-dev".to_owned(),
+        ModelAdapter::Flux1 => {
+            if model_id.to_ascii_lowercase().contains("kontext") {
+                "FLUX.1-Kontext".to_owned()
+            } else {
+                "FLUX.1".to_owned()
+            }
+        }
+        ModelAdapter::Ideogram46 => "Ideogram-4.6".to_owned(),
+        ModelAdapter::QwenImageEdit => "Qwen-Image-Edit".to_owned(),
+        ModelAdapter::QwenImage => "Qwen-Image".to_owned(),
+        ModelAdapter::ZImage => "Z-Image".to_owned(),
+        ModelAdapter::Sdxl => "SDXL".to_owned(),
+        ModelAdapter::Sd35 => "SD3.5".to_owned(),
+        ModelAdapter::Sd15 => "SD1.5".to_owned(),
+        ModelAdapter::HiDreamI1 => "HiDream-I1".to_owned(),
+        ModelAdapter::Wan22 => "Wan2.2".to_owned(),
+        ModelAdapter::MiniMaxH3 => "MiniMax-H3".to_owned(),
+        ModelAdapter::LtxVideo => {
+            if is_ltx2_repo(&model_id.to_ascii_lowercase()) {
+                "LTX-2".to_owned()
+            } else {
+                "LTX-Video".to_owned()
+            }
+        }
+        ModelAdapter::HunyuanVideo => "HunyuanVideo".to_owned(),
+        ModelAdapter::CogVideoX => "CogVideoX".to_owned(),
+        _ => adapter.label().to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +844,85 @@ mod tests {
         assert_eq!(snap_video_frames(ModelAdapter::MiniMaxH3, 121), 124);
         assert_eq!(snap_video_frames(ModelAdapter::LtxVideo, 120), 121);
         assert_eq!(snap_video_frames(ModelAdapter::Wan22, 80), 81);
+    }
+
+    #[test]
+    fn lora_target_detection_and_variant_compatibility() {
+        let (klein9b, sup9b) = detect_lora_target(
+            &["black-forest-labs/FLUX.2-klein-9B".to_owned()],
+            "studio/watercolor-lora",
+            &["lora".to_owned()],
+            None,
+            vec!["wtrclr style".to_owned()],
+            Vec::new(),
+        );
+        assert!(sup9b);
+        assert_eq!(klein9b.target_adapter, Some(ModelAdapter::Flux2KleinKv));
+        assert_eq!(klein9b.target_variant.as_deref(), Some("klein-9b"));
+        assert_eq!(klein9b.target_label, "FLUX.2-klein 9B");
+        // Compatible with 9b-kv and base-9B, NOT with 4B or FLUX.1!
+        assert!(is_lora_compatible_with_model(
+            &klein9b,
+            ModelAdapter::Flux2KleinKv,
+            "black-forest-labs/FLUX.2-klein-9b-kv"
+        ));
+        assert!(is_lora_compatible_with_model(
+            &klein9b,
+            ModelAdapter::Flux2KleinKv,
+            "black-forest-labs/FLUX.2-klein-base-9B"
+        ));
+        assert!(!is_lora_compatible_with_model(
+            &klein9b,
+            ModelAdapter::Flux2KleinKv,
+            "black-forest-labs/FLUX.2-klein-4B"
+        ));
+        assert!(!is_lora_compatible_with_model(
+            &klein9b,
+            ModelAdapter::Flux1,
+            "black-forest-labs/FLUX.1-dev"
+        ));
+
+        // Unsupported base model (AuraFlow, HunyuanVideo-1.5, Stable Audio) marked unsupported
+        let (auraflow, sup_af) = detect_lora_target(
+            &["fal/AuraFlow-v0.3".to_owned()],
+            "user/auraflow-lora",
+            &["lora".to_owned()],
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!sup_af);
+        assert_eq!(auraflow.target_adapter, None);
+        assert_eq!(auraflow.target_label, "AuraFlow-v0.3");
+
+        let (_, sup_hv15) = detect_lora_target(
+            &["hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v".to_owned()],
+            "user/hv15-lora",
+            &["lora".to_owned()],
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!sup_hv15);
+
+        let (wan14b, sup_wan) = detect_lora_target(
+            &["Wan-AI/Wan2.2-I2V-A14B-Diffusers".to_owned()],
+            "user/wan-cinematic-lora",
+            &["lora".to_owned()],
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(sup_wan);
+        assert!(is_lora_compatible_with_model(
+            &wan14b,
+            ModelAdapter::Wan22,
+            "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
+        ));
+        assert!(!is_lora_compatible_with_model(
+            &wan14b,
+            ModelAdapter::Wan22,
+            "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+        ));
     }
 }

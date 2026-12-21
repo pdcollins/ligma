@@ -648,13 +648,20 @@ impl ModelAdapter {
         let is_qwen21 = lower.contains("2.1") || lower.contains("2_1");
         let is_hidream_distilled = lower.contains("dev") || lower.contains("fast");
         match self {
-            ModelAdapter::Flux2KleinKv => ModelCapabilities {
-                uses_prompt: true,
-                uses_seed_steps_size: true,
-                uses_steps: true,
-                uses_max_reference_dim: true,
-                ..ModelCapabilities::base()
-            },
+            ModelAdapter::Flux2KleinKv => {
+                let is_base = lower.contains("base");
+                ModelCapabilities {
+                    uses_prompt: true,
+                    uses_negative_prompt: is_base,
+                    uses_seed_steps_size: true,
+                    uses_steps: true,
+                    uses_guidance_scale: is_base,
+                    uses_num_images: true,
+                    uses_lora_weights: true,
+                    uses_max_reference_dim: true,
+                    ..ModelCapabilities::base()
+                }
+            }
             ModelAdapter::Flux2Dev => ModelCapabilities {
                 uses_prompt: true,
                 uses_seed_steps_size: true,
@@ -771,6 +778,7 @@ impl ModelAdapter {
                 uses_scheduler: true,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
+                uses_lora_weights: true,
                 ..ModelCapabilities::base()
             },
             ModelAdapter::MiniMaxH3 => ModelCapabilities {
@@ -811,7 +819,7 @@ impl ModelAdapter {
                     uses_guidance_scale: !is_15,
                     uses_video_timing: true,
                     uses_drop_first_frame: true,
-                    uses_lora_weights: true,
+                    uses_lora_weights: !is_15,
                     ..ModelCapabilities::base()
                 }
             }
@@ -1290,6 +1298,40 @@ impl WorkInput {
     }
 }
 
+fn default_lora_scale() -> f32 {
+    1.0
+}
+
+/// Structured LoRA adapter attachment for a work item (supports multi-LoRA stacking,
+/// weight-file selection, per-LoRA strength scaling, and Wan 2.2 dual-transformer targeting).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoraConfig {
+    /// Hugging Face repo ID or local `.safetensors` path.
+    pub repo_id: String,
+    /// Optional relative `.safetensors` / `.bin` filename inside the LoRA repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_name: Option<String>,
+    /// Adapter weight multiplier (`0.0`..=`2.0`, default `1.0`).
+    #[serde(default = "default_lora_scale")]
+    pub scale: f32,
+    /// Optional target transformer for dual-transformer models (Wan 2.2 A14B:
+    /// `"transformer"` high-noise or `"transformer_2"` low-noise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl LoraConfig {
+    #[allow(dead_code)]
+    pub fn new(repo_id: impl Into<String>) -> Self {
+        Self {
+            repo_id: repo_id.into(),
+            weight_name: None,
+            scale: 1.0,
+            target: None,
+        }
+    }
+}
+
 /// Per-work-item model tuning parameters (seeds, steps, guidance, resolution, video timing).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1311,7 +1353,11 @@ pub struct ModelTuning {
     pub drop_first_frame: bool,
     pub num_images_per_prompt: u32,
     pub gguf_file: Option<String>,
+    /// Legacy single LoRA repo/path field (kept for backwards compatibility with older projects).
     pub lora_weights: Option<String>,
+    /// Stacked LoRA adapter attachments (preferred over legacy `lora_weights`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loras: Vec<LoraConfig>,
     pub max_reference_dim: Option<u32>,
     /// Standalone audio duration in seconds (`WorkItemKind::AudioGenerate`).
     #[serde(default)]
@@ -1329,6 +1375,26 @@ pub struct ModelTuning {
     #[serde(default)]
     pub voice_preset: Option<String>,
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl ModelTuning {
+    /// Returns the active list of LoRA attachments, falling back cleanly to legacy
+    /// `lora_weights` if `loras` is empty.
+    #[allow(dead_code)]
+    pub fn effective_loras(&self) -> Vec<LoraConfig> {
+        if !self.loras.is_empty() {
+            return self.loras.clone();
+        }
+        if let Some(lw) = self
+            .lora_weights
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return vec![LoraConfig::new(lw)];
+        }
+        Vec::new()
+    }
 }
 
 impl Default for ModelTuning {
@@ -1351,6 +1417,7 @@ impl Default for ModelTuning {
             num_images_per_prompt: 1,
             gguf_file: None,
             lora_weights: None,
+            loras: Vec::new(),
             max_reference_dim: None,
             duration_s: None,
             temperature: None,

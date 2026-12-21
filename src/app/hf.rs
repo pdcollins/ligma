@@ -318,6 +318,13 @@ impl State {
                     total_bytes = total_bytes.saturating_add(meta.size_bytes);
                 }
             }
+        } else if manifest.is_lora_repo {
+            for meta in &manifest.metadata_files {
+                if !files.contains(&meta.path) {
+                    files.push(meta.path.clone());
+                    total_bytes = total_bytes.saturating_add(meta.size_bytes);
+                }
+            }
         }
 
         DownloadSelection::Files {
@@ -535,6 +542,7 @@ impl State {
         let weight_cached = match variant.kind {
             crate::hf::variants::RepoVariantKind::FullRepo => !cached.incomplete,
             crate::hf::variants::RepoVariantKind::Gguf
+            | crate::hf::variants::RepoVariantKind::LoraFile
             | crate::hf::variants::RepoVariantKind::DiffusersProfile => {
                 cached.has_all_weight_files(&variant.files)
             }

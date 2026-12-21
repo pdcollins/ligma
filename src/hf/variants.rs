@@ -146,6 +146,7 @@ pub struct MmprojOption {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RepoVariantKind {
     Gguf,
+    LoraFile,
     DiffusersProfile,
     FullRepo,
 }
@@ -171,6 +172,7 @@ pub struct RepoVariant {
 pub struct RepoManifest {
     pub repo_id: String,
     pub is_gguf_repo: bool,
+    pub is_lora_repo: bool,
     pub total_repo_bytes: u64,
     pub total_file_count: usize,
     pub metadata_files: Vec<RepoFileEntry>,
@@ -541,6 +543,40 @@ pub fn build_repo_manifest(repo_id: &str, files: &[RepoFileEntry]) -> RepoManife
         return RepoManifest {
             repo_id: repo_id.to_owned(),
             is_gguf_repo: true,
+            is_lora_repo: false,
+            total_repo_bytes,
+            total_file_count,
+            metadata_files,
+            variants,
+            mmproj_options,
+        };
+    }
+
+    let has_diffusers_index = files.iter().any(|f| {
+        f.path.eq_ignore_ascii_case("model_index.json")
+            || f.path.eq_ignore_ascii_case("modular_model_index.json")
+    });
+    let has_full_model_config = files
+        .iter()
+        .any(|f| f.path.eq_ignore_ascii_case("config.json"));
+    let lora_candidates: Vec<&RepoFileEntry> = if !has_diffusers_index && !has_full_model_config {
+        files
+            .iter()
+            .filter(|f| {
+                let l = f.path.to_ascii_lowercase();
+                l.ends_with(".safetensors")
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !lora_candidates.is_empty() {
+        let variants = build_lora_file_variants(&lora_candidates, files, total_repo_bytes);
+        return RepoManifest {
+            repo_id: repo_id.to_owned(),
+            is_gguf_repo: false,
+            is_lora_repo: true,
             total_repo_bytes,
             total_file_count,
             metadata_files,
@@ -553,12 +589,61 @@ pub fn build_repo_manifest(repo_id: &str, files: &[RepoFileEntry]) -> RepoManife
     RepoManifest {
         repo_id: repo_id.to_owned(),
         is_gguf_repo: false,
+        is_lora_repo: false,
         total_repo_bytes,
         total_file_count,
         metadata_files: Vec::new(),
         variants,
         mmproj_options,
     }
+}
+
+fn build_lora_file_variants(
+    lora_files: &[&RepoFileEntry],
+    all_files: &[RepoFileEntry],
+    total_repo_bytes: u64,
+) -> Vec<RepoVariant> {
+    let mut variants: Vec<RepoVariant> = Vec::with_capacity(lora_files.len() + 1);
+    for entry in lora_files {
+        let (dir, name) = split_rel_path(&entry.path);
+        let stem = name
+            .strip_suffix(".safetensors")
+            .or_else(|| name.strip_suffix(".SAFETENSORS"))
+            .unwrap_or(name);
+        let detail = if !dir.is_empty() {
+            Some(dir.to_owned())
+        } else {
+            None
+        };
+        variants.push(RepoVariant {
+            id: entry.path.clone(),
+            label: stem.to_owned(),
+            detail,
+            kind: RepoVariantKind::LoraFile,
+            quant_bucket: None,
+            primary_gguf_path: None,
+            files: vec![entry.path.clone()],
+            exclude_globs: Vec::new(),
+            shard_count: 1,
+            size_bytes: entry.size_bytes,
+        });
+    }
+    variants.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+    if lora_files.len() > 1 {
+        variants.push(RepoVariant {
+            id: "full-repo".to_owned(),
+            label: format!("All Files ({} files)", all_files.len()),
+            detail: Some("Downloads every weight file in this repo".to_owned()),
+            kind: RepoVariantKind::FullRepo,
+            quant_bucket: None,
+            primary_gguf_path: None,
+            files: all_files.iter().map(|f| f.path.clone()).collect(),
+            exclude_globs: Vec::new(),
+            shard_count: all_files.len(),
+            size_bytes: total_repo_bytes,
+        });
+    }
+    variants
 }
 
 fn build_gguf_variants(entries: &[&RepoFileEntry]) -> Vec<RepoVariant> {
@@ -1288,5 +1373,32 @@ mod tests {
         assert_eq!(parsed[0].size_bytes, 1024);
         assert_eq!(parsed[1].path, "UD-Q4_K_M/model.gguf");
         assert_eq!(parsed[1].size_bytes, 35_000_000_000);
+    }
+
+    #[test]
+    fn lora_repo_builds_per_file_safetensors_variants_with_metadata() {
+        let files = vec![
+            RepoFileEntry {
+                path: "README.md".to_owned(),
+                size_bytes: 2048,
+            },
+            RepoFileEntry {
+                path: "flux2_klein_9b_v1.safetensors".to_owned(),
+                size_bytes: 240 * 1024 * 1024,
+            },
+            RepoFileEntry {
+                path: "flux2_klein_9b_v2.safetensors".to_owned(),
+                size_bytes: 245 * 1024 * 1024,
+            },
+        ];
+        let manifest = build_repo_manifest("studio/flux2-klein-style-lora", &files);
+        assert!(manifest.is_lora_repo);
+        assert!(!manifest.is_gguf_repo);
+        assert_eq!(manifest.metadata_files.len(), 1);
+        assert_eq!(manifest.variants.len(), 3); // 2 safetensors + All Files
+        assert_eq!(manifest.variants[0].kind, RepoVariantKind::LoraFile);
+        assert_eq!(manifest.variants[0].label, "flux2_klein_9b_v1");
+        assert_eq!(manifest.variants[1].kind, RepoVariantKind::LoraFile);
+        assert_eq!(manifest.variants[2].kind, RepoVariantKind::FullRepo);
     }
 }

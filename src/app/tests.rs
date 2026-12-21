@@ -261,6 +261,7 @@ fn hf_menu_toggles_and_clears_token_on_submit() {
                 incomplete_bytes: 0,
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
+                lora: None,
             }])))
     );
     let (hx, hy) = rt.find("menu-hf").unwrap();
@@ -303,6 +304,7 @@ fn hf_search_filters_and_download_lifecycle_work() {
             gated: true,
             supported: true,
             supported_categories: vec![ModelCategory::ImageGeneration],
+            lora: None,
         },
         HubModelResult {
             repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
@@ -313,6 +315,7 @@ fn hf_search_filters_and_download_lifecycle_work() {
             gated: false,
             supported: true,
             supported_categories: vec![ModelCategory::VideoGeneration],
+            lora: None,
         },
         HubModelResult {
             repo_id: "openai/whisper-large-v3".to_owned(),
@@ -323,6 +326,7 @@ fn hf_search_filters_and_download_lifecycle_work() {
             gated: false,
             supported: false,
             supported_categories: vec![ModelCategory::Other],
+            lora: None,
         },
     ];
 
@@ -456,6 +460,7 @@ fn hf_variant_inspector_filters_mmproj_targeted_download_and_variant_delete_work
             gated: false,
             supported: true,
             supported_categories: vec![ModelCategory::LocalInference],
+            lora: None,
         }],
         hf_cached_models: vec![CachedModel {
             repo_id: repo_id.to_owned(),
@@ -480,6 +485,7 @@ fn hf_variant_inspector_filters_mmproj_targeted_download_and_variant_delete_work
             incomplete_bytes: 0,
             incomplete_blob_count: 0,
             pending_download_selection: None,
+            lora: None,
         }],
         ..State::default()
     };
@@ -578,6 +584,7 @@ fn hf_incomplete_gguf_resume_never_falls_back_to_full_repo_and_cleans_partial_bl
             incomplete_bytes: 18 * GIB,
             incomplete_blob_count: 2,
             pending_download_selection: None,
+            lora: None,
         }],
         ..State::default()
     };
@@ -669,6 +676,7 @@ fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
         incomplete_bytes: 0,
         incomplete_blob_count: 0,
         pending_download_selection: None,
+        lora: None,
     });
     let (ix, iy) = rt.find("wi-add-image").unwrap();
     rt.pointer_down(ix, iy);
@@ -1267,6 +1275,7 @@ fn remote_server_target_overrides_local_warnings_models_and_shows_working_queue(
             incomplete_bytes: 0,
             incomplete_blob_count: 0,
             pending_download_selection: None,
+            lora: None,
         }],
         queue: Vec::new(),
     };
@@ -1953,6 +1962,7 @@ fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
             gated: false,
             supported: false,
             supported_categories: vec![ModelCategory::Other],
+            lora: None,
         }],
         hf_cached_models: vec![CachedModel {
             repo_id: "fal/AuraFlow-v0.3".to_owned(),
@@ -1971,6 +1981,7 @@ fn hf_supported_only_toggle_and_unsupported_cache_rows_work() {
             incomplete_bytes: 0,
             incomplete_blob_count: 0,
             pending_download_selection: None,
+            lora: None,
         }],
         ..State::default()
     };
@@ -2031,6 +2042,7 @@ fn multi_capability_minimax_h3_is_selectable_in_both_video_and_audio_dropdowns()
             incomplete_bytes: 0,
             incomplete_blob_count: 0,
             pending_download_selection: None,
+            lora: None,
         }],
         ..State::default()
     };
@@ -2406,6 +2418,7 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 incomplete_bytes: 0,
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
+                lora: None,
             },
             CachedModel {
                 repo_id: "Lightricks/LTX-Video".to_owned(),
@@ -2424,6 +2437,7 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 incomplete_bytes: 0,
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
+                lora: None,
             },
             CachedModel {
                 repo_id: "cvssp/audioldm2-large".to_owned(),
@@ -2442,6 +2456,7 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 incomplete_bytes: 0,
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
+                lora: None,
             },
             CachedModel {
                 repo_id: "facebook/musicgen-stereo-medium".to_owned(),
@@ -2460,6 +2475,7 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
                 incomplete_bytes: 0,
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
+                lora: None,
             },
         ],
         ..State::default()
@@ -2742,6 +2758,7 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 incomplete_bytes: 0,
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
+                lora: None,
             },
             CachedModel {
                 repo_id: "Qwen/Qwen3-VL-8B-Instruct-GGUF".to_owned(),
@@ -2760,6 +2777,7 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 incomplete_bytes: 0,
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
+                lora: None,
             },
             CachedModel {
                 repo_id: "unsloth/Qwen3-8B-GGUF".to_owned(),
@@ -2778,6 +2796,7 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
                 incomplete_bytes: 0,
                 incomplete_blob_count: 0,
                 pending_download_selection: None,
+                lora: None,
             },
         ],
         ..State::default()
@@ -2834,6 +2853,7 @@ fn toggle_local_and_vision_llm_skip_unsupported_cached_models() {
             incomplete_bytes: 0,
             incomplete_blob_count: 0,
             pending_download_selection: None,
+            lora: None,
         }],
         ..State::default()
     };

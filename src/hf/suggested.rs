@@ -33,6 +33,7 @@ impl SuggestedModel {
             ModelCategory::LocalInference => "Text",
             ModelCategory::VideoGeneration => "Video",
             ModelCategory::AudioGeneration => "Audio",
+            ModelCategory::Lora => "LoRA",
             ModelCategory::Other => "Other",
         }
     }
