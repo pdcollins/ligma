@@ -41,8 +41,9 @@ def compute_interpolation_output_fps(src_fps: float, interp_cfg: dict[str, Any])
         return out_fps, density
 
     target_fps = max(8.0, float(interp_cfg.get("target_fps", 48)))
-    # Number of frames needed per source interval to achieve target_fps at playback speed
-    density = max(1.0, (target_fps / src) / speed)
+    # Number of frames needed per source interval to achieve target_fps at playback speed.
+    # May be < 1.0 when downsampling (e.g. 30fps -> 24fps or 2.0x playback speed).
+    density = max(0.05, (target_fps / src) / speed)
     return target_fps, density
 
 
@@ -53,10 +54,11 @@ def plan_pair_timesteps(
 ) -> list[float]:
     """Computes exact fractional timesteps in `[0.0, 1.0)` to emit for source interval `[pair_idx, pair_idx+1]`.
 
-    Guarantees uniform temporal spacing for arbitrary ratios like 16->24fps (`1.5×`) or 24->60fps (`2.5×`).
+    Guarantees uniform temporal spacing for both upsampling (`16->24fps`, `24->60fps`)
+    and downsampling (`30->24fps`, `2x` speed).
     """
-    if density_ratio <= 1.0001:
-        return [0.0]
+    if density_ratio <= 0.0:
+        return []
     start_pos = pair_idx * density_ratio
     end_pos = (pair_idx + 1) * density_ratio
     # Emit every integer output frame index k with k >= emitted_so_far and k < end_pos
@@ -283,7 +285,16 @@ class RifeInterpolator:
         self.model = model.to(device=device, dtype=self.dtype).eval()
         self.num_blocks = len(c_list)
 
-    def _to_tensor(self, frame_rgb: np.ndarray) -> tuple[Any, int, int]:
+    def _scale_list_and_pad_div(self, h: int, w: int) -> tuple[list[float], int]:
+        uhd = max(h, w) >= 1080
+        base_scales = [16.0, 8.0, 4.0, 2.0, 1.0] if self.num_blocks >= 5 else [8.0, 4.0, 2.0, 1.0]
+        scale_list = [s * (2.0 if uhd else 1.0) for s in base_scales]
+        # Each IFBlock downsamples by `scale` then two stride-2 convs (4x total), so input
+        # height & width must be divisible by `max(scale_list) * 4` (64 standard / 128 UHD for 5-block).
+        pad_div = max(32, int(round(max(scale_list) * 4)))
+        return scale_list, pad_div
+
+    def _to_tensor(self, frame_rgb: np.ndarray, pad_div: int) -> tuple[Any, int, int]:
         import torch
         import torch.nn.functional as F
 
@@ -295,7 +306,6 @@ class RifeInterpolator:
             .to(device=self.device, dtype=self.dtype)
             / 255.0
         )
-        pad_div = 64 if max(h, w) >= 1080 else 32
         ph = (pad_div - (h % pad_div)) % pad_div
         pw = (pad_div - (w % pad_div)) % pad_div
         if ph > 0 or pw > 0:
@@ -310,11 +320,10 @@ class RifeInterpolator:
         if timestep >= 1.0 - 1e-4:
             return frame1_rgb
 
-        t0, h, w = self._to_tensor(frame0_rgb)
-        t1, _, _ = self._to_tensor(frame1_rgb)
-        uhd = max(h, w) >= 1080
-        base_scales = [16.0, 8.0, 4.0, 2.0, 1.0] if self.num_blocks >= 5 else [8.0, 4.0, 2.0, 1.0]
-        scale_list = [s * (2.0 if uhd else 1.0) for s in base_scales]
+        h, w = frame0_rgb.shape[:2]
+        scale_list, pad_div = self._scale_list_and_pad_div(h, w)
+        t0, h, w = self._to_tensor(frame0_rgb, pad_div)
+        t1, _, _ = self._to_tensor(frame1_rgb, pad_div)
 
         with torch.inference_mode():
             mid = self.model(t0, t1, timestep=timestep, scale_list=scale_list)

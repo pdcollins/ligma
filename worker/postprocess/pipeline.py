@@ -8,9 +8,12 @@ RIFE v4.x sliding-window interpolation -> single-pass FFmpeg Stage 4/5 polish, e
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
+import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -95,7 +98,8 @@ def _probe_dimensions_and_meta(video_path: Path) -> dict[str, Any]:
 
         ffmpeg_bin = resolve_ffmpeg_bin()
         proc = subprocess.run(
-            [ffmpeg_bin, "-hide_banner", "-i", str(video_path)],
+            [ffmpeg_bin, "-nostdin", "-hide_banner", "-i", str(video_path)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,
@@ -116,6 +120,56 @@ def _probe_dimensions_and_meta(video_path: Path) -> dict[str, Any]:
     return meta
 
 
+class _StderrDrain:
+    """Drains a child subprocess `stderr` pipe on a background thread so FFmpeg never
+    deadlocks on a full 64 KB OS pipe buffer while preserving the recent error tail."""
+
+    def __init__(self, stream: Any, max_bytes: int = 65536) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._chunks: deque[bytes] = deque()
+        self._size = 0
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        if self._stream is None:
+            return
+        try:
+            while True:
+                data = self._stream.read(4096)
+                if not data:
+                    break
+                if isinstance(data, str):
+                    data = data.encode("utf-8", errors="replace")
+                self._chunks.append(data)
+                self._size += len(data)
+                while self._size > self._max_bytes and len(self._chunks) > 1:
+                    dropped = self._chunks.popleft()
+                    self._size -= len(dropped)
+        except Exception:
+            pass
+        finally:
+            try:
+                self._stream.close()
+            except Exception:
+                pass
+
+    def finish(self, timeout: float = 3.0) -> str:
+        self._thread.join(timeout=timeout)
+        return b"".join(self._chunks).decode("utf-8", errors="replace").strip()
+
+
+def _terminate_proc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 def _run_cancellable_ffmpeg(
     cmd: list[str],
     is_cancelled: Callable[[], bool],
@@ -124,32 +178,24 @@ def _run_cancellable_ffmpeg(
 ) -> None:
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=True,
     )
-    stderr_chunks: list[str] = []
+    drain = _StderrDrain(proc.stderr)
     try:
         while proc.poll() is None:
             if is_cancelled():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                _terminate_proc(proc)
+                drain.finish()
                 raise CancelledError(f"cancelled during {label}")
             time.sleep(0.1)
-        _, stderr_tail = proc.communicate()
-        if stderr_tail:
-            stderr_chunks.append(stderr_tail)
+        stderr_txt = drain.finish()
         if proc.returncode != 0:
-            err = "".join(stderr_chunks).strip()
-            raise RuntimeError(f"ffmpeg failed (exit {proc.returncode}): {err[-1200:]}")
+            raise RuntimeError(f"ffmpeg failed (exit {proc.returncode}): {stderr_txt[-1200:]}")
     except Exception:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        _terminate_proc(proc)
+        drain.finish()
         raise
     on_progress(2, 2, f"{label} complete")
 
@@ -163,7 +209,16 @@ def _iter_decoded_rgb_frames(
     is_cancelled: Callable[[], bool],
 ) -> Iterator[np.ndarray]:
     """Streams decoded RGB24 frames `[src_h, src_w, 3]` from FFmpeg (applying optional Stage 0 filters)."""
-    cmd = [ffmpeg_bin, "-v", "error", "-i", str(input_path)]
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-nostats",
+        "-v",
+        "error",
+        "-i",
+        str(input_path),
+    ]
     if pre_filters:
         cmd += ["-vf", ",".join(pre_filters)]
     cmd += [
@@ -176,16 +231,20 @@ def _iter_decoded_rgb_frames(
     frame_bytes = src_w * src_h * 3
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    drain = _StderrDrain(proc.stderr)
     assert proc.stdout is not None
+    eof_clean = False
     try:
         while True:
             if is_cancelled():
                 raise CancelledError("cancelled during video decode")
             raw = proc.stdout.read(frame_bytes)
             if not raw or len(raw) < frame_bytes:
+                eof_clean = True
                 break
             arr = np.frombuffer(raw, dtype=np.uint8).reshape((src_h, src_w, 3)).copy()
             yield arr
@@ -194,13 +253,16 @@ def _iter_decoded_rgb_frames(
             proc.stdout.close()
         except Exception:
             pass
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        if eof_clean and not is_cancelled():
+            proc.wait(timeout=10.0)
+            stderr_txt = drain.finish()
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"FFmpeg video decode failed (exit {proc.returncode}): {stderr_txt[-1200:]}"
+                )
+        else:
+            _terminate_proc(proc)
+            drain.finish()
 
 
 def _open_ffmpeg_encoder_pipe(
@@ -222,6 +284,8 @@ def _open_ffmpeg_encoder_pipe(
     cmd: list[str] = [
         ffmpeg_bin,
         "-y",
+        "-hide_banner",
+        "-nostats",
         "-v",
         "error",
         "-f",
@@ -319,7 +383,9 @@ def _stream_rife_frames(
                 emitted_total += 1
             prev_frame = frame
             pair_idx += 1
-        if prev_frame is not None:
+        if prev_frame is not None and (
+            emitted_total == 0 or emitted_total <= int(round(pair_idx * density_ratio))
+        ):
             yield prev_frame
         return
 
@@ -344,14 +410,15 @@ def _stream_rife_frames(
         # Interpolate cleanly across `dup_run` intervals from `anchor_frame` -> `frame`
         span_start = pair_idx * density_ratio
         span_end = (pair_idx + dup_run) * density_ratio
-        k_start = max(emitted_total, int(round(span_start)))
-        k_end = max(k_start + 1, int(round(span_end)))
+        k_start = max(emitted_total, int(math.ceil(span_start - 1e-6)))
+        k_end = int(math.ceil(span_end - 1e-6))
         is_cut = scene_cut_threshold > 0.005 and diff >= scene_cut_threshold
         count = k_end - k_start
-        for step_i in range(count):
+        for step_i in range(max(0, count)):
             if is_cancelled():
                 raise CancelledError("cancelled during RIFE anime interpolation")
-            t = float(step_i) / float(max(1, count))
+            k = k_start + step_i
+            t = max(0.0, min(0.9999, (k - span_start) / max(1e-6, dup_run * density_ratio)))
             if t <= 1e-4 or is_cut:
                 yield anchor_frame
             else:
@@ -363,7 +430,9 @@ def _stream_rife_frames(
         dup_run = 1
 
     if anchor_frame is not None:
-        for _ in range(max(1, int(round(dup_run * density_ratio)))):
+        final_target = max(1, int(round((pair_idx + dup_run) * density_ratio)))
+        remaining = final_target - emitted_total
+        for _ in range(max(0, remaining)):
             yield anchor_frame
 
 
@@ -420,7 +489,19 @@ def run_post_process_pipeline(
             vfi_filters, _ = build_ffmpeg_vfi_filters(interp_cfg, src_fps)
             vf_chain = pre_filters + classical_filters + vfi_filters + polish_filters
 
-            cmd: list[str] = [ffmpeg_bin, "-y", "-i", str(input_video_path), "-map", "0:v:0"]
+            cmd: list[str] = [
+                ffmpeg_bin,
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-nostats",
+                "-v",
+                "error",
+                "-i",
+                str(input_video_path),
+                "-map",
+                "0:v:0",
+            ]
             if vf_chain:
                 cmd += ["-vf", ",".join(vf_chain)]
             cmd += build_encoder_args(encoding_cfg)
@@ -468,230 +549,259 @@ def run_post_process_pipeline(
             # When speed_factor != 1.0 without RIFE, FFmpeg setpts handles speed cleanly on raw stream
             out_fps = src_fps if not ffmpeg_vfi_filters else src_fps
 
-        # Stage 0 / Optional multi-frame pre-passes (Stabilization or Diffusion VSR chunking)
-        buffered_frames: list[np.ndarray] | None = None
-        if use_stabilize or use_diffusion_vsr:
-            on_progress(0, src_frames, f"Decoding {src_frames} frames for temporal processing...")
-            buffered_frames = list(
-                _iter_decoded_rgb_frames(
-                    ffmpeg_bin, input_video_path, src_w, src_h, pre_filters, is_cancelled
+        spandrel_upscaler: SpandrelUpscaler | None = None
+        face_restorer: Any = None
+        rife_model: RifeInterpolator | None = None
+        enhanced_iter: Any = None
+        final_frames_iter: Any = None
+        enc_proc: subprocess.Popen[bytes] | None = None
+        enc_drain: _StderrDrain | None = None
+        frames_written = 0
+
+        try:
+            # Stage 0 / Optional multi-frame pre-passes (Stabilization or Diffusion VSR chunking)
+            buffered_frames: list[np.ndarray] | None = None
+            if use_stabilize or use_diffusion_vsr:
+                on_progress(0, src_frames, f"Decoding {src_frames} frames for temporal processing...")
+                buffered_frames = list(
+                    _iter_decoded_rgb_frames(
+                        ffmpeg_bin, input_video_path, src_w, src_h, pre_filters, is_cancelled
+                    )
                 )
-            )
-            if not buffered_frames:
-                raise RuntimeError("Input video yielded 0 decodable frames")
-            src_frames = len(buffered_frames)
+                if not buffered_frames:
+                    raise RuntimeError("Input video yielded 0 decodable frames")
+                src_frames = len(buffered_frames)
 
-            if use_stabilize:
-                from .stabilize import apply_stabilization_frame, compute_stabilization_transforms
+                if use_stabilize:
+                    from .stabilize import apply_stabilization_frame, compute_stabilization_transforms
 
-                on_progress(1, src_frames, "Computing optical-flow camera stabilization...")
-                mats = compute_stabilization_transforms(
-                    buffered_frames,
-                    smoothing=float(cleanup_cfg.get("stabilize_smoothing", 0.5)),
-                    is_cancelled=is_cancelled,
+                    on_progress(1, src_frames, "Computing optical-flow camera stabilization...")
+                    mats = compute_stabilization_transforms(
+                        buffered_frames,
+                        smoothing=float(cleanup_cfg.get("stabilize_smoothing", 0.5)),
+                        is_cancelled=is_cancelled,
+                    )
+                    buffered_frames = [
+                        apply_stabilization_frame(f, m) for f, m in zip(buffered_frames, mats)
+                    ]
+
+                if use_diffusion_vsr:
+                    from .diffusion_vsr import DiffusionVideoUpscaler
+
+                    vsr = DiffusionVideoUpscaler(
+                        upscale_engine,
+                        system,
+                        device,
+                        custom_repo=upscale_cfg.get("custom_model_repo"),
+                        chunk_frames=int(upscale_cfg.get("diffusion_chunk_frames", 21)),
+                        num_steps=int(upscale_cfg.get("diffusion_steps", 1)),
+                        detail_blend=float(upscale_cfg.get("detail_blend", 1.0)),
+                        on_status=_emit_status,
+                    )
+                    try:
+                        buffered_frames = vsr.process_video_frames(
+                            buffered_frames,
+                            target_w,
+                            target_h,
+                            is_cancelled=is_cancelled,
+                            on_progress=on_progress,
+                        )
+                    finally:
+                        vsr.unload()
+
+            # Prepare streaming Stage 1 (Spandrel SR or Classical PIL resize)
+            if use_spandrel_sr:
+                custom_repo = (
+                    upscale_cfg.get("custom_model_repo")
+                    if upscale_engine == "custom_spandrel"
+                    else None
                 )
-                buffered_frames = [
-                    apply_stabilization_frame(f, m) for f, m in zip(buffered_frames, mats)
-                ]
-
-            if use_diffusion_vsr:
-                from .diffusion_vsr import DiffusionVideoUpscaler
-
-                vsr = DiffusionVideoUpscaler(
+                weight_path = resolve_weight_file(
                     upscale_engine,
-                    system,
-                    device,
-                    custom_repo=upscale_cfg.get("custom_model_repo"),
-                    chunk_frames=int(upscale_cfg.get("diffusion_chunk_frames", 21)),
-                    num_steps=int(upscale_cfg.get("diffusion_steps", 1)),
-                    detail_blend=float(upscale_cfg.get("detail_blend", 1.0)),
+                    custom_repo_or_path=custom_repo,
+                    project_root=project_root,
                     on_status=_emit_status,
                 )
+                _emit_status(f"Loading Spandrel upscaler ({weight_path.name})...")
+                desc, dtype = load_spandrel_model(
+                    weight_path,
+                    device,
+                    half_precision=bool(upscale_cfg.get("half_precision", True)),
+                )
+                spandrel_upscaler = SpandrelUpscaler(
+                    desc,
+                    device,
+                    dtype,
+                    tile_mode=str(upscale_cfg.get("tile_size", "auto")),
+                    detail_blend=float(upscale_cfg.get("detail_blend", 1.0)),
+                )
+
+            # Prepare streaming Stage 2 (Face Restoration)
+            if face_engine != "off":
+                from .face_restore import FaceRestorer
+
+                yunet_path = resolve_weight_file("yunet", on_status=_emit_status)
+                face_weight = resolve_weight_file(face_engine, on_status=_emit_status)
+                _emit_status(f"Loading face restorer ({face_engine})...")
+                f_desc, f_dtype = load_spandrel_model(face_weight, device, half_precision=True)
+                face_restorer = FaceRestorer(
+                    f_desc,
+                    yunet_path,
+                    device,
+                    f_dtype,
+                    engine=face_engine,
+                    fidelity=float(face_cfg.get("fidelity", 0.75)),
+                    blend_strength=float(face_cfg.get("blend_strength", 0.80)),
+                    temporal_smoothing=bool(face_cfg.get("temporal_smoothing", True)),
+                    min_face_px=int(face_cfg.get("min_face_px", 32)),
+                )
+
+            # Prepare streaming Stage 3 (RIFE v4.x)
+            if use_rife:
+                rife_weight = resolve_weight_file(vfi_engine, on_status=_emit_status)
+                _emit_status(f"Loading {vfi_engine} optical flow model...")
+                rife_model = RifeInterpolator(
+                    rife_weight,
+                    device,
+                    ensemble=bool(interp_cfg.get("ensemble", False)),
+                )
+
+            # Build the per-source-frame generator: Decode -> Stage 1 (SR) -> Stage 2 (Face Restore)
+            def _iter_enhanced_source_frames() -> Iterator[np.ndarray]:
+                from PIL import Image
+
+                raw_iter: Any = (
+                    iter(buffered_frames)
+                    if buffered_frames is not None
+                    else _iter_decoded_rgb_frames(
+                        ffmpeg_bin, input_video_path, src_w, src_h, pre_filters, is_cancelled
+                    )
+                )
+                classical_need_resize = (
+                    upscale_enabled and not use_spandrel_sr and not use_diffusion_vsr
+                )
                 try:
-                    buffered_frames = vsr.process_video_frames(
-                        buffered_frames,
-                        target_w,
-                        target_h,
-                        is_cancelled=is_cancelled,
-                        on_progress=on_progress,
-                    )
+                    for idx, frame in enumerate(raw_iter):
+                        if is_cancelled():
+                            raise CancelledError("cancelled during post-processing")
+                        cur = frame
+                        if spandrel_upscaler is not None:
+                            cur = spandrel_upscaler.upscale_frame(cur, target_w, target_h)
+                        elif classical_need_resize and (cur.shape[1], cur.shape[0]) != (
+                            target_w,
+                            target_h,
+                        ):
+                            cur = np.asarray(
+                                Image.fromarray(cur).resize(
+                                    (target_w, target_h), Image.Resampling.LANCZOS
+                                ),
+                                dtype=np.uint8,
+                            )
+                        if face_restorer is not None:
+                            cur = face_restorer.restore_frame(cur)
+                        stage_lbl = "Post-processing"
+                        if spandrel_upscaler is not None and use_rife:
+                            stage_lbl = "Upscaling & interpolating"
+                        elif spandrel_upscaler is not None:
+                            stage_lbl = "Upscaling"
+                        elif use_rife:
+                            stage_lbl = "Interpolating"
+                        elif face_restorer is not None:
+                            stage_lbl = "Restoring faces"
+                        on_progress(
+                            min(idx + 1, src_frames),
+                            src_frames,
+                            f"{stage_lbl} frame {idx + 1}/{src_frames}",
+                        )
+                        yield cur
                 finally:
-                    vsr.unload()
+                    if hasattr(raw_iter, "close"):
+                        raw_iter.close()
 
-        # Prepare streaming Stage 1 (Spandrel SR or Classical PIL resize)
-        spandrel_upscaler: SpandrelUpscaler | None = None
-        if use_spandrel_sr:
-            custom_repo = (
-                upscale_cfg.get("custom_model_repo")
-                if upscale_engine == "custom_spandrel"
-                else None
-            )
-            weight_path = resolve_weight_file(
-                upscale_engine,
-                custom_repo_or_path=custom_repo,
-                project_root=project_root,
-                on_status=_emit_status,
-            )
-            _emit_status(f"Loading Spandrel upscaler ({weight_path.name})...")
-            desc, dtype = load_spandrel_model(
-                weight_path,
-                device,
-                half_precision=bool(upscale_cfg.get("half_precision", True)),
-            )
-            spandrel_upscaler = SpandrelUpscaler(
-                desc,
-                device,
-                dtype,
-                tile_mode=str(upscale_cfg.get("tile_size", "auto")),
-                detail_blend=float(upscale_cfg.get("detail_blend", 1.0)),
-            )
-
-        # Prepare streaming Stage 2 (Face Restoration)
-        face_restorer: Any = None
-        if face_engine != "off":
-            from .face_restore import FaceRestorer
-
-            yunet_path = resolve_weight_file("yunet", on_status=_emit_status)
-            face_weight = resolve_weight_file(face_engine, on_status=_emit_status)
-            _emit_status(f"Loading face restorer ({face_engine})...")
-            f_desc, f_dtype = load_spandrel_model(face_weight, device, half_precision=True)
-            face_restorer = FaceRestorer(
-                f_desc,
-                yunet_path,
-                device,
-                f_dtype,
-                engine=face_engine,
-                fidelity=float(face_cfg.get("fidelity", 0.75)),
-                blend_strength=float(face_cfg.get("blend_strength", 0.80)),
-                temporal_smoothing=bool(face_cfg.get("temporal_smoothing", True)),
-                min_face_px=int(face_cfg.get("min_face_px", 32)),
-            )
-
-        # Prepare streaming Stage 3 (RIFE v4.x)
-        rife_model: RifeInterpolator | None = None
-        if use_rife:
-            rife_weight = resolve_weight_file(vfi_engine, on_status=_emit_status)
-            _emit_status(f"Loading {vfi_engine} optical flow model...")
-            rife_model = RifeInterpolator(
-                rife_weight,
-                device,
-                ensemble=bool(interp_cfg.get("ensemble", False)),
-            )
-
-        # Build the per-source-frame generator: Decode -> Stage 1 (SR) -> Stage 2 (Face Restore)
-        def _iter_enhanced_source_frames() -> Iterator[np.ndarray]:
-            from PIL import Image
-
-            raw_iter: Iterator[np.ndarray] = (
-                iter(buffered_frames)
-                if buffered_frames is not None
-                else _iter_decoded_rgb_frames(
-                    ffmpeg_bin, input_video_path, src_w, src_h, pre_filters, is_cancelled
+            enhanced_iter = _iter_enhanced_source_frames()
+            if rife_model is not None:
+                final_frames_iter = _stream_rife_frames(
+                    enhanced_iter,
+                    rife_model,
+                    density_ratio=density_ratio,
+                    scene_cut_threshold=float(interp_cfg.get("scene_cut_threshold", 0.30)),
+                    anime_dedup=bool(interp_cfg.get("anime_dedup", False)),
+                    is_cancelled=is_cancelled,
                 )
+            else:
+                final_frames_iter = enhanced_iter
+
+            # If classical FSR-style CAS was combined with neural face-restore/RIFE, inject CAS in Stage 4
+            extra_polish = list(polish_filters)
+            if upscale_enabled and upscale_engine == "fsr_style_cas":
+                extra_polish.insert(0, "cas=strength=0.35")
+
+            enc_proc = _open_ffmpeg_encoder_pipe(
+                ffmpeg_bin,
+                input_video_path=input_video_path,
+                tmp_out_path=tmp_out,
+                out_w=target_w,
+                out_h=target_h,
+                out_fps=out_fps,
+                polish_filters=extra_polish,
+                ffmpeg_vfi_filters=ffmpeg_vfi_filters,
+                encoding_cfg=encoding_cfg,
+                has_source_audio=has_audio,
+                speed_factor=speed_factor,
             )
-            classical_need_resize = (
-                upscale_enabled and not use_spandrel_sr and not use_diffusion_vsr
-            )
-            for idx, frame in enumerate(raw_iter):
-                if is_cancelled():
-                    raise CancelledError("cancelled during post-processing")
-                cur = frame
-                if spandrel_upscaler is not None:
-                    cur = spandrel_upscaler.upscale_frame(cur, target_w, target_h)
-                elif classical_need_resize and (cur.shape[1], cur.shape[0]) != (target_w, target_h):
-                    cur = np.asarray(
-                        Image.fromarray(cur).resize((target_w, target_h), Image.Resampling.LANCZOS),
-                        dtype=np.uint8,
-                    )
-                if face_restorer is not None:
-                    cur = face_restorer.restore_frame(cur)
-                stage_lbl = "Post-processing"
-                if spandrel_upscaler is not None and use_rife:
-                    stage_lbl = "Upscaling & interpolating"
-                elif spandrel_upscaler is not None:
-                    stage_lbl = "Upscaling"
-                elif use_rife:
-                    stage_lbl = "Interpolating"
-                elif face_restorer is not None:
-                    stage_lbl = "Restoring faces"
-                on_progress(
-                    min(idx + 1, src_frames),
-                    src_frames,
-                    f"{stage_lbl} frame {idx + 1}/{src_frames}",
-                )
-                yield cur
+            enc_drain = _StderrDrain(enc_proc.stderr)
+            assert enc_proc.stdin is not None
+            try:
+                for out_frame in final_frames_iter:
+                    if is_cancelled():
+                        raise CancelledError("cancelled during video encode")
+                    if out_frame.shape[1] != target_w or out_frame.shape[0] != target_h:
+                        from PIL import Image
 
-        enhanced_iter = _iter_enhanced_source_frames()
-        if rife_model is not None:
-            final_frames_iter = _stream_rife_frames(
-                enhanced_iter,
-                rife_model,
-                density_ratio=density_ratio,
-                scene_cut_threshold=float(interp_cfg.get("scene_cut_threshold", 0.30)),
-                anime_dedup=bool(interp_cfg.get("anime_dedup", False)),
-                is_cancelled=is_cancelled,
-            )
-        else:
-            final_frames_iter = enhanced_iter
+                        out_frame = np.asarray(
+                            Image.fromarray(out_frame).resize(
+                                (target_w, target_h), Image.Resampling.LANCZOS
+                            ),
+                            dtype=np.uint8,
+                        )
+                    enc_proc.stdin.write(np.ascontiguousarray(out_frame, dtype=np.uint8).tobytes())
+                    frames_written += 1
+                enc_proc.stdin.close()
+            except (BrokenPipeError, OSError) as exc:
+                try:
+                    enc_proc.stdin.close()
+                except Exception:
+                    pass
+                enc_proc.wait(timeout=10.0)
+                err_txt = enc_drain.finish()
+                raise RuntimeError(
+                    f"FFmpeg encoder terminated early (exit {enc_proc.returncode}): {err_txt[-1200:] or exc}"
+                ) from exc
 
-        # If classical FSR-style CAS was combined with neural face-restore/RIFE, inject CAS in Stage 4
-        extra_polish = list(polish_filters)
-        if upscale_enabled and upscale_engine == "fsr_style_cas":
-            extra_polish.insert(0, "cas=strength=0.35")
-
-        enc_proc = _open_ffmpeg_encoder_pipe(
-            ffmpeg_bin,
-            input_video_path=input_video_path,
-            tmp_out_path=tmp_out,
-            out_w=target_w,
-            out_h=target_h,
-            out_fps=out_fps,
-            polish_filters=extra_polish,
-            ffmpeg_vfi_filters=ffmpeg_vfi_filters,
-            encoding_cfg=encoding_cfg,
-            has_source_audio=has_audio,
-            speed_factor=speed_factor,
-        )
-        assert enc_proc.stdin is not None
-        frames_written = 0
-        try:
-            for out_frame in final_frames_iter:
-                if is_cancelled():
-                    raise CancelledError("cancelled during video encode")
-                if out_frame.shape[1] != target_w or out_frame.shape[0] != target_h:
-                    from PIL import Image
-
-                    out_frame = np.asarray(
-                        Image.fromarray(out_frame).resize(
-                            (target_w, target_h), Image.Resampling.LANCZOS
-                        ),
-                        dtype=np.uint8,
-                    )
-                enc_proc.stdin.write(np.ascontiguousarray(out_frame, dtype=np.uint8).tobytes())
-                frames_written += 1
-            enc_proc.stdin.close()
-            _, stderr_bytes = enc_proc.communicate()
+            enc_proc.wait()
+            err_txt = enc_drain.finish()
             if enc_proc.returncode != 0:
-                err_txt = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
                 raise RuntimeError(
                     f"FFmpeg encode failed (exit {enc_proc.returncode}): {err_txt[-1200:]}"
                 )
             if frames_written == 0:
                 raise RuntimeError("Video Post-Process produced 0 output frames")
-        except Exception:
-            try:
-                enc_proc.stdin.close()
-            except Exception:
-                pass
-            if enc_proc.poll() is None:
-                enc_proc.terminate()
-                try:
-                    enc_proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    enc_proc.kill()
-                    enc_proc.wait()
-            raise
         finally:
+            for gen in (final_frames_iter, enhanced_iter):
+                if gen is not None and hasattr(gen, "close"):
+                    try:
+                        gen.close()
+                    except Exception:
+                        pass
+            if enc_proc is not None:
+                try:
+                    if enc_proc.stdin is not None:
+                        enc_proc.stdin.close()
+                except Exception:
+                    pass
+                _terminate_proc(enc_proc)
+            if enc_drain is not None:
+                enc_drain.finish()
             spandrel_upscaler = None
             face_restorer = None
             rife_model = None

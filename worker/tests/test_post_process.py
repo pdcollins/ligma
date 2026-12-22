@@ -94,6 +94,163 @@ class PostProcessUnitTests(unittest.TestCase):
         self.assertAlmostEqual(sl_fps, 24.0)
         self.assertAlmostEqual(sl_density, 2.0)
 
+        # Downsampling: 30fps -> 24fps at 1.0x speed = 0.8x density
+        dn_fps, dn_density = compute_interpolation_output_fps(
+            30.0, {"rate_mode": "target_fps", "target_fps": 24, "speed_factor": 1.0}
+        )
+        self.assertAlmostEqual(dn_fps, 24.0)
+        self.assertAlmostEqual(dn_density, 0.8)
+
+        # 2x speed-up keeping 24fps -> 0.5x density
+        fast_fps, fast_density = compute_interpolation_output_fps(
+            24.0, {"rate_mode": "target_fps", "target_fps": 24, "speed_factor": 2.0}
+        )
+        self.assertAlmostEqual(fast_fps, 24.0)
+        self.assertAlmostEqual(fast_density, 0.5)
+
+    def test_stream_rife_frames_upsample_downsample_cut_and_dedup(self) -> None:
+        from worker.postprocess.pipeline import _stream_rife_frames
+
+        class StubRife:
+            def __init__(self) -> None:
+                self.calls: list[float] = []
+
+            def interpolate(self, f0: np.ndarray, f1: np.ndarray, t: float) -> np.ndarray:
+                self.calls.append(t)
+                return np.clip(
+                    np.round(f0.astype(np.float32) * (1.0 - t) + f1.astype(np.float32) * t),
+                    0,
+                    255,
+                ).astype(np.uint8)
+
+        # 10 distinct frames (pixel values 0, 20, 40, ..., 180)
+        frames = [np.full((8, 8, 3), i * 20, dtype=np.uint8) for i in range(10)]
+
+        # 2.0x upsampling: 9 intervals * 2 + 1 final = 19 frames
+        stub = StubRife()
+        out_2x = list(
+            _stream_rife_frames(
+                iter(frames),
+                stub,  # type: ignore[arg-type]
+                density_ratio=2.0,
+                scene_cut_threshold=0.5,
+                anime_dedup=False,
+                is_cancelled=lambda: False,
+            )
+        )
+        self.assertEqual(len(out_2x), 19)
+        self.assertGreater(len(stub.calls), 0)
+
+        # 0.5x downsampling: 10 frames -> 5 frames (no over-emission)
+        stub_half = StubRife()
+        out_half = list(
+            _stream_rife_frames(
+                iter(frames),
+                stub_half,  # type: ignore[arg-type]
+                density_ratio=0.5,
+                scene_cut_threshold=0.5,
+                anime_dedup=False,
+                is_cancelled=lambda: False,
+            )
+        )
+        self.assertEqual(len(out_half), 5)
+
+        # 0.8x downsampling (30fps -> 24fps): 10 frames -> 8 frames
+        stub_08 = StubRife()
+        out_08 = list(
+            _stream_rife_frames(
+                iter(frames),
+                stub_08,  # type: ignore[arg-type]
+                density_ratio=0.8,
+                scene_cut_threshold=0.5,
+                anime_dedup=False,
+                is_cancelled=lambda: False,
+            )
+        )
+        self.assertEqual(len(out_08), 8)
+        self.assertGreater(len(stub_08.calls), 0)
+
+        # Scene-cut guard: huge jump (0 -> 255) skips interpolation
+        cut_frames = [
+            np.full((8, 8, 3), 0, dtype=np.uint8),
+            np.full((8, 8, 3), 255, dtype=np.uint8),
+        ]
+        stub_cut = StubRife()
+        out_cut = list(
+            _stream_rife_frames(
+                iter(cut_frames),
+                stub_cut,  # type: ignore[arg-type]
+                density_ratio=2.0,
+                scene_cut_threshold=0.30,
+                anime_dedup=False,
+                is_cancelled=lambda: False,
+            )
+        )
+        self.assertEqual(len(out_cut), 3)
+        self.assertEqual(len(stub_cut.calls), 0)
+
+        # Anime dedup ("on twos"): [A, A, B, B, C, C, D, D, E, E]
+        dup_frames = [
+            np.full((8, 8, 3), v, dtype=np.uint8)
+            for v in (10, 10, 50, 50, 90, 90, 130, 130, 170, 170)
+        ]
+        stub_dedup_up = StubRife()
+        out_dedup_up = list(
+            _stream_rife_frames(
+                iter(dup_frames),
+                stub_dedup_up,  # type: ignore[arg-type]
+                density_ratio=2.0,
+                scene_cut_threshold=0.5,
+                anime_dedup=True,
+                is_cancelled=lambda: False,
+            )
+        )
+        self.assertEqual(len(out_dedup_up), 20)
+        self.assertGreater(len(stub_dedup_up.calls), 0)
+
+        stub_dedup_dn = StubRife()
+        out_dedup_dn = list(
+            _stream_rife_frames(
+                iter(dup_frames),
+                stub_dedup_dn,  # type: ignore[arg-type]
+                density_ratio=0.5,
+                scene_cut_threshold=0.5,
+                anime_dedup=True,
+                is_cancelled=lambda: False,
+            )
+        )
+        self.assertEqual(len(out_dedup_dn), 5)
+
+    def test_ifnet_v4_padding_at_720p_and_1080p_uhd(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed in this Python interpreter")
+
+        from worker.postprocess.rife import RifeInterpolator, _build_rife_modules
+
+        IFNetV4 = _build_rife_modules()
+        # Lightweight 5-block IFNetV4 (same pyramid scales 16/8/4/2/1 as v4.25/v4.26)
+        rife = object.__new__(RifeInterpolator)
+        rife.device = "cpu"
+        rife.dtype = torch.float32
+        rife.ensemble = False
+        rife.num_blocks = 5
+        rife.model = IFNetV4(c_list=(16, 16, 16, 16, 16), encode_ch=4).eval()
+
+        # 720p (standard scale, pad_div=64 -> 768x1280) & 1080p (UHD scale, pad_div=128 -> 1152x1920)
+        for h, w in ((720, 1280), (1080, 1920)):
+            scale_list, pad_div = rife._scale_list_and_pad_div(h, w)
+            expected_div = 128 if max(h, w) >= 1080 else 64
+            self.assertEqual(pad_div, expected_div)
+            t0, oh, ow = rife._to_tensor(np.zeros((h, w, 3), dtype=np.uint8), pad_div)
+            self.assertEqual((oh, ow), (h, w))
+            self.assertEqual(t0.shape[2] % pad_div, 0)
+            self.assertEqual(t0.shape[3] % pad_div, 0)
+            with torch.inference_mode():
+                out = rife.model(t0, t0, timestep=0.5, scale_list=scale_list)
+            self.assertEqual(tuple(out[:, :, :h, :w].shape), (1, 3, h, w))
+
     def test_diffusion_vsr_temporal_chunks(self) -> None:
         from worker.postprocess.diffusion_vsr import plan_temporal_chunks, snap_chunk_4n_plus_1
 
@@ -242,6 +399,161 @@ class PostProcessUnitTests(unittest.TestCase):
             out_meta = _probe_dimensions_and_meta(out_mp4)
             self.assertEqual((out_meta["width"], out_meta["height"]), (128, 96))
             self.assertTrue(out_meta["has_audio"])
+
+    def test_decoder_corrupt_file_raises_runtime_error(self) -> None:
+        from worker.common import resolve_ffmpeg_bin
+        from worker.postprocess.pipeline import _iter_decoded_rgb_frames
+
+        try:
+            ffmpeg_bin = resolve_ffmpeg_bin()
+        except Exception:
+            self.skipTest("ffmpeg not available")
+        if not shutil.which(ffmpeg_bin) and not Path(ffmpeg_bin).is_file():
+            self.skipTest("ffmpeg binary not found")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "corrupt.mp4"
+            bad.write_bytes(b"not a valid mp4 stream at all")
+            with self.assertRaises(RuntimeError) as ctx:
+                list(_iter_decoded_rgb_frames(ffmpeg_bin, bad, 64, 48, [], lambda: False))
+            self.assertIn("FFmpeg video decode failed", str(ctx.exception))
+
+    def test_run_cancellable_ffmpeg_terminates_on_cancel(self) -> None:
+        from worker.common import CancelledError, resolve_ffmpeg_bin
+        from worker.postprocess.pipeline import _run_cancellable_ffmpeg
+
+        try:
+            ffmpeg_bin = resolve_ffmpeg_bin()
+        except Exception:
+            self.skipTest("ffmpeg not available")
+        if not shutil.which(ffmpeg_bin) and not Path(ffmpeg_bin).is_file():
+            self.skipTest("ffmpeg binary not found")
+
+        calls = 0
+
+        def cancel_after_one() -> bool:
+            nonlocal calls
+            calls += 1
+            return calls >= 2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "cancelled.mp4"
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-nostats",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=60:size=320x240:rate=30",
+                "-c:v",
+                "libx264",
+                str(out_file),
+            ]
+            with self.assertRaises(CancelledError):
+                _run_cancellable_ffmpeg(cmd, cancel_after_one, lambda *_a: None, "cancel test")
+
+    def test_encoder_early_exit_surfaces_ffmpeg_stderr(self) -> None:
+        from unittest import mock
+
+        from worker.common import resolve_ffmpeg_bin
+        from worker.postprocess.pipeline import _StderrDrain
+
+        try:
+            ffmpeg_bin = resolve_ffmpeg_bin()
+        except Exception:
+            self.skipTest("ffmpeg not available")
+        if not shutil.which(ffmpeg_bin) and not Path(ffmpeg_bin).is_file():
+            self.skipTest("ffmpeg binary not found")
+
+        # Directly verify _StderrDrain captures FFmpeg stderr cleanly without deadlocking
+        proc = subprocess.Popen(
+            [ffmpeg_bin, "-nostdin", "-hide_banner", "-v", "error", "-i", "/nonexistent_ligma_probe.mp4"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        drain = _StderrDrain(proc.stderr)
+        proc.wait(timeout=10)
+        msg = drain.finish()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("nonexistent_ligma_probe", msg)
+
+        # Also test neural-path BrokenPipeError conversion when encoder exits immediately
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            return
+
+        from worker.postprocess import pipeline as pp_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_mp4 = root / "src.mp4"
+            out_mp4 = root / "out.mp4"
+            p = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=0.4:size=64x48:rate=12",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(src_mp4),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if p.returncode != 0:
+                self.skipTest("synthetic ffmpeg generation unsupported")
+
+            class _PassthroughUpscaler:
+                def upscale_frame(self, frame: np.ndarray, w: int, h: int) -> np.ndarray:
+                    return frame
+
+            pp_cfg = {
+                "preset": "custom",
+                "temporal_cleanup": {"mode": "off", "strength": 0.0, "stabilize": False},
+                "upscale": {
+                    "enabled": True,
+                    "engine": "span_clear_reality",
+                    "target_mode": "scale_factor",
+                    "scale_factor": 1.0,
+                },
+                "face_restore": {"engine": "off"},
+                "interpolation": {"engine": "off", "speed_factor": 1.0},
+                "polish": {"deband": "off", "sharpen_mode": "off", "color_preset": "none", "film_grain": "off"},
+                "encoding": {"codec": "h264", "crf": 18, "audio_mode": "strip_audio"},
+            }
+            # Inject an invalid encoder filter so FFmpeg exits immediately with stderr
+            with (
+                mock.patch.object(pp_mod, "resolve_weight_file", return_value=Path("/tmp/fake.pth")),
+                mock.patch.object(pp_mod, "load_spandrel_model", return_value=(object(), None)),
+                mock.patch.object(pp_mod, "SpandrelUpscaler", return_value=_PassthroughUpscaler()),
+                mock.patch.object(pp_mod, "build_polish_filters", return_value=["no_such_ffmpeg_filter_xyz"]),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    pp_mod.run_post_process_pipeline(
+                        project_root=root,
+                        input_video_path=src_mp4,
+                        out_path=out_mp4,
+                        pp_cfg=pp_cfg,
+                        system={"device": "cpu"},
+                        is_cancelled=lambda: False,
+                        on_progress=lambda *_a: None,
+                    )
+                self.assertIn("no_such_ffmpeg_filter_xyz", str(ctx.exception))
 
 
 if __name__ == "__main__":
