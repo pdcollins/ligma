@@ -13,3 +13,4 @@ mod workspace;
 #[cfg(test)]
 pub(crate) use networking::{RemoteMonitorConfig, run_remote_server_monitor_loop};
 pub(crate) use state::*;
+pub(crate) use workspace::OutputCatalogMap;

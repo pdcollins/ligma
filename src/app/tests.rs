@@ -1447,17 +1447,20 @@ fn uuid_provenance_output_rename_drag_drop_and_preview_lru_work() {
         2
     );
 
-    // 2. Rename output file cleanly (omitting extension -> preserves .png) and verify OutputRef stays linked!
+    // 2. Rename output display name cleanly (keeps stable file on disk & OutputRef linked!).
     state.begin_rename_output("outputs/hero-portrait.png".to_owned());
-    state.rename_output_edit = TextEdit::new("golden_final");
+    state.rename_edit = TextEdit::new("Golden Final");
     state.commit_rename_output();
 
-    assert!(!dir.join("outputs/hero-portrait.png").exists());
-    assert!(dir.join("outputs/golden_final.png").is_file());
+    assert!(dir.join("outputs/hero-portrait.png").is_file());
     let proj = &state.active_project.as_ref().unwrap().project;
     assert_eq!(
+        proj.output_record_by_id(&rec.id).unwrap().display_name,
+        "Golden Final"
+    );
+    assert_eq!(
         proj.output_record_by_id(&rec.id).unwrap().path,
-        "outputs/golden_final.png"
+        "outputs/hero-portrait.png"
     );
     let plan = queue::plan_execution_with_history(
         &proj.work_items,
@@ -1467,7 +1470,23 @@ fn uuid_provenance_output_rename_drag_drop_and_preview_lru_work() {
     )
     .unwrap();
     assert_eq!(plan.len(), 2);
-    assert_eq!(plan[1].resolved_inputs[0].path, "outputs/golden_final.png");
+    assert_eq!(plan[1].resolved_inputs[0].path, "outputs/hero-portrait.png");
+
+    // 2b. Low-level disk rename helper still keeps OutputRef linked and rejects traversal.
+    state
+        .active_project
+        .as_mut()
+        .unwrap()
+        .project
+        .rename_output_file(&dir, "outputs/hero-portrait.png", "golden_final")
+        .unwrap();
+    assert!(!dir.join("outputs/hero-portrait.png").exists());
+    assert!(dir.join("outputs/golden_final.png").is_file());
+    let proj = &state.active_project.as_ref().unwrap().project;
+    assert_eq!(
+        proj.output_record_by_id(&rec.id).unwrap().path,
+        "outputs/golden_final.png"
+    );
 
     // 3. Standalone work item restores immediately from its immutable provenance bundle (no dialog).
     let before_count = state
@@ -3966,9 +3985,12 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
     proj.work_items.push(wi2.clone());
     // Record output2 first then output1 so output_history (newest-first) lists
     // tree-output-0 = outputs/output1.png and tree-output-1 = outputs/output2.png.
-    proj.record_output("outputs/output2.png".to_owned(), 4, wi2, Vec::new());
+    let rec2 = proj.record_output("outputs/output2.png".to_owned(), 4, wi2, Vec::new());
     let rec1 = proj.record_output("outputs/output1.png".to_owned(), 4, wi1, Vec::new());
-    let _ = rec1.id;
+    let out1_key = format!("tree-output-{}", rec1.id);
+    let out1_input_key = format!("tree-output-rename-input-{}", rec1.id);
+    let out2_key = format!("tree-output-{}", rec2.id);
+    let out2_input_key = format!("tree-output-rename-input-{}", rec2.id);
 
     let mut files = ProjectFilesSnapshot::default();
     files.outputs.push("outputs/output1.png".to_owned());
@@ -4045,39 +4067,44 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
         rt.frame(0.016);
     };
 
-    // 1. Work item Output row: double-click -> type "output-1" -> ArrowDown cancels silently & moves down.
+    // 1. Work item Output row: double-click -> type "-edit" -> ArrowDown cancels silently & moves down.
     double_click(&mut rt, "tree-wi-0-output");
-    assert_eq!(
-        rt.state.renaming_output_rel_path.as_deref(),
-        Some("outputs/output1.png")
-    );
-    assert_eq!(
-        rt.state.renaming_output_source,
-        Some(crate::RenameOutputSource::WorkItemRow("img-1".to_owned()))
-    );
+    assert!(matches!(
+        &rt.state.active_rename,
+        Some(crate::ActiveRenameTarget::Output {
+            rel_path,
+            source: crate::RenameOutputSource::WorkItemRow(wi),
+            ..
+        }) if rel_path == "outputs/output1.png" && wi == "img-1"
+    ));
     assert!(rt.find("tree-wi-0-output-rename-input").is_some());
     assert!(
-        rt.state.rename_output_edit.focused,
+        rt.state.rename_edit.focused,
         "double-clicking an output must focus the inline rename input immediately"
     );
     type_text(&mut rt, "-edit");
-    assert!(rt.state.rename_output_edit.text.contains("-edit"));
+    assert!(rt.state.rename_edit.text.contains("-edit"));
 
     // Left/Right arrow keys keep editing inside the rename text input.
     send_key(&mut rt, Key::Left);
-    assert_eq!(
-        rt.state.renaming_output_rel_path.as_deref(),
-        Some("outputs/output1.png"),
+    assert!(
+        rt.state.is_renaming(),
         "ArrowLeft must keep inline rename active for caret navigation"
     );
 
-    // ArrowDown cancels without any prompt, keeps output1.png, returns to neutral state, and moves down.
+    // ArrowDown cancels without any prompt, keeps display name intact, returns to neutral state, and moves down.
     send_key(&mut rt, Key::Down);
-    assert!(rt.state.renaming_output_rel_path.is_none());
-    assert!(rt.state.renaming_output_source.is_none());
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
-    assert!(dir.join("outputs/output1.png").is_file());
-    assert!(!dir.join("outputs/output-1.png").exists());
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .output_display_name_for_path("outputs/output1.png"),
+        "Scene One"
+    );
     assert!(rt.find("tree-wi-0-output-rename-input").is_none());
     assert!(rt.find("tree-wi-0-output").is_some());
     assert_eq!(
@@ -4089,19 +4116,20 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
     right_click(&mut rt, "tree-wi-0-output");
     real_click(&mut rt, "ctx-output-rename");
     rt.frame(0.016);
-    assert_eq!(
-        rt.state.renaming_output_source,
-        Some(crate::RenameOutputSource::WorkItemRow("img-1".to_owned()))
-    );
+    assert!(matches!(
+        &rt.state.active_rename,
+        Some(crate::ActiveRenameTarget::Output {
+            source: crate::RenameOutputSource::WorkItemRow(wi),
+            ..
+        }) if wi == "img-1"
+    ));
     assert!(rt.find("tree-wi-0-output-rename-input").is_some());
-    assert!(rt.state.rename_output_edit.focused);
+    assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, "-edit");
 
     real_click(&mut rt, "tree-wi-select-1");
-    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
-    assert!(dir.join("outputs/output1.png").is_file());
-    assert!(!dir.join("outputs/output1-edit.png").exists());
     assert!(rt.find("tree-wi-0-output-rename-input").is_none());
     assert!(rt.find("tree-wi-0-output").is_some());
     assert_eq!(
@@ -4109,44 +4137,40 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
         TreeSelection::WorkItemPrompt("img-2".to_owned())
     );
 
-    // 3. Outputs list row: double-click output1.png -> type "-edit" -> click output2.png cancels silently & selects output2.png.
-    double_click(&mut rt, "tree-output-0");
-    assert_eq!(
-        rt.state.renaming_output_rel_path.as_deref(),
-        Some("outputs/output1.png")
-    );
-    assert_eq!(
-        rt.state.renaming_output_source,
-        Some(crate::RenameOutputSource::OutputsList)
-    );
-    assert!(rt.find("tree-output-rename-input-0").is_some());
-    assert!(rt.state.rename_output_edit.focused);
+    // 3. Outputs list row: double-click output1 -> type "-edit" -> click output2 cancels silently & selects output2.
+    double_click(&mut rt, &out1_key);
+    assert!(matches!(
+        &rt.state.active_rename,
+        Some(crate::ActiveRenameTarget::Output {
+            rel_path,
+            source: crate::RenameOutputSource::OutputsList,
+            ..
+        }) if rel_path == "outputs/output1.png"
+    ));
+    assert!(rt.find(&out1_input_key).is_some());
+    assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, "-edit");
 
-    real_click(&mut rt, "tree-output-1");
-    assert!(rt.state.renaming_output_rel_path.is_none());
+    real_click(&mut rt, &out2_key);
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
-    assert!(dir.join("outputs/output1.png").is_file());
-    assert!(!dir.join("outputs/output1-edit.png").exists());
-    assert!(rt.find("tree-output-rename-input-0").is_none());
-    assert!(rt.find("tree-output-0").is_some());
+    assert!(rt.find(&out1_input_key).is_none());
+    assert!(rt.find(&out1_key).is_some());
     assert_eq!(
         rt.state.tree_selection,
         TreeSelection::OutputFile("outputs/output2.png".to_owned())
     );
 
-    // 4. Outputs list row: double-click output2.png -> type "-edit" -> ArrowUp cancels silently & selects output1.png.
-    double_click(&mut rt, "tree-output-1");
-    assert!(rt.find("tree-output-rename-input-1").is_some());
-    assert!(rt.state.rename_output_edit.focused);
+    // 4. Outputs list row: double-click output2 -> type "-edit" -> ArrowUp cancels silently & selects output1.
+    double_click(&mut rt, &out2_key);
+    assert!(rt.find(&out2_input_key).is_some());
+    assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, "-edit");
 
     send_key(&mut rt, Key::Up);
-    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
-    assert!(dir.join("outputs/output2.png").is_file());
-    assert!(!dir.join("outputs/output2-edit.png").exists());
-    assert!(rt.find("tree-output-rename-input-1").is_none());
+    assert!(rt.find(&out2_input_key).is_none());
     assert_eq!(
         rt.state.tree_nav_focus,
         Some(TreeNavNode::OutputFile("outputs/output1.png".to_owned()))
@@ -4154,16 +4178,22 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
 
     // 5. Work item name: double-click Scene One -> type " Draft" -> ArrowDown cancels silently & steps to Prompt.
     double_click(&mut rt, "tree-wi-select-0");
-    assert_eq!(rt.state.renaming_work_item_id.as_deref(), Some("img-1"));
+    assert_eq!(
+        rt.state.active_rename,
+        Some(crate::ActiveRenameTarget::WorkItem("img-1".to_owned()))
+    );
     assert!(rt.find("tree-wi-rename-input-0").is_some());
     assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, " Draft");
 
     send_key(&mut rt, Key::Left);
-    assert_eq!(rt.state.renaming_work_item_id.as_deref(), Some("img-1"));
+    assert_eq!(
+        rt.state.active_rename,
+        Some(crate::ActiveRenameTarget::WorkItem("img-1".to_owned()))
+    );
 
     send_key(&mut rt, Key::Down);
-    assert!(rt.state.renaming_work_item_id.is_none());
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
     assert_eq!(
         rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
@@ -4180,13 +4210,16 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
     right_click(&mut rt, "tree-wi-select-0");
     real_click(&mut rt, "ctx-rename");
     rt.frame(0.016);
-    assert_eq!(rt.state.renaming_work_item_id.as_deref(), Some("img-1"));
+    assert_eq!(
+        rt.state.active_rename,
+        Some(crate::ActiveRenameTarget::WorkItem("img-1".to_owned()))
+    );
     assert!(rt.find("tree-wi-rename-input-0").is_some());
     assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, " Draft");
 
     real_click(&mut rt, "tree-wi-select-1");
-    assert!(rt.state.renaming_work_item_id.is_none());
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
     assert_eq!(
         rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
@@ -4203,7 +4236,7 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
     assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, " Final");
     real_click(&mut rt, "tree-wi-rename-ok-0");
-    assert!(rt.state.renaming_work_item_id.is_none());
+    assert!(!rt.state.is_renaming());
     assert_eq!(
         rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
         "Scene One Final"
@@ -4215,7 +4248,7 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
     assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, " Ignored");
     real_click(&mut rt, "status-bar");
-    assert!(rt.state.renaming_work_item_id.is_none());
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
     assert_eq!(
         rt.state.active_project.as_ref().unwrap().project.work_items[0].name,
@@ -4232,28 +4265,25 @@ fn inline_rename_cancels_silently_on_click_away_and_arrow_keys() {
     real_click(&mut rt, "ctx-output-rename");
     rt.frame(0.016);
     assert!(rt.find("preview-rename-input").is_some());
-    assert!(rt.state.rename_output_edit.focused);
+    assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, "-edit");
 
     real_click(&mut rt, "tree-wi-select-1");
-    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
     assert!(rt.find("preview-rename-input").is_none());
-    assert!(dir.join("outputs/output1.png").is_file());
-    assert!(!dir.join("outputs/output1-edit.png").exists());
 
     // Preview rename bar + ArrowDown cancels silently.
     right_click(&mut rt, "preview-video-body");
     real_click(&mut rt, "ctx-output-rename");
     rt.frame(0.016);
     assert!(rt.find("preview-rename-input").is_some());
-    assert!(rt.state.rename_output_edit.focused);
+    assert!(rt.state.rename_edit.focused);
     type_text(&mut rt, "-edit");
     send_key(&mut rt, Key::Down);
-    assert!(rt.state.renaming_output_rel_path.is_none());
+    assert!(!rt.state.is_renaming());
     assert!(rt.state.notice_modal.is_none());
     assert!(rt.find("preview-rename-input").is_none());
-    assert!(dir.join("outputs/output1.png").is_file());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5470,6 +5500,7 @@ fn provenance_gc_guards_stale_epochs_tmp_files_failed_retries_and_preflight() {
             linked_queue_deps: BTreeMap::new(),
             variation_of: None,
             variation_batch_id: None,
+            variation_index: None,
         },
     );
     state.spawn_prune_provenance_and_rescan();
@@ -5739,22 +5770,25 @@ fn video_preview_recovers_after_rename_toggle_and_retry_button() {
     };
     init.pending_preview_path = Some("outputs/hearth.mp4".to_owned());
 
-    // 1. Renaming a previewed video updates preview path AND triggers a fresh preview reload
-    //    (instead of leaving media_player cleared and stranded on "Video Output Ready").
+    // 1. Renaming a previewed video updates its display name immediately without tearing down
+    //    or locking the on-disk video file handle.
     init.begin_rename_output("outputs/hearth.mp4".to_owned());
-    init.rename_output_edit = TextEdit::new("hearth-renamed.mp4");
+    init.rename_edit = TextEdit::new("Hearth Clip Renamed");
     init.commit_rename_output();
+    assert_eq!(
+        init.active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .output_display_name_for_path("outputs/hearth.mp4"),
+        "Hearth Clip Renamed"
+    );
     assert!(
         matches!(
             &init.preview,
-            PreviewContent::Video { rel_path, .. } if rel_path == "outputs/hearth-renamed.mp4"
+            PreviewContent::Video { rel_path, .. } if rel_path == "outputs/hearth.mp4"
         ),
-        "preview path should update to renamed video"
-    );
-    assert_eq!(
-        init.pending_preview_path.as_deref(),
-        Some("outputs/hearth-renamed.mp4"),
-        "renaming a previewed video must schedule a fresh player reload for the new path"
+        "preview stays attached to the stable on-disk video file while display name updates"
     );
 
     // 2. Fallback card exposes both Retry Preview and Open in System Player buttons, and
@@ -5775,7 +5809,7 @@ fn video_preview_recovers_after_rename_toggle_and_retry_button() {
     rt.click("preview-retry-video-btn");
     assert_eq!(
         rt.state.pending_preview_path.as_deref(),
-        Some("outputs/hearth-renamed.mp4")
+        Some("outputs/hearth.mp4")
     );
 
     // 3. Toggling Preview Off -> selecting another item clears stale Video preview so toggling
@@ -6261,4 +6295,406 @@ fn simple_tuning_multi_lora_stacking_weight_file_scale_and_trigger_work() {
             .as_deref(),
         Some("saved on switch")
     );
+}
+
+#[test]
+fn duplicate_audio_preserves_wav_and_variations_restore_never_stacks_seed_suffixes() {
+    let dir = std::env::temp_dir().join(format!("ligma-naming-overhaul-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "Naming Overhaul").unwrap();
+
+    // 1. Duplicating an Audio work item preserves `.wav` and allocates a UUID path, and
+    //    duplicating a copy produces `(copy 2)` instead of `(copy) (copy)`.
+    let mut aud = WorkItem::new_audio("aud-1", "Rain Loop");
+    aud.output_path = handle.project.next_uuid_output_path(Some(&dir), "wav");
+    handle.project.work_items.push(aud);
+
+    let mut state = State::default();
+    state.apply_event(AppEvent::ProjectOpened(Ok(handle)));
+    state.duplicate_work_item(0);
+    {
+        let p = &state.active_project.as_ref().unwrap().project;
+        assert_eq!(p.work_items[1].name, "Rain Loop (copy)");
+        assert!(
+            p.work_items[1].output_path.ends_with(".wav"),
+            "duplicated audio work item must preserve .wav extension, got {}",
+            p.work_items[1].output_path
+        );
+    }
+    state.duplicate_work_item(1);
+    {
+        let p = &state.active_project.as_ref().unwrap().project;
+        assert_eq!(
+            p.work_items[2].name, "Rain Loop (copy 2)",
+            "duplicating a copy must increment cleanly instead of stacking `(copy) (copy)`"
+        );
+    }
+
+    // 2. Enqueueing variations keeps `item.name` clean (no `(seed XXXX)` baked in), records
+    //    editable `display_name` on `OutputRecord`, and restoring + running variations again
+    //    NEVER produces `(seed XXXX) (seed YYYY)`.
+    {
+        let h = state.active_project.as_mut().unwrap();
+        let mut img = WorkItem::new_image("img-hero", "Hero Portrait");
+        img.output_path = h.project.next_uuid_output_path(Some(&dir), "png");
+        h.project.work_items.push(img);
+    }
+    state.enqueue_variations("img-hero".to_owned(), 2);
+    let queued_vars = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items
+        .clone();
+    assert_eq!(queued_vars.len(), 2);
+    assert_eq!(queued_vars[0].item.name, "Hero Portrait");
+    assert_eq!(queued_vars[0].variation_index, Some((1, 2)));
+    assert_eq!(queued_vars[1].variation_index, Some((2, 2)));
+
+    // Simulate ItemDone for variation #1 with seed 777111.
+    let mut var1_item = queued_vars[0].item.clone();
+    var1_item.id = queued_vars[0].id.clone();
+    var1_item.tuning.seed = 777111;
+    std::fs::write(dir.join(&var1_item.output_path), b"PNG1").unwrap();
+    state
+        .active_queue_source_map
+        .insert(queued_vars[0].id.clone(), "img-hero".to_owned());
+    state.active_variation_run = Some(crate::ActiveVariationRun {
+        base_work_item_id: "img-hero".to_owned(),
+        base_work_item_name: "Hero Portrait".to_owned(),
+        total: 2,
+        completed: 0,
+        failed: 0,
+        step_indices: BTreeMap::from([(queued_vars[0].id.clone(), 1)]),
+        completed_step_ids: std::collections::BTreeSet::new(),
+        current_variation: Some(1),
+    });
+    state.apply_event(AppEvent::QueueEvent {
+        project_root: dir.clone(),
+        event: crate::worker::QueueRunEvent::ItemDone {
+            work_item_id: queued_vars[0].id.clone(),
+            output_path: var1_item.output_path.clone(),
+            size_bytes: 4,
+            skipped: false,
+            elapsed_ms: 500,
+            produced_item: Box::new(var1_item.clone()),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+    let rec = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .output_history[0]
+        .clone();
+    assert_eq!(rec.display_name, "Hero Portrait · seed 777111");
+    assert_eq!(rec.work_item_name, "Hero Portrait");
+    assert_eq!(rec.work_item_snapshot.name, "Hero Portrait");
+
+    // Restore from that variation output -> clean `(restored)` name, NOT `(seed 777111)`!
+    state.restore_work_item_from_output(rec.id.clone());
+    let restored = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(restored.name, "Hero Portrait (restored)");
+
+    // Enqueue variations on the restored item -> clean base name, zero stacked `(seed ...)`!
+    state.enqueue_variations(restored.id.clone(), 1);
+    let next_var = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items
+        .last()
+        .unwrap();
+    assert_eq!(next_var.item.name, "Hero Portrait");
+    assert!(!next_var.item.name.contains("(seed "));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_assets_and_outputs_folders_drag_drop_rename_keyboard_and_delete_modal() {
+    use crate::project::{OrganizedEntry, TreeSectionKind};
+    use rune::Mods;
+
+    let dir = std::env::temp_dir().join(format!("ligma-folders-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "Folders UI").unwrap();
+    std::fs::write(dir.join("assets/a.png"), b"AAAA").unwrap();
+    std::fs::write(dir.join("assets/b.png"), b"BBBB").unwrap();
+    std::fs::write(dir.join("outputs/o1.png"), b"OUT1").unwrap();
+    std::fs::write(dir.join("outputs/o2.png"), b"OUT2").unwrap();
+
+    let mut wi = WorkItem::new_image("wi-1", "Hero Shot");
+    wi.output_path = "outputs/o1.png".to_owned();
+    handle.project.work_items.push(wi.clone());
+    let rec2 = handle
+        .project
+        .record_output("outputs/o2.png".to_owned(), 4, wi.clone(), Vec::new());
+    let rec1 = handle
+        .project
+        .record_output("outputs/o1.png".to_owned(), 4, wi, Vec::new());
+
+    let mut files = ProjectFilesSnapshot {
+        assets: vec!["assets/a.png".to_owned(), "assets/b.png".to_owned()],
+        outputs: vec!["outputs/o1.png".to_owned(), "outputs/o2.png".to_owned()],
+        ..ProjectFilesSnapshot::default()
+    };
+    files.file_sizes.insert("assets/a.png".to_owned(), 4);
+    files.file_sizes.insert("assets/b.png".to_owned(), 4);
+    files.file_sizes.insert("outputs/o1.png".to_owned(), 4);
+    files.file_sizes.insert("outputs/o2.png".to_owned(), 4);
+
+    let st = State {
+        active_project: Some(handle),
+        project_files: files,
+        workspace_editor_split_frac: 0.78,
+        ..State::default()
+    };
+    let mut rt = Runtime::new(
+        st,
+        view,
+        (1200.0, 1400.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // 1. Click `+ Folder` in Assets -> creates folder and enters focused inline rename immediately.
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..25 {
+            rt.frame(0.02);
+        }
+    };
+    let real_click = |rt: &mut Runtime<State>, key: &str| {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected element '{key}' to exist"));
+        rt.pointer_down(x, y);
+        rt.frame(0.016);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+    };
+    real_click(&mut rt, "assets-new-folder-btn");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .assets_tree
+            .folders
+            .len(),
+        1
+    );
+    let af_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .assets_tree
+        .folders[0]
+        .id
+        .clone();
+    assert!(
+        rt.find(&format!("tree-asset-folder-rename-input-{af_id}"))
+            .is_some()
+    );
+    rt.state.rename_edit.text = "Characters".to_owned();
+    real_click(&mut rt, &format!("tree-asset-folder-rename-ok-{af_id}"));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .assets_tree
+            .folder(&af_id)
+            .unwrap()
+            .name,
+        "Characters"
+    );
+
+    // 2. Create nested subfolder inside `Characters` via right-click -> New Subfolder.
+    let (fx, fy) = rt.find(&format!("tree-asset-folder-{af_id}")).unwrap();
+    rt.secondary_down(fx, fy);
+    rt.frame(0.016);
+    rt.secondary_up(fx, fy);
+    rt.frame(0.016);
+    real_click(&mut rt, "ctx-folder-new-subfolder");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .assets_tree
+            .folders
+            .len(),
+        2
+    );
+    let sub_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .assets_tree
+        .folders[1]
+        .id
+        .clone();
+    rt.state.rename_edit.text = "Portraits".to_owned();
+    real_click(&mut rt, &format!("tree-asset-folder-rename-ok-{sub_id}"));
+    settle(&mut rt);
+
+    // 3. Move asset into nested subfolder & rename Asset display name (editor title says "Asset — ...").
+    rt.state.move_dragged_entry_into_folder(
+        TreeSectionKind::Assets,
+        &crate::LigmaDragItem::Asset {
+            rel_path: "assets/a.png".to_owned(),
+        },
+        Some(&sub_id),
+    );
+    rt.state
+        .begin_rename_asset("assets/a.png".to_owned(), false);
+    rt.state.rename_edit.text = "Main Face Ref".to_owned();
+    rt.state.commit_active_rename();
+    settle(&mut rt);
+    real_click(&mut rt, "tree-asset-assets/a.png");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.tree_selection,
+        TreeSelection::AssetFile("assets/a.png".to_owned())
+    );
+    assert_eq!(
+        rt.state
+            .tree_selection
+            .title(rt.state.active_project.as_ref().map(|h| &h.project)),
+        "Asset — Main Face Ref"
+    );
+
+    // 4. Dragging Asset onto Work Item STILL attaches it as a reference (zero conflict!).
+    rt.state.attach_dropped_item_to_work_item(
+        "wi-1",
+        &crate::LigmaDragItem::Asset {
+            rel_path: "assets/b.png".to_owned(),
+        },
+    );
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .inputs
+            .len(),
+        1
+    );
+
+    // 5. Outputs folder + Shift+Down keyboard reordering.
+    real_click(&mut rt, "outputs-new-folder-btn");
+    settle(&mut rt);
+    let of_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .outputs_tree
+        .folders[0]
+        .id
+        .clone();
+    rt.state.rename_edit.text = "Finals".to_owned();
+    real_click(&mut rt, &format!("tree-output-folder-rename-ok-{of_id}"));
+    settle(&mut rt);
+
+    // Focus rec1 in outputs and press Shift+Down to reorder below rec2.
+    real_click(&mut rt, &format!("tree-output-{}", rec1.id));
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Down,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    settle(&mut rt);
+    let root_out = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .outputs_tree
+        .children
+        .get("")
+        .unwrap();
+    let p1 = root_out
+        .iter()
+        .position(|e| {
+            e == &OrganizedEntry::Item {
+                key: rec1.id.clone(),
+            }
+        })
+        .unwrap();
+    let p2 = root_out
+        .iter()
+        .position(|e| {
+            e == &OrganizedEntry::Item {
+                key: rec2.id.clone(),
+            }
+        })
+        .unwrap();
+    assert!(p1 > p2, "Shift+Down should move rec1 after rec2");
+
+    // 6. Deleting an empty folder happens immediately (no modal); deleting a non-empty folder
+    //    opens `delete_folder_confirm_modal` and `Delete Folder Only` lifts items safely!
+    real_click(&mut rt, &format!("tree-output-folder-del-{of_id}"));
+    settle(&mut rt);
+    assert!(rt.state.delete_folder_confirm.is_none());
+    assert!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .outputs_tree
+            .folder(&of_id)
+            .is_none()
+    );
+
+    real_click(&mut rt, &format!("tree-asset-folder-del-{sub_id}"));
+    settle(&mut rt);
+    assert!(rt.state.delete_folder_confirm.is_some());
+    assert!(rt.find("delete-folder-confirm-modal").is_some());
+    real_click(&mut rt, "delete-folder-keep-items");
+    settle(&mut rt);
+    assert!(rt.state.delete_folder_confirm.is_none());
+    assert!(dir.join("assets/a.png").is_file());
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .assets_tree
+            .parent_of_entry(&OrganizedEntry::Item {
+                key: "assets/a.png".to_owned()
+            }),
+        Some(af_id.clone())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

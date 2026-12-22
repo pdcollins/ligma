@@ -102,6 +102,7 @@ pub(crate) enum AppEvent {
     AssetImported {
         work_item_id: Option<String>,
         is_audio: bool,
+        target_folder_id: Option<String>,
         result: Result<Vec<String>, String>,
     },
     WorkItemInputArchived {
@@ -476,6 +477,14 @@ pub(crate) enum ContextMenuTarget {
     PreviewArea,
     Asset {
         rel_path: String,
+        from_preview: bool,
+    },
+    Folder {
+        section: crate::project::TreeSectionKind,
+        folder_id: String,
+    },
+    SectionHeader {
+        section: crate::project::TreeSectionKind,
     },
     HfModel {
         repo_id: String,
@@ -533,6 +542,68 @@ pub(crate) struct DeleteOutputConfirmState {
 pub(crate) struct DeleteAssetConfirmState {
     pub(crate) rel_path: String,
     pub(crate) dont_ask_again: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteFolderConfirmState {
+    pub(crate) section: crate::project::TreeSectionKind,
+    pub(crate) folder_id: String,
+    pub(crate) folder_name: String,
+    pub(crate) descendant_item_count: usize,
+    pub(crate) descendant_folder_count: usize,
+}
+
+/// Identifies the currently active inline rename input across Work Items, Outputs, Assets, and Folders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveRenameTarget {
+    WorkItem(String),
+    Output {
+        output_record_id: Option<String>,
+        rel_path: String,
+        source: RenameOutputSource,
+    },
+    Asset {
+        rel_path: String,
+        from_preview: bool,
+    },
+    Folder {
+        section: crate::project::TreeSectionKind,
+        folder_id: String,
+    },
+}
+
+/// Relative drop slot within a hovered row or folder during in-app drag-and-drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropPosition {
+    Before,
+    Into,
+    After,
+}
+
+/// Typed drag-hover target for rendering zero-jitter insertion lines & folder/work-item drop highlights.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DragHoverTarget {
+    WorkItem(String),
+    WorkItemRefs(String),
+    WorkItemAudioRefs(String),
+    AssetsSectionRoot,
+    OutputsSectionRoot,
+    AssetRow {
+        rel_path: String,
+        pos: DropPosition,
+    },
+    AssetFolder {
+        folder_id: String,
+        pos: DropPosition,
+    },
+    OutputRow {
+        key: String,
+        pos: DropPosition,
+    },
+    OutputFolder {
+        folder_id: String,
+        pos: DropPosition,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -595,8 +666,8 @@ pub(crate) struct ContextMenuState {
     pub(crate) y: f32,
 }
 
-/// Typed in-app drag payload for dragging previews, outputs, assets, and work items
-/// onto any work item or input list.
+/// Typed in-app drag payload for dragging previews, outputs, assets, folders, and work items
+/// onto any work item, input list, or sibling reorder/folder drop target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LigmaDragItem {
     Output {
@@ -608,6 +679,10 @@ pub(crate) enum LigmaDragItem {
     },
     WorkItem {
         work_item_id: String,
+    },
+    Folder {
+        section: crate::project::TreeSectionKind,
+        folder_id: String,
     },
 }
 
@@ -654,6 +729,7 @@ pub(crate) struct State {
     pub(crate) delete_work_item_confirm: Option<DeleteWorkItemConfirmState>,
     pub(crate) delete_asset_confirm: Option<DeleteAssetConfirmState>,
     pub(crate) delete_output_confirm: Option<DeleteOutputConfirmState>,
+    pub(crate) delete_folder_confirm: Option<DeleteFolderConfirmState>,
     pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
     pub(crate) model_change_confirm: Option<ModelChangeConfirmState>,
     pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
@@ -682,12 +758,9 @@ pub(crate) struct State {
     pub(crate) simple_sys: SimpleSystemEdits,
     pub(crate) simple_tuning: SimpleTuningEdits,
     pub(crate) simple_audio_tuning: SimpleAudioTuningEdits,
-    pub(crate) renaming_work_item_id: Option<String>,
+    pub(crate) active_rename: Option<ActiveRenameTarget>,
     pub(crate) rename_edit: TextEdit,
-    pub(crate) renaming_output_rel_path: Option<String>,
-    pub(crate) renaming_output_source: Option<RenameOutputSource>,
-    pub(crate) rename_output_edit: TextEdit,
-    pub(crate) drag_hover_target: Option<String>,
+    pub(crate) drag_hover_target: Option<DragHoverTarget>,
     pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) work_item_states: BTreeMap<String, WorkItemRunState>,
     pub(crate) work_item_reports: BTreeMap<String, ExecutionReport>,
@@ -848,6 +921,7 @@ impl Default for State {
             delete_work_item_confirm: None,
             delete_asset_confirm: None,
             delete_output_confirm: None,
+            delete_folder_confirm: None,
             delete_project_confirm: None,
             model_change_confirm: None,
             restore_output_modal: None,
@@ -876,11 +950,8 @@ impl Default for State {
             simple_sys: SimpleSystemEdits::from_system(&SystemConfig::default()),
             simple_tuning: SimpleTuningEdits::default(),
             simple_audio_tuning: SimpleAudioTuningEdits::default(),
-            renaming_work_item_id: None,
+            active_rename: None,
             rename_edit: TextEdit::default(),
-            renaming_output_rel_path: None,
-            renaming_output_source: None,
-            rename_output_edit: TextEdit::default(),
             drag_hover_target: None,
             context_menu: None,
             work_item_states: BTreeMap::new(),

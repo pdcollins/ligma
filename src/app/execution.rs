@@ -748,12 +748,7 @@ impl State {
                     base_id = Some(var_of.clone());
                 }
                 if base_name.is_none() {
-                    let stripped = step
-                        .item
-                        .name
-                        .rsplit_once(" (seed ")
-                        .map(|(head, _)| head)
-                        .unwrap_or(&step.item.name);
+                    let stripped = project::strip_auto_name_suffixes(&step.item.name);
                     base_name = Some(stripped.to_owned());
                 }
                 counter += 1;
@@ -1777,6 +1772,7 @@ impl State {
                         linked_queue_deps: BTreeMap::new(),
                         variation_of: step.variation_of.clone(),
                         variation_batch_id: None,
+                        variation_index: None,
                     },
                 );
                 if !completed_step_ids.contains(&step.item.id)
@@ -2026,7 +2022,7 @@ impl State {
             self.variations_modal = None;
             self.tree_selection = TreeSelection::None;
             self.tree_nav_focus = None;
-            self.renaming_work_item_id = None;
+            self.cancel_active_rename();
             self.context_menu = None;
             self.open_dropdown = None;
         }

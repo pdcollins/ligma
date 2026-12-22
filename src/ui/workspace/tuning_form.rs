@@ -16,7 +16,7 @@ use crate::ui::widgets::{
     simple_slider_row, simple_toggle_row, simple_toggle_row_enabled, tip,
 };
 use crate::workspace::{self, AspectPreset, SizePreset};
-use crate::{LigmaDragItem, State};
+use crate::{DragHoverTarget, LigmaDragItem, State};
 
 pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
@@ -1351,10 +1351,10 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     }
 
     // Inputs management card (supports drag-and-drop from Preview, Outputs, Assets, or OS files!).
-    let inputs_drop_key = format!("tuning-inputs-{}", item.id);
-    let inputs_drop_key_p = inputs_drop_key.clone();
-    let inputs_drop_key_f = inputs_drop_key.clone();
-    let inputs_hovered = s.drag_hover_target.as_deref() == Some(inputs_drop_key.as_str());
+    let inputs_drop_target = DragHoverTarget::WorkItemRefs(item.id.clone());
+    let inputs_drop_p = inputs_drop_target.clone();
+    let inputs_drop_f = inputs_drop_target.clone();
+    let inputs_hovered = s.drag_hover_target.as_ref() == Some(&inputs_drop_target);
     let id_drop_tuning_in = id_for_cb.clone();
     let id_drop_tuning_os = id_for_cb.clone();
     let mut inputs_card = col()
@@ -1376,13 +1376,18 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 t.bg.alpha(0.0)
             },
         )
+        .accepts_payload(|_: &State, payload| {
+            payload
+                .downcast_ref::<LigmaDragItem>()
+                .is_some_and(|d| !matches!(d, LigmaDragItem::Folder { .. }))
+        })
         .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
             if hover.phase() == PayloadHoverPhase::Leave {
-                if s.drag_hover_target.as_deref() == Some(inputs_drop_key_p.as_str()) {
+                if s.drag_hover_target.as_ref() == Some(&inputs_drop_p) {
                     s.drag_hover_target = None;
                 }
             } else {
-                s.drag_hover_target = Some(inputs_drop_key_p.clone());
+                s.drag_hover_target = Some(inputs_drop_p.clone());
             }
         })
         .on_payload_drop_as(
@@ -1392,8 +1397,8 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         )
         .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
             if hovered {
-                s.drag_hover_target = Some(inputs_drop_key_f.clone());
-            } else if s.drag_hover_target.as_deref() == Some(inputs_drop_key_f.as_str()) {
+                s.drag_hover_target = Some(inputs_drop_f.clone());
+            } else if s.drag_hover_target.as_ref() == Some(&inputs_drop_f) {
                 s.drag_hover_target = None;
             }
         })

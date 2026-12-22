@@ -1024,18 +1024,38 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             );
         }
         let img_snap = proj.work_items[0].clone();
-        proj.record_output(
+        let rec_v1 = proj.record_output_with_display_name(
             "outputs/orange-cat-v1.png".to_owned(),
             2_450_000,
             img_snap.clone(),
             Vec::new(),
+            Vec::new(),
+            Some("Sleeping Orange Cat · seed 8412".to_owned()),
         );
-        proj.record_output(
+        let rec_v2 = proj.record_output_with_display_name(
             "outputs/orange-cat-v2.png".to_owned(),
             2_810_000,
             img_snap,
             Vec::new(),
+            Vec::new(),
+            Some("Hero Hearth Shot".to_owned()),
         );
+        // Showcase virtual folders & friendly display names in both Assets and Outputs.
+        let ref_folder = proj.assets_tree.create_folder(None, "Reference Photos");
+        proj.assets_tree.insert_item_in_folder(
+            "assets/hearth_ref.png".to_owned(),
+            Some(&ref_folder),
+            false,
+        );
+        let _ = proj.rename_asset_display_name("assets/hearth_ref.png", "Stone Fireplace Ref");
+        let picks_folder = proj.outputs_tree.create_folder(None, "Selected Shots");
+        proj.outputs_tree
+            .insert_item_in_folder(rec_v2.id.clone(), Some(&picks_folder), false);
+        let vars_folder = proj
+            .outputs_tree
+            .create_folder(Some(&picks_folder), "Seed Variations");
+        proj.outputs_tree
+            .insert_item_in_folder(rec_v1.id.clone(), Some(&vars_folder), false);
         s.project_files = ProjectFilesSnapshot {
             prompts: Vec::new(),
             assets: vec!["assets/hearth_ref.png".to_owned()],
@@ -1059,10 +1079,12 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             root: PathBuf::from("/projects/orange-cat-fireplace"),
             project: proj,
         });
-        // Collapse Work Items so Assets & Outputs history with Restore buttons are front and center.
+        // Collapse Work Items and give the tree extra height so Assets & Outputs folders and
+        // history rows are completely visible alongside the active prompt editor.
         s.work_items_collapsed = true;
         s.assets_collapsed = false;
         s.outputs_collapsed = false;
+        s.workspace_editor_split_frac = 0.66;
         s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
         demo_cat_preview(s, "outputs/orange-cat-v2.png");
         s.system_usage = demo_usage(14.0, 16_384, 65_536, Some((12.0, 3_072, 12_288)));

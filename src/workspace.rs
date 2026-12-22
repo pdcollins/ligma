@@ -42,12 +42,14 @@ pub enum TreeSelection {
         input_idx: usize,
     },
     PromptFile(String),
+    AssetFile(String),
     OutputFile(String),
 }
 
 /// Identifies a specific navigable row in the Workspace tree for keyboard navigation
-/// (`Up` / `Down` / `Left` / `Right` / `Home` / `End`), distinguishing collapsible
-/// headers and disambiguating shared output paths across Work Items, Assets, and Outputs.
+/// (`Up` / `Down` / `Left` / `Right` / `Home` / `End` / `Shift+Up` / `Shift+Down`),
+/// distinguishing collapsible headers, virtual folders, and disambiguating shared output
+/// paths across Work Items, Assets, and Outputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TreeNavNode {
     SystemConfig,
@@ -77,13 +79,15 @@ pub enum TreeNavNode {
     WorkItemOutput(String),
     PromptFile(String),
     AssetsSection,
+    AssetFolder(String),
     AssetFile(String),
     OutputsSection,
+    OutputFolder(String),
     OutputFile(String),
 }
 
 impl TreeNavNode {
-    pub fn parent(&self) -> Option<TreeNavNode> {
+    pub fn parent_in_project(&self, project: Option<&Project>) -> Option<TreeNavNode> {
         match self {
             TreeNavNode::SystemConfig
             | TreeNavNode::WorkItemsSection
@@ -115,8 +119,51 @@ impl TreeNavNode {
             | TreeNavNode::WorkItemAudioExpandedNegativePrompt(id) => {
                 Some(TreeNavNode::WorkItemAudioPromptExpansion(id.clone()))
             }
-            TreeNavNode::AssetFile(_) => Some(TreeNavNode::AssetsSection),
-            TreeNavNode::OutputFile(_) => Some(TreeNavNode::OutputsSection),
+            TreeNavNode::AssetFolder(id) => {
+                if let Some(pid) = project.and_then(|p| {
+                    p.assets_tree
+                        .parent_of_entry(&crate::project::OrganizedEntry::Folder { id: id.clone() })
+                }) {
+                    Some(TreeNavNode::AssetFolder(pid))
+                } else {
+                    Some(TreeNavNode::AssetsSection)
+                }
+            }
+            TreeNavNode::AssetFile(rel) => {
+                if let Some(pid) = project.and_then(|p| {
+                    p.assets_tree
+                        .parent_of_entry(&crate::project::OrganizedEntry::Item { key: rel.clone() })
+                }) {
+                    Some(TreeNavNode::AssetFolder(pid))
+                } else {
+                    Some(TreeNavNode::AssetsSection)
+                }
+            }
+            TreeNavNode::OutputFolder(id) => {
+                if let Some(pid) = project.and_then(|p| {
+                    p.outputs_tree
+                        .parent_of_entry(&crate::project::OrganizedEntry::Folder { id: id.clone() })
+                }) {
+                    Some(TreeNavNode::OutputFolder(pid))
+                } else {
+                    Some(TreeNavNode::OutputsSection)
+                }
+            }
+            TreeNavNode::OutputFile(rel) => {
+                if let Some(p) = project {
+                    let key = p
+                        .output_record_by_path(rel)
+                        .map(|r| r.id.clone())
+                        .unwrap_or_else(|| rel.clone());
+                    if let Some(pid) = p
+                        .outputs_tree
+                        .parent_of_entry(&crate::project::OrganizedEntry::Item { key })
+                    {
+                        return Some(TreeNavNode::OutputFolder(pid));
+                    }
+                }
+                Some(TreeNavNode::OutputsSection)
+            }
         }
     }
 
@@ -163,6 +210,7 @@ impl TreeNavNode {
                 input_idx: *input_idx,
             }),
             TreeSelection::PromptFile(rel) => Some(TreeNavNode::PromptFile(rel.clone())),
+            TreeSelection::AssetFile(rel) => Some(TreeNavNode::AssetFile(rel.clone())),
             TreeSelection::OutputFile(rel) => Some(TreeNavNode::OutputFile(rel.clone())),
         }
     }
@@ -293,7 +341,30 @@ impl TreeSelection {
                 format!("Audio Reference — {name}")
             }
             TreeSelection::PromptFile(rel) => format!("File — {rel}"),
-            TreeSelection::OutputFile(rel) => format!("Output — {rel}"),
+            TreeSelection::AssetFile(rel) => {
+                let name = project
+                    .map(|p| p.asset_display_name(rel))
+                    .unwrap_or_else(|| {
+                        Path::new(rel)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(rel)
+                            .to_owned()
+                    });
+                format!("Asset — {name}")
+            }
+            TreeSelection::OutputFile(rel) => {
+                let name = project
+                    .map(|p| p.output_display_name_for_path(rel))
+                    .unwrap_or_else(|| {
+                        Path::new(rel)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(rel)
+                            .to_owned()
+                    });
+                format!("Output — {name}")
+            }
         }
     }
 }
@@ -664,7 +735,10 @@ pub fn serialize_selection_for_editor(project: &Project, sel: &TreeSelection) ->
             .iter()
             .find(|w| w.id == *work_item_id)
             .map(|w| w.audio.input_description(*input_idx).to_owned()),
-        TreeSelection::None | TreeSelection::PromptFile(_) | TreeSelection::OutputFile(_) => None,
+        TreeSelection::None
+        | TreeSelection::PromptFile(_)
+        | TreeSelection::AssetFile(_)
+        | TreeSelection::OutputFile(_) => None,
     }
 }
 
@@ -795,7 +869,10 @@ pub fn apply_editor_text(
                 .set_input_description(*input_idx, text.to_owned());
             Ok(())
         }
-        TreeSelection::None | TreeSelection::PromptFile(_) | TreeSelection::OutputFile(_) => Ok(()),
+        TreeSelection::None
+        | TreeSelection::PromptFile(_)
+        | TreeSelection::AssetFile(_)
+        | TreeSelection::OutputFile(_) => Ok(()),
     }
 }
 

@@ -21,7 +21,10 @@ use crate::network::{JobPhase, QueuedJobItemSummary, QueuedJobSummary};
 use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{secondary_button, tip};
 use crate::workspace::PreviewContent;
-use crate::{ContextMenuState, ContextMenuTarget, LigmaDragItem, RenameOutputSource, State};
+use crate::{
+    ActiveRenameTarget, ContextMenuState, ContextMenuTarget, LigmaDragItem, RenameOutputSource,
+    State,
+};
 
 const MIN_PREVIEW_FRAC: f32 = 0.25;
 const MAX_PREVIEW_FRAC: f32 = 0.86;
@@ -48,6 +51,48 @@ pub(crate) fn preview_panel_view(s: &State, t: Theme, accent: Color) -> El {
         .child(queue_bottom)
 }
 
+fn preview_is_asset_path(s: &State, rel_path: &str) -> bool {
+    let Some(h) = &s.active_project else {
+        return rel_path.starts_with("assets/");
+    };
+    if h.project.output_record_by_path(rel_path).is_some() {
+        return false;
+    }
+    let prefix = format!("{}/", h.project.assets_dir.trim_end_matches('/'));
+    rel_path.starts_with(&prefix)
+}
+
+fn preview_display_name(s: &State, rel_path: &str) -> String {
+    if let Some(h) = &s.active_project {
+        if preview_is_asset_path(s, rel_path) {
+            return h.project.asset_display_name(rel_path);
+        }
+        return h.project.output_display_name_for_path(rel_path);
+    }
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path)
+        .to_owned()
+}
+
+fn is_preview_renaming(s: &State, rel_path: &str) -> bool {
+    matches!(
+        &s.active_rename,
+        Some(ActiveRenameTarget::Output {
+            rel_path: r,
+            source: RenameOutputSource::PreviewBar,
+            ..
+        }) if r == rel_path
+    ) || matches!(
+        &s.active_rename,
+        Some(ActiveRenameTarget::Asset {
+            rel_path: r,
+            from_preview: true,
+        }) if r == rel_path
+    )
+}
+
 fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El {
     let rel_blur = rel_path.to_owned();
     row()
@@ -61,11 +106,8 @@ fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El 
         .border(1.0, accent)
         .preserve_focus_on_press(true)
         .on_focus_within_change(move |s: &mut State, within: bool, _tx: &mut Tx| {
-            if !within
-                && s.renaming_output_rel_path.as_deref() == Some(rel_blur.as_str())
-                && s.renaming_output_source == Some(RenameOutputSource::PreviewBar)
-            {
-                s.cancel_rename_output();
+            if !within && is_preview_renaming(s, &rel_blur) {
+                s.cancel_active_rename();
             }
         })
         .child(
@@ -74,9 +116,9 @@ fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El 
                 .color(t.text_secondary),
         )
         .child(
-            text_input(&s.rename_output_edit, type_::MONO_CAPTION)
+            text_input(&s.rename_edit, type_::MONO_CAPTION)
                 .key("preview-rename-input")
-                .label("Rename output file")
+                .label("Rename media item")
                 .single_line()
                 .autofocus()
                 .grow(1.0)
@@ -87,11 +129,11 @@ fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El 
                 .fill(t.bg)
                 .border(1.0, t.card_border)
                 .color(t.text)
-                .on_edit(|s: &mut State| &mut s.rename_output_edit)
+                .on_edit(|s: &mut State| &mut s.rename_edit)
                 .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                     s.handle_rename_input_key(ev, tx)
                 })
-                .on_submit(|s: &mut State, _tx: &mut Tx| s.commit_rename_output()),
+                .on_submit(|s: &mut State, _tx: &mut Tx| s.commit_active_rename()),
         )
         .child(
             el().key("preview-rename-save")
@@ -103,7 +145,7 @@ fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El 
                 .py(3.0)
                 .radius(4.0)
                 .fill(accent)
-                .on_press(|s: &mut State| s.commit_rename_output())
+                .on_press(|s: &mut State| s.commit_active_rename())
                 .child(text("Save").font(type_::MONO_CAPTION).color(t.knob)),
         )
         .child(
@@ -116,7 +158,7 @@ fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El 
                 .py(3.0)
                 .radius(4.0)
                 .fill(t.control_track)
-                .on_press(|s: &mut State| s.cancel_rename_output())
+                .on_press(|s: &mut State| s.cancel_active_rename())
                 .child(
                     text("Esc")
                         .font(type_::MONO_CAPTION)
@@ -158,15 +200,27 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 rel_path,
                 bytes_len,
                 ..
-            } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
+            } => Some(format!(
+                "{} · {}",
+                preview_display_name(s, rel_path),
+                cache::format_bytes(*bytes_len)
+            )),
             PreviewContent::Video {
                 rel_path,
                 bytes_len,
-            } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
+            } => Some(format!(
+                "{} · {}",
+                preview_display_name(s, rel_path),
+                cache::format_bytes(*bytes_len)
+            )),
             PreviewContent::Audio {
                 rel_path,
                 bytes_len,
-            } => Some(format!("{rel_path} · {}", cache::format_bytes(*bytes_len))),
+            } => Some(format!(
+                "{} · {}",
+                preview_display_name(s, rel_path),
+                cache::format_bytes(*bytes_len)
+            )),
             PreviewContent::Missing(rel) => Some(rel.clone()),
             PreviewContent::PendingUpstream { expected_path, .. } => Some(expected_path.clone()),
             PreviewContent::Report(r) => Some(format!("Error Report · {}", r.work_item_name)),
@@ -231,17 +285,14 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 rel_path, image, ..
             } => {
                 let rel_ctx = rel_path.clone();
+                let is_asset = preview_is_asset_path(s, rel_path);
                 let rec_ctx = s
                     .active_project
                     .as_ref()
                     .and_then(|h| h.project.output_record_by_path(rel_path))
                     .map(|r| r.id.clone());
-                let fname = Path::new(rel_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(rel_path)
-                    .to_owned();
-                let drag_payload = if rec_ctx.is_some() || rel_path.starts_with("outputs/") {
+                let fname = preview_display_name(s, rel_path);
+                let drag_payload = if !is_asset {
                     LigmaDragItem::Output {
                         output_id: rec_ctx.clone(),
                         rel_path: rel_path.clone(),
@@ -251,9 +302,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         rel_path: rel_path.clone(),
                     }
                 };
-                let is_renaming =
-                    s.renaming_output_rel_path.as_deref() == Some(rel_path.as_str())
-                        && s.renaming_output_source == Some(RenameOutputSource::PreviewBar);
+                let is_renaming = is_preview_renaming(s, rel_path);
 
                 let mut body_col = col()
                     .key("preview-image-body")
@@ -266,10 +315,17 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         s.cancel_active_rename();
                         s.open_dropdown = None;
                         s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: rel_ctx.clone(),
-                                output_record_id: rec_ctx.clone(),
-                                source: RenameOutputSource::PreviewBar,
+                            target: if is_asset {
+                                ContextMenuTarget::Asset {
+                                    rel_path: rel_ctx.clone(),
+                                    from_preview: true,
+                                }
+                            } else {
+                                ContextMenuTarget::Output {
+                                    rel_path: rel_ctx.clone(),
+                                    output_record_id: rec_ctx.clone(),
+                                    source: RenameOutputSource::PreviewBar,
+                                }
                             },
                             x: pos.x,
                             y: pos.y,
@@ -365,17 +421,14 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 bytes_len,
             } => {
                 let rel_ctx = rel_path.clone();
+                let is_asset = preview_is_asset_path(s, rel_path);
                 let rec_ctx = s
                     .active_project
                     .as_ref()
                     .and_then(|h| h.project.output_record_by_path(rel_path))
                     .map(|r| r.id.clone());
-                let fname = Path::new(rel_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(rel_path)
-                    .to_owned();
-                let drag_payload = if rec_ctx.is_some() || rel_path.starts_with("outputs/") {
+                let fname = preview_display_name(s, rel_path);
+                let drag_payload = if !is_asset {
                     LigmaDragItem::Output {
                         output_id: rec_ctx.clone(),
                         rel_path: rel_path.clone(),
@@ -393,9 +446,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 };
                 let player_state = player_opt.map(Player::state);
 
-                let is_renaming =
-                    s.renaming_output_rel_path.as_deref() == Some(rel_path.as_str())
-                        && s.renaming_output_source == Some(RenameOutputSource::PreviewBar);
+                let is_renaming = is_preview_renaming(s, rel_path);
 
                 let mut body_col = col()
                     .key("preview-video-body")
@@ -408,10 +459,17 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         s.cancel_active_rename();
                         s.open_dropdown = None;
                         s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: rel_ctx.clone(),
-                                output_record_id: rec_ctx.clone(),
-                                source: RenameOutputSource::PreviewBar,
+                            target: if is_asset {
+                                ContextMenuTarget::Asset {
+                                    rel_path: rel_ctx.clone(),
+                                    from_preview: true,
+                                }
+                            } else {
+                                ContextMenuTarget::Output {
+                                    rel_path: rel_ctx.clone(),
+                                    output_record_id: rec_ctx.clone(),
+                                    source: RenameOutputSource::PreviewBar,
+                                }
                             },
                             x: pos.x,
                             y: pos.y,
@@ -606,17 +664,14 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 bytes_len,
             } => {
                 let rel_ctx = rel_path.clone();
+                let is_asset = preview_is_asset_path(s, rel_path);
                 let rec_ctx = s
                     .active_project
                     .as_ref()
                     .and_then(|h| h.project.output_record_by_path(rel_path))
                     .map(|r| r.id.clone());
-                let fname = Path::new(rel_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(rel_path)
-                    .to_owned();
-                let drag_payload = if rec_ctx.is_some() || rel_path.starts_with("outputs/") {
+                let fname = preview_display_name(s, rel_path);
+                let drag_payload = if !is_asset {
                     LigmaDragItem::Output {
                         output_id: rec_ctx.clone(),
                         rel_path: rel_path.clone(),
@@ -706,9 +761,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                             }),
                     );
 
-                let is_renaming =
-                    s.renaming_output_rel_path.as_deref() == Some(rel_path.as_str())
-                        && s.renaming_output_source == Some(RenameOutputSource::PreviewBar);
+                let is_renaming = is_preview_renaming(s, rel_path);
                 let mut audio_body = col()
                     .key("preview-audio-body")
                     .grow(1.0)
@@ -720,10 +773,17 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         s.cancel_active_rename();
                         s.open_dropdown = None;
                         s.context_menu = Some(ContextMenuState {
-                            target: ContextMenuTarget::Output {
-                                rel_path: rel_ctx.clone(),
-                                output_record_id: rec_ctx.clone(),
-                                source: RenameOutputSource::PreviewBar,
+                            target: if is_asset {
+                                ContextMenuTarget::Asset {
+                                    rel_path: rel_ctx.clone(),
+                                    from_preview: true,
+                                }
+                            } else {
+                                ContextMenuTarget::Output {
+                                    rel_path: rel_ctx.clone(),
+                                    output_record_id: rec_ctx.clone(),
+                                    source: RenameOutputSource::PreviewBar,
+                                }
                             },
                             x: pos.x,
                             y: pos.y,

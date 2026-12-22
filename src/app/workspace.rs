@@ -5,18 +5,24 @@ use rune::{FileDialogOptions, Key, KeyEvent, TextEdit, Tx};
 
 use crate::bundle;
 use crate::config::RestoreBehavior;
-use crate::project::{self, InputRole, ProjectHandle, WorkInput, WorkItem, WorkItemKind};
+use crate::project::{
+    self, InputRole, OrganizedEntry, ProjectHandle, SECTION_ROOT_KEY, TreeSectionKind, WorkInput,
+    WorkItem, WorkItemKind,
+};
 use crate::queue::WorkItemRunState;
 use crate::workspace::{
     self, ConfigEditMode, ExecutionReport, PreviewContent, ProjectFilesSnapshot, TreeNavNode,
     TreeSelection,
 };
 use crate::{
-    AppEvent, DeleteAssetConfirmState, DeleteOutputConfirmState, DeleteWorkItemConfirmState,
-    LigmaDragItem, ModelChangeConfirmState, RenameOutputSource, RestoreOutputModalState,
-    SimpleAudioTuningEdits, SimpleSystemEdits, SimpleTuningEdits, State,
-    reveal_path_in_os_file_manager, slugify_folder_name,
+    ActiveRenameTarget, AppEvent, DeleteAssetConfirmState, DeleteFolderConfirmState,
+    DeleteOutputConfirmState, DeleteWorkItemConfirmState, LigmaDragItem, ModelChangeConfirmState,
+    RenameOutputSource, RestoreOutputModalState, SimpleAudioTuningEdits, SimpleSystemEdits,
+    SimpleTuningEdits, State, reveal_path_in_os_file_manager, slugify_folder_name,
 };
+
+pub(crate) type OutputCatalogEntry = (String, String, Option<String>, Option<u64>);
+pub(crate) type OutputCatalogMap = std::collections::BTreeMap<String, OutputCatalogEntry>;
 
 impl State {
     pub(crate) fn mark_project_dirty(&mut self) {
@@ -417,7 +423,7 @@ impl State {
                 TreeSelection::PromptFile(rel) => {
                     self.spawn_load_prompt_file(rel);
                 }
-                TreeSelection::OutputFile(rel) => {
+                TreeSelection::AssetFile(rel) | TreeSelection::OutputFile(rel) => {
                     self.spawn_load_preview(rel);
                 }
                 _ => {}
@@ -521,7 +527,7 @@ impl State {
         work_item_id: String,
         src_paths: Vec<PathBuf>,
     ) {
-        self.spawn_import_assets_inner(Some(work_item_id), false, src_paths);
+        self.spawn_import_assets_inner(Some(work_item_id), false, None, src_paths);
     }
 
     pub(crate) fn spawn_import_audio_reference_files(
@@ -529,11 +535,19 @@ impl State {
         work_item_id: String,
         src_paths: Vec<PathBuf>,
     ) {
-        self.spawn_import_assets_inner(Some(work_item_id), true, src_paths);
+        self.spawn_import_assets_inner(Some(work_item_id), true, None, src_paths);
     }
 
     pub(crate) fn spawn_import_assets_to_project(&mut self, src_paths: Vec<PathBuf>) {
-        self.spawn_import_assets_inner(None, false, src_paths);
+        self.spawn_import_assets_inner(None, false, None, src_paths);
+    }
+
+    pub(crate) fn spawn_import_assets_to_folder(
+        &mut self,
+        folder_id: Option<String>,
+        src_paths: Vec<PathBuf>,
+    ) {
+        self.spawn_import_assets_inner(None, false, folder_id, src_paths);
     }
 
     pub(crate) fn spawn_prune_provenance_and_rescan(&mut self) {
@@ -619,6 +633,7 @@ impl State {
         &mut self,
         work_item_id: Option<String>,
         is_audio: bool,
+        target_folder_id: Option<String>,
         src_paths: Vec<PathBuf>,
     ) {
         let Some(handle) = self.active_project.clone() else {
@@ -645,6 +660,7 @@ impl State {
             self.apply_event(AppEvent::AssetImported {
                 work_item_id,
                 is_audio,
+                target_folder_id,
                 result: Ok(imported),
             });
             return;
@@ -670,6 +686,7 @@ impl State {
                         let _ = tx.send(AppEvent::AssetImported {
                             work_item_id,
                             is_audio,
+                            target_folder_id,
                             result: Err(format!("Failed copying {}: {err}", src.display())),
                         });
                         waker();
@@ -680,6 +697,7 @@ impl State {
             let _ = tx.send(AppEvent::AssetImported {
                 work_item_id,
                 is_audio,
+                target_folder_id,
                 result: Ok(imported),
             });
             waker();
@@ -738,6 +756,7 @@ impl State {
                     role,
                 }
             }
+            LigmaDragItem::Folder { .. } => return,
         };
         let target_name = item.name.clone();
         if !item.audio.inputs.contains(&next_input) {
@@ -848,6 +867,7 @@ impl State {
                         role,
                     }
                 }
+                LigmaDragItem::Folder { .. } => return,
             }
         };
 
@@ -906,11 +926,15 @@ impl State {
             self.status_text = format!("Cannot export {rel_path}: file has not been generated yet");
             return;
         }
-        let default_name = Path::new(&rel_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("export.png")
-            .to_owned();
+        let display_name = if rel_path.starts_with(&format!(
+            "{}/",
+            handle.project.assets_dir.trim_end_matches('/')
+        )) {
+            handle.project.asset_display_name(&rel_path)
+        } else {
+            handle.project.output_display_name_for_path(&rel_path)
+        };
+        let default_name = project::sanitize_export_filename(&display_name, &rel_path);
         let ext = Path::new(&rel_path)
             .extension()
             .and_then(|e| e.to_str())
@@ -986,11 +1010,14 @@ impl State {
                     .as_ref()
                     .and_then(|h| h.project.output_record_by_id(&record_id))
                     .map(|r| {
-                        let fname = Path::new(&r.path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&r.path);
-                        format!("{} ({fname})", r.work_item_name)
+                        let disp = r.effective_display_name();
+                        if !r.work_item_name.is_empty()
+                            && !r.work_item_name.eq_ignore_ascii_case(&disp)
+                        {
+                            format!("{disp} (from {})", r.work_item_name)
+                        } else {
+                            disp
+                        }
                     })
                     .unwrap_or_else(|| "Selected Output".to_owned());
                 self.restore_output_modal = Some(RestoreOutputModalState {
@@ -1069,6 +1096,14 @@ impl State {
     }
 
     pub(crate) fn open_add_asset_file_dialog(&mut self, tx: &mut Tx) {
+        self.open_add_asset_file_dialog_in_folder(None, tx);
+    }
+
+    pub(crate) fn open_add_asset_file_dialog_in_folder(
+        &mut self,
+        folder_id: Option<String>,
+        tx: &mut Tx,
+    ) {
         self.context_menu = None;
         let opts = FileDialogOptions {
             title: "Add Reference Asset(s) to Project".to_owned(),
@@ -1087,8 +1122,10 @@ impl State {
             )],
             ..FileDialogOptions::default()
         };
-        tx.open_files::<State>(opts, |s, result, _tx| match result {
-            Ok(Some(paths)) if !paths.is_empty() => s.spawn_import_assets_to_project(paths),
+        tx.open_files::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.spawn_import_assets_to_folder(folder_id.clone(), paths);
+            }
             Ok(_) => {}
             Err(err) => {
                 s.status_text = format!("Asset picker unavailable: {err}");
@@ -1270,13 +1307,31 @@ impl State {
             }
             return;
         }
-        // Remove matching OutputRecord(s) from history; provenance GC keeps any blobs still
-        // referenced by live/queued work items or remaining OutputRecords.
+        // Remove matching OutputRecord(s) from history and clean up `outputs_tree`.
+        let removed_ids: Vec<String> = handle
+            .project
+            .output_history
+            .iter()
+            .filter(|r| {
+                r.path == rel_path || output_record_id.as_deref().is_some_and(|oid| r.id == oid)
+            })
+            .map(|r| r.id.clone())
+            .collect();
         handle.project.output_history.retain(|r| {
             r.path != rel_path && output_record_id.as_deref().is_none_or(|oid| r.id != oid)
         });
+        for rid in &removed_ids {
+            handle.project.outputs_tree.remove_item(rid);
+        }
+        handle.project.outputs_tree.remove_item(&rel_path);
+        if let Some(oid) = output_record_id.as_deref() {
+            handle.project.outputs_tree.remove_item(oid);
+        }
+        handle.project.assets_tree.remove_item(&rel_path);
         self.preview_image_lru.retain(|e| e.abs_path != abs);
-        if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
+        if self.tree_selection == TreeSelection::AssetFile(rel_path.clone())
+            || self.tree_selection == TreeSelection::OutputFile(rel_path.clone())
+        {
             self.tree_selection = TreeSelection::SystemConfig;
             self.preview = PreviewContent::Empty;
         }
@@ -1345,8 +1400,11 @@ impl State {
             }
             return;
         }
+        handle.project.assets_tree.remove_item(&rel_path);
         self.preview_image_lru.retain(|e| e.abs_path != abs);
-        if self.tree_selection == TreeSelection::OutputFile(rel_path.clone()) {
+        if self.tree_selection == TreeSelection::AssetFile(rel_path.clone())
+            || self.tree_selection == TreeSelection::OutputFile(rel_path.clone())
+        {
             self.tree_selection = TreeSelection::SystemConfig;
             self.preview = PreviewContent::Empty;
         }
@@ -1436,72 +1494,489 @@ impl State {
         });
     }
 
+    /// Authoritative catalog of all visible outputs (tracked `OutputRecord`s newest-first,
+    /// followed by any untracked files in `outputs/`), keyed by `OutputRecord::id` (or `rel_path`
+    /// for untracked files). Shared by `tree.rs`, `visible_tree_nodes`, and `outputs_tree` ops.
+    pub(crate) fn output_catalog(&self) -> (Vec<String>, OutputCatalogMap) {
+        let mut keys = Vec::new();
+        let mut map = std::collections::BTreeMap::new();
+        let Some(handle) = &self.active_project else {
+            return (keys, map);
+        };
+        let mut seen_paths = std::collections::BTreeSet::new();
+        for rec in &handle.project.output_history {
+            if seen_paths.insert(rec.path.clone()) {
+                let sz = self
+                    .project_files
+                    .file_sizes
+                    .get(&rec.path)
+                    .copied()
+                    .or(Some(rec.size_bytes));
+                let disp = handle.project.output_display_name(rec);
+                keys.push(rec.id.clone());
+                map.insert(
+                    rec.id.clone(),
+                    (rec.path.clone(), disp, Some(rec.id.clone()), sz),
+                );
+            }
+        }
+        for rel in &self.project_files.outputs {
+            if seen_paths.insert(rel.clone()) {
+                let sz = self.project_files.file_sizes.get(rel).copied();
+                let disp = handle.project.output_display_name_for_path(rel);
+                keys.push(rel.clone());
+                map.insert(rel.clone(), (rel.clone(), disp, None, sz));
+            }
+        }
+        (keys, map)
+    }
+
+    pub(crate) fn output_key_for_path(&self, rel_path: &str) -> String {
+        self.active_project
+            .as_ref()
+            .and_then(|h| h.project.output_record_by_path(rel_path))
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| rel_path.to_owned())
+    }
+
+    pub(crate) fn reconcile_section_tree_in_place(&mut self, section: TreeSectionKind) {
+        let valid_items = match section {
+            TreeSectionKind::Assets => self.project_files.assets.clone(),
+            TreeSectionKind::Outputs => self.output_catalog().0,
+        };
+        let insert_at_top = section == TreeSectionKind::Outputs;
+        if let Some(handle) = self.active_project.as_mut() {
+            handle
+                .project
+                .section_tree_mut(section)
+                .reconcile(&valid_items, insert_at_top);
+        }
+    }
+
+    pub(crate) fn create_folder_and_rename_tx(
+        &mut self,
+        section: TreeSectionKind,
+        parent_id: Option<String>,
+        tx: &mut Tx,
+    ) {
+        self.context_menu = None;
+        self.open_dropdown = None;
+        if self.active_project.is_none() {
+            return;
+        }
+        match section {
+            TreeSectionKind::Assets => self.assets_collapsed = false,
+            TreeSectionKind::Outputs => self.outputs_collapsed = false,
+        }
+        self.reconcile_section_tree_in_place(section);
+        let folder_id = {
+            let Some(handle) = self.active_project.as_mut() else {
+                return;
+            };
+            handle
+                .project
+                .section_tree_mut(section)
+                .create_folder(parent_id.as_deref(), "New Folder")
+        };
+        self.status_text = format!("Created new {} folder", section.label());
+        self.mark_project_dirty();
+        self.spawn_save_project();
+        self.begin_rename_folder_tx(section, folder_id, tx);
+    }
+
+    pub(crate) fn toggle_folder_collapsed(&mut self, section: TreeSectionKind, folder_id: &str) {
+        let mut changed = false;
+        if let Some(handle) = self.active_project.as_mut()
+            && let Some(f) = handle
+                .project
+                .section_tree_mut(section)
+                .folder_mut(folder_id)
+        {
+            f.collapsed = !f.collapsed;
+            changed = true;
+        }
+        self.tree_nav_focus = Some(match section {
+            TreeSectionKind::Assets => TreeNavNode::AssetFolder(folder_id.to_owned()),
+            TreeSectionKind::Outputs => TreeNavNode::OutputFolder(folder_id.to_owned()),
+        });
+        if changed {
+            self.mark_project_dirty();
+        }
+    }
+
+    pub(crate) fn set_all_folders_collapsed(
+        &mut self,
+        section: TreeSectionKind,
+        subtree_root: Option<&str>,
+        collapsed: bool,
+    ) {
+        self.context_menu = None;
+        let changed = self.active_project.as_mut().is_some_and(|h| {
+            h.project
+                .section_tree_mut(section)
+                .set_all_folders_collapsed(subtree_root, collapsed)
+        });
+        if changed {
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
+    }
+
+    pub(crate) fn request_delete_folder(&mut self, section: TreeSectionKind, folder_id: String) {
+        self.context_menu = None;
+        self.reconcile_section_tree_in_place(section);
+        let info = self.active_project.as_ref().and_then(|h| {
+            let tree = h.project.section_tree(section);
+            let folder = tree.folder(&folder_id)?;
+            let item_count = tree.collect_descendant_items(&folder_id).len();
+            let folder_count = tree
+                .collect_descendant_folders(&folder_id)
+                .len()
+                .saturating_sub(1);
+            Some((folder.name.clone(), item_count, folder_count))
+        });
+        let Some((folder_name, descendant_item_count, descendant_folder_count)) = info else {
+            return;
+        };
+        if descendant_item_count == 0 && descendant_folder_count == 0 {
+            self.execute_delete_folder(section, folder_id, false);
+        } else {
+            self.delete_folder_confirm = Some(DeleteFolderConfirmState {
+                section,
+                folder_id,
+                folder_name,
+                descendant_item_count,
+                descendant_folder_count,
+            });
+        }
+    }
+
+    pub(crate) fn execute_delete_folder(
+        &mut self,
+        section: TreeSectionKind,
+        folder_id: String,
+        delete_contents: bool,
+    ) {
+        self.delete_folder_confirm = None;
+        self.reconcile_section_tree_in_place(section);
+        if !delete_contents {
+            let removed = self.active_project.as_mut().is_some_and(|h| {
+                h.project
+                    .section_tree_mut(section)
+                    .delete_folder_keep_contents(&folder_id)
+            });
+            if removed {
+                if matches!(
+                    &self.active_rename,
+                    Some(ActiveRenameTarget::Folder { folder_id: fid, .. }) if fid == &folder_id
+                ) {
+                    self.cancel_active_rename();
+                }
+                self.status_text = format!(
+                    "Deleted {} folder (moved any contents to parent)",
+                    section.label()
+                );
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+            return;
+        }
+
+        // Delete folder and permanently delete all descendant items using existing safety nets.
+        let (removed_keys, output_targets): (Vec<String>, Vec<(String, Option<String>)>) = {
+            let Some(handle) = self.active_project.as_mut() else {
+                return;
+            };
+            let keys = handle
+                .project
+                .section_tree_mut(section)
+                .delete_folder_and_descendants(&folder_id);
+            let out_targets = if section == TreeSectionKind::Outputs {
+                keys.iter()
+                    .map(|k| {
+                        if let Some(rec) = handle.project.output_record_by_id(k) {
+                            (rec.path.clone(), Some(rec.id.clone()))
+                        } else {
+                            (k.clone(), None)
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (keys, out_targets)
+        };
+        self.cancel_active_rename();
+        match section {
+            TreeSectionKind::Assets => {
+                for rel in &removed_keys {
+                    self.execute_delete_asset(rel.clone(), false);
+                }
+            }
+            TreeSectionKind::Outputs => {
+                for (rel, oid) in output_targets {
+                    self.execute_delete_output(rel, oid, false);
+                }
+            }
+        }
+        self.status_text = format!(
+            "Deleted {} folder and {} item(s)",
+            section.label(),
+            removed_keys.len()
+        );
+        self.mark_project_dirty();
+        self.spawn_save_project();
+    }
+
+    pub(crate) fn dragged_entry_for_section(
+        &self,
+        section: TreeSectionKind,
+        dragged: &LigmaDragItem,
+    ) -> Option<OrganizedEntry> {
+        match (section, dragged) {
+            (TreeSectionKind::Assets, LigmaDragItem::Asset { rel_path }) => {
+                Some(OrganizedEntry::Item {
+                    key: rel_path.clone(),
+                })
+            }
+            (
+                TreeSectionKind::Outputs,
+                LigmaDragItem::Output {
+                    output_id,
+                    rel_path,
+                },
+            ) => Some(OrganizedEntry::Item {
+                key: output_id
+                    .clone()
+                    .unwrap_or_else(|| self.output_key_for_path(rel_path)),
+            }),
+            (
+                sec,
+                LigmaDragItem::Folder {
+                    section: drag_sec,
+                    folder_id,
+                },
+            ) if sec == *drag_sec => Some(OrganizedEntry::Folder {
+                id: folder_id.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_drop_in_section_folder(
+        &self,
+        section: TreeSectionKind,
+        dragged: &LigmaDragItem,
+        target_folder_id: Option<&str>,
+    ) -> bool {
+        let Some(entry) = self.dragged_entry_for_section(section, dragged) else {
+            return false;
+        };
+        if let OrganizedEntry::Folder { id: moving_id } = entry
+            && let Some(dest_id) = target_folder_id
+            && let Some(handle) = &self.active_project
+            && handle
+                .project
+                .section_tree(section)
+                .is_same_or_descendant(&moving_id, dest_id)
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn move_dragged_entry_into_folder(
+        &mut self,
+        section: TreeSectionKind,
+        dragged: &LigmaDragItem,
+        target_folder_id: Option<&str>,
+    ) {
+        self.drag_hover_target = None;
+        let Some(entry) = self.dragged_entry_for_section(section, dragged) else {
+            return;
+        };
+        self.reconcile_section_tree_in_place(section);
+        let res = {
+            let Some(handle) = self.active_project.as_mut() else {
+                return;
+            };
+            handle
+                .project
+                .section_tree_mut(section)
+                .move_entry(entry, target_folder_id, None)
+        };
+        match res {
+            Ok(()) => {
+                self.status_text = if target_folder_id.is_some() {
+                    format!("Moved item into {} folder", section.label())
+                } else {
+                    format!("Moved item to {} root", section.label())
+                };
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+            Err(err) => {
+                self.status_text = err;
+            }
+        }
+    }
+
+    pub(crate) fn move_dragged_entry_relative(
+        &mut self,
+        section: TreeSectionKind,
+        dragged: &LigmaDragItem,
+        anchor: OrganizedEntry,
+        after: bool,
+    ) {
+        self.drag_hover_target = None;
+        let Some(entry) = self.dragged_entry_for_section(section, dragged) else {
+            return;
+        };
+        if entry == anchor {
+            return;
+        }
+        self.reconcile_section_tree_in_place(section);
+        let res = {
+            let Some(handle) = self.active_project.as_mut() else {
+                return;
+            };
+            handle
+                .project
+                .section_tree_mut(section)
+                .move_entry_relative(entry, &anchor, after)
+        };
+        match res {
+            Ok(()) => {
+                self.status_text = format!("Reordered {}", section.label());
+                self.mark_project_dirty();
+                self.spawn_save_project();
+            }
+            Err(err) => {
+                self.status_text = err;
+            }
+        }
+    }
+
+    pub(crate) fn reorder_section_entry(
+        &mut self,
+        section: TreeSectionKind,
+        entry: OrganizedEntry,
+        delta: isize,
+    ) -> bool {
+        self.context_menu = None;
+        self.reconcile_section_tree_in_place(section);
+        let moved = self.active_project.as_mut().is_some_and(|h| {
+            h.project
+                .section_tree_mut(section)
+                .reorder_sibling(&entry, delta)
+        });
+        if moved {
+            self.status_text = format!("Reordered {}", section.label());
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
+        moved
+    }
+
+    pub(crate) fn move_section_entry_to_root(
+        &mut self,
+        section: TreeSectionKind,
+        entry: OrganizedEntry,
+    ) {
+        self.context_menu = None;
+        self.reconcile_section_tree_in_place(section);
+        let ok = self.active_project.as_mut().is_some_and(|h| {
+            h.project
+                .section_tree_mut(section)
+                .move_entry(entry, None, None)
+                .is_ok()
+        });
+        if ok {
+            self.status_text = format!("Moved item to {} root", section.label());
+            self.mark_project_dirty();
+            self.spawn_save_project();
+        }
+    }
+
     pub(crate) fn is_renaming(&self) -> bool {
-        self.renaming_work_item_id.is_some() || self.renaming_output_rel_path.is_some()
+        self.active_rename.is_some()
     }
 
     pub(crate) fn cancel_active_rename(&mut self) {
-        self.renaming_work_item_id = None;
-        self.renaming_output_rel_path = None;
-        self.renaming_output_source = None;
+        self.active_rename = None;
     }
 
     fn active_rename_nav_anchor(&self) -> Option<TreeNavNode> {
-        if let Some(id) = &self.renaming_work_item_id {
-            return Some(TreeNavNode::WorkItemHeader(id.clone()));
-        }
-        if let Some(rel) = &self.renaming_output_rel_path {
-            return match self.renaming_output_source.as_ref() {
-                Some(RenameOutputSource::WorkItemRow(wi_id)) => {
+        match self.active_rename.as_ref()? {
+            ActiveRenameTarget::WorkItem(id) => Some(TreeNavNode::WorkItemHeader(id.clone())),
+            ActiveRenameTarget::Output {
+                rel_path, source, ..
+            } => match source {
+                RenameOutputSource::WorkItemRow(wi_id) => {
                     Some(TreeNavNode::WorkItemOutput(wi_id.clone()))
                 }
-                Some(RenameOutputSource::OutputsList) => Some(TreeNavNode::OutputFile(rel.clone())),
-                Some(RenameOutputSource::PreviewBar) | None => None,
-            };
+                RenameOutputSource::OutputsList => Some(TreeNavNode::OutputFile(rel_path.clone())),
+                RenameOutputSource::PreviewBar => None,
+            },
+            ActiveRenameTarget::Asset {
+                rel_path,
+                from_preview,
+            } => {
+                if *from_preview {
+                    None
+                } else {
+                    Some(TreeNavNode::AssetFile(rel_path.clone()))
+                }
+            }
+            ActiveRenameTarget::Folder { section, folder_id } => Some(match section {
+                TreeSectionKind::Assets => TreeNavNode::AssetFolder(folder_id.clone()),
+                TreeSectionKind::Outputs => TreeNavNode::OutputFolder(folder_id.clone()),
+            }),
         }
-        None
     }
 
     fn active_rename_input_key(&self) -> Option<String> {
-        if let Some(id) = &self.renaming_work_item_id {
-            let handle = self.active_project.as_ref()?;
-            let idx = handle.project.work_items.iter().position(|w| w.id == *id)?;
-            return Some(format!("tree-wi-rename-input-{idx}"));
-        }
-        let rel = self.renaming_output_rel_path.as_deref()?;
-        match self.renaming_output_source.as_ref()? {
-            RenameOutputSource::WorkItemRow(wi_id) => {
+        match self.active_rename.as_ref()? {
+            ActiveRenameTarget::WorkItem(id) => {
                 let handle = self.active_project.as_ref()?;
-                let idx = handle
-                    .project
-                    .work_items
-                    .iter()
-                    .position(|w| w.id == *wi_id)?;
-                Some(format!("tree-wi-{idx}-output-rename-input"))
+                let idx = handle.project.work_items.iter().position(|w| w.id == *id)?;
+                Some(format!("tree-wi-rename-input-{idx}"))
             }
-            RenameOutputSource::OutputsList => {
-                let handle = self.active_project.as_ref()?;
-                let mut seen = std::collections::BTreeSet::new();
-                let mut out_idx = 0usize;
-                for rec in &handle.project.output_history {
-                    if seen.insert(rec.path.as_str()) {
-                        if rec.path == rel {
-                            return Some(format!("tree-output-rename-input-{out_idx}"));
-                        }
-                        out_idx += 1;
-                    }
+            ActiveRenameTarget::Output {
+                rel_path, source, ..
+            } => match source {
+                RenameOutputSource::WorkItemRow(wi_id) => {
+                    let handle = self.active_project.as_ref()?;
+                    let idx = handle
+                        .project
+                        .work_items
+                        .iter()
+                        .position(|w| w.id == *wi_id)?;
+                    Some(format!("tree-wi-{idx}-output-rename-input"))
                 }
-                for path in &self.project_files.outputs {
-                    if seen.insert(path.as_str()) {
-                        if path == rel {
-                            return Some(format!("tree-output-rename-input-{out_idx}"));
-                        }
-                        out_idx += 1;
-                    }
+                RenameOutputSource::OutputsList => {
+                    let key = self.output_key_for_path(rel_path);
+                    Some(format!("tree-output-rename-input-{key}"))
                 }
-                None
+                RenameOutputSource::PreviewBar => Some("preview-rename-input".to_owned()),
+            },
+            ActiveRenameTarget::Asset {
+                rel_path,
+                from_preview,
+            } => {
+                if *from_preview {
+                    Some("preview-rename-input".to_owned())
+                } else {
+                    Some(format!("tree-asset-rename-input-{rel_path}"))
+                }
             }
-            RenameOutputSource::PreviewBar => Some("preview-rename-input".to_owned()),
+            ActiveRenameTarget::Folder { section, folder_id } => {
+                let prefix = match section {
+                    TreeSectionKind::Assets => "tree-asset-folder-rename-input",
+                    TreeSectionKind::Outputs => "tree-output-folder-rename-input",
+                };
+                Some(format!("{prefix}-{folder_id}"))
+            }
         }
     }
 
@@ -1513,47 +1988,17 @@ impl State {
 
     pub(crate) fn begin_rename_work_item(&mut self, id: String) {
         self.context_menu = None;
-        self.renaming_output_rel_path = None;
-        self.renaming_output_source = None;
         if let Some(handle) = &self.active_project
             && let Some(item) = handle.project.work_items.iter().find(|w| w.id == id)
         {
             self.rename_edit = TextEdit::new(&item.name);
-            self.renaming_work_item_id = Some(id);
+            self.active_rename = Some(ActiveRenameTarget::WorkItem(id));
         }
     }
 
     pub(crate) fn begin_rename_work_item_tx(&mut self, id: String, tx: &mut Tx) {
         self.begin_rename_work_item(id);
         self.focus_active_rename_input(tx);
-    }
-
-    pub(crate) fn commit_rename_work_item(&mut self) {
-        let Some(id) = self.renaming_work_item_id.take() else {
-            return;
-        };
-        let new_name = self.rename_edit.text.trim().to_owned();
-        if new_name.is_empty() {
-            return;
-        }
-        if let Some(handle) = self.active_project.as_mut() {
-            if let Some(conflict) = handle.project.check_work_item_name_conflict(&id, &new_name) {
-                self.notice_modal = Some(("Naming Conflict".to_owned(), conflict.clone()));
-                self.status_text = conflict;
-                return;
-            }
-            if let Some(item) = handle.project.work_items.iter_mut().find(|w| w.id == id) {
-                item.name = new_name.clone();
-                self.status_text = format!("Renamed work item to '{new_name}'");
-                self.sync_json_editor_from_selection();
-                self.mark_project_dirty();
-                self.spawn_save_project();
-            }
-        }
-    }
-
-    pub(crate) fn cancel_rename_work_item(&mut self) {
-        self.renaming_work_item_id = None;
     }
 
     #[cfg(test)]
@@ -1567,15 +2012,22 @@ impl State {
         source: RenameOutputSource,
     ) {
         self.context_menu = None;
-        self.renaming_work_item_id = None;
-        let stem_or_name = Path::new(&rel_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&rel_path)
-            .to_owned();
-        self.rename_output_edit = TextEdit::new(&stem_or_name);
-        self.renaming_output_rel_path = Some(rel_path);
-        self.renaming_output_source = Some(source);
+        let (rec_id, initial_name) = self
+            .active_project
+            .as_ref()
+            .map(|h| {
+                let rec = h.project.output_record_by_path(&rel_path);
+                let id = rec.map(|r| r.id.clone());
+                let name = h.project.output_display_name_for_path(&rel_path);
+                (id, name)
+            })
+            .unwrap_or_else(|| (None, rel_path.clone()));
+        self.rename_edit = TextEdit::new(&initial_name);
+        self.active_rename = Some(ActiveRenameTarget::Output {
+            output_record_id: rec_id,
+            rel_path,
+            source,
+        });
     }
 
     pub(crate) fn begin_rename_output_from_tx(
@@ -1586,6 +2038,199 @@ impl State {
     ) {
         self.begin_rename_output_from(rel_path, source);
         self.focus_active_rename_input(tx);
+    }
+
+    pub(crate) fn begin_rename_asset(&mut self, rel_path: String, from_preview: bool) {
+        self.context_menu = None;
+        let initial = self
+            .active_project
+            .as_ref()
+            .map(|h| h.project.asset_display_name(&rel_path))
+            .unwrap_or_else(|| rel_path.clone());
+        self.rename_edit = TextEdit::new(&initial);
+        self.active_rename = Some(ActiveRenameTarget::Asset {
+            rel_path,
+            from_preview,
+        });
+    }
+
+    pub(crate) fn begin_rename_asset_tx(
+        &mut self,
+        rel_path: String,
+        from_preview: bool,
+        tx: &mut Tx,
+    ) {
+        self.begin_rename_asset(rel_path, from_preview);
+        self.focus_active_rename_input(tx);
+    }
+
+    pub(crate) fn begin_rename_folder(&mut self, section: TreeSectionKind, folder_id: String) {
+        self.context_menu = None;
+        if let Some(handle) = &self.active_project
+            && let Some(folder) = handle.project.section_tree(section).folder(&folder_id)
+        {
+            self.rename_edit = TextEdit::new(&folder.name);
+            self.active_rename = Some(ActiveRenameTarget::Folder { section, folder_id });
+        }
+    }
+
+    pub(crate) fn begin_rename_folder_tx(
+        &mut self,
+        section: TreeSectionKind,
+        folder_id: String,
+        tx: &mut Tx,
+    ) {
+        self.begin_rename_folder(section, folder_id);
+        self.focus_active_rename_input(tx);
+    }
+
+    pub(crate) fn begin_rename_focused_tree_node_tx(&mut self, tx: &mut Tx) -> bool {
+        let Some(node) = self.current_tree_nav_node() else {
+            return false;
+        };
+        match node {
+            TreeNavNode::WorkItemHeader(id) => {
+                self.begin_rename_work_item_tx(id, tx);
+                true
+            }
+            TreeNavNode::WorkItemOutput(wi_id) => {
+                if let Some(rel) = self.active_project.as_ref().and_then(|h| {
+                    h.project
+                        .latest_output_for_work_item(&wi_id)
+                        .map(|r| r.path.clone())
+                        .or_else(|| {
+                            h.project
+                                .work_items
+                                .iter()
+                                .find(|w| w.id == wi_id)
+                                .map(|w| w.output_path.clone())
+                        })
+                }) {
+                    self.begin_rename_output_from_tx(
+                        rel,
+                        RenameOutputSource::WorkItemRow(wi_id),
+                        tx,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            TreeNavNode::OutputFile(rel) => {
+                self.begin_rename_output_from_tx(rel, RenameOutputSource::OutputsList, tx);
+                true
+            }
+            TreeNavNode::AssetFile(rel) => {
+                self.begin_rename_asset_tx(rel, false, tx);
+                true
+            }
+            TreeNavNode::AssetFolder(fid) => {
+                self.begin_rename_folder_tx(TreeSectionKind::Assets, fid, tx);
+                true
+            }
+            TreeNavNode::OutputFolder(fid) => {
+                self.begin_rename_folder_tx(TreeSectionKind::Outputs, fid, tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn commit_active_rename(&mut self) {
+        let Some(target) = self.active_rename.take() else {
+            return;
+        };
+        let requested = self.rename_edit.text.trim().to_owned();
+        if requested.is_empty() {
+            return;
+        }
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        match target {
+            ActiveRenameTarget::WorkItem(id) => {
+                if let Some(conflict) = handle
+                    .project
+                    .check_work_item_name_conflict(&id, &requested)
+                {
+                    self.notice_modal = Some(("Naming Conflict".to_owned(), conflict.clone()));
+                    self.status_text = conflict;
+                    return;
+                }
+                if let Some(item) = handle.project.work_items.iter_mut().find(|w| w.id == id) {
+                    item.name = requested.clone();
+                    self.status_text = format!("Renamed work item to '{requested}'");
+                    self.sync_json_editor_from_selection();
+                    self.mark_project_dirty();
+                    self.spawn_save_project();
+                }
+            }
+            ActiveRenameTarget::Output {
+                output_record_id,
+                rel_path,
+                ..
+            } => match handle.project.rename_output_display_name(
+                output_record_id.as_deref(),
+                &rel_path,
+                &requested,
+            ) {
+                Ok(saved) => {
+                    self.status_text = format!("Renamed output to '{saved}'");
+                    self.mark_project_dirty();
+                    self.spawn_save_project();
+                }
+                Err(err) => {
+                    self.notice_modal = Some(("Naming Error".to_owned(), err.clone()));
+                    self.status_text = format!("Rename output failed: {err}");
+                }
+            },
+            ActiveRenameTarget::Asset { rel_path, .. } => {
+                match handle
+                    .project
+                    .rename_asset_display_name(&rel_path, &requested)
+                {
+                    Ok(saved) => {
+                        self.status_text = format!("Renamed asset to '{saved}'");
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                    }
+                    Err(err) => {
+                        self.notice_modal = Some(("Naming Error".to_owned(), err.clone()));
+                        self.status_text = format!("Rename asset failed: {err}");
+                    }
+                }
+            }
+            ActiveRenameTarget::Folder { section, folder_id } => {
+                match handle
+                    .project
+                    .section_tree_mut(section)
+                    .rename_folder(&folder_id, &requested)
+                {
+                    Ok(saved) => {
+                        self.status_text = format!("Renamed folder to '{saved}'");
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                    }
+                    Err(err) => {
+                        self.notice_modal = Some(("Naming Conflict".to_owned(), err.clone()));
+                        self.status_text = format!("Rename folder failed: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn commit_rename_work_item(&mut self) {
+        self.commit_active_rename();
+    }
+
+    pub(crate) fn cancel_rename_work_item(&mut self) {
+        self.cancel_active_rename();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_rename_output(&mut self) {
+        self.commit_active_rename();
     }
 
     pub(crate) fn handle_rename_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1625,83 +2270,6 @@ impl State {
             }
             _ => false,
         }
-    }
-
-    pub(crate) fn commit_rename_output(&mut self) {
-        let Some(old_rel) = self.renaming_output_rel_path.take() else {
-            return;
-        };
-        self.renaming_output_source = None;
-        let requested = self.rename_output_edit.text.trim().to_owned();
-        if requested.is_empty() {
-            return;
-        }
-        // Release active media player handle before renaming on disk (required on Windows).
-        let was_previewing_media = self.media_player_path.as_deref() == Some(old_rel.as_str());
-        if was_previewing_media {
-            self.clear_media_preview();
-        }
-        let Some(handle) = self.active_project.as_mut() else {
-            return;
-        };
-        let root = handle.root.clone();
-        match handle
-            .project
-            .rename_output_file(&root, &old_rel, &requested)
-        {
-            Ok((old_path, new_path)) => {
-                if old_path == new_path {
-                    if was_previewing_media {
-                        self.spawn_load_preview(old_path);
-                    }
-                    return;
-                }
-                let old_abs = root.join(&old_path);
-                self.preview_image_lru.retain(|e| e.abs_path != old_abs);
-                if self.tree_selection == TreeSelection::OutputFile(old_path.clone()) {
-                    self.tree_selection = TreeSelection::OutputFile(new_path.clone());
-                }
-                if self.pending_preview_path.as_deref() == Some(old_path.as_str()) {
-                    self.pending_preview_path = Some(new_path.clone());
-                }
-                let mut reload_renamed_media = was_previewing_media;
-                match &mut self.preview {
-                    PreviewContent::Image { rel_path, .. } | PreviewContent::Missing(rel_path)
-                        if *rel_path == old_path =>
-                    {
-                        *rel_path = new_path.clone();
-                    }
-                    PreviewContent::Video { rel_path, .. }
-                    | PreviewContent::Audio { rel_path, .. }
-                        if *rel_path == old_path =>
-                    {
-                        *rel_path = new_path.clone();
-                        reload_renamed_media = true;
-                    }
-                    _ => {}
-                }
-                if reload_renamed_media {
-                    self.spawn_load_preview(new_path.clone());
-                }
-                self.status_text = format!("Renamed output to {new_path}");
-                self.sync_json_editor_from_selection();
-                self.mark_project_dirty();
-                self.spawn_save_project();
-                self.spawn_scan_project_files();
-            }
-            Err(err) => {
-                if was_previewing_media {
-                    self.spawn_load_preview(old_rel);
-                }
-                self.notice_modal = Some(("Naming Conflict".to_owned(), err.clone()));
-                self.status_text = format!("Rename output failed: {err}");
-            }
-        }
-    }
-
-    pub(crate) fn cancel_rename_output(&mut self) {
-        self.renaming_output_rel_path = None;
-        self.renaming_output_source = None;
     }
 
     pub(crate) fn show_work_item_report(&mut self, work_item_id: &str) {
@@ -2098,12 +2666,46 @@ impl State {
             "toggle-assets-section".to_owned(),
         ));
         if !self.assets_collapsed {
-            for (idx, rel) in self.project_files.assets.iter().enumerate() {
-                out.push((
-                    TreeNavNode::AssetFile(rel.clone()),
-                    format!("tree-asset-{idx}"),
-                ));
+            let eff_assets = handle
+                .project
+                .assets_tree
+                .effective_children(&self.project_files.assets, false);
+            fn push_asset_nodes(
+                tree: &project::SectionTree,
+                eff: &std::collections::BTreeMap<String, Vec<OrganizedEntry>>,
+                container_key: &str,
+                out: &mut Vec<(TreeNavNode, String)>,
+            ) {
+                let Some(entries) = eff.get(container_key) else {
+                    return;
+                };
+                for entry in entries {
+                    match entry {
+                        OrganizedEntry::Folder { id } => {
+                            out.push((
+                                TreeNavNode::AssetFolder(id.clone()),
+                                format!("tree-asset-folder-{id}"),
+                            ));
+                            let collapsed = tree.folder(id).is_some_and(|f| f.collapsed);
+                            if !collapsed {
+                                push_asset_nodes(tree, eff, id, out);
+                            }
+                        }
+                        OrganizedEntry::Item { key } => {
+                            out.push((
+                                TreeNavNode::AssetFile(key.clone()),
+                                format!("tree-asset-{key}"),
+                            ));
+                        }
+                    }
+                }
             }
+            push_asset_nodes(
+                &handle.project.assets_tree,
+                &eff_assets,
+                SECTION_ROOT_KEY,
+                &mut out,
+            );
         }
 
         out.push((
@@ -2111,26 +2713,51 @@ impl State {
             "toggle-outputs-section".to_owned(),
         ));
         if !self.outputs_collapsed {
-            let mut seen_out_paths = std::collections::BTreeSet::new();
-            let mut out_idx = 0usize;
-            for rec in &handle.project.output_history {
-                if seen_out_paths.insert(rec.path.clone()) {
-                    out.push((
-                        TreeNavNode::OutputFile(rec.path.clone()),
-                        format!("tree-output-{out_idx}"),
-                    ));
-                    out_idx += 1;
+            let (out_keys, out_map) = self.output_catalog();
+            let eff_outputs = handle
+                .project
+                .outputs_tree
+                .effective_children(&out_keys, true);
+            fn push_output_nodes(
+                tree: &project::SectionTree,
+                eff: &std::collections::BTreeMap<String, Vec<OrganizedEntry>>,
+                out_map: &OutputCatalogMap,
+                container_key: &str,
+                out: &mut Vec<(TreeNavNode, String)>,
+            ) {
+                let Some(entries) = eff.get(container_key) else {
+                    return;
+                };
+                for entry in entries {
+                    match entry {
+                        OrganizedEntry::Folder { id } => {
+                            out.push((
+                                TreeNavNode::OutputFolder(id.clone()),
+                                format!("tree-output-folder-{id}"),
+                            ));
+                            let collapsed = tree.folder(id).is_some_and(|f| f.collapsed);
+                            if !collapsed {
+                                push_output_nodes(tree, eff, out_map, id, out);
+                            }
+                        }
+                        OrganizedEntry::Item { key } => {
+                            if let Some((rel, _, _, _)) = out_map.get(key) {
+                                out.push((
+                                    TreeNavNode::OutputFile(rel.clone()),
+                                    format!("tree-output-{key}"),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
-            for rel in &self.project_files.outputs {
-                if seen_out_paths.insert(rel.clone()) {
-                    out.push((
-                        TreeNavNode::OutputFile(rel.clone()),
-                        format!("tree-output-{out_idx}"),
-                    ));
-                    out_idx += 1;
-                }
-            }
+            push_output_nodes(
+                &handle.project.outputs_tree,
+                &eff_outputs,
+                &out_map,
+                SECTION_ROOT_KEY,
+                &mut out,
+            );
         }
 
         out
@@ -2156,7 +2783,17 @@ impl State {
                 Some(self.expanded_audio_prompt_sections.contains(id))
             }
             TreeNavNode::AssetsSection => Some(!self.assets_collapsed),
+            TreeNavNode::AssetFolder(id) => self
+                .active_project
+                .as_ref()
+                .and_then(|h| h.project.assets_tree.folder(id))
+                .map(|f| !f.collapsed),
             TreeNavNode::OutputsSection => Some(!self.outputs_collapsed),
+            TreeNavNode::OutputFolder(id) => self
+                .active_project
+                .as_ref()
+                .and_then(|h| h.project.outputs_tree.folder(id))
+                .map(|f| !f.collapsed),
             _ => None,
         }
     }
@@ -2193,7 +2830,21 @@ impl State {
                 }
             }
             TreeNavNode::AssetsSection => self.assets_collapsed = !expanded,
+            TreeNavNode::AssetFolder(id) => {
+                if let Some(h) = self.active_project.as_mut()
+                    && h.project.assets_tree.set_folder_collapsed(id, !expanded)
+                {
+                    self.mark_project_dirty();
+                }
+            }
             TreeNavNode::OutputsSection => self.outputs_collapsed = !expanded,
+            TreeNavNode::OutputFolder(id) => {
+                if let Some(h) = self.active_project.as_mut()
+                    && h.project.outputs_tree.set_folder_collapsed(id, !expanded)
+                {
+                    self.mark_project_dirty();
+                }
+            }
             _ => {}
         }
     }
@@ -2267,7 +2918,7 @@ impl State {
                 self.select_tree_node(TreeSelection::PromptFile(rel));
             }
             TreeNavNode::AssetFile(rel) => {
-                self.select_tree_node_with_nav(TreeSelection::OutputFile(rel), node);
+                self.select_tree_node_with_nav(TreeSelection::AssetFile(rel), node);
             }
             TreeNavNode::OutputFile(rel) => {
                 self.select_tree_node_with_nav(TreeSelection::OutputFile(rel), node);
@@ -2307,7 +2958,9 @@ impl State {
             | TreeNavNode::WorkItemAudioSection(_)
             | TreeNavNode::WorkItemAudioPromptExpansion(_)
             | TreeNavNode::AssetsSection
-            | TreeNavNode::OutputsSection => {
+            | TreeNavNode::AssetFolder(_)
+            | TreeNavNode::OutputsSection
+            | TreeNavNode::OutputFolder(_) => {
                 self.open_dropdown = None;
                 self.context_menu = None;
                 self.cancel_active_rename();
@@ -2326,6 +2979,51 @@ impl State {
             || ev.mods.ctrl
             || ev.mods.alt
         {
+            return false;
+        }
+        // Shift+Up / Shift+Down reorders the focused Asset, Output, or Folder among its siblings.
+        if ev.mods.shift && matches!(ev.key, Key::Up | Key::Down) && !self.is_renaming() {
+            let delta: isize = if ev.key == Key::Up { -1 } else { 1 };
+            let reorder_target = self.current_tree_nav_node().and_then(|node| match node {
+                TreeNavNode::AssetFile(rel) => Some((
+                    TreeSectionKind::Assets,
+                    OrganizedEntry::Item { key: rel },
+                    TreeNavNode::AssetFile(String::new()),
+                )),
+                TreeNavNode::AssetFolder(id) => Some((
+                    TreeSectionKind::Assets,
+                    OrganizedEntry::Folder { id: id.clone() },
+                    TreeNavNode::AssetFolder(id),
+                )),
+                TreeNavNode::OutputFile(rel) => {
+                    let key = self.output_key_for_path(&rel);
+                    Some((
+                        TreeSectionKind::Outputs,
+                        OrganizedEntry::Item { key },
+                        TreeNavNode::OutputFile(rel),
+                    ))
+                }
+                TreeNavNode::OutputFolder(id) => Some((
+                    TreeSectionKind::Outputs,
+                    OrganizedEntry::Folder { id: id.clone() },
+                    TreeNavNode::OutputFolder(id),
+                )),
+                _ => None,
+            });
+            if let Some((section, entry, _)) = reorder_target {
+                let focus_node = self.current_tree_nav_node();
+                self.reorder_section_entry(section, entry, delta);
+                if let Some(node) = focus_node
+                    && let Some((_, key)) = self
+                        .visible_tree_nodes()
+                        .into_iter()
+                        .find(|(n, _)| *n == node)
+                {
+                    tx.scroll_into_view(key.clone());
+                    tx.focus_when_shown(key, false);
+                }
+                return true;
+            }
             return false;
         }
         if !matches!(
@@ -2401,8 +3099,9 @@ impl State {
                         tx.focus_when_shown(cur_key, false);
                     }
                     Some(true) => {
+                        let proj = self.active_project.as_ref().map(|h| &h.project);
                         if let Some((next_node, next_key)) = visible.get(idx + 1).cloned()
-                            && next_node.parent().as_ref() == Some(&cur_node)
+                            && next_node.parent_in_project(proj).as_ref() == Some(&cur_node)
                         {
                             self.activate_tree_nav_node(next_node);
                             tx.scroll_into_view(next_key.clone());
@@ -2422,12 +3121,13 @@ impl State {
                     return true;
                 };
                 let (cur_node, cur_key) = visible[idx].clone();
+                let proj = self.active_project.as_ref().map(|h| &h.project);
                 if self.is_tree_node_expanded(&cur_node) == Some(true) {
                     self.set_tree_node_expanded(&cur_node, false);
                     self.tree_nav_focus = Some(cur_node);
                     tx.scroll_into_view(cur_key.clone());
                     tx.focus_when_shown(cur_key, false);
-                } else if let Some(parent) = cur_node.parent()
+                } else if let Some(parent) = cur_node.parent_in_project(proj)
                     && let Some((_, parent_key)) = visible.iter().find(|(n, _)| *n == parent)
                 {
                     let parent_key = parent_key.clone();
@@ -2715,28 +3415,19 @@ impl State {
             return;
         };
         let new_id = handle.project.next_work_item_id("wi");
-        let base_name = src.name.trim().to_owned();
-        let mut copy_name = format!("{base_name} (copy)");
-        let mut suffix = 2u32;
-        while handle
+        let copy_name = handle.project.next_unique_copy_name(&src.name);
+        let ext = Path::new(&src.output_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| src.kind.default_output_ext())
+            .to_owned();
+        let out_path = handle
             .project
-            .work_items
-            .iter()
-            .any(|w| w.name == copy_name)
-        {
-            copy_name = format!("{base_name} (copy {suffix})");
-            suffix += 1;
-        }
-        let out_dir = handle.project.output_dir.trim_end_matches('/');
-        let ext = if src.output_path.ends_with(".mp4") {
-            "mp4"
-        } else {
-            "png"
-        };
-        let slug = project::sanitize_name_for_output(&copy_name, &new_id);
+            .next_uuid_output_path(Some(&handle.root), &ext);
         let mut copy = src;
         copy.name = copy_name;
-        copy.output_path = format!("{out_dir}/{slug}.{ext}");
+        copy.output_path = out_path;
         copy.id = new_id.clone();
         handle.project.work_items.insert(idx + 1, copy);
         self.expanded_items.insert(new_id.clone());
@@ -2844,8 +3535,11 @@ impl State {
             self.expanded_audio_prompt_sections.remove(id);
             self.work_item_states.remove(id);
             self.work_item_reports.remove(id);
-            if self.renaming_work_item_id.as_deref() == Some(id.as_str()) {
-                self.renaming_work_item_id = None;
+            if matches!(
+                &self.active_rename,
+                Some(ActiveRenameTarget::WorkItem(rid)) if rid == id
+            ) {
+                self.cancel_active_rename();
             }
             if self.tree_selection.work_item_id() == Some(id.as_str()) {
                 self.select_tree_node(TreeSelection::SystemConfig);

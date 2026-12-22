@@ -471,7 +471,8 @@ pub fn plan_variations_with_history(
     for (idx, &seed) in seeds.iter().enumerate() {
         let mut var_step = base_step.clone();
         var_step.item.id = format!("{}::var-{}", base_step.item.id, idx + 1);
-        var_step.item.name = format!("{} (seed {seed})", base_step.item.name);
+        var_step.item.name =
+            crate::project::strip_auto_name_suffixes(&base_step.item.name).to_owned();
         var_step.item.tuning.seed = seed;
         if var_step.item.kind == crate::project::WorkItemKind::VideoGenerate
             && var_step.item.audio.enabled

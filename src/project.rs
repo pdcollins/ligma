@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PROJECT_FILE: &str = "project.json";
-pub const PROJECT_SCHEMA_VERSION: u32 = 5;
+pub const PROJECT_SCHEMA_VERSION: u32 = 6;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -374,6 +374,14 @@ impl WorkItemKind {
             WorkItemKind::VideoGenerate => "VID",
             WorkItemKind::AudioGenerate => "AUD",
             WorkItemKind::VideoConcat => "CAT",
+        }
+    }
+
+    pub fn default_output_ext(self) -> &'static str {
+        match self {
+            WorkItemKind::ImageGenerate => "png",
+            WorkItemKind::AudioGenerate => "wav",
+            WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat => "mp4",
         }
     }
 }
@@ -2143,6 +2151,104 @@ pub fn is_uuid_v4_str(s: &str) -> bool {
     true
 }
 
+/// Strips trailing auto-generated naming suffixes (`(copy)`, `(copy N)`, `(restored)`,
+/// `(restored N)`, `(seed N)`, `· seed N`) so duplicating, restoring, or running variations
+/// never stacks suffixes like `Image 1 (seed 123) (seed 456)` or `Image 1 (copy) (copy)`.
+pub fn strip_auto_name_suffixes(name: &str) -> &str {
+    let original = name.trim();
+    let mut cur = original;
+    loop {
+        let trimmed = cur.trim_end();
+        let next = if let Some(head) = trimmed.strip_suffix(" (copy)") {
+            Some(head)
+        } else if let Some(head) = trimmed.strip_suffix(" (restored)") {
+            Some(head)
+        } else if let Some(inner) = trimmed.strip_suffix(')') {
+            if let Some((head, num)) = inner.rsplit_once(" (copy ")
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                Some(head)
+            } else if let Some((head, num)) = inner.rsplit_once(" (restored ")
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                Some(head)
+            } else if let Some((head, num)) = inner.rsplit_once(" (seed ")
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                Some(head)
+            } else {
+                None
+            }
+        } else if let Some((head, num)) = trimmed.rsplit_once(" · seed ")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            Some(head)
+        } else {
+            None
+        };
+        match next.map(str::trim_end) {
+            Some(stripped) if !stripped.is_empty() && stripped.len() < cur.len() => {
+                cur = stripped;
+            }
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// Derives a safe default export filename from a user-facing `display_name` while preserving
+/// the extension from `fallback_rel_path` (unless already present on `display_name`).
+pub fn sanitize_export_filename(display_name: &str, fallback_rel_path: &str) -> String {
+    let fallback_leaf = Path::new(fallback_rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.png");
+    let orig_ext = Path::new(fallback_leaf)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+
+    let mut clean = String::new();
+    let mut prev_space = false;
+    for ch in display_name.trim().chars() {
+        if matches!(
+            ch,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+        ) || ch.is_control()
+        {
+            if !clean.is_empty() && !prev_space {
+                clean.push('-');
+                prev_space = true;
+            }
+        } else if ch.is_whitespace() {
+            if !clean.is_empty() && !prev_space {
+                clean.push(' ');
+                prev_space = true;
+            }
+        } else {
+            clean.push(ch);
+            prev_space = false;
+        }
+    }
+    let clean = clean.trim_matches(|c: char| c == '.' || c == '-' || c.is_whitespace());
+    if clean.is_empty() {
+        return fallback_leaf.to_owned();
+    }
+    if orig_ext.is_empty() {
+        return clean.to_owned();
+    }
+    let lower_suffix = format!(".{}", orig_ext.to_ascii_lowercase());
+    if clean.to_ascii_lowercase().ends_with(&lower_suffix) {
+        clean.to_owned()
+    } else {
+        format!("{clean}.{orig_ext}")
+    }
+}
+
 /// Computes the project-relative output path for a seed variation of `base_output_path`.
 /// - When the base output filename stem is already a UUID (default auto-generated path),
 ///   allocates a fresh UUID filename so the variation keeps UUID naming.
@@ -2212,6 +2318,11 @@ pub struct OutputRecord {
     pub id: String,
     pub work_item_id: String,
     pub work_item_name: String,
+    /// User-editable display label shown in the Outputs list, Work Item Output row,
+    /// Preview header, References, and Export filename suggestions. Decoupled from the
+    /// immutable provenance `work_item_name` and on-disk `path`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     pub path: String,
     pub created_unix_secs: u64,
     pub size_bytes: u64,
@@ -2234,6 +2345,32 @@ impl OutputRecord {
                 .chain(self.work_item_snapshot.audio.inputs.iter())
                 .any(|inp| matches!(inp, WorkInput::WorkItemOutput { .. }))
     }
+
+    /// Computes a clean fallback display name for legacy v5 `OutputRecord`s that have an empty
+    /// `display_name`. Uses a custom (non-UUID) filename stem when the user previously renamed
+    /// the file on disk; otherwise uses `work_item_name`.
+    pub fn effective_display_name(&self) -> String {
+        let trimmed = self.display_name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        let stem = Path::new(&self.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !stem.is_empty() && !is_uuid_v4_str(stem) {
+            return stem.to_owned();
+        }
+        let wi_name = self.work_item_name.trim();
+        if !wi_name.is_empty() {
+            return wi_name.to_owned();
+        }
+        Path::new(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&self.path)
+            .to_owned()
+    }
 }
 
 impl Default for OutputRecord {
@@ -2242,6 +2379,7 @@ impl Default for OutputRecord {
             id: new_uuid_v4(),
             work_item_id: String::new(),
             work_item_name: String::new(),
+            display_name: String::new(),
             path: String::new(),
             created_unix_secs: 0,
             size_bytes: 0,
@@ -2250,6 +2388,694 @@ impl Default for OutputRecord {
             system_snapshot: None,
             provenance_blobs: Vec::new(),
         }
+    }
+}
+
+/// Identifies which organizable workspace section a virtual folder or entry belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeSectionKind {
+    Assets,
+    Outputs,
+}
+
+impl TreeSectionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            TreeSectionKind::Assets => "Assets",
+            TreeSectionKind::Outputs => "Outputs",
+        }
+    }
+}
+
+pub const SECTION_ROOT_KEY: &str = "";
+
+/// A virtual folder inside either the Assets or Outputs section of a project.
+/// Stored purely in `project.json` so moving/renaming never breaks references or file locks
+/// and empty folders survive `.ligma-bundle` export/import.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VirtualFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+impl Default for VirtualFolder {
+    fn default() -> Self {
+        Self {
+            id: new_uuid_v4(),
+            name: "New Folder".to_owned(),
+            collapsed: false,
+        }
+    }
+}
+
+/// An ordered child entry inside a virtual folder or section root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OrganizedEntry {
+    Folder {
+        id: String,
+    },
+    /// For Assets: project-relative path (e.g. `"assets/cat.png"`).
+    /// For Outputs: `OutputRecord::id` (UUID) when tracked, or relative path fallback for untracked files.
+    Item {
+        key: String,
+    },
+}
+
+/// Stores recursive virtual folders, custom sibling order, and display-name overrides
+/// for one workspace section (`assets_tree` or `outputs_tree`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SectionTree {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<VirtualFolder>,
+    /// Single source of truth for both folder nesting and custom sibling order.
+    /// Key `""` (`SECTION_ROOT_KEY`) = section root; key `<folder_id>` = children of that folder.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub children: BTreeMap<String, Vec<OrganizedEntry>>,
+    /// Optional user display names keyed by item key (used for Assets and untracked outputs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub display_names: BTreeMap<String, String>,
+}
+
+impl SectionTree {
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty() && self.children.is_empty() && self.display_names.is_empty()
+    }
+
+    pub fn folder(&self, id: &str) -> Option<&VirtualFolder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
+
+    pub fn folder_mut(&mut self, id: &str) -> Option<&mut VirtualFolder> {
+        self.folders.iter_mut().find(|f| f.id == id)
+    }
+
+    /// Returns `Some(parent_folder_id)` if `entry` is currently nested inside a folder,
+    /// or `None` if it is at the section root (or not present).
+    pub fn parent_of_entry(&self, entry: &OrganizedEntry) -> Option<String> {
+        for (parent_key, list) in &self.children {
+            if list.contains(entry) {
+                return if parent_key.is_empty() {
+                    None
+                } else {
+                    Some(parent_key.clone())
+                };
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if `candidate_descendant` equals `ancestor_id` or is nested inside it.
+    pub fn is_same_or_descendant(&self, ancestor_id: &str, candidate_descendant: &str) -> bool {
+        if ancestor_id == candidate_descendant {
+            return true;
+        }
+        let mut stack = vec![ancestor_id.to_owned()];
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(entries) = self.children.get(&cur) {
+                for entry in entries {
+                    if let OrganizedEntry::Folder { id } = entry {
+                        if id == candidate_descendant {
+                            return true;
+                        }
+                        stack.push(id.clone());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn has_subfolders(&self, folder_id: &str) -> bool {
+        self.children.get(folder_id).is_some_and(|list| {
+            list.iter()
+                .any(|e| matches!(e, OrganizedEntry::Folder { .. }))
+        })
+    }
+
+    fn unique_folder_name_in_parent(&self, parent_key: &str, base_name: &str) -> String {
+        let trimmed = base_name.trim();
+        let base = if trimmed.is_empty() {
+            "New Folder"
+        } else {
+            trimmed
+        };
+        let sibling_names: HashSet<String> = self
+            .children
+            .get(parent_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| match e {
+                OrganizedEntry::Folder { id } => {
+                    self.folder(id).map(|f| f.name.to_ascii_lowercase())
+                }
+                OrganizedEntry::Item { .. } => None,
+            })
+            .collect();
+        if !sibling_names.contains(&base.to_ascii_lowercase()) {
+            return base.to_owned();
+        }
+        for n in 2..100_000 {
+            let candidate = format!("{base} {n}");
+            if !sibling_names.contains(&candidate.to_ascii_lowercase()) {
+                return candidate;
+            }
+        }
+        format!("{base} {}", &new_uuid_v4()[..6])
+    }
+
+    /// Creates a new folder under `parent_id` (`None` = section root), inserts it at the top
+    /// of its parent's child list (after any existing folders? or at index 0 — inserting at the
+    /// end of existing sibling folders puts folders cleanly grouped at the top when created!),
+    /// and returns its immutable UUID.
+    pub fn create_folder(&mut self, parent_id: Option<&str>, base_name: &str) -> String {
+        let parent_key = parent_id
+            .filter(|pid| self.folder(pid).is_some())
+            .unwrap_or(SECTION_ROOT_KEY)
+            .to_owned();
+        if !parent_key.is_empty()
+            && let Some(parent_folder) = self.folder_mut(&parent_key)
+        {
+            parent_folder.collapsed = false;
+        }
+        let name = self.unique_folder_name_in_parent(&parent_key, base_name);
+        let id = loop {
+            let cand = new_uuid_v4();
+            if self.folder(&cand).is_none() {
+                break cand;
+            }
+        };
+        self.folders.push(VirtualFolder {
+            id: id.clone(),
+            name,
+            collapsed: false,
+        });
+        let siblings = self.children.entry(parent_key).or_default();
+        // Place new folders right after any leading sibling folders so newly created folders
+        // are immediately visible at the top of the container without scrolling past 100 items.
+        let insert_pos = siblings
+            .iter()
+            .take_while(|e| matches!(e, OrganizedEntry::Folder { .. }))
+            .count();
+        siblings.insert(insert_pos, OrganizedEntry::Folder { id: id.clone() });
+        self.children.entry(id.clone()).or_default();
+        id
+    }
+
+    /// Renames `folder_id`, rejecting empty names or duplicate sibling folder names (case-insensitive).
+    pub fn rename_folder(&mut self, folder_id: &str, new_name: &str) -> Result<String, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Folder name cannot be empty.".to_owned());
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+            return Err("Folder name cannot contain path separators.".to_owned());
+        }
+        if self.folder(folder_id).is_none() {
+            return Err("Folder not found.".to_owned());
+        }
+        let parent_key = self
+            .parent_of_entry(&OrganizedEntry::Folder {
+                id: folder_id.to_owned(),
+            })
+            .unwrap_or_default();
+        let conflict = self
+            .children
+            .get(&parent_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| match e {
+                OrganizedEntry::Folder { id } if id != folder_id => self.folder(id),
+                _ => None,
+            })
+            .any(|f| f.name.eq_ignore_ascii_case(trimmed));
+        if conflict {
+            return Err(format!(
+                "A folder named \"{trimmed}\" already exists in this location."
+            ));
+        }
+        if let Some(f) = self.folder_mut(folder_id) {
+            f.name = trimmed.to_owned();
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    pub fn set_folder_collapsed(&mut self, folder_id: &str, collapsed: bool) -> bool {
+        if let Some(f) = self.folder_mut(folder_id)
+            && f.collapsed != collapsed
+        {
+            f.collapsed = collapsed;
+            return true;
+        }
+        false
+    }
+
+    /// Expands or collapses all folders in the section (or within `subtree_root`).
+    pub fn set_all_folders_collapsed(
+        &mut self,
+        subtree_root: Option<&str>,
+        collapsed: bool,
+    ) -> bool {
+        let mut target_ids: HashSet<String> = HashSet::new();
+        if let Some(root_id) = subtree_root {
+            let mut stack = vec![root_id.to_owned()];
+            while let Some(cur) = stack.pop() {
+                if !target_ids.insert(cur.clone()) {
+                    continue;
+                }
+                if let Some(entries) = self.children.get(&cur) {
+                    for e in entries {
+                        if let OrganizedEntry::Folder { id } = e {
+                            stack.push(id.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            for f in &self.folders {
+                target_ids.insert(f.id.clone());
+            }
+        }
+        let mut changed = false;
+        for f in &mut self.folders {
+            if target_ids.contains(&f.id) && f.collapsed != collapsed {
+                f.collapsed = collapsed;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Inserts an item key into `folder_id` (`None` = section root) if not already placed.
+    pub fn insert_item_in_folder(&mut self, key: String, folder_id: Option<&str>, at_top: bool) {
+        let entry = OrganizedEntry::Item { key };
+        // Remove any prior occurrence to guarantee uniqueness.
+        for list in self.children.values_mut() {
+            list.retain(|e| e != &entry);
+        }
+        let parent_key = folder_id
+            .filter(|fid| self.folder(fid).is_some())
+            .unwrap_or(SECTION_ROOT_KEY)
+            .to_owned();
+        if !parent_key.is_empty()
+            && let Some(f) = self.folder_mut(&parent_key)
+        {
+            f.collapsed = false;
+        }
+        let list = self.children.entry(parent_key).or_default();
+        if at_top {
+            let pos = list
+                .iter()
+                .take_while(|e| matches!(e, OrganizedEntry::Folder { .. }))
+                .count();
+            list.insert(pos, entry);
+        } else {
+            list.push(entry);
+        }
+    }
+
+    /// Removes an item key from the tree and clears any display-name override for it.
+    pub fn remove_item(&mut self, key: &str) {
+        let target = OrganizedEntry::Item {
+            key: key.to_owned(),
+        };
+        for list in self.children.values_mut() {
+            list.retain(|e| e != &target);
+        }
+        self.display_names.remove(key);
+    }
+
+    /// Moves `entry` into `target_parent` (`None` = section root) at `target_index`
+    /// (`None` = append to end). Rejects dropping a folder into itself or a descendant.
+    pub fn move_entry(
+        &mut self,
+        entry: OrganizedEntry,
+        target_parent: Option<&str>,
+        target_index: Option<usize>,
+    ) -> Result<(), String> {
+        let dest_key = match target_parent {
+            Some(pid) if !pid.is_empty() => {
+                if self.folder(pid).is_none() {
+                    return Err("Target folder no longer exists.".to_owned());
+                }
+                pid.to_owned()
+            }
+            _ => SECTION_ROOT_KEY.to_owned(),
+        };
+        if let OrganizedEntry::Folder { id: moving_id } = &entry {
+            if self.folder(moving_id).is_none() {
+                return Err("Folder no longer exists.".to_owned());
+            }
+            if !dest_key.is_empty() && self.is_same_or_descendant(moving_id, &dest_key) {
+                return Err("Cannot move a folder into itself or one of its subfolders.".to_owned());
+            }
+        }
+
+        // Remove from current parent, adjusting `target_index` if moving within the same container.
+        let mut adjusted_idx = target_index;
+        for (pk, list) in &mut self.children {
+            if let Some(old_pos) = list.iter().position(|e| e == &entry) {
+                list.remove(old_pos);
+                if pk == &dest_key
+                    && let Some(idx) = adjusted_idx
+                    && old_pos < idx
+                {
+                    adjusted_idx = Some(idx.saturating_sub(1));
+                }
+                break;
+            }
+        }
+
+        if !dest_key.is_empty()
+            && let Some(f) = self.folder_mut(&dest_key)
+        {
+            f.collapsed = false;
+        }
+        let dest_list = self.children.entry(dest_key).or_default();
+        let insert_at = adjusted_idx.unwrap_or(dest_list.len()).min(dest_list.len());
+        dest_list.insert(insert_at, entry);
+        Ok(())
+    }
+
+    /// Moves `entry` immediately before (`after == false`) or after (`after == true`) `anchor`
+    /// inside `anchor`'s parent container.
+    pub fn move_entry_relative(
+        &mut self,
+        entry: OrganizedEntry,
+        anchor: &OrganizedEntry,
+        after: bool,
+    ) -> Result<(), String> {
+        if &entry == anchor {
+            return Ok(());
+        }
+        let parent_key = self.parent_of_entry(anchor).unwrap_or_default();
+        let anchor_idx = self
+            .children
+            .get(&parent_key)
+            .and_then(|list| list.iter().position(|e| e == anchor))
+            .unwrap_or(0);
+        let desired_idx = if after { anchor_idx + 1 } else { anchor_idx };
+        let parent_opt = (!parent_key.is_empty()).then_some(parent_key.as_str());
+        self.move_entry(entry, parent_opt, Some(desired_idx))
+    }
+
+    /// Moves `entry` up (`delta < 0`) or down (`delta > 0`) by 1 slot within its parent container.
+    pub fn reorder_sibling(&mut self, entry: &OrganizedEntry, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let parent_key = self.parent_of_entry(entry).unwrap_or_default();
+        let Some(list) = self.children.get_mut(&parent_key) else {
+            return false;
+        };
+        let Some(pos) = list.iter().position(|e| e == entry) else {
+            return false;
+        };
+        let target = if delta < 0 {
+            pos.saturating_sub(delta.unsigned_abs())
+        } else {
+            (pos + delta as usize).min(list.len().saturating_sub(1))
+        };
+        if target == pos {
+            return false;
+        }
+        let moved = list.remove(pos);
+        list.insert(target, moved);
+        true
+    }
+
+    /// Recursively collects all descendant `Item` keys under `folder_id` in DFS order.
+    pub fn collect_descendant_items(&self, folder_id: &str) -> Vec<String> {
+        let mut items = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        fn walk(
+            tree: &SectionTree,
+            cur: &str,
+            visited: &mut HashSet<String>,
+            out: &mut Vec<String>,
+        ) {
+            if !visited.insert(cur.to_owned()) {
+                return;
+            }
+            if let Some(entries) = tree.children.get(cur) {
+                for entry in entries {
+                    match entry {
+                        OrganizedEntry::Item { key } => out.push(key.clone()),
+                        OrganizedEntry::Folder { id } => walk(tree, id, visited, out),
+                    }
+                }
+            }
+        }
+        walk(self, folder_id, &mut visited, &mut items);
+        items
+    }
+
+    /// Recursively collects all descendant folder IDs under `folder_id` (including `folder_id`).
+    pub fn collect_descendant_folders(&self, folder_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        fn walk(
+            tree: &SectionTree,
+            cur: &str,
+            visited: &mut HashSet<String>,
+            out: &mut Vec<String>,
+        ) {
+            if !visited.insert(cur.to_owned()) {
+                return;
+            }
+            out.push(cur.to_owned());
+            if let Some(entries) = tree.children.get(cur) {
+                for entry in entries {
+                    if let OrganizedEntry::Folder { id } = entry {
+                        walk(tree, id, visited, out);
+                    }
+                }
+            }
+        }
+        walk(self, folder_id, &mut visited, &mut out);
+        out
+    }
+
+    /// Removes `folder_id` and splices its direct children into its parent at its former slot.
+    pub fn delete_folder_keep_contents(&mut self, folder_id: &str) -> bool {
+        if self.folder(folder_id).is_none() {
+            return false;
+        }
+        let children_to_lift = self.children.remove(folder_id).unwrap_or_default();
+        let target_entry = OrganizedEntry::Folder {
+            id: folder_id.to_owned(),
+        };
+        let parent_key = self.parent_of_entry(&target_entry).unwrap_or_default();
+        let parent_list = self.children.entry(parent_key).or_default();
+        if let Some(pos) = parent_list.iter().position(|e| e == &target_entry) {
+            parent_list.remove(pos);
+            for (offset, child) in children_to_lift.into_iter().enumerate() {
+                parent_list.insert(pos + offset, child);
+            }
+        } else {
+            parent_list.extend(children_to_lift);
+        }
+        self.folders.retain(|f| f.id != folder_id);
+        true
+    }
+
+    /// Removes `folder_id` and all nested subfolders/item entries inside it, returning every
+    /// descendant item key so the caller can permanently delete those files/records too.
+    pub fn delete_folder_and_descendants(&mut self, folder_id: &str) -> Vec<String> {
+        if self.folder(folder_id).is_none() {
+            return Vec::new();
+        }
+        let removed_items = self.collect_descendant_items(folder_id);
+        let removed_folders: HashSet<String> = self
+            .collect_descendant_folders(folder_id)
+            .into_iter()
+            .collect();
+        let target_entry = OrganizedEntry::Folder {
+            id: folder_id.to_owned(),
+        };
+        for list in self.children.values_mut() {
+            list.retain(|e| e != &target_entry);
+        }
+        for fid in &removed_folders {
+            self.children.remove(fid);
+        }
+        self.folders.retain(|f| !removed_folders.contains(&f.id));
+        for key in &removed_items {
+            self.display_names.remove(key);
+        }
+        removed_items
+    }
+
+    /// Reconciles `self` in-place against the authoritative list of `valid_items` (in default
+    /// display order): removes stale items/dangling folders, breaks any cycles, ensures every
+    /// folder is reachable from root, and places newly discovered items at root.
+    pub fn reconcile(&mut self, valid_items: &[String], insert_new_at_top: bool) {
+        let next = self.effective_children(valid_items, insert_new_at_top);
+        let valid_set: HashSet<&str> = valid_items.iter().map(String::as_str).collect();
+        self.display_names
+            .retain(|k, v| valid_set.contains(k.as_str()) && !v.trim().is_empty());
+        self.children = next;
+    }
+
+    /// Pure non-mutating view of reconciled `children` suitable for rendering `view(&State)`.
+    /// Guarantees every valid item and every folder appears at most once, with no cycles.
+    pub fn effective_children(
+        &self,
+        valid_items: &[String],
+        insert_new_at_top: bool,
+    ) -> BTreeMap<String, Vec<OrganizedEntry>> {
+        let valid_item_set: HashSet<&str> = valid_items.iter().map(String::as_str).collect();
+        let folder_ids: HashSet<&str> = self.folders.iter().map(|f| f.id.as_str()).collect();
+        let mut out: BTreeMap<String, Vec<OrganizedEntry>> = BTreeMap::new();
+        let mut seen_folders: HashSet<String> = HashSet::new();
+        let mut seen_items: HashSet<String> = HashSet::new();
+
+        fn visit_container(
+            tree: &SectionTree,
+            container_key: &str,
+            valid_item_set: &HashSet<&str>,
+            folder_ids: &HashSet<&str>,
+            seen_folders: &mut HashSet<String>,
+            seen_items: &mut HashSet<String>,
+            out: &mut BTreeMap<String, Vec<OrganizedEntry>>,
+        ) {
+            let mut clean = Vec::new();
+            let raw = tree
+                .children
+                .get(container_key)
+                .cloned()
+                .unwrap_or_default();
+            let mut child_folders_to_visit = Vec::new();
+            for entry in raw {
+                match entry {
+                    OrganizedEntry::Folder { id } => {
+                        if folder_ids.contains(id.as_str()) && seen_folders.insert(id.clone()) {
+                            clean.push(OrganizedEntry::Folder { id: id.clone() });
+                            child_folders_to_visit.push(id);
+                        }
+                    }
+                    OrganizedEntry::Item { key } => {
+                        if valid_item_set.contains(key.as_str()) && seen_items.insert(key.clone()) {
+                            clean.push(OrganizedEntry::Item { key });
+                        }
+                    }
+                }
+            }
+            out.insert(container_key.to_owned(), clean);
+            for fid in child_folders_to_visit {
+                visit_container(
+                    tree,
+                    &fid,
+                    valid_item_set,
+                    folder_ids,
+                    seen_folders,
+                    seen_items,
+                    out,
+                );
+            }
+        }
+
+        visit_container(
+            self,
+            SECTION_ROOT_KEY,
+            &valid_item_set,
+            &folder_ids,
+            &mut seen_folders,
+            &mut seen_items,
+            &mut out,
+        );
+
+        // Attach any orphan folders (e.g. from hand-edited JSON) to root so nothing vanishes.
+        let orphan_folders: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|f| !seen_folders.contains(&f.id))
+            .map(|f| f.id.clone())
+            .collect();
+        for fid in orphan_folders {
+            if seen_folders.insert(fid.clone()) {
+                out.entry(SECTION_ROOT_KEY.to_owned())
+                    .or_default()
+                    .push(OrganizedEntry::Folder { id: fid.clone() });
+                visit_container(
+                    self,
+                    &fid,
+                    &valid_item_set,
+                    &folder_ids,
+                    &mut seen_folders,
+                    &mut seen_items,
+                    &mut out,
+                );
+            }
+        }
+
+        // Collect newly discovered items not yet placed in `children`.
+        let missing_items: Vec<OrganizedEntry> = valid_items
+            .iter()
+            .filter(|k| !seen_items.contains(k.as_str()))
+            .map(|k| OrganizedEntry::Item { key: k.clone() })
+            .collect();
+        if !missing_items.is_empty() {
+            let root_list = out.entry(SECTION_ROOT_KEY.to_owned()).or_default();
+            if insert_new_at_top {
+                let insert_pos = root_list
+                    .iter()
+                    .take_while(|e| matches!(e, OrganizedEntry::Folder { .. }))
+                    .count();
+                for (offset, entry) in missing_items.into_iter().enumerate() {
+                    root_list.insert(insert_pos + offset, entry);
+                }
+            } else {
+                root_list.extend(missing_items);
+            }
+        }
+        out
+    }
+
+    pub fn validate(&self, field: &'static str) -> Result<(), ProjectError> {
+        let mut seen = HashSet::new();
+        for f in &self.folders {
+            if f.id.trim().is_empty() || f.name.trim().is_empty() || !seen.insert(f.id.as_str()) {
+                return Err(ProjectError::InvalidPath {
+                    field,
+                    value: f.id.clone(),
+                });
+            }
+        }
+        // Verify no folder parent cycles exist.
+        let mut parent_of: BTreeMap<&str, &str> = BTreeMap::new();
+        for (pk, entries) in &self.children {
+            for e in entries {
+                if let OrganizedEntry::Folder { id } = e
+                    && !pk.is_empty()
+                {
+                    parent_of.insert(id.as_str(), pk.as_str());
+                }
+            }
+        }
+        for f in &self.folders {
+            let mut cur = f.id.as_str();
+            let mut visited = HashSet::new();
+            while let Some(&p) = parent_of.get(cur) {
+                if !visited.insert(cur) {
+                    return Err(ProjectError::InvalidPath {
+                        field,
+                        value: format!("cycle at folder {cur}"),
+                    });
+                }
+                cur = p;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2284,6 +3110,10 @@ pub struct QueuedWorkItem {
     /// keeping every individual queued entry self-contained if others are removed with `-`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variation_batch_id: Option<String>,
+    /// 1-based `(index, total)` position inside a **Generate Variations...** batch so the
+    /// Working Queue displays clean variation labels without mutating `item.name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variation_index: Option<(usize, usize)>,
 }
 
 impl WorkItem {
@@ -2342,7 +3172,12 @@ impl QueuedWorkItem {
     /// Concise single-line discriminator for the Working Queue list so multiple snapshots of
     /// the same source work item are immediately distinguishable.
     pub fn summary_subtitle(&self) -> String {
-        self.item.queue_summary_subtitle()
+        let base = self.item.queue_summary_subtitle();
+        if let Some((idx, total)) = self.variation_index {
+            format!("var {idx}/{total} · {base}")
+        } else {
+            base
+        }
     }
 
     /// Detailed multi-line hover tooltip exposing the frozen parameters of this queued snapshot.
@@ -2439,6 +3274,10 @@ pub struct Project {
     #[serde(default)]
     pub queued_items: Vec<QueuedWorkItem>,
     pub output_history: Vec<OutputRecord>,
+    #[serde(default, skip_serializing_if = "SectionTree::is_empty")]
+    pub assets_tree: SectionTree,
+    #[serde(default, skip_serializing_if = "SectionTree::is_empty")]
+    pub outputs_tree: SectionTree,
 }
 
 impl Default for Project {
@@ -2457,6 +3296,8 @@ impl Default for Project {
             work_items: Vec::new(),
             queued_items: Vec::new(),
             output_history: Vec::new(),
+            assets_tree: SectionTree::default(),
+            outputs_tree: SectionTree::default(),
         }
     }
 }
@@ -2577,6 +3418,222 @@ impl Project {
         }
     }
 
+    /// Allocates a guaranteed-unused UUID-based project-relative output path
+    /// (`<output_dir>/<uuid>.<ext>`), avoiding collisions with live work items,
+    /// `output_history`, and existing files on disk.
+    pub fn next_uuid_output_path(&self, project_root: Option<&Path>, ext: &str) -> String {
+        let out_dir = self.output_dir.trim_end_matches('/');
+        let mut existing_paths: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.output_path.to_ascii_lowercase())
+            .collect();
+        for rec in &self.output_history {
+            existing_paths.insert(rec.path.to_ascii_lowercase());
+        }
+        loop {
+            let out_uuid = new_uuid_v4();
+            let rel_path = if ext.is_empty() {
+                format!("{out_dir}/{out_uuid}")
+            } else {
+                format!("{out_dir}/{out_uuid}.{ext}")
+            };
+            if existing_paths.contains(&rel_path.to_ascii_lowercase()) {
+                continue;
+            }
+            if let Some(root) = project_root
+                && root.join(&rel_path).exists()
+            {
+                continue;
+            }
+            return rel_path;
+        }
+    }
+
+    /// Computes a consistent, case-insensitive unique copy name (`Base (copy)`, `Base (copy 2)`, …)
+    /// after stripping any trailing `(copy)`, `(restored)`, or `(seed N)` suffixes.
+    pub fn next_unique_copy_name(&self, source_name: &str) -> String {
+        let base = strip_auto_name_suffixes(source_name);
+        let base = if base.is_empty() { "Item" } else { base };
+        let existing: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.name.to_ascii_lowercase())
+            .collect();
+        let first = format!("{base} (copy)");
+        if !existing.contains(&first.to_ascii_lowercase()) {
+            return first;
+        }
+        for n in 2..100_000 {
+            let cand = format!("{base} (copy {n})");
+            if !existing.contains(&cand.to_ascii_lowercase()) {
+                return cand;
+            }
+        }
+        format!("{base} (copy {})", &new_uuid_v4()[..6])
+    }
+
+    /// Computes a consistent, case-insensitive unique restored work item name:
+    /// reuses the clean base name if available, else `Base (restored)`, `Base (restored 2)`, …
+    pub fn next_unique_restore_name(&self, source_name: &str) -> String {
+        let base = strip_auto_name_suffixes(source_name);
+        let base = if base.is_empty() { "Item" } else { base };
+        let existing: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.name.to_ascii_lowercase())
+            .collect();
+        if !existing.contains(&base.to_ascii_lowercase()) {
+            return base.to_owned();
+        }
+        let first = format!("{base} (restored)");
+        if !existing.contains(&first.to_ascii_lowercase()) {
+            return first;
+        }
+        for n in 2..100_000 {
+            let cand = format!("{base} (restored {n})");
+            if !existing.contains(&cand.to_ascii_lowercase()) {
+                return cand;
+            }
+        }
+        format!("{base} (restored {})", &new_uuid_v4()[..6])
+    }
+
+    /// Computes a unique output display name across `output_history` (`Hero`, `Hero (2)`, `Hero (3)`).
+    pub fn next_unique_output_display_name(&self, desired: &str) -> String {
+        let trimmed = desired.trim();
+        let base = if trimmed.is_empty() {
+            "Output"
+        } else {
+            trimmed
+        };
+        let existing: HashSet<String> = self
+            .output_history
+            .iter()
+            .map(|r| r.effective_display_name().to_ascii_lowercase())
+            .collect();
+        if !existing.contains(&base.to_ascii_lowercase()) {
+            return base.to_owned();
+        }
+        for n in 2..100_000 {
+            let cand = format!("{base} ({n})");
+            if !existing.contains(&cand.to_ascii_lowercase()) {
+                return cand;
+            }
+        }
+        format!("{base} ({})", &new_uuid_v4()[..6])
+    }
+
+    pub fn section_tree(&self, section: TreeSectionKind) -> &SectionTree {
+        match section {
+            TreeSectionKind::Assets => &self.assets_tree,
+            TreeSectionKind::Outputs => &self.outputs_tree,
+        }
+    }
+
+    pub fn section_tree_mut(&mut self, section: TreeSectionKind) -> &mut SectionTree {
+        match section {
+            TreeSectionKind::Assets => &mut self.assets_tree,
+            TreeSectionKind::Outputs => &mut self.outputs_tree,
+        }
+    }
+
+    /// Returns the user-facing display name for a tracked `OutputRecord`.
+    pub fn output_display_name(&self, rec: &OutputRecord) -> String {
+        rec.effective_display_name()
+    }
+
+    /// Returns the user-facing display name for any output path (tracked or untracked).
+    pub fn output_display_name_for_path(&self, rel_path: &str) -> String {
+        if let Some(rec) = self.output_record_by_path(rel_path) {
+            return rec.effective_display_name();
+        }
+        if let Some(custom) = self.outputs_tree.display_names.get(rel_path)
+            && !custom.trim().is_empty()
+        {
+            return custom.trim().to_owned();
+        }
+        Path::new(rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel_path)
+            .to_owned()
+    }
+
+    /// Returns the user-facing display name for an asset relative path.
+    pub fn asset_display_name(&self, rel_path: &str) -> String {
+        if let Some(custom) = self.assets_tree.display_names.get(rel_path)
+            && !custom.trim().is_empty()
+        {
+            return custom.trim().to_owned();
+        }
+        Path::new(rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel_path)
+            .to_owned()
+    }
+
+    /// Updates the editable display name for an output (by `OutputRecord::id` or `rel_path`)
+    /// without touching the file on disk or breaking references.
+    pub fn rename_output_display_name(
+        &mut self,
+        output_record_id: Option<&str>,
+        rel_path: &str,
+        new_name: &str,
+    ) -> Result<String, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Output name cannot be empty.".to_owned());
+        }
+        if trimmed.contains('\0') {
+            return Err("Output name contains an invalid character.".to_owned());
+        }
+        if let Some(oid) = output_record_id
+            && let Some(rec) = self.output_history.iter_mut().find(|r| r.id == oid)
+        {
+            rec.display_name = trimmed.to_owned();
+            return Ok(trimmed.to_owned());
+        }
+        if let Some(rec) = self.output_history.iter_mut().find(|r| r.path == rel_path) {
+            rec.display_name = trimmed.to_owned();
+            return Ok(trimmed.to_owned());
+        }
+        self.outputs_tree
+            .display_names
+            .insert(rel_path.to_owned(), trimmed.to_owned());
+        Ok(trimmed.to_owned())
+    }
+
+    /// Updates the editable display name for an asset without mutating its file on disk.
+    pub fn rename_asset_display_name(
+        &mut self,
+        rel_path: &str,
+        new_name: &str,
+    ) -> Result<String, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Asset name cannot be empty.".to_owned());
+        }
+        if trimmed.contains('\0') {
+            return Err("Asset name contains an invalid character.".to_owned());
+        }
+        self.assets_tree
+            .display_names
+            .insert(rel_path.to_owned(), trimmed.to_owned());
+        Ok(trimmed.to_owned())
+    }
+
+    /// Populates `display_name` on legacy v5 `OutputRecord`s that were saved before display
+    /// names existed, keeping behavior transparent and backwards-compatible.
+    pub fn migrate_legacy_display_names(&mut self) {
+        for rec in &mut self.output_history {
+            if rec.display_name.trim().is_empty() {
+                rec.display_name = rec.effective_display_name();
+            }
+        }
+    }
+
     /// Returns a guaranteed-unused `(display_name, output_path)` pair that does not collide
     /// with any active work item name/output, any historical `OutputRecord` path, or any file
     /// currently on disk under `project_root` (preventing new work items from previewing stale
@@ -2592,37 +3649,19 @@ impl Project {
             .iter()
             .map(|w| w.name.to_ascii_lowercase())
             .collect();
-        let mut existing_paths: HashSet<String> = self
-            .work_items
-            .iter()
-            .map(|w| w.output_path.to_ascii_lowercase())
-            .collect();
-        for rec in &self.output_history {
-            existing_paths.insert(rec.path.to_ascii_lowercase());
-        }
         for n in 1..100_000 {
             let candidate = format!("{base} {n}");
             if existing_names.contains(&candidate.to_ascii_lowercase()) {
                 continue;
             }
-            // Use consistent UUID-based output filenames for new work items (#13).
-            let out_uuid = new_uuid_v4();
-            let rel_path = format!("{}/{out_uuid}.{ext}", self.output_dir);
-            if existing_paths.contains(&rel_path.to_ascii_lowercase()) {
-                continue;
-            }
-            if let Some(root) = project_root
-                && root.join(&rel_path).exists()
-            {
-                continue;
-            }
+            let rel_path = self.next_uuid_output_path(project_root, ext);
             return (candidate, rel_path);
         }
         let fallback_id = new_uuid_v4();
         let short = &fallback_id[..8];
         (
             format!("{base} {short}"),
-            format!("{}/{short}.{ext}", self.output_dir),
+            self.next_uuid_output_path(project_root, ext),
         )
     }
 
@@ -3015,45 +4054,10 @@ impl Project {
         let ext = Path::new(&item.output_path)
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or(match item.kind {
-                WorkItemKind::ImageGenerate => "png",
-                WorkItemKind::AudioGenerate => "wav",
-                WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat => "mp4",
-            })
+            .unwrap_or_else(|| item.kind.default_output_ext())
             .to_owned();
-
-        let base_name = if self
-            .work_items
-            .iter()
-            .any(|w| w.name.eq_ignore_ascii_case(&item.name))
-        {
-            format!("{} (restored)", item.name)
-        } else {
-            item.name.clone()
-        };
-        let (unique_name, unique_path) = if self
-            .work_items
-            .iter()
-            .any(|w| w.name.eq_ignore_ascii_case(&base_name))
-        {
-            self.next_unique_work_item_name_and_path(project_root, &base_name, &ext)
-        } else {
-            let slug = sanitize_name_for_output(&base_name, &final_id);
-            let desired = format!("{}/{slug}.{ext}", self.output_dir);
-            let path = if self
-                .output_history
-                .iter()
-                .any(|r| r.path.eq_ignore_ascii_case(&desired))
-                || project_root.is_some_and(|root| root.join(&desired).exists())
-            {
-                let (_, p) =
-                    self.next_unique_work_item_name_and_path(project_root, &base_name, &ext);
-                p
-            } else {
-                desired
-            };
-            (base_name, path)
-        };
+        let unique_name = self.next_unique_restore_name(&item.name);
+        let unique_path = self.next_uuid_output_path(project_root, &ext);
 
         item.id = final_id.clone();
         item.name = unique_name;
@@ -3215,6 +4219,7 @@ impl Project {
 
     /// Appends an immutable `OutputRecord` provenance bundle capturing the full work item
     /// snapshot, transitive upstream snapshots, and current `SystemConfig`.
+    #[cfg(test)]
     pub fn record_output(
         &mut self,
         output_path: String,
@@ -3233,6 +4238,7 @@ impl Project {
 
     /// Appends an immutable `OutputRecord` provenance bundle alongside content-addressed
     /// `ProvenanceBlob` backups of every input file used to generate the output.
+    #[cfg(test)]
     pub fn record_output_with_provenance(
         &mut self,
         output_path: String,
@@ -3241,14 +4247,56 @@ impl Project {
         upstream_items: Vec<WorkItem>,
         provenance_blobs: Vec<ProvenanceBlob>,
     ) -> OutputRecord {
+        self.record_output_with_display_name(
+            output_path,
+            size_bytes,
+            produced_item,
+            upstream_items,
+            provenance_blobs,
+            None,
+        )
+    }
+
+    /// Appends an immutable `OutputRecord` with an optional explicit `display_name_override`
+    /// (for variations or multi-image batches) and registers the new output at the top of
+    /// `outputs_tree` when custom folder/order state exists.
+    pub fn record_output_with_display_name(
+        &mut self,
+        output_path: String,
+        size_bytes: u64,
+        mut produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+        provenance_blobs: Vec<ProvenanceBlob>,
+        display_name_override: Option<String>,
+    ) -> OutputRecord {
         let created_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let clean_wi_name = strip_auto_name_suffixes(&produced_item.name).to_owned();
+        if !clean_wi_name.is_empty() && clean_wi_name != produced_item.name {
+            // Preserve clean base work item name in snapshot provenance so restoring never stacks suffixes.
+            produced_item.name = clean_wi_name;
+        }
+        let desired_display = display_name_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !produced_item.name.trim().is_empty() {
+                    produced_item.name.clone()
+                } else {
+                    Path::new(&output_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Output")
+                        .to_owned()
+                }
+            });
+        let display_name = self.next_unique_output_display_name(&desired_display);
         let record = OutputRecord {
             id: self.next_output_record_id(),
             work_item_id: produced_item.id.clone(),
             work_item_name: produced_item.name.clone(),
+            display_name,
             path: output_path,
             created_unix_secs,
             size_bytes,
@@ -3259,6 +4307,10 @@ impl Project {
         };
         // Keep newest first in `output_history` so the Outputs list shows latest creations at top.
         self.output_history.insert(0, record.clone());
+        if !self.outputs_tree.children.is_empty() || !self.outputs_tree.folders.is_empty() {
+            self.outputs_tree
+                .insert_item_in_folder(record.id.clone(), None, true);
+        }
         record
     }
 
@@ -3376,6 +4428,7 @@ impl Project {
             linked_queue_deps,
             variation_of: None,
             variation_batch_id: None,
+            variation_index: None,
         };
         self.queued_items.push(entry.clone());
         Some(entry)
@@ -3407,12 +4460,16 @@ impl Project {
             self.collect_upstream_snapshots_for_enqueue(&source, active_snapshots);
 
         let batch_id = new_uuid_v4();
+        let clean_base_name = strip_auto_name_suffixes(&source.name).to_owned();
         let mut used_paths: HashSet<String> = HashSet::with_capacity(seeds.len());
         let mut added = Vec::with_capacity(seeds.len());
+        let total = seeds.len();
 
         for (idx, &seed) in seeds.iter().enumerate() {
             let mut item = source.clone();
-            item.name = format!("{} (seed {seed})", source.name);
+            // Keep `item.name` clean (never append `(seed XXXX)` to work item name so restoring
+            // or re-running variations never stacks `(seed XXXX) (seed YYYY)`).
+            item.name = clean_base_name.clone();
             item.tuning.seed = seed;
             if item.kind == WorkItemKind::VideoGenerate
                 && item.audio.enabled
@@ -3434,6 +4491,7 @@ impl Project {
                 linked_queue_deps: linked_queue_deps.clone(),
                 variation_of: Some(source.id.clone()),
                 variation_batch_id: Some(batch_id.clone()),
+                variation_index: Some((idx + 1, total)),
             };
             self.queued_items.push(entry.clone());
             added.push(entry);
@@ -3491,48 +4549,10 @@ impl Project {
             let ext = Path::new(&item.output_path)
                 .extension()
                 .and_then(|e| e.to_str())
-                .unwrap_or(match item.kind {
-                    WorkItemKind::ImageGenerate => "png",
-                    WorkItemKind::AudioGenerate => "wav",
-                    WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat => "mp4",
-                })
+                .unwrap_or_else(|| item.kind.default_output_ext())
                 .to_owned();
-            let base_name = if self
-                .work_items
-                .iter()
-                .any(|w| w.name.eq_ignore_ascii_case(&item.name))
-            {
-                format!("{} (restored)", item.name)
-            } else {
-                item.name.clone()
-            };
-            let (unique_name, unique_path) = if self
-                .work_items
-                .iter()
-                .any(|w| w.name.eq_ignore_ascii_case(&base_name))
-            {
-                self.next_unique_work_item_name_and_path(project_root, &base_name, &ext)
-            } else {
-                let slug = sanitize_name_for_output(&base_name, &final_id);
-                let desired = format!("{}/{slug}.{ext}", self.output_dir);
-                let path = if self
-                    .output_history
-                    .iter()
-                    .any(|r| r.path.eq_ignore_ascii_case(&desired))
-                    || self
-                        .work_items
-                        .iter()
-                        .any(|w| w.output_path.eq_ignore_ascii_case(&desired))
-                    || project_root.is_some_and(|root| root.join(&desired).exists())
-                {
-                    let (_, p) =
-                        self.next_unique_work_item_name_and_path(project_root, &base_name, &ext);
-                    p
-                } else {
-                    desired
-                };
-                (base_name, path)
-            };
+            let unique_name = self.next_unique_restore_name(&item.name);
+            let unique_path = self.next_uuid_output_path(project_root, &ext);
 
             id_remap.insert(old_id, final_id.clone());
             item.id = final_id.clone();
@@ -3649,6 +4669,7 @@ impl Project {
     /// extension if omitted) and updates `output_history` + any path-based references while
     /// keeping all UUID anchors (`OutputRecord.id`, `WorkInput::OutputRef`) intact.
     /// Returns `(old_rel_path, new_rel_path)`.
+    #[cfg(test)]
     pub fn rename_output_file(
         &mut self,
         project_root: &Path,
@@ -3777,6 +4798,8 @@ impl Project {
                 }
             }
         }
+        self.assets_tree.validate("assets_tree")?;
+        self.outputs_tree.validate("outputs_tree")?;
         Ok(())
     }
 
@@ -3822,6 +4845,7 @@ impl Project {
         if project.schema_version == 0 {
             project.schema_version = PROJECT_SCHEMA_VERSION;
         }
+        project.migrate_legacy_display_names();
         project.validate()?;
         Ok(ProjectHandle { root, project })
     }
@@ -3839,6 +4863,8 @@ impl Project {
             let _ = fs::remove_file(&tmp_path);
             return Err(ProjectError::Io(err));
         }
+        self.assets_tree.validate("assets_tree")?;
+        self.outputs_tree.validate("outputs_tree")?;
         Ok(())
     }
 
@@ -3899,7 +4925,10 @@ pub fn directory_size_bytes(dir: &Path) -> u64 {
 }
 
 /// Returns a non-colliding project-relative output path so generating a modified work item
-/// never overwrites or deletes prior outputs (e.g., `outputs/img-001.png` -> `outputs/img-001_r2.png`).
+/// never overwrites or deletes prior outputs.
+/// - When `desired_rel` uses a UUID filename stem, allocates a fresh UUID filename instead of
+///   mutating it into `<uuid>_r2.<ext>`.
+/// - When `desired_rel` uses a custom non-UUID filename, appends `_r2`, `_r3`, …
 pub fn allocate_retained_output_path(project_root: &Path, desired_rel: &str) -> String {
     let candidate = project_root.join(desired_rel);
     if !candidate.exists() {
@@ -3915,6 +4944,25 @@ pub fn allocate_retained_output_path(project_root: &Path, desired_rel: &str) -> 
         .and_then(|s| s.to_str())
         .unwrap_or("output");
     let ext = rel_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    if is_uuid_v4_str(stem) {
+        for _ in 0..10_000 {
+            let next_uuid = new_uuid_v4();
+            let name = if ext.is_empty() {
+                next_uuid
+            } else {
+                format!("{next_uuid}.{ext}")
+            };
+            let next_rel = if parent.is_empty() {
+                name
+            } else {
+                format!("{parent}/{name}")
+            };
+            if !project_root.join(&next_rel).exists() {
+                return next_rel;
+            }
+        }
+    }
 
     for rev in 2..100_000 {
         let name = if ext.is_empty() {
@@ -5332,5 +6380,211 @@ mod tests {
         let proj: Project = serde_json::from_str(legacy).unwrap();
         assert_eq!(proj.work_items.len(), 1);
         assert!(proj.queued_items.is_empty());
+    }
+
+    #[test]
+    fn naming_normalization_prevents_stacked_suffixes_and_uses_consistent_uuid_paths() {
+        assert_eq!(strip_auto_name_suffixes("Hero"), "Hero");
+        assert_eq!(strip_auto_name_suffixes("Hero (copy)"), "Hero");
+        assert_eq!(strip_auto_name_suffixes("Hero (copy 2)"), "Hero");
+        assert_eq!(strip_auto_name_suffixes("Hero (restored)"), "Hero");
+        assert_eq!(strip_auto_name_suffixes("Hero (restored 3)"), "Hero");
+        assert_eq!(strip_auto_name_suffixes("Hero (seed 1234)"), "Hero");
+        assert_eq!(
+            strip_auto_name_suffixes("Hero (seed 1234) (seed 5678) (copy)"),
+            "Hero"
+        );
+        assert_eq!(strip_auto_name_suffixes("Hero · seed 99123"), "Hero");
+
+        assert_eq!(
+            sanitize_export_filename(
+                "Sunset Cat (Final)",
+                "outputs/550e8400-e29b-41d4-a716-446655440000.png"
+            ),
+            "Sunset Cat (Final).png"
+        );
+        assert_eq!(
+            sanitize_export_filename("already.png", "outputs/abc.png"),
+            "already.png"
+        );
+        assert_eq!(
+            sanitize_export_filename("bad/name:here*", "outputs/abc.mp4"),
+            "bad-name-here.mp4"
+        );
+
+        let mut proj = Project::new("Naming Consistency");
+        proj.work_items.push(WorkItem::new_image("w1", "Hero"));
+        assert_eq!(proj.next_unique_copy_name("Hero"), "Hero (copy)");
+        proj.work_items
+            .push(WorkItem::new_image("w2", "hero (copy)"));
+        // Case-insensitive & strips `(copy)` before incrementing -> `Hero (copy 2)`, NOT `Hero (copy) (copy)`.
+        assert_eq!(proj.next_unique_copy_name("Hero (copy)"), "Hero (copy 2)");
+        assert_eq!(
+            proj.next_unique_copy_name("Hero (seed 42)"),
+            "Hero (copy 2)"
+        );
+
+        assert_eq!(proj.next_unique_restore_name("Hero"), "Hero (restored)");
+        proj.work_items
+            .push(WorkItem::new_image("w3", "Hero (restored)"));
+        // Restoring again -> `Hero (restored 2)`, NOT `Hero (restored) 1`.
+        assert_eq!(
+            proj.next_unique_restore_name("Hero (seed 99)"),
+            "Hero (restored 2)"
+        );
+        assert_eq!(proj.next_unique_restore_name("Unused"), "Unused");
+
+        // UUID retained allocation produces a fresh UUID instead of `<uuid>_r2.png`.
+        let dir = unique_temp_dir("retained-uuid");
+        let uuid_path = "outputs/550e8400-e29b-41d4-a716-446655440000.png";
+        fs::create_dir_all(dir.join("outputs")).unwrap();
+        fs::write(dir.join(uuid_path), b"OLD").unwrap();
+        let next = allocate_retained_output_path(&dir, uuid_path);
+        assert_ne!(next, uuid_path);
+        assert!(!next.contains("_r2"));
+        let stem = Path::new(&next).file_stem().unwrap().to_str().unwrap();
+        assert!(is_uuid_v4_str(stem));
+
+        // Legacy v5 OutputRecord migration populates clean `display_name`.
+        let mut legacy = Project::new("Legacy Display");
+        legacy.output_history.push(OutputRecord {
+            id: "rec-custom".to_owned(),
+            work_item_id: "w1".to_owned(),
+            work_item_name: "Hero (seed 42)".to_owned(),
+            display_name: String::new(),
+            path: "outputs/golden_sunset.png".to_owned(),
+            ..OutputRecord::default()
+        });
+        legacy.output_history.push(OutputRecord {
+            id: "rec-uuid".to_owned(),
+            work_item_id: "w1".to_owned(),
+            work_item_name: "Hero".to_owned(),
+            display_name: String::new(),
+            path: uuid_path.to_owned(),
+            ..OutputRecord::default()
+        });
+        legacy.migrate_legacy_display_names();
+        assert_eq!(legacy.output_history[0].display_name, "golden_sunset");
+        assert_eq!(legacy.output_history[1].display_name, "Hero");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn section_tree_recursive_folders_reordering_cycle_guard_and_bundle_roundtrip() {
+        let mut tree = SectionTree::default();
+        let f_root = tree.create_folder(None, "Characters");
+        let f_dup = tree.create_folder(None, "Characters");
+        assert_eq!(tree.folder(&f_root).unwrap().name, "Characters");
+        assert_eq!(tree.folder(&f_dup).unwrap().name, "Characters 2");
+
+        // Nested recursive subfolder
+        let f_sub = tree.create_folder(Some(&f_root), "Hero");
+        assert_eq!(
+            tree.parent_of_entry(&OrganizedEntry::Folder { id: f_sub.clone() }),
+            Some(f_root.clone())
+        );
+
+        // Cycle prevention: cannot move a folder into itself or its own child!
+        assert!(
+            tree.move_entry(
+                OrganizedEntry::Folder { id: f_root.clone() },
+                Some(&f_sub),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            tree.move_entry(
+                OrganizedEntry::Folder { id: f_root.clone() },
+                Some(&f_root),
+                None,
+            )
+            .is_err()
+        );
+
+        // Place items and reorder them
+        tree.insert_item_in_folder("a".to_owned(), Some(&f_sub), false);
+        tree.insert_item_in_folder("b".to_owned(), Some(&f_sub), false);
+        tree.insert_item_in_folder("c".to_owned(), Some(&f_sub), false);
+        assert!(tree.reorder_sibling(
+            &OrganizedEntry::Item {
+                key: "c".to_owned()
+            },
+            -1
+        ));
+        assert_eq!(
+            tree.children.get(&f_sub).unwrap(),
+            &vec![
+                OrganizedEntry::Item {
+                    key: "a".to_owned()
+                },
+                OrganizedEntry::Item {
+                    key: "c".to_owned()
+                },
+                OrganizedEntry::Item {
+                    key: "b".to_owned()
+                },
+            ]
+        );
+
+        // Move relative (before/after)
+        tree.move_entry_relative(
+            OrganizedEntry::Item {
+                key: "b".to_owned(),
+            },
+            &OrganizedEntry::Item {
+                key: "a".to_owned(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            tree.children.get(&f_sub).unwrap()[0],
+            OrganizedEntry::Item {
+                key: "b".to_owned()
+            }
+        );
+
+        // Delete folder keeping contents lifts children into parent folder
+        assert!(tree.delete_folder_keep_contents(&f_sub));
+        assert!(tree.folder(&f_sub).is_none());
+        assert_eq!(tree.collect_descendant_items(&f_root), vec!["b", "a", "c"]);
+
+        // Bundle round-trip preserves empty folders, nested folders, and display names!
+        let src = unique_temp_dir("folders-bundle-src");
+        let dst = unique_temp_dir("folders-bundle-dst");
+        let mut handle = Project::create(&src.join("proj"), "Folder Bundle").unwrap();
+        fs::write(handle.root.join("assets/ref.png"), b"PNG").unwrap();
+        let af = handle.project.assets_tree.create_folder(None, "Refs");
+        let af_empty = handle
+            .project
+            .assets_tree
+            .create_folder(Some(&af), "Empty Sub");
+        handle.project.assets_tree.insert_item_in_folder(
+            "assets/ref.png".to_owned(),
+            Some(&af),
+            false,
+        );
+        handle
+            .project
+            .rename_asset_display_name("assets/ref.png", "Hero Reference")
+            .unwrap();
+        handle.project.save(&handle.root).unwrap();
+
+        let bundle_file = src.join("folders.ligma-bundle");
+        crate::bundle::pack_project_bundle(&handle.root, &handle.project, &bundle_file, true)
+            .unwrap();
+        let imported =
+            crate::bundle::unpack_project_bundle(&bundle_file, &dst.join("imported")).unwrap();
+        assert_eq!(imported.project.assets_tree.folders.len(), 2);
+        assert!(imported.project.assets_tree.folder(&af_empty).is_some());
+        assert_eq!(
+            imported.project.asset_display_name("assets/ref.png"),
+            "Hero Reference"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 }

@@ -246,6 +246,7 @@ pub(crate) fn has_blocking_modal(s: &State) -> bool {
         || s.delete_work_item_confirm.is_some()
         || s.delete_output_confirm.is_some()
         || s.delete_asset_confirm.is_some()
+        || s.delete_folder_confirm.is_some()
         || s.model_change_confirm.is_some()
         || s.restore_output_modal.is_some()
         || s.variations_modal.is_some()
@@ -275,15 +276,16 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.save_current_work();
         return true;
     }
-    if ev.key == Key::Enter {
-        if s.renaming_work_item_id.is_some() {
-            s.commit_rename_work_item();
-            return true;
-        }
-        if s.renaming_output_rel_path.is_some() {
-            s.commit_rename_output();
-            return true;
-        }
+    if ev.key == Key::Enter && s.is_renaming() {
+        s.commit_active_rename();
+        return true;
+    }
+    if ev.key == Key::Function(2)
+        && !has_blocking_modal(s)
+        && s.active_menu.is_none()
+        && !s.is_renaming()
+    {
+        return s.begin_rename_focused_tree_node_tx(tx);
     }
     if ev.key == Key::Escape {
         // Strictly matches the top-down z-order rendered in `src/ui/mod.rs`.
@@ -305,6 +307,10 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.delete_asset_confirm.is_some() {
             s.delete_asset_confirm = None;
+            return true;
+        }
+        if s.delete_folder_confirm.is_some() {
+            s.delete_folder_confirm = None;
             return true;
         }
         if s.model_change_confirm.is_some() {
@@ -351,12 +357,8 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_dropdown = None;
             return true;
         }
-        if s.renaming_work_item_id.is_some() {
-            s.cancel_rename_work_item();
-            return true;
-        }
-        if s.renaming_output_rel_path.is_some() {
-            s.cancel_rename_output();
+        if s.is_renaming() {
+            s.cancel_active_rename();
             return true;
         }
         if s.active_menu.is_some() {

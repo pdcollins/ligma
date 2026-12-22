@@ -15,7 +15,7 @@ use crate::ui::widgets::{
     simple_toggle_row, simple_toggle_row_enabled, tip,
 };
 use crate::workspace;
-use crate::{LigmaDragItem, State};
+use crate::{DragHoverTarget, LigmaDragItem, State};
 
 pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
@@ -579,10 +579,10 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
     }
 
     // Audio References card
-    let a_drop_key = format!("tuning-audio-inputs-{}", item.id);
-    let a_drop_key_p = a_drop_key.clone();
-    let a_drop_key_f = a_drop_key.clone();
-    let a_hovered = s.drag_hover_target.as_deref() == Some(a_drop_key.as_str());
+    let a_drop_target = DragHoverTarget::WorkItemAudioRefs(item.id.clone());
+    let a_drop_p = a_drop_target.clone();
+    let a_drop_f = a_drop_target.clone();
+    let a_hovered = s.drag_hover_target.as_ref() == Some(&a_drop_target);
     let id_drop_in = id_for_cb.clone();
     let id_drop_os = id_for_cb.clone();
     let mut a_refs_card = col()
@@ -597,13 +597,18 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             t.bg.alpha(0.0)
         })
         .border(1.0, if a_hovered { accent } else { t.bg.alpha(0.0) })
+        .accepts_payload(|_: &State, payload| {
+            payload
+                .downcast_ref::<LigmaDragItem>()
+                .is_some_and(|d| !matches!(d, LigmaDragItem::Folder { .. }))
+        })
         .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
             if hover.phase() == PayloadHoverPhase::Leave {
-                if s.drag_hover_target.as_deref() == Some(a_drop_key_p.as_str()) {
+                if s.drag_hover_target.as_ref() == Some(&a_drop_p) {
                     s.drag_hover_target = None;
                 }
             } else {
-                s.drag_hover_target = Some(a_drop_key_p.clone());
+                s.drag_hover_target = Some(a_drop_p.clone());
             }
         })
         .on_payload_drop_as(
@@ -613,8 +618,8 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
         )
         .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
             if hovered {
-                s.drag_hover_target = Some(a_drop_key_f.clone());
-            } else if s.drag_hover_target.as_deref() == Some(a_drop_key_f.as_str()) {
+                s.drag_hover_target = Some(a_drop_f.clone());
+            } else if s.drag_hover_target.as_ref() == Some(&a_drop_f) {
                 s.drag_hover_target = None;
             }
         })

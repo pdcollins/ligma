@@ -18,7 +18,7 @@ pub(super) fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
         .title(s.active_project.as_ref().map(|h| &h.project));
     let can_edit = !matches!(
         s.tree_selection,
-        TreeSelection::None | TreeSelection::OutputFile(_)
+        TreeSelection::None | TreeSelection::AssetFile(_) | TreeSelection::OutputFile(_)
     );
     let show_mode_toggle = s.tree_selection.supports_simple_mode() && s.active_project.is_some();
 

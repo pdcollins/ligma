@@ -367,6 +367,7 @@ impl State {
             AppEvent::AssetImported {
                 work_item_id,
                 is_audio,
+                target_folder_id,
                 result,
             } => match result {
                 Ok(rels) => {
@@ -378,10 +379,10 @@ impl State {
                             && let Some(item) =
                                 handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
                         {
-                            for rel in rels {
+                            for rel in &rels {
                                 if is_audio {
                                     let input = WorkInput::AssetFile {
-                                        path: rel,
+                                        path: rel.clone(),
                                         role: crate::project::InputRole::AudioReference,
                                     };
                                     if !item.audio.inputs.contains(&input) {
@@ -390,7 +391,10 @@ impl State {
                                     last_idx = item.audio.inputs.len().checked_sub(1);
                                 } else {
                                     let role = workspace::default_chain_role(item);
-                                    let input = WorkInput::AssetFile { path: rel, role };
+                                    let input = WorkInput::AssetFile {
+                                        path: rel.clone(),
+                                        role,
+                                    };
                                     if !item.inputs.contains(&input) {
                                         item.inputs.push(input);
                                     }
@@ -417,6 +421,20 @@ impl State {
                         }
                         self.mark_project_dirty();
                         self.spawn_save_project();
+                    } else if let Some(handle) = self.active_project.as_mut() {
+                        let placed_in_tree =
+                            target_folder_id.is_some() || !handle.project.assets_tree.is_empty();
+                        if placed_in_tree {
+                            for rel in &rels {
+                                handle.project.assets_tree.insert_item_in_folder(
+                                    rel.clone(),
+                                    target_folder_id.as_deref(),
+                                    false,
+                                );
+                            }
+                            self.mark_project_dirty();
+                            self.spawn_save_project();
+                        }
                     }
                     if let Some(rel) = last_rel {
                         self.spawn_load_preview(rel);
@@ -510,6 +528,10 @@ impl State {
             AppEvent::OutputsCleared(Ok(count)) => {
                 if let Some(handle) = self.active_project.as_mut() {
                     handle.project.output_history.clear();
+                    for list in handle.project.outputs_tree.children.values_mut() {
+                        list.retain(|e| matches!(e, crate::project::OrganizedEntry::Folder { .. }));
+                    }
+                    handle.project.outputs_tree.display_names.clear();
                 }
                 self.preview_image_lru.clear();
                 if matches!(
@@ -1810,12 +1832,21 @@ impl State {
                                 normalize_work_item_ids(up, &self.active_queue_source_map);
                             }
                         }
-                        let rec = handle.project.record_output_with_provenance(
+                        let clean_base =
+                            crate::project::strip_auto_name_suffixes(&produced_item.name)
+                                .to_owned();
+                        let display_override = if var_base_id.is_some() {
+                            Some(format!("{clean_base} · seed {}", produced_item.tuning.seed))
+                        } else {
+                            None
+                        };
+                        let rec = handle.project.record_output_with_display_name(
                             output_path.clone(),
                             size_bytes,
                             *produced_item,
                             upstream_items,
                             provenance_blobs,
+                            display_override,
                         );
                         if is_queued_snapshot {
                             self.completed_queue_outputs

@@ -13,14 +13,15 @@ use crate::hf::auth::HfAuthState;
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::hf::hub::DownloadState;
 use crate::icons::{ICON_APP_L, ICON_FOLDER};
-use crate::project;
+use crate::project::{self, OrganizedEntry, TreeSectionKind};
 use crate::ui::widgets::{field_input, primary_button, secondary_button, secondary_button_tx, tip};
 use crate::workspace::TreeSelection;
 use crate::{
-    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteHfVariantConfirmState,
-    DeleteOutputConfirmState, DeleteProjectConfirmState, DeleteWorkItemConfirmState,
-    GenerateVariationsModalState, ModelChangeConfirmState, PreflightPromptState,
-    RenameOutputSource, RestoreOutputModalState, State, default_projects_parent_dir,
+    ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState, DeleteFolderConfirmState,
+    DeleteHfVariantConfirmState, DeleteOutputConfirmState, DeleteProjectConfirmState,
+    DeleteWorkItemConfirmState, GenerateVariationsModalState, ModelChangeConfirmState,
+    PreflightPromptState, RenameOutputSource, RestoreOutputModalState, State,
+    default_projects_parent_dir,
 };
 
 pub(crate) fn delete_project_confirm_modal(
@@ -408,6 +409,102 @@ pub(crate) fn delete_asset_confirm_modal(
 
     col()
         .key("delete-asset-confirm-backdrop")
+        .w_full()
+        .h_full()
+        .center()
+        .absolute(0.0, 0.0)
+        .fill(Color::srgba(0x00000073))
+        .child(dialog)
+}
+
+pub(crate) fn delete_folder_confirm_modal(
+    confirm: &DeleteFolderConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let sec_label = confirm.section.label();
+    let mut parts = Vec::new();
+    if confirm.descendant_item_count > 0 {
+        parts.push(format!("{} item(s)", confirm.descendant_item_count));
+    }
+    if confirm.descendant_folder_count > 0 {
+        parts.push(format!("{} subfolder(s)", confirm.descendant_folder_count));
+    }
+    let contents_summary = if parts.is_empty() {
+        "items".to_owned()
+    } else {
+        parts.join(" and ")
+    };
+
+    let dialog = col()
+        .key("delete-folder-confirm-modal")
+        .w(490.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(10.0, 28.0, t.shadow)
+        .child(
+            text(format!("Delete {sec_label} Folder \"{}\"?", confirm.folder_name))
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!(
+                "This folder contains {contents_summary}. Choose whether to keep its contents or permanently delete everything inside it."
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        )
+        .child(
+            text("• Delete Folder Only: removes the folder and moves its contents up to the parent folder (safe, zero files deleted).\n• Delete Folder & Contents: permanently removes all contained files/records from disk (work item references keep their preserved copies).")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .flex_wrap()
+                .gap(8.0)
+                .child(secondary_button(
+                    "delete-folder-cancel",
+                    "Cancel",
+                    t,
+                    accent,
+                    |s: &mut State| s.delete_folder_confirm = None,
+                ))
+                .child(primary_button(
+                    "delete-folder-and-contents",
+                    "Delete Folder & Contents",
+                    danger,
+                    Color::WHITE,
+                    |s: &mut State| {
+                        if let Some(c) = s.delete_folder_confirm.clone() {
+                            s.execute_delete_folder(c.section, c.folder_id, true);
+                        }
+                    },
+                ))
+                .child(primary_button(
+                    "delete-folder-keep-items",
+                    "Delete Folder Only",
+                    accent,
+                    Color::WHITE,
+                    |s: &mut State| {
+                        if let Some(c) = s.delete_folder_confirm.clone() {
+                            s.execute_delete_folder(c.section, c.folder_id, false);
+                        }
+                    },
+                )),
+        );
+
+    col()
+        .key("delete-folder-confirm-backdrop")
         .w_full()
         .h_full()
         .center()
@@ -824,10 +921,21 @@ pub(crate) fn context_menu_overlay(
             source,
         } => {
             let from_preview = *source == RenameOutputSource::PreviewBar;
+            let from_outputs_list = *source == RenameOutputSource::OutputsList;
             let rel_show = rel_path.clone();
             let rel_export = rel_path.clone();
             let rel_preview = rel_path.clone();
             let rel_rename = rel_path.clone();
+            let out_key = output_record_id
+                .clone()
+                .unwrap_or_else(|| s.output_key_for_path(rel_path));
+            let out_entry = OrganizedEntry::Item {
+                key: out_key.clone(),
+            };
+            let parent_folder_id = s
+                .active_project
+                .as_ref()
+                .and_then(|h| h.project.outputs_tree.parent_of_entry(&out_entry));
 
             let mut c = col()
                 .key("output-context-menu")
@@ -859,7 +967,7 @@ pub(crate) fn context_menu_overlay(
             c = c
                 .child(context_menu_item_tx(
                     "ctx-output-rename",
-                    "Rename Output...",
+                    "Rename...",
                     t.text,
                     t.hover,
                     move |s, tx| {
@@ -879,14 +987,61 @@ pub(crate) fn context_menu_overlay(
                     accent,
                     t.hover,
                     move |s, tx| s.open_export_file_dialog(rel_export.clone(), tx),
-                ))
-                .child(context_menu_item(
-                    "ctx-output-delete",
-                    "Delete Output...",
-                    danger,
-                    danger.alpha(0.18),
-                    move |s| s.request_delete_output(rel_del.clone(), rec_del.clone()),
                 ));
+
+            if from_outputs_list {
+                let pf_new = parent_folder_id.clone();
+                let entry_up = out_entry.clone();
+                let entry_dn = out_entry.clone();
+                let entry_root = out_entry.clone();
+                c = c
+                    .child(hairline(t.separator))
+                    .child(context_menu_item_tx(
+                        "ctx-output-new-folder",
+                        "New Folder",
+                        t.text,
+                        t.hover,
+                        move |s, tx| {
+                            s.create_folder_and_rename_tx(
+                                TreeSectionKind::Outputs,
+                                pf_new.clone(),
+                                tx,
+                            )
+                        },
+                    ))
+                    .child(context_menu_item(
+                        "ctx-output-move-up",
+                        "Move Up",
+                        t.text,
+                        t.hover,
+                        move |s| {
+                            s.reorder_section_entry(TreeSectionKind::Outputs, entry_up.clone(), -1);
+                        },
+                    ))
+                    .child(context_menu_item(
+                        "ctx-output-move-down",
+                        "Move Down",
+                        t.text,
+                        t.hover,
+                        move |s| {
+                            s.reorder_section_entry(TreeSectionKind::Outputs, entry_dn.clone(), 1);
+                        },
+                    ));
+                if parent_folder_id.is_some() {
+                    c = c.child(context_menu_item(
+                        "ctx-output-move-root",
+                        "Move to Root",
+                        t.text,
+                        t.hover,
+                        move |s| {
+                            s.move_section_entry_to_root(
+                                TreeSectionKind::Outputs,
+                                entry_root.clone(),
+                            );
+                        },
+                    ));
+                }
+            }
 
             if let Some(rec_id) = output_record_id.clone() {
                 c = c.child(hairline(t.separator)).child(context_menu_item(
@@ -897,6 +1052,13 @@ pub(crate) fn context_menu_overlay(
                     move |s| s.restore_work_item_from_output(rec_id.clone()),
                 ));
             }
+            c = c.child(hairline(t.separator)).child(context_menu_item(
+                "ctx-output-delete",
+                "Delete Output...",
+                danger,
+                danger.alpha(0.18),
+                move |s| s.request_delete_output(rel_del.clone(), rec_del.clone()),
+            ));
             if from_preview {
                 c = c.child(hairline(t.separator)).child(context_menu_item(
                     "ctx-preview-toggle",
@@ -1002,14 +1164,26 @@ pub(crate) fn context_menu_overlay(
                 },
             ))
         }
-        ContextMenuTarget::Asset { rel_path } => {
+        ContextMenuTarget::Asset {
+            rel_path,
+            from_preview,
+        } => {
+            let from_prev = *from_preview;
             let rel_prev = rel_path.clone();
+            let rel_rename = rel_path.clone();
             let rel_add = rel_path.clone();
             let rel_show = rel_path.clone();
             let rel_export = rel_path.clone();
             let rel_del = rel_path.clone();
+            let asset_entry = OrganizedEntry::Item {
+                key: rel_path.clone(),
+            };
+            let parent_folder_id = s
+                .active_project
+                .as_ref()
+                .and_then(|h| h.project.assets_tree.parent_of_entry(&asset_entry));
 
-            col()
+            let mut c = col()
                 .key("asset-context-menu")
                 .w(menu_w)
                 .padding(5.0)
@@ -1018,16 +1192,26 @@ pub(crate) fn context_menu_overlay(
                 .fill(t.card)
                 .border(1.0, t.card_border)
                 .shadow(6.0, 18.0, t.shadow)
-                .absolute(left, top)
-                .child(context_menu_item(
+                .absolute(left, top);
+            if !from_prev {
+                c = c.child(context_menu_item(
                     "ctx-asset-preview",
                     "Preview Asset",
                     t.text,
                     t.hover,
                     move |s| {
                         s.context_menu = None;
-                        s.select_tree_node(TreeSelection::OutputFile(rel_prev.clone()));
+                        s.select_tree_node(TreeSelection::AssetFile(rel_prev.clone()));
                     },
+                ));
+            }
+            c = c
+                .child(context_menu_item_tx(
+                    "ctx-asset-rename",
+                    "Rename...",
+                    t.text,
+                    t.hover,
+                    move |s, tx| s.begin_rename_asset_tx(rel_rename.clone(), from_prev, tx),
                 ))
                 .child(context_menu_item(
                     "ctx-asset-attach",
@@ -1052,15 +1236,247 @@ pub(crate) fn context_menu_overlay(
                     accent,
                     t.hover,
                     move |s, tx| s.open_export_file_dialog(rel_export.clone(), tx),
+                ));
+            if !from_prev {
+                let pf_new = parent_folder_id.clone();
+                let entry_up = asset_entry.clone();
+                let entry_dn = asset_entry.clone();
+                let entry_root = asset_entry.clone();
+                c = c
+                    .child(hairline(t.separator))
+                    .child(context_menu_item_tx(
+                        "ctx-asset-new-folder",
+                        "New Folder",
+                        t.text,
+                        t.hover,
+                        move |s, tx| {
+                            s.create_folder_and_rename_tx(
+                                TreeSectionKind::Assets,
+                                pf_new.clone(),
+                                tx,
+                            )
+                        },
+                    ))
+                    .child(context_menu_item(
+                        "ctx-asset-move-up",
+                        "Move Up",
+                        t.text,
+                        t.hover,
+                        move |s| {
+                            s.reorder_section_entry(TreeSectionKind::Assets, entry_up.clone(), -1);
+                        },
+                    ))
+                    .child(context_menu_item(
+                        "ctx-asset-move-down",
+                        "Move Down",
+                        t.text,
+                        t.hover,
+                        move |s| {
+                            s.reorder_section_entry(TreeSectionKind::Assets, entry_dn.clone(), 1);
+                        },
+                    ));
+                if parent_folder_id.is_some() {
+                    c = c.child(context_menu_item(
+                        "ctx-asset-move-root",
+                        "Move to Root",
+                        t.text,
+                        t.hover,
+                        move |s| {
+                            s.move_section_entry_to_root(
+                                TreeSectionKind::Assets,
+                                entry_root.clone(),
+                            );
+                        },
+                    ));
+                }
+            }
+            c = c.child(hairline(t.separator)).child(context_menu_item(
+                "ctx-asset-delete",
+                "Delete Asset Copy...",
+                danger,
+                danger.alpha(0.18),
+                move |s| s.request_delete_asset(rel_del.clone()),
+            ));
+            if from_prev {
+                c = c.child(hairline(t.separator)).child(context_menu_item(
+                    "ctx-preview-toggle",
+                    if s.config.preview_enabled {
+                        "Disable Previews"
+                    } else {
+                        "Enable Previews"
+                    },
+                    t.text,
+                    t.hover,
+                    |s| s.toggle_preview_enabled(),
+                ));
+            }
+            c
+        }
+        ContextMenuTarget::Folder { section, folder_id } => {
+            let sec = *section;
+            let fid_sub = folder_id.clone();
+            let fid_ren = folder_id.clone();
+            let fid_add = folder_id.clone();
+            let fid_del = folder_id.clone();
+            let fid_exp = folder_id.clone();
+            let fid_col = folder_id.clone();
+            let folder_entry = OrganizedEntry::Folder {
+                id: folder_id.clone(),
+            };
+            let (is_nested, has_sub) = s
+                .active_project
+                .as_ref()
+                .map(|h| {
+                    let tree = h.project.section_tree(sec);
+                    (
+                        tree.parent_of_entry(&folder_entry).is_some(),
+                        tree.has_subfolders(folder_id),
+                    )
+                })
+                .unwrap_or((false, false));
+
+            let mut c = col()
+                .key("folder-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item_tx(
+                    "ctx-folder-new-subfolder",
+                    "New Subfolder",
+                    accent,
+                    t.hover,
+                    move |s, tx| s.create_folder_and_rename_tx(sec, Some(fid_sub.clone()), tx),
                 ))
+                .child(context_menu_item_tx(
+                    "ctx-folder-rename",
+                    "Rename Folder...",
+                    t.text,
+                    t.hover,
+                    move |s, tx| s.begin_rename_folder_tx(sec, fid_ren.clone(), tx),
+                ));
+            if sec == TreeSectionKind::Assets {
+                c = c.child(context_menu_item_tx(
+                    "ctx-folder-add-asset",
+                    "Add Reference Here...",
+                    t.text,
+                    t.hover,
+                    move |s, tx| s.open_add_asset_file_dialog_in_folder(Some(fid_add.clone()), tx),
+                ));
+            }
+            let entry_up = folder_entry.clone();
+            let entry_dn = folder_entry.clone();
+            let entry_root = folder_entry.clone();
+            c = c
                 .child(hairline(t.separator))
                 .child(context_menu_item(
-                    "ctx-asset-delete",
-                    "Delete Asset Copy...",
-                    danger,
-                    danger.alpha(0.18),
-                    move |s| s.request_delete_asset(rel_del.clone()),
+                    "ctx-folder-move-up",
+                    "Move Up",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.reorder_section_entry(sec, entry_up.clone(), -1);
+                    },
                 ))
+                .child(context_menu_item(
+                    "ctx-folder-move-down",
+                    "Move Down",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.reorder_section_entry(sec, entry_dn.clone(), 1);
+                    },
+                ));
+            if is_nested {
+                c = c.child(context_menu_item(
+                    "ctx-folder-move-root",
+                    "Move to Root",
+                    t.text,
+                    t.hover,
+                    move |s| s.move_section_entry_to_root(sec, entry_root.clone()),
+                ));
+            }
+            if has_sub {
+                c = c
+                    .child(hairline(t.separator))
+                    .child(context_menu_item(
+                        "ctx-folder-expand-all",
+                        "Expand All Subfolders",
+                        t.text,
+                        t.hover,
+                        move |s| s.set_all_folders_collapsed(sec, Some(&fid_exp), false),
+                    ))
+                    .child(context_menu_item(
+                        "ctx-folder-collapse-all",
+                        "Collapse All Subfolders",
+                        t.text,
+                        t.hover,
+                        move |s| s.set_all_folders_collapsed(sec, Some(&fid_col), true),
+                    ));
+            }
+            c.child(hairline(t.separator)).child(context_menu_item(
+                "ctx-folder-delete",
+                "Delete Folder...",
+                danger,
+                danger.alpha(0.18),
+                move |s| s.request_delete_folder(sec, fid_del.clone()),
+            ))
+        }
+        ContextMenuTarget::SectionHeader { section } => {
+            let sec = *section;
+            let has_folders = s
+                .active_project
+                .as_ref()
+                .is_some_and(|h| !h.project.section_tree(sec).folders.is_empty());
+            let mut c = col()
+                .key("section-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item_tx(
+                    "ctx-section-new-folder",
+                    "New Folder",
+                    accent,
+                    t.hover,
+                    move |s, tx| s.create_folder_and_rename_tx(sec, None, tx),
+                ));
+            if sec == TreeSectionKind::Assets {
+                c = c.child(context_menu_item_tx(
+                    "ctx-section-add-asset",
+                    "Add Reference...",
+                    t.text,
+                    t.hover,
+                    |s, tx| s.open_add_asset_file_dialog(tx),
+                ));
+            }
+            if has_folders {
+                c = c
+                    .child(hairline(t.separator))
+                    .child(context_menu_item(
+                        "ctx-section-expand-all",
+                        "Expand All Folders",
+                        t.text,
+                        t.hover,
+                        move |s| s.set_all_folders_collapsed(sec, None, false),
+                    ))
+                    .child(context_menu_item(
+                        "ctx-section-collapse-all",
+                        "Collapse All Folders",
+                        t.text,
+                        t.hover,
+                        move |s| s.set_all_folders_collapsed(sec, None, true),
+                    ));
+            }
+            c
         }
         ContextMenuTarget::HfModel {
             repo_id,
