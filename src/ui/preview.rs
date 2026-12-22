@@ -94,6 +94,7 @@ fn is_preview_renaming(s: &State, rel_path: &str) -> bool {
 }
 
 fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El {
+    let tips = s.config.enable_tooltips;
     let rel_blur = rel_path.to_owned();
     row()
         .key("preview-rename-bar")
@@ -135,7 +136,7 @@ fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El 
                 })
                 .on_submit(|s: &mut State, _tx: &mut Tx| s.commit_active_rename()),
         )
-        .child(
+        .child(tip(
             el().key("preview-rename-save")
                 .role("button")
                 .label("Confirm rename")
@@ -147,8 +148,10 @@ fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El 
                 .fill(accent)
                 .on_press(|s: &mut State| s.commit_active_rename())
                 .child(text("Save").font(type_::MONO_CAPTION).color(t.knob)),
-        )
-        .child(
+            tips,
+            "Confirm new name (Enter)",
+        ))
+        .child(tip(
             el().key("preview-rename-cancel")
                 .role("button")
                 .label("Cancel rename")
@@ -164,7 +167,9 @@ fn preview_rename_bar(s: &State, rel_path: &str, t: Theme, accent: Color) -> El 
                         .font(type_::MONO_CAPTION)
                         .color(t.text_secondary),
                 ),
-        )
+            tips,
+            "Cancel rename (Esc)",
+        ))
 }
 
 fn preview_queue_split_handle(t: Theme, accent: Color) -> El {
