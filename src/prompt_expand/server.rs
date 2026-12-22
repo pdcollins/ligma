@@ -23,9 +23,13 @@ use super::{ExpandedPromptResult, ExpansionEvent, ExpansionFailure};
 
 /// RAII wrapper around a spawned `llama-server` (or supervisor) child process.
 /// Guarantees the process is killed and reaped on drop so GPU VRAM is always freed.
+/// Also watches `cancel` in the background so cancelling a queue terminates `llama-server`
+/// immediately even while an HTTP completion request is in flight.
 pub(crate) struct ManagedServer {
-    pub(crate) child: Child,
+    child: Arc<Mutex<Child>>,
+    is_supervised: bool,
     stderr_log: Arc<Mutex<Vec<String>>>,
+    watcher_stop: Arc<AtomicBool>,
 }
 
 impl ManagedServer {
@@ -37,26 +41,109 @@ impl ManagedServer {
         lines[start..].join("\n")
     }
 
+    pub(crate) fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut ch = self
+            .child
+            .lock()
+            .map_err(|_| std::io::Error::other("llama-server child mutex poisoned"))?;
+        ch.try_wait()
+    }
+
     pub(crate) fn shutdown(&mut self) {
+        self.watcher_stop.store(true, Ordering::Relaxed);
+        let Ok(mut ch) = self.child.lock() else {
+            return;
+        };
         // Closing stdin notifies `worker/supervise.py` immediately to terminate the child group.
-        // Wait 4.0s (> supervise.py's ~2.9s grace window) before hard-killing the supervisor so
-        // `llama-server` in its own session is never orphaned holding GPU VRAM.
-        drop(self.child.stdin.take());
-        let deadline = Instant::now() + Duration::from_secs(4);
+        drop(ch.stdin.take());
+        if !self.is_supervised {
+            let _ = ch.kill();
+            let _ = ch.wait();
+            return;
+        }
+        // Wait up to 3.0s (> supervise.py's ~1.2s SIGTERM grace window) before hard-killing the
+        // supervisor so `llama-server` in its own session is never orphaned holding GPU VRAM.
+        let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
+            if let Ok(Some(_)) = ch.try_wait() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(60));
+            std::thread::sleep(Duration::from_millis(30));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = ch.kill();
+        let _ = ch.wait();
     }
 }
 
 impl Drop for ManagedServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+pub(crate) enum PostError {
+    Cancelled,
+    Transport(String),
+}
+
+/// Sends an HTTP JSON POST request on a helper thread while polling `cancel` every 50 ms so
+/// cancelling a queue or on-demand LLM action unblocks immediately instead of waiting for
+/// `request_timeout_secs`.
+pub(crate) fn post_json_cancellable(
+    url: String,
+    req_json: String,
+    timeout_secs: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(u16, String), PostError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PostError::Cancelled);
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(u16, String), String>>();
+    std::thread::spawn(move || {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(timeout_secs)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let outcome = agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send(req_json)
+            .map_err(|e| format!("{e}"))
+            .and_then(|mut resp| {
+                let status = resp.status().as_u16();
+                resp.body_mut()
+                    .read_to_string()
+                    .map(|text| (status, text))
+                    .map_err(|e| format!("Failed reading response body: {e}"))
+            });
+        let _ = tx.send(outcome);
+    });
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(pair)) => return Ok(pair),
+            Ok(Err(err)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PostError::Cancelled);
+                }
+                return Err(PostError::Transport(err));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PostError::Cancelled);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(PostError::Cancelled);
+                }
+                return Err(PostError::Transport(
+                    "HTTP request thread disconnected unexpectedly".to_owned(),
+                ));
+            }
+        }
     }
 }
 
@@ -99,6 +186,7 @@ pub(crate) fn spawn_llama_server(
     hf_token: Option<&str>,
     port: u16,
     mmproj: Option<&Path>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<ManagedServer, ExpansionFailure> {
     let server_bin = if cfg.server_bin.trim().is_empty() {
         "llama-server"
@@ -174,16 +262,16 @@ pub(crate) fn spawn_llama_server(
 
     // Wrap via `worker/supervise.py` when present so llama-server is guaranteed to exit
     // if `ligma` itself is killed (including SIGKILL).
-    let mut cmd = if let Some(sup) = resolve_supervisor_script() {
+    let (mut cmd, is_supervised) = if let Some(sup) = resolve_supervisor_script() {
         let py = crate::worker::resolve_python_bin("");
         let mut c = Command::new(py);
         c.arg("-u").arg(sup).arg("--").arg(server_bin);
         c.args(&llama_args);
-        c
+        (c, true)
     } else {
         let mut c = Command::new(server_bin);
         c.args(&llama_args);
-        c
+        (c, false)
     };
 
     cmd.stdin(Stdio::piped())
@@ -224,7 +312,34 @@ pub(crate) fn spawn_llama_server(
         });
     }
 
-    Ok(ManagedServer { child, stderr_log })
+    let child = Arc::new(Mutex::new(child));
+    let watcher_stop = Arc::new(AtomicBool::new(false));
+    {
+        let watch_child = Arc::clone(&child);
+        let watch_cancel = Arc::clone(cancel);
+        let watch_stop = Arc::clone(&watcher_stop);
+        std::thread::spawn(move || {
+            while !watch_stop.load(Ordering::Relaxed) {
+                if watch_cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut ch) = watch_child.lock() {
+                        drop(ch.stdin.take());
+                        if !is_supervised {
+                            let _ = ch.kill();
+                        }
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+
+    Ok(ManagedServer {
+        child,
+        is_supervised,
+        stderr_log,
+        watcher_stop,
+    })
 }
 
 pub(crate) fn wait_for_health(
@@ -236,7 +351,7 @@ pub(crate) fn wait_for_health(
     let url = format!("http://127.0.0.1:{port}/health");
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(10));
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(2)))
+        .timeout_global(Some(Duration::from_secs(1)))
         .http_status_as_error(false)
         .build()
         .new_agent();
@@ -249,7 +364,14 @@ pub(crate) fn wait_for_health(
                 exit_code: None,
             });
         }
-        if let Ok(Some(status)) = server.child.try_wait() {
+        if let Ok(Some(status)) = server.try_wait() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExpansionFailure {
+                    summary: "Prompt expansion cancelled while starting llama-server".to_owned(),
+                    details: String::new(),
+                    exit_code: None,
+                });
+            }
             return Err(ExpansionFailure {
                 summary: format!(
                     "llama-server exited early during startup (code {:?})",
@@ -262,9 +384,16 @@ pub(crate) fn wait_for_health(
         if let Ok(resp) = agent.get(&url).call()
             && resp.status().as_u16() == 200
         {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExpansionFailure {
+                    summary: "Prompt expansion cancelled while starting llama-server".to_owned(),
+                    details: String::new(),
+                    exit_code: None,
+                });
+            }
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     Err(ExpansionFailure {
@@ -306,13 +435,10 @@ fn post_chat_completion(
     user_prompt: String,
     response_format: Option<serde_json::Value>,
     server: &ManagedServer,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<String, ExpansionFailure> {
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(cfg.request_timeout_secs.max(15))))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
+    let timeout_secs = cfg.request_timeout_secs.max(15);
 
     let send_once = |rf: Option<serde_json::Value>| -> Result<(u16, String), ExpansionFailure> {
         let req_body = ChatRequest {
@@ -342,34 +468,34 @@ fn post_chat_completion(
             details: String::new(),
             exit_code: None,
         })?;
-        let mut resp = agent
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .send(req_json)
-            .map_err(|e| ExpansionFailure {
-                summary: format!("llama-server completion request failed: {e}"),
+        post_json_cancellable(url.clone(), req_json, timeout_secs, cancel).map_err(|e| match e {
+            PostError::Cancelled => ExpansionFailure {
+                summary: "Prompt expansion cancelled".to_owned(),
+                details: String::new(),
+                exit_code: None,
+            },
+            PostError::Transport(msg) => ExpansionFailure {
+                summary: format!("llama-server completion request failed: {msg}"),
                 details: server.stderr_tail(),
                 exit_code: None,
-            })?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| ExpansionFailure {
-                summary: format!("Failed reading llama-server response body: {e}"),
-                details: server.stderr_tail(),
-                exit_code: None,
-            })?;
-        Ok((status, text))
+            },
+        })
     };
 
     let has_rf = response_format.is_some();
     let (mut status, mut text) = send_once(response_format)?;
     // Graceful fallback if an older custom `llama-server` build rejects `response_format`.
-    if status == 400 && has_rf {
+    if status == 400 && has_rf && !cancel.load(Ordering::Relaxed) {
         let retry = send_once(None)?;
         status = retry.0;
         text = retry.1;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExpansionFailure {
+            summary: "Prompt expansion cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
     }
     if !(200..300).contains(&status) {
         return Err(ExpansionFailure {
@@ -391,6 +517,7 @@ fn request_chat_expansion(
     project_root: Option<&Path>,
     upstream_prompt: Option<&str>,
     server: &ManagedServer,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<ExpandedPromptResult, ExpansionFailure> {
     let (system_prompt, user_prompt) =
         build_expansion_messages_with_context(item, project_root, upstream_prompt);
@@ -403,17 +530,25 @@ fn request_chat_expansion(
         user_prompt.clone(),
         rf,
         server,
+        cancel,
     )?;
     match parse_chat_completion_body(item, &resp_text) {
         Ok(res) => Ok(res),
-        Err(first_err) if has_rf => {
+        Err(first_err) if has_rf && !cancel.load(Ordering::Relaxed) => {
             // Some GGUF chat templates clash with `llama-server`'s GBNF `json_schema` grammar
             // (emitting empty or malformed JSON); retry once unconstrained before failing.
             if let Ok(retry_text) =
-                post_chat_completion(port, cfg, system_prompt, user_prompt, None, server)
+                post_chat_completion(port, cfg, system_prompt, user_prompt, None, server, cancel)
                 && let Ok(res) = parse_chat_completion_body(item, &retry_text)
             {
                 return Ok(res);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExpansionFailure {
+                    summary: "Prompt expansion cancelled".to_owned(),
+                    details: String::new(),
+                    exit_code: None,
+                });
             }
             Err(ExpansionFailure {
                 summary: first_err,
@@ -440,6 +575,7 @@ fn request_audio_chat_expansion(
     cfg: &LocalLlmConfig,
     item: &WorkItem,
     server: &ManagedServer,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<ExpandedPromptResult, ExpansionFailure> {
     let (system_prompt, user_prompt) = build_audio_expansion_messages(item);
     let rf = audio_expansion_response_format(item);
@@ -451,16 +587,24 @@ fn request_audio_chat_expansion(
         user_prompt.clone(),
         rf,
         server,
+        cancel,
     )?;
     match parse_audio_chat_completion_body(item, &resp_text) {
         Ok(res) => Ok(res),
-        Err(first_err) if has_rf => {
+        Err(first_err) if has_rf && !cancel.load(Ordering::Relaxed) => {
             // Retry once without `response_format` in case the GGUF template clashed with GBNF.
             if let Ok(retry_text) =
-                post_chat_completion(port, cfg, system_prompt, user_prompt, None, server)
+                post_chat_completion(port, cfg, system_prompt, user_prompt, None, server, cancel)
                 && let Ok(res) = parse_audio_chat_completion_body(item, &retry_text)
             {
                 return Ok(res);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExpansionFailure {
+                    summary: "Audio prompt expansion cancelled".to_owned(),
+                    details: String::new(),
+                    exit_code: None,
+                });
             }
             Err(ExpansionFailure {
                 summary: first_err,
@@ -579,7 +723,11 @@ where
         });
     }
 
-    let mut server = match spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None) {
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
+    let mut server = match spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None, cancel) {
         Ok(s) => s,
         Err(failure) => {
             for idx in all_target_indices {
@@ -595,6 +743,10 @@ where
     };
 
     if let Err(failure) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
+        if cancel.load(Ordering::Relaxed) {
+            server.shutdown();
+            return failed_ids;
+        }
         for idx in all_target_indices {
             let id = steps[idx].item.id.clone();
             failed_ids.push(id.clone());
@@ -674,6 +826,7 @@ where
             project_root,
             upstream_prompt.as_deref(),
             &server,
+            cancel,
         ) {
             Ok(result) => {
                 if let Some(base_id) = steps[idx].variation_of.clone() {
@@ -690,6 +843,9 @@ where
                 });
             }
             Err(failure) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 if let Some(base_id) = steps[idx].variation_of.clone() {
                     primary_var_failed.insert(base_id, failure.clone());
                 }
@@ -740,7 +896,7 @@ where
             message: "Expanding audio prompt with local LLM...".to_owned(),
         });
 
-        match request_audio_chat_expansion(port, cfg, &steps[idx].item, &server) {
+        match request_audio_chat_expansion(port, cfg, &steps[idx].item, &server, cancel) {
             Ok(result) => {
                 if let Some(base_id) = steps[idx].variation_of.clone() {
                     audio_var_cache.insert(base_id, result.clone());
@@ -760,6 +916,9 @@ where
                 });
             }
             Err(failure) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 if let Some(base_id) = steps[idx].variation_of.clone() {
                     audio_var_failed.insert(base_id, failure.clone());
                 }
@@ -803,12 +962,19 @@ pub fn expand_single_audio_prompt(
             exit_code: None,
         });
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExpansionFailure {
+            summary: "Audio prompt expansion cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
     let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
         summary: msg,
         details: String::new(),
         exit_code: None,
     })?;
-    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None)?;
+    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None, cancel)?;
     wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         server.shutdown();
@@ -818,7 +984,7 @@ pub fn expand_single_audio_prompt(
             exit_code: None,
         });
     }
-    let res = request_audio_chat_expansion(port, cfg, item, &server);
+    let res = request_audio_chat_expansion(port, cfg, item, &server, cancel);
     server.shutdown();
     res
 }
@@ -852,12 +1018,19 @@ pub fn expand_single_work_item_prompt(
             exit_code: None,
         });
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExpansionFailure {
+            summary: "Prompt expansion cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
     let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
         summary: msg,
         details: String::new(),
         exit_code: None,
     })?;
-    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None)?;
+    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None, cancel)?;
     wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         server.shutdown();
@@ -867,7 +1040,7 @@ pub fn expand_single_work_item_prompt(
             exit_code: None,
         });
     }
-    let res = request_chat_expansion(port, cfg, item, project_root, None, &server);
+    let res = request_chat_expansion(port, cfg, item, project_root, None, &server, cancel);
     server.shutdown();
     res
 }

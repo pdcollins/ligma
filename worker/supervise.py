@@ -46,7 +46,7 @@ def _terminate_child(proc: subprocess.Popen[bytes], lock: threading.Lock) -> Non
             except Exception:
                 pass
         try:
-            proc.wait(timeout=2.5)
+            proc.wait(timeout=1.2)
         except Exception:
             try:
                 if sys.platform != "win32" and hasattr(os, "killpg"):

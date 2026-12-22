@@ -452,4 +452,68 @@ mod tests {
                 .starts_with("wtrclr style, A cozy cafe exterior.")
         );
     }
+
+    #[test]
+    fn post_json_cancellable_aborts_immediately_on_cancel() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Bind a local listener that accepts the request and holds the socket open without
+        // replying (simulating a long-running llama-server completion).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let port = listener.local_addr().unwrap().port();
+        let release_server = Arc::new(AtomicBool::new(false));
+        let release_clone = Arc::clone(&release_server);
+        let server_thread = std::thread::spawn(move || {
+            while !release_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        while !release_clone.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let start = Instant::now();
+        let res = super::server::post_json_cancellable(
+            format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            "{}".to_owned(),
+            30,
+            &cancel,
+        );
+        let elapsed = start.elapsed();
+
+        release_server.store(true, Ordering::Relaxed);
+        let _ = server_thread.join();
+
+        assert!(
+            matches!(res, Err(super::server::PostError::Cancelled)),
+            "expected PostError::Cancelled"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancel should abort immediately instead of waiting for 30s timeout (took {elapsed:?})"
+        );
+    }
 }

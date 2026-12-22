@@ -4,14 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use crate::hf::cache::resolve_cached_gguf_path;
 use crate::project::{ModelAdapter, VisionLlmConfig, WorkItem};
 use crate::queue::PlannedStep;
 
 use super::guides::{ChatResponse, clean_llm_output};
-use super::server::{ManagedServer, pick_free_loopback_port, spawn_llama_server, wait_for_health};
+use super::server::{
+    ManagedServer, PostError, pick_free_loopback_port, post_json_cancellable, spawn_llama_server,
+    wait_for_health,
+};
 use super::{ExpansionFailure, VisionDescribeEvent};
 
 fn collect_mmproj_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -292,6 +294,7 @@ fn ensure_mmproj_for_local_vision(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn request_vision_description(
     port: u16,
     cfg: &VisionLlmConfig,
@@ -300,6 +303,7 @@ fn request_vision_description(
     ref_idx: usize,
     role_label: &str,
     server: &ManagedServer,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<String, ExpansionFailure> {
     let data_uri = image_file_to_data_uri(image_path)?;
     let (system_msg, user_msg) = build_vision_describe_messages(adapter, ref_idx, role_label);
@@ -324,39 +328,33 @@ fn request_vision_description(
     });
 
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(cfg.request_timeout_secs.max(30))))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
     let req_json = serde_json::to_string(&body).map_err(|e| ExpansionFailure {
         summary: format!("Failed serializing Vision LLM request: {e}"),
         details: String::new(),
         exit_code: None,
     })?;
-    let mut resp = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .send(req_json)
-        .map_err(|e| ExpansionFailure {
-            summary: format!("Vision LLM request failed: {e}"),
+    let (status, resp_text) = post_json_cancellable(
+        url.clone(),
+        req_json,
+        cfg.request_timeout_secs.max(30),
+        cancel,
+    )
+    .map_err(|e| match e {
+        PostError::Cancelled => ExpansionFailure {
+            summary: "Reference image description cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        },
+        PostError::Transport(msg) => ExpansionFailure {
+            summary: format!("Vision LLM request failed: {msg}"),
             details: format!(
-                "URL: {url}\nImage: {}\nError: {e}\n\nllama-server stderr:\n{}",
+                "URL: {url}\nImage: {}\nError: {msg}\n\nllama-server stderr:\n{}",
                 image_path.display(),
                 server.stderr_tail()
             ),
             exit_code: None,
-        })?;
-
-    let status = resp.status().as_u16();
-    let resp_text = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| ExpansionFailure {
-            summary: format!("Failed reading Vision llama-server response: {e}"),
-            details: server.stderr_tail(),
-            exit_code: None,
-        })?;
+        },
+    })?;
     if !(200..300).contains(&status) {
         return Err(ExpansionFailure {
             summary: format!("Vision llama-server returned HTTP {status}"),
@@ -429,8 +427,22 @@ pub fn describe_single_reference_image(
         details: String::new(),
         exit_code: None,
     })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExpansionFailure {
+            summary: "Reference image description cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
     let llm_cfg = cfg.as_local_llm_config();
-    let mut server = spawn_llama_server(&llm_cfg, hf_hub_dir, hf_token, port, mmproj.as_deref())?;
+    let mut server = spawn_llama_server(
+        &llm_cfg,
+        hf_hub_dir,
+        hf_token,
+        port,
+        mmproj.as_deref(),
+        cancel,
+    )?;
     wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         server.shutdown();
@@ -440,8 +452,9 @@ pub fn describe_single_reference_image(
             exit_code: None,
         });
     }
-    let res =
-        request_vision_description(port, cfg, image_path, adapter, ref_idx, role_label, &server);
+    let res = request_vision_description(
+        port, cfg, image_path, adapter, ref_idx, role_label, &server, cancel,
+    );
     server.shutdown();
     res
 }
@@ -565,26 +578,40 @@ where
         }
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+
     let llm_cfg = cfg.as_local_llm_config();
-    let mut server =
-        match spawn_llama_server(&llm_cfg, hf_hub_dir, hf_token, port, mmproj.as_deref()) {
-            Ok(s) => s,
-            Err(failure) => {
-                for (s_idx, _, _, _, _) in targets {
-                    let id = steps[s_idx].item.id.clone();
-                    if !failed_ids.contains(&id) {
-                        failed_ids.push(id.clone());
-                        on_event(VisionDescribeEvent::Failed {
-                            work_item_id: id,
-                            failure: failure.clone(),
-                        });
-                    }
+    let mut server = match spawn_llama_server(
+        &llm_cfg,
+        hf_hub_dir,
+        hf_token,
+        port,
+        mmproj.as_deref(),
+        cancel,
+    ) {
+        Ok(s) => s,
+        Err(failure) => {
+            for (s_idx, _, _, _, _) in targets {
+                let id = steps[s_idx].item.id.clone();
+                if !failed_ids.contains(&id) {
+                    failed_ids.push(id.clone());
+                    on_event(VisionDescribeEvent::Failed {
+                        work_item_id: id,
+                        failure: failure.clone(),
+                    });
                 }
-                return failed_ids;
             }
-        };
+            return failed_ids;
+        }
+    };
 
     if let Err(failure) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
+        if cancel.load(Ordering::Relaxed) {
+            server.shutdown();
+            return failed_ids;
+        }
         for (s_idx, _, _, _, _) in targets {
             let id = steps[s_idx].item.id.clone();
             if !failed_ids.contains(&id) {
@@ -642,8 +669,16 @@ where
             work_item_id: item_id.clone(),
             message: format!("Describing reference #{} with Vision LLM...", i_idx + 1),
         });
-        match request_vision_description(port, cfg, &abs_path, adapter, i_idx, &role_label, &server)
-        {
+        match request_vision_description(
+            port,
+            cfg,
+            &abs_path,
+            adapter,
+            i_idx,
+            &role_label,
+            &server,
+            cancel,
+        ) {
             Ok(desc) => {
                 desc_cache.insert(cache_key, desc.clone());
                 steps[s_idx].item.set_input_description_with_hash(
@@ -659,6 +694,9 @@ where
                 });
             }
             Err(failure) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 failed_cache.insert(cache_key, failure.clone());
                 if !failed_ids.contains(&item_id) {
                     failed_ids.push(item_id.clone());
