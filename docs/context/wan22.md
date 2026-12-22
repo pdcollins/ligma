@@ -71,7 +71,9 @@ For pure text-to-video without a reference frame, swap `WanImageToVideoPipeline`
 
 ## VRAM, Offloading & Multi-Clip Chaining
 
-- **Memory order:** `pipe.to("cuda")` (≥24–32 GB for 5B; ≥48–80 GB for A14B) → `pipe.enable_model_cpu_offload()` (16–24 GB) → `pipe.enable_group_offload(..., offload_type="leaf_level", non_blocking=True)` or `enable_sequential_cpu_offload()` (≤12–16 GB).
+- **Memory order:** `pipe.to("cuda")` (≥24–32 GB for 5B; ≥48–80 GB for A14B) → `pipe.enable_model_cpu_offload()` (16–24 GB) → `pipe.enable_group_offload(..., offload_type="leaf_level", non_blocking=True, low_cpu_mem_usage=True)` (≤12–16 GB).
+- **Zero-copy group offloading (`low_cpu_mem_usage=True`):** Always pass `low_cpu_mem_usage=True` to `enable_group_offload` / `apply_group_offloading` (even with `use_stream=False`) so Diffusers keeps zero-copy CPU weight references (`keep_cpu_copies=True`) instead of copying weights back GPU→CPU into newly allocated CPU buffers on every leaf forward (which causes massive glibc heap arena growth / OOM on item #2 when reusing heavy 14B GGUF pipelines) or pinning 30–40+ GB of RAM upfront when `use_stream=True`.
+- **Pipeline switching (`switch_pipeline_class`):** Never call raw `WanImageToVideoPipeline.from_pipe(pipe)` / `WanPipeline.from_pipe(pipe)` without preserving per-component dtypes — Diffusers' `from_pipe` defaults to `torch.float32` (doubling UMT5-XXL/transformer memory) and drops `model_cpu` offload hooks, while passing `dtype=bfloat16` downcasts the FP32 `AutoencoderKLWan` VAE. Use `worker/common.py::switch_pipeline_class()`.
 - Always enable `pipe.vae.enable_tiling()` and `pipe.vae.enable_slicing()` to prevent decode OOM on 81–121 frame clips.
 - **Multi-clip extension:** Extract `frames[-1]` (last frame of Clip N) as a `PIL.Image`, pass it as `image=` for Clip N+1, and follow the continuity matrix in [wan22-prompting.md](wan22-prompting.md).
-- **Cleanup when switching models:** Never hold image and video pipelines loaded simultaneously; run `del pipe, vae, frames; gc.collect(); torch.cuda.empty_cache()` (or `torch.mps.empty_cache()`).
+- **Cleanup between reused items & when switching models:** Release `raw_frames` / `frames` immediately after export, run `cleanup_gpu()` (`gc.collect()`, `empty_cache()`, Linux `malloc_trim(0)`) between reused items, and strip group/accelerate hooks before unloading.
