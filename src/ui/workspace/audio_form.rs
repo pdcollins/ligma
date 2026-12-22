@@ -514,41 +514,6 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
         ));
     }
 
-    if caps.uses_audio_strength {
-        let use_def = workspace::is_default_opt_f32(audio.tuning.audio_strength, 0.75);
-        let cur_as = audio.tuning.audio_strength.unwrap_or(0.75);
-        let out_of_range = !use_def && !(0.05..=1.0).contains(&cur_as);
-        let id_as_set = id_for_cb.clone();
-        let id_as_def = id_for_cb.clone();
-        form = form.child(simple_slider_row(
-            "wi-audio-strength",
-            "Ref Strength",
-            "Conditioning influence when an Audio Reference is attached (Stable Audio Open / MusicGen-Melody)",
-            cur_as,
-            0.05,
-            1.0,
-            0.05,
-            false,
-            use_def,
-            out_of_range,
-            "0.75".to_owned(),
-            tips,
-            t,
-            accent,
-            move |s: &mut State, v: f32| {
-                let snapped = (v * 20.0).round() / 20.0;
-                s.mutate_work_item_autosave(&id_as_set, |wi| {
-                    wi.audio.tuning.audio_strength = Some(snapped);
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_as_def, |wi| {
-                    wi.audio.tuning.audio_strength = None;
-                });
-            }),
-        ));
-    }
-
     if caps.uses_voice_preset {
         let id_vp = id_for_cb.clone();
         let cur_vp = audio

@@ -365,6 +365,8 @@ pub fn check_dependencies_with_updates(
             configured_python.trim().to_owned()
         } else if let Some(v) = &venv_py {
             v.display().to_string()
+        } else if cfg!(target_os = "windows") {
+            "python".to_owned()
         } else {
             "python3".to_owned()
         };
@@ -1121,6 +1123,59 @@ pub fn install_dependencies_blocking<F>(
         &mut on_event,
     );
     let mut optional_warnings: Vec<&'static str> = Vec::new();
+    let mut handle_optional = |step: usize,
+                               progress_msg: &str,
+                               label: &'static str,
+                               deps: &[&str],
+                               git_args: &[&str]|
+     -> bool {
+        emit_progress(step, progress_msg, &mut on_event);
+        if cancel.load(Ordering::Relaxed) {
+            let report = check_dependencies(&py);
+            on_event(DepInstallEvent::Finished {
+                report,
+                ok: false,
+                summary: "Installation cancelled by user.".to_owned(),
+            });
+            return false;
+        }
+        if let Err(err) = run_streaming_step(&py, deps, cancel, &mut |line| {
+            on_event(DepInstallEvent::LogLine(line))
+        }) {
+            if cancel.load(Ordering::Relaxed) {
+                let report = check_dependencies(&py);
+                on_event(DepInstallEvent::Finished {
+                    report,
+                    ok: false,
+                    summary: "Installation cancelled by user.".to_owned(),
+                });
+                return false;
+            }
+            on_event(DepInstallEvent::LogLine(format!(
+                "Warning: optional {label} runtime deps failed ({err}); continuing..."
+            )));
+            optional_warnings.push(label);
+            return true;
+        }
+        if let Err(err) = run_streaming_step(&py, git_args, cancel, &mut |line| {
+            on_event(DepInstallEvent::LogLine(line))
+        }) {
+            if cancel.load(Ordering::Relaxed) {
+                let report = check_dependencies(&py);
+                on_event(DepInstallEvent::Finished {
+                    report,
+                    ok: false,
+                    summary: "Installation cancelled by user.".to_owned(),
+                });
+                return false;
+            }
+            on_event(DepInstallEvent::LogLine(format!(
+                "Warning: optional {label} git install failed ({err}); continuing..."
+            )));
+            optional_warnings.push(label);
+        }
+        true
+    };
     let mmaudio_runtime_deps = [
         "-m",
         "pip",
@@ -1135,15 +1190,11 @@ pub fn install_dependencies_blocking<F>(
         "python-dotenv",
         "gitpython",
     ];
-    if let Err(err) = run_streaming_step(&py, &mmaudio_runtime_deps, cancel, &mut |line| {
-        on_event(DepInstallEvent::LogLine(line))
-    }) {
-        on_event(DepInstallEvent::LogLine(format!(
-            "Warning: optional MMAudio runtime deps failed ({err}); continuing..."
-        )));
-        optional_warnings.push("MMAudio");
-    } else if let Err(err) = run_streaming_step(
-        &py,
+    if !handle_optional(
+        5,
+        "Installing/updating optional MMAudio (V2A Foley)...",
+        "MMAudio",
+        &mmaudio_runtime_deps,
         &[
             "-m",
             "pip",
@@ -1153,24 +1204,14 @@ pub fn install_dependencies_blocking<F>(
             "--no-deps",
             "git+https://github.com/hkchengrex/MMAudio.git",
         ],
-        cancel,
-        &mut |line| on_event(DepInstallEvent::LogLine(line)),
     ) {
-        on_event(DepInstallEvent::LogLine(format!(
-            "Warning: optional MMAudio git install failed ({err}); continuing..."
-        )));
-        optional_warnings.push("MMAudio");
+        return;
     }
 
     // Step 6: Install / upgrade optional HunyuanVideo-Foley (`hunyuanvideo_foley` + `audiotools`)
     // cleanly using `--no-deps` alongside its safe runtime deps so its legacy `numpy==1.26.4`,
     // `transformers@v4.49.0-SigLIP-2`, `gradio==3.50.2`, and `protobuf<5` pins cannot downgrade
     // modern Transformers/NumPy/Protobuf.
-    emit_progress(
-        6,
-        "Installing/updating optional HunyuanVideo-Foley (V2A)...",
-        &mut on_event,
-    );
     let hvf_runtime_deps = [
         "-m",
         "pip",
@@ -1196,15 +1237,11 @@ pub fn install_dependencies_blocking<F>(
         "randomname",
         "tensorboard",
     ];
-    if let Err(err) = run_streaming_step(&py, &hvf_runtime_deps, cancel, &mut |line| {
-        on_event(DepInstallEvent::LogLine(line))
-    }) {
-        on_event(DepInstallEvent::LogLine(format!(
-            "Warning: optional HunyuanVideo-Foley runtime deps failed ({err}); continuing..."
-        )));
-        optional_warnings.push("HunyuanVideo-Foley");
-    } else if let Err(err) = run_streaming_step(
-        &py,
+    if !handle_optional(
+        6,
+        "Installing/updating optional HunyuanVideo-Foley (V2A)...",
+        "HunyuanVideo-Foley",
+        &hvf_runtime_deps,
         &[
             "-m",
             "pip",
@@ -1215,35 +1252,18 @@ pub fn install_dependencies_blocking<F>(
             "git+https://github.com/descriptinc/audiotools.git",
             "git+https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley.git",
         ],
-        cancel,
-        &mut |line| on_event(DepInstallEvent::LogLine(line)),
     ) {
-        on_event(DepInstallEvent::LogLine(format!(
-            "Warning: optional HunyuanVideo-Foley git install failed ({err}); continuing..."
-        )));
-        optional_warnings.push("HunyuanVideo-Foley");
+        return;
     }
 
     // Step 7: Install / upgrade optional TangoFlux (`declare-lab/TangoFlux`) cleanly with
     // `--no-deps` + `datasets` so its pinned `torch==2.4.0` / `diffusers==0.30.0` /
     // `transformers==4.44.0` cannot downgrade the environment.
-    emit_progress(
+    if !handle_optional(
         7,
         "Installing/updating optional TangoFlux (Flow Audio)...",
-        &mut on_event,
-    );
-    if let Err(err) = run_streaming_step(
-        &py,
+        "TangoFlux",
         &["-m", "pip", "install", "--upgrade", "datasets"],
-        cancel,
-        &mut |line| on_event(DepInstallEvent::LogLine(line)),
-    ) {
-        on_event(DepInstallEvent::LogLine(format!(
-            "Warning: optional TangoFlux runtime dep (`datasets`) failed ({err}); continuing..."
-        )));
-        optional_warnings.push("TangoFlux");
-    } else if let Err(err) = run_streaming_step(
-        &py,
         &[
             "-m",
             "pip",
@@ -1253,13 +1273,8 @@ pub fn install_dependencies_blocking<F>(
             "--no-deps",
             "git+https://github.com/declare-lab/TangoFlux.git",
         ],
-        cancel,
-        &mut |line| on_event(DepInstallEvent::LogLine(line)),
     ) {
-        on_event(DepInstallEvent::LogLine(format!(
-            "Warning: optional TangoFlux git install failed ({err}); continuing..."
-        )));
-        optional_warnings.push("TangoFlux");
+        return;
     }
 
     // Step 8: Optional macOS Homebrew install for system ffmpeg if missing + final verification.

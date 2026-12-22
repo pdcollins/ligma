@@ -322,9 +322,13 @@ pub struct SystemConfig {
 
 impl Default for SystemConfig {
     fn default() -> Self {
+        #[cfg(target_os = "windows")]
+        let default_py = ".venv/Scripts/python.exe".to_owned();
+        #[cfg(not(target_os = "windows"))]
+        let default_py = ".venv/bin/python".to_owned();
         Self {
             execution_server_id: None,
-            python_bin: ".venv/bin/python".to_owned(),
+            python_bin: default_py,
             device: DeviceMode::Auto,
             dtype: DTypeMode::Bfloat16,
             cuda_alloc_conf: "expandable_segments:True".to_owned(),
@@ -351,7 +355,11 @@ impl SystemConfig {
     /// Resets untrusted executable binary paths and arbitrary extra CLI arguments when
     /// accepting a `SystemConfig` from an imported `.ligma-bundle` or remote LAN client.
     pub fn sanitize_untrusted_binaries(&mut self) {
-        self.python_bin = ".venv/bin/python".to_owned();
+        #[cfg(target_os = "windows")]
+        let default_py = ".venv/Scripts/python.exe";
+        #[cfg(not(target_os = "windows"))]
+        let default_py = ".venv/bin/python";
+        self.python_bin = default_py.to_owned();
         self.local_llm.server_bin = "llama-server".to_owned();
         self.local_llm.extra_args.clear();
         self.vision_llm.server_bin = "llama-server".to_owned();
@@ -449,7 +457,6 @@ pub struct ModelCapabilities {
     pub is_video_conditioned_audio: bool,
     pub uses_audio_temperature: bool,
     pub uses_audio_top_k: bool,
-    pub uses_audio_strength: bool,
     pub uses_voice_preset: bool,
 }
 
@@ -477,7 +484,6 @@ impl ModelCapabilities {
             is_video_conditioned_audio: false,
             uses_audio_temperature: false,
             uses_audio_top_k: false,
-            uses_audio_strength: false,
             uses_voice_preset: false,
         }
     }
@@ -2023,8 +2029,8 @@ impl WorkItem {
         if existing.trim().is_empty() {
             return true;
         }
-        let effective_adapter = if self.adapter == ModelAdapter::Mock {
-            ModelAdapter::Mock
+        let effective_adapter = if self.adapter.is_valid_for_kind(self.kind) {
+            self.adapter
         } else {
             ModelAdapter::infer_for_model(self.kind, &self.model_id)
         };
@@ -2559,6 +2565,15 @@ impl SectionTree {
     /// end of existing sibling folders puts folders cleanly grouped at the top when created!),
     /// and returns its immutable UUID.
     pub fn create_folder(&mut self, parent_id: Option<&str>, base_name: &str) -> String {
+        let sanitized_base: String = base_name
+            .chars()
+            .filter(|c| *c != '/' && *c != '\\' && *c != '\0')
+            .collect();
+        let clean_base = if sanitized_base.trim().is_empty() {
+            "New Folder"
+        } else {
+            sanitized_base.trim()
+        };
         let parent_key = parent_id
             .filter(|pid| self.folder(pid).is_some())
             .unwrap_or(SECTION_ROOT_KEY)
@@ -2568,7 +2583,7 @@ impl SectionTree {
         {
             parent_folder.collapsed = false;
         }
-        let name = self.unique_folder_name_in_parent(&parent_key, base_name);
+        let name = self.unique_folder_name_in_parent(&parent_key, clean_base);
         let id = loop {
             let cand = new_uuid_v4();
             if self.folder(&cand).is_none() {
@@ -2739,6 +2754,17 @@ impl SectionTree {
             if !dest_key.is_empty() && self.is_same_or_descendant(moving_id, &dest_key) {
                 return Err("Cannot move a folder into itself or one of its subfolders.".to_owned());
             }
+            let current_parent = self.parent_of_entry(&entry).unwrap_or_default();
+            if current_parent != dest_key
+                && let Some(moving_name) = self.folder(moving_id).map(|f| f.name.clone())
+            {
+                let unique = self.unique_folder_name_in_parent(&dest_key, &moving_name);
+                if unique != moving_name
+                    && let Some(f) = self.folder_mut(moving_id)
+                {
+                    f.name = unique;
+                }
+            }
         }
 
         // Remove from current parent, adjusting `target_index` if moving within the same container.
@@ -2778,12 +2804,16 @@ impl SectionTree {
         if &entry == anchor {
             return Ok(());
         }
-        let parent_key = self.parent_of_entry(anchor).unwrap_or_default();
-        let anchor_idx = self
+        let Some(parent_key) = self.parent_of_entry(anchor) else {
+            return Err("Drop target no longer exists.".to_owned());
+        };
+        let Some(anchor_idx) = self
             .children
             .get(&parent_key)
             .and_then(|list| list.iter().position(|e| e == anchor))
-            .unwrap_or(0);
+        else {
+            return Err("Drop target no longer exists.".to_owned());
+        };
         let desired_idx = if after { anchor_idx + 1 } else { anchor_idx };
         let parent_opt = (!parent_key.is_empty()).then_some(parent_key.as_str());
         self.move_entry(entry, parent_opt, Some(desired_idx))
@@ -2876,6 +2906,19 @@ impl SectionTree {
             id: folder_id.to_owned(),
         };
         let parent_key = self.parent_of_entry(&target_entry).unwrap_or_default();
+        // Disambiguate any lifted child folder whose name collides with a sibling in `parent_key`.
+        for child in &children_to_lift {
+            if let OrganizedEntry::Folder { id: cid } = child
+                && let Some(cname) = self.folder(cid).map(|f| f.name.clone())
+            {
+                let unique = self.unique_folder_name_in_parent(&parent_key, &cname);
+                if unique != cname
+                    && let Some(f) = self.folder_mut(cid)
+                {
+                    f.name = unique;
+                }
+            }
+        }
         let parent_list = self.children.entry(parent_key).or_default();
         if let Some(pos) = parent_list.iter().position(|e| e == &target_entry) {
             parent_list.remove(pos);
@@ -3045,21 +3088,30 @@ impl SectionTree {
     pub fn validate(&self, field: &'static str) -> Result<(), ProjectError> {
         let mut seen = HashSet::new();
         for f in &self.folders {
-            if f.id.trim().is_empty() || f.name.trim().is_empty() || !seen.insert(f.id.as_str()) {
+            if f.id.trim().is_empty()
+                || f.name.trim().is_empty()
+                || f.name.contains('/')
+                || f.name.contains('\\')
+                || f.name.contains('\0')
+                || !seen.insert(f.id.as_str())
+            {
                 return Err(ProjectError::InvalidPath {
                     field,
                     value: f.id.clone(),
                 });
             }
         }
-        // Verify no folder parent cycles exist.
+        // Verify no duplicate parent ownership or folder parent cycles exist.
         let mut parent_of: BTreeMap<&str, &str> = BTreeMap::new();
         for (pk, entries) in &self.children {
             for e in entries {
                 if let OrganizedEntry::Folder { id } = e
-                    && !pk.is_empty()
+                    && parent_of.insert(id.as_str(), pk.as_str()).is_some()
                 {
-                    parent_of.insert(id.as_str(), pk.as_str());
+                    return Err(ProjectError::InvalidPath {
+                        field,
+                        value: format!("duplicate parent for folder {id}"),
+                    });
                 }
             }
         }
@@ -4143,6 +4195,11 @@ impl Project {
                             });
                         } else if work_items.iter().any(|w| w.id == work_item_id) {
                             out.push(WorkInput::WorkItemOutput { work_item_id, role });
+                        } else {
+                            outcome
+                                .missing_files
+                                .push(format!("upstream work item ({work_item_id})"));
+                            out.push(WorkInput::WorkItemOutput { work_item_id, role });
                         }
                     }
                     WorkInput::OutputRef { output_id, role } => {
@@ -4497,9 +4554,15 @@ impl Project {
             {
                 item.audio.tuning.seed = a_seed;
             }
-            let mut out_path = variation_output_path(&source.output_path, seed);
+            let base_out = variation_output_path(&source.output_path, seed);
+            let mut out_path = base_out.clone();
+            let mut collision_n = 2usize;
             while !used_paths.insert(out_path.to_ascii_lowercase()) {
-                out_path = variation_output_path(&source.output_path, seed);
+                out_path = match base_out.rsplit_once('.') {
+                    Some((stem, ext)) => format!("{stem}-v{collision_n}.{ext}"),
+                    None => format!("{base_out}-v{collision_n}"),
+                };
+                collision_n += 1;
             }
             item.output_path = out_path;
 
@@ -4868,12 +4931,11 @@ impl Project {
     }
 
     pub fn load(path: &Path) -> Result<ProjectHandle, ProjectError> {
-        let _guard = PROJECT_DISK_LOCK.lock().ok();
+        let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         Self::load_unlocked(path)
     }
 
     fn save_unlocked(&self, root: &Path) -> Result<(), ProjectError> {
-        self.validate()?;
         fs::create_dir_all(root)?;
         let json = self.to_export_json()?;
         let manifest_path = root.join(PROJECT_FILE);
@@ -4884,14 +4946,12 @@ impl Project {
             let _ = fs::remove_file(&tmp_path);
             return Err(ProjectError::Io(err));
         }
-        self.assets_tree.validate("assets_tree")?;
-        self.outputs_tree.validate("outputs_tree")?;
         Ok(())
     }
 
     /// Validates and atomically writes `project.json` inside `root`.
     pub fn save(&self, root: &Path) -> Result<(), ProjectError> {
-        let _guard = PROJECT_DISK_LOCK.lock().ok();
+        let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.save_unlocked(root)
     }
 
@@ -4907,7 +4967,7 @@ impl Project {
         provenance_blobs: Vec<ProvenanceBlob>,
         display_name_override: Option<String>,
     ) -> Result<OutputRecord, ProjectError> {
-        let _guard = PROJECT_DISK_LOCK.lock().ok();
+        let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut handle = Self::load_unlocked(root)?;
         let rec = handle.project.record_output_with_display_name(
             output_path,
@@ -5063,10 +5123,16 @@ pub fn import_asset_file(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("reference");
-    let ext = Path::new(raw_name)
+    let ext: String = Path::new(raw_name)
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("");
+        .map(|e| {
+            e.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
     let clean_stem: String = stem
         .chars()
         .map(|c| {
@@ -5104,7 +5170,8 @@ pub fn import_asset_file(
     }
 
     fs::copy(src_path, &dest_abs)?;
-    Ok(format!("{assets_dir}/{dest_name}"))
+    let clean_assets = assets_dir.trim_end_matches('/');
+    Ok(format!("{clean_assets}/{dest_name}"))
 }
 
 /// Removes all files and subdirectories inside `<project_root>/<output_dir>/` while keeping
@@ -5219,7 +5286,7 @@ pub fn archive_work_item_input_to_provenance(
     let safe_name = sanitize_preserved_filename(display_name_for_input_path(rel_path));
     let blob_rel = format!("{PROVENANCE_DIR}/{short_hex}__{safe_name}");
     let blob_abs = project_root.join(&blob_rel);
-    let _guard = PROVENANCE_LOCK.lock().ok();
+    let _guard = PROVENANCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     PROVENANCE_EPOCH.fetch_add(1, Ordering::SeqCst);
     if !blob_abs.is_file() {
         let prov_dir = project_root.join(PROVENANCE_DIR);
@@ -5282,7 +5349,7 @@ pub fn archive_file_to_provenance(
         format!("{PROVENANCE_DIR}/{hex}.{ext}")
     };
     let blob_abs = project_root.join(&blob_rel);
-    let _guard = PROVENANCE_LOCK.lock().ok();
+    let _guard = PROVENANCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     PROVENANCE_EPOCH.fetch_add(1, Ordering::SeqCst);
     if !blob_abs.is_file() {
         let prov_dir = project_root.join(PROVENANCE_DIR);
@@ -5336,7 +5403,7 @@ pub fn prune_provenance_blobs_except_with_epoch(
     live_blobs: &HashSet<String>,
     expected_epoch: Option<u64>,
 ) -> usize {
-    let _guard = PROVENANCE_LOCK.lock().ok();
+    let _guard = PROVENANCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(expected) = expected_epoch
         && PROVENANCE_EPOCH.load(Ordering::SeqCst) != expected
     {
@@ -5551,6 +5618,7 @@ pub fn freeze_queued_items_static_inputs_to_provenance(
             freeze_wi(up);
         }
     }
+    bump_provenance_epoch();
 }
 
 /// Deletes any files in `<project_root>/.provenance/` no longer referenced by any `OutputRecord`,
@@ -5611,7 +5679,7 @@ fn recover_input_path_from_provenance(
         } else {
             fname
         };
-        format!("{assets_dir}/{clean}")
+        format!("{}/{clean}", assets_dir.trim_end_matches('/'))
     } else {
         original_path.to_owned()
     };
@@ -6639,5 +6707,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn duplicate_variation_seeds_on_static_output_path_do_not_loop() {
+        let mut p = Project::new("Dup Seeds");
+        let mut wi = WorkItem::new_image("wi-1", "Hero");
+        wi.output_path = "outputs/hero.png".to_owned();
+        p.work_items.push(wi);
+
+        let added = p
+            .enqueue_variations_with_active("wi-1", &[42, 42, 42], None, &BTreeMap::new())
+            .expect("enqueue variations");
+        assert_eq!(added.len(), 3);
+        let paths: HashSet<String> = added.iter().map(|q| q.item.output_path.clone()).collect();
+        assert_eq!(paths.len(), 3);
+    }
+
+    #[test]
+    fn section_tree_rejects_missing_anchor_and_disambiguates_moved_folders() {
+        let mut tree = SectionTree::default();
+        let a = tree.create_folder(None, "Shots");
+        let b = tree.create_folder(None, "Archive");
+        let sub = tree.create_folder(Some(&b), "Shots");
+
+        // Moving folder into sibling with identical name renames it instead of duplicating.
+        tree.move_entry(OrganizedEntry::Folder { id: sub.clone() }, None, None)
+            .unwrap();
+        let names: HashSet<String> = tree
+            .folders
+            .iter()
+            .filter(|f| f.id == a || f.id == sub)
+            .map(|f| f.name.to_ascii_lowercase())
+            .collect();
+        assert_eq!(names.len(), 2);
+
+        // Relative move against a nonexistent anchor returns an error.
+        let res = tree.move_entry_relative(
+            OrganizedEntry::Folder { id: a },
+            &OrganizedEntry::Folder {
+                id: "missing-anchor".to_owned(),
+            },
+            true,
+        );
+        assert!(res.is_err());
+
+        // Validate rejects slashes in folder names.
+        tree.folders[0].name = "bad/name".to_owned();
+        assert!(tree.validate("assets_tree").is_err());
     }
 }

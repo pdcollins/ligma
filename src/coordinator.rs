@@ -455,6 +455,7 @@ impl JobCoordinator {
 
     pub fn cancel_job(&self, job_id: &str) -> bool {
         let mut found = false;
+        let mut cancelled_cb = None;
         let (lock, _) = &*self.inner;
         if let Ok(mut guard) = lock.lock() {
             let mut next_seq = guard.finish_seq;
@@ -481,13 +482,16 @@ impl JobCoordinator {
                 }
             }
             guard.finish_seq = next_seq;
-            // If still waiting in pending queue, drop it immediately and notify local callback.
+            // If still waiting in pending queue, drop it immediately and invoke its callback
+            // AFTER releasing the coordinator mutex to prevent re-entrant deadlocks.
             if let Some(pos) = guard.pending.iter().position(|t| t.job_id == job_id)
-                && let Some(mut task) = guard.pending.remove(pos)
-                && let Some(cb) = task.local_cb.as_mut()
+                && let Some(task) = guard.pending.remove(pos)
             {
-                cb(QueueRunEvent::QueueCancelled);
+                cancelled_cb = task.local_cb;
             }
+        }
+        if let Some(mut cb) = cancelled_cb {
+            cb(QueueRunEvent::QueueCancelled);
         }
         if found {
             Self::fire_notify(&self.notify);
@@ -508,6 +512,7 @@ impl JobCoordinator {
     }
 
     pub fn clear_finished(&self) {
+        let mut dirs_to_remove = Vec::new();
         let (lock, _) = &*self.inner;
         if let Ok(mut guard) = lock.lock() {
             let mut to_remove = Vec::new();
@@ -527,10 +532,19 @@ impl JobCoordinator {
                 if let Some(rec) = guard.records.remove(id)
                     && let Some(dir) = rec.staging_dir
                 {
-                    let _ = fs::remove_dir_all(dir);
+                    dirs_to_remove.push(dir);
                 }
             }
             guard.order.retain(|id| !removed_set.contains(id));
+        }
+        if !dirs_to_remove.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("ligma-coord-cleanup".to_owned())
+                .spawn(move || {
+                    for dir in dirs_to_remove {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                });
         }
         Self::fire_notify(&self.notify);
     }
@@ -704,6 +718,14 @@ impl JobCoordinator {
                                             message: msg.clone(),
                                         };
                                     }
+                                    rec.item_states.insert(
+                                        work_item_id.clone(),
+                                        WorkItemRunState::Running {
+                                            step: 0,
+                                            total: 0,
+                                            message: msg.clone(),
+                                        },
+                                    );
                                     rec.summary.active_item_name =
                                         item_names.get(work_item_id).cloned();
                                     rec.summary.active_message = msg;
@@ -719,17 +741,19 @@ impl JobCoordinator {
                                         work_item_id.clone(),
                                         (expanded_prompt.clone(), expanded_negative_prompt.clone()),
                                     );
+                                    let st = WorkItemRunState::Running {
+                                        step: 0,
+                                        total: 0,
+                                        message: "Expanded prompt".to_owned(),
+                                    };
+                                    rec.item_states.insert(work_item_id.clone(), st.clone());
                                     if let Some(item) = rec
                                         .summary
                                         .items
                                         .iter_mut()
                                         .find(|i| i.item_id == *work_item_id)
                                     {
-                                        item.state = WorkItemRunState::Running {
-                                            step: 0,
-                                            total: 0,
-                                            message: "Expanded prompt".to_owned(),
-                                        };
+                                        item.state = st;
                                     }
                                     rec.summary.active_step = 0;
                                     rec.summary.active_total = 0;
@@ -743,17 +767,19 @@ impl JobCoordinator {
                                         work_item_id.clone(),
                                         (expanded_prompt.clone(), expanded_negative_prompt.clone()),
                                     );
+                                    let st = WorkItemRunState::Running {
+                                        step: 0,
+                                        total: 0,
+                                        message: "Expanded audio prompt".to_owned(),
+                                    };
+                                    rec.item_states.insert(work_item_id.clone(), st.clone());
                                     if let Some(item) = rec
                                         .summary
                                         .items
                                         .iter_mut()
                                         .find(|i| i.item_id == *work_item_id)
                                     {
-                                        item.state = WorkItemRunState::Running {
-                                            step: 0,
-                                            total: 0,
-                                            message: "Expanded audio prompt".to_owned(),
-                                        };
+                                        item.state = st;
                                     }
                                     rec.summary.active_step = 0;
                                     rec.summary.active_total = 0;
@@ -812,7 +838,11 @@ impl JobCoordinator {
                                         item.elapsed_ms = Some(*elapsed_ms);
                                         item.finish_seq = next_seq;
                                     }
-                                    rec.summary.completed_items += 1;
+                                    rec.summary.completed_items = rec
+                                        .summary
+                                        .completed_items
+                                        .saturating_add(1)
+                                        .min(rec.summary.total_items.max(1));
                                     rec.summary.active_message = format!("Completed {output_path}");
                                     rec.summary.active_step = 0;
                                     rec.summary.active_total = 0;
@@ -912,6 +942,9 @@ impl Drop for JobCoordinator {
                 }
             }
             cv.notify_all();
+        }
+        if let Some(worker) = self._worker.take() {
+            let _ = worker.join();
         }
         for dir in dirs_to_clean {
             let _ = fs::remove_dir_all(dir);

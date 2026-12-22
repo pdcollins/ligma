@@ -77,7 +77,17 @@ pub(crate) fn reveal_path_in_os_file_manager(abs_path: &Path) -> Result<String, 
     #[cfg(target_os = "linux")]
     {
         if target.is_file() {
-            let uri = format!("file://{}", target.display());
+            let encoded = target
+                .to_string_lossy()
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                        (b as char).to_string()
+                    }
+                    _ => format!("%{b:02X}"),
+                })
+                .collect::<String>();
+            let uri = format!("file://{encoded}");
             if let Ok(status) = std::process::Command::new("dbus-send")
                 .args([
                     "--session",
@@ -111,19 +121,17 @@ pub(crate) fn reveal_path_in_os_file_manager(abs_path: &Path) -> Result<String, 
 
     #[cfg(target_os = "windows")]
     {
+        let normalized = target.to_string_lossy().replace('/', "\\");
         let mut cmd = std::process::Command::new("explorer");
         if target.is_file() {
-            cmd.arg(format!("/select,{}", target.display()));
+            cmd.arg(format!("/select,{normalized}"));
         } else {
-            cmd.arg(&target);
+            cmd.arg(&normalized);
         }
-        let status = cmd
-            .status()
+        // Windows `explorer.exe` conventionally exits with code 1 even on success.
+        cmd.status()
             .map_err(|e| format!("failed running `explorer`: {e}"))?;
-        if status.success() {
-            return Ok(format!("Revealed {} in Explorer", target.display()));
-        }
-        Err(format!("`explorer` exited with status {status}"))
+        return Ok(format!("Revealed {normalized} in File Explorer"));
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

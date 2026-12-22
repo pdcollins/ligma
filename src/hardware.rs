@@ -1860,10 +1860,9 @@ fn auto_adjust_system_and_items(
                     item.tuning.height = nh;
                 }
                 if let Some(frames) = item.tuning.num_frames
-                    && frames > 1
-                    && (frames - 1) % 8 != 0
+                    && (frames < 9 || (frames - 1) % 8 != 0)
                 {
-                    let snapped = (((frames - 1 + 4) / 8) * 8 + 1).max(9);
+                    let snapped = (((frames.saturating_sub(1) + 4) / 8) * 8 + 1).max(9);
                     changes.push(format!(
                         "{}: frames {frames} -> {snapped} (8n+1)",
                         item.name
@@ -1887,10 +1886,9 @@ fn auto_adjust_system_and_items(
                     item.tuning.height = nh;
                 }
                 if let Some(frames) = item.tuning.num_frames
-                    && frames > 1
-                    && (frames - 1) % 4 != 0
+                    && (frames < 9 || (frames - 1) % 4 != 0)
                 {
-                    let snapped = ((frames - 1 + 2) / 4) * 4 + 1;
+                    let snapped = (((frames.saturating_sub(1) + 2) / 4) * 4 + 1).max(9);
                     changes.push(format!(
                         "{}: frames {frames} -> {snapped} (4n+1)",
                         item.name
@@ -1919,10 +1917,9 @@ fn auto_adjust_system_and_items(
                     item.tuning.height = nh;
                 }
                 if let Some(frames) = item.tuning.num_frames
-                    && frames > 1
-                    && (frames - 1) % 4 != 0
+                    && (frames < 9 || (frames - 1) % 4 != 0)
                 {
-                    let snapped = ((frames - 1 + 2) / 4) * 4 + 1;
+                    let snapped = (((frames.saturating_sub(1) + 2) / 4) * 4 + 1).max(9);
                     changes.push(format!(
                         "{}: frames {frames} -> {snapped} (4n+1)",
                         item.name

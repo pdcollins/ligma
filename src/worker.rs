@@ -345,12 +345,22 @@ impl ManagedWorker {
     }
 
     fn exit_code(&mut self) -> Option<i32> {
-        self.child
-            .try_wait()
-            .ok()
-            .flatten()
-            .and_then(|s| s.code())
-            .or_else(|| self.child.wait().ok().and_then(|s| s.code()))
+        let status = match self.child.try_wait() {
+            Ok(Some(s)) => s,
+            Ok(None) => self.child.wait().ok()?,
+            Err(_) => return None,
+        };
+        if let Some(code) = status.code() {
+            return Some(code);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(sig) = status.signal() {
+                return Some(128 + sig);
+            }
+        }
+        None
     }
 }
 
@@ -463,12 +473,17 @@ pub fn run_queue_blocking<F>(
     }
 
     // --- Phase 1: Local LLM Prompt Expansion (runs & shuts down before diffusion loads) ---
+    let mut llm_steps: Vec<PlannedStep> = working_steps
+        .iter()
+        .filter(|s| !failed_ids.contains(&s.item.id))
+        .cloned()
+        .collect();
     let llm_failed = prompt_expand::expand_batch_prompts(
         &system.local_llm,
         &hub_dir,
         hf_token,
         Some(project_root),
-        &mut working_steps,
+        &mut llm_steps,
         cancel,
         |ev| match ev {
             ExpansionEvent::Status {
@@ -522,6 +537,20 @@ pub fn run_queue_blocking<F>(
     );
     for id in llm_failed {
         failed_ids.insert(id);
+    }
+    // Merge expanded prompt fields back from `llm_steps` into `working_steps` for Phase 2.
+    for lstep in llm_steps {
+        if let Some(wstep) = working_steps
+            .iter_mut()
+            .find(|w| w.item.id == lstep.item.id)
+        {
+            wstep.item.expanded_prompt = lstep.item.expanded_prompt;
+            wstep.item.expanded_negative_prompt = lstep.item.expanded_negative_prompt;
+            wstep.item.expanded_source_hash = lstep.item.expanded_source_hash;
+            wstep.item.audio.expanded_prompt = lstep.item.audio.expanded_prompt;
+            wstep.item.audio.expanded_negative_prompt = lstep.item.audio.expanded_negative_prompt;
+            wstep.item.audio.expanded_source_hash = lstep.item.audio.expanded_source_hash;
+        }
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -936,141 +965,137 @@ pub fn run_queue_blocking<F>(
                 }
             };
             {
-                {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                let kind = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                match kind {
+                    "status" => {
+                        let msg = val
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Working...")
+                            .to_owned();
+                        on_event(QueueRunEvent::ItemStatus {
+                            work_item_id: item_id.clone(),
+                            message: msg,
+                        });
                     }
-                    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                        continue;
-                    };
-                    let kind = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
-                    match kind {
-                        "status" => {
-                            let msg = val
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Working...")
-                                .to_owned();
-                            on_event(QueueRunEvent::ItemStatus {
-                                work_item_id: item_id.clone(),
-                                message: msg,
-                            });
-                        }
-                        "progress" => {
-                            let cur = val.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let tot = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let msg = val
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_owned();
-                            on_event(QueueRunEvent::ItemProgress {
-                                work_item_id: item_id.clone(),
-                                step: cur,
-                                total: tot,
-                                message: msg,
-                            });
-                        }
-                        "done" => {
-                            let output_path = val
-                                .get("output_path")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&effective_item.output_path)
-                                .to_owned();
-                            let skipped = val
-                                .get("skipped")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let elapsed_ms =
-                                val.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let size_bytes = std::fs::metadata(project_root.join(&output_path))
+                    "progress" => {
+                        let cur = val.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let tot = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let msg = val
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        on_event(QueueRunEvent::ItemProgress {
+                            work_item_id: item_id.clone(),
+                            step: cur,
+                            total: tot,
+                            message: msg,
+                        });
+                    }
+                    "done" => {
+                        let output_path = val
+                            .get("output_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&effective_item.output_path)
+                            .to_owned();
+                        let skipped = val
+                            .get("skipped")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let elapsed_ms =
+                            val.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let size_bytes = std::fs::metadata(project_root.join(&output_path))
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        let extra_paths: Vec<String> = val
+                            .get("extra_output_paths")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        produced_outputs.insert(item_id.clone(), output_path.clone());
+                        let mut snapshot_item = effective_item.clone();
+                        snapshot_item.output_path = output_path.clone();
+                        produced_snapshots.insert(item_id.clone(), snapshot_item.clone());
+                        produced_upstreams.insert(item_id.clone(), upstream_items.clone());
+                        let provenance_blobs =
+                            project::archive_provenance_inputs(project_root, &item_prov_sources);
+                        produced_prov_sources.insert(item_id.clone(), item_prov_sources);
+                        completed += 1;
+                        on_event(QueueRunEvent::ItemDone {
+                            work_item_id: item_id.clone(),
+                            output_path,
+                            size_bytes,
+                            skipped,
+                            elapsed_ms,
+                            produced_item: Box::new(snapshot_item),
+                            upstream_items: upstream_items.clone(),
+                            provenance_blobs: provenance_blobs.clone(),
+                        });
+                        // Record additional batch images (`Num Images > 1`) in output history.
+                        for extra_path in extra_paths {
+                            let extra_size = std::fs::metadata(project_root.join(&extra_path))
                                 .map(|m| m.len())
                                 .unwrap_or(0);
-                            let extra_paths: Vec<String> = val
-                                .get("extra_output_paths")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|x| x.as_str().map(str::to_owned))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            produced_outputs.insert(item_id.clone(), output_path.clone());
-                            let mut snapshot_item = effective_item.clone();
-                            snapshot_item.output_path = output_path.clone();
-                            produced_snapshots.insert(item_id.clone(), snapshot_item.clone());
-                            produced_upstreams.insert(item_id.clone(), upstream_items.clone());
-                            let provenance_blobs = project::archive_provenance_inputs(
-                                project_root,
-                                &item_prov_sources,
-                            );
-                            produced_prov_sources.insert(item_id.clone(), item_prov_sources);
-                            completed += 1;
+                            let mut extra_snap = effective_item.clone();
+                            extra_snap.output_path = extra_path.clone();
                             on_event(QueueRunEvent::ItemDone {
                                 work_item_id: item_id.clone(),
-                                output_path,
-                                size_bytes,
-                                skipped,
+                                output_path: extra_path,
+                                size_bytes: extra_size,
+                                skipped: false,
                                 elapsed_ms,
-                                produced_item: Box::new(snapshot_item),
+                                produced_item: Box::new(extra_snap),
                                 upstream_items: upstream_items.clone(),
                                 provenance_blobs: provenance_blobs.clone(),
                             });
-                            // Record additional batch images (`Num Images > 1`) in output history.
-                            for extra_path in extra_paths {
-                                let extra_size = std::fs::metadata(project_root.join(&extra_path))
-                                    .map(|m| m.len())
-                                    .unwrap_or(0);
-                                let mut extra_snap = effective_item.clone();
-                                extra_snap.output_path = extra_path.clone();
-                                on_event(QueueRunEvent::ItemDone {
-                                    work_item_id: item_id.clone(),
-                                    output_path: extra_path,
-                                    size_bytes: extra_size,
-                                    skipped: false,
-                                    elapsed_ms,
-                                    produced_item: Box::new(extra_snap),
-                                    upstream_items: upstream_items.clone(),
-                                    provenance_blobs: provenance_blobs.clone(),
-                                });
-                            }
-                            break;
                         }
-                        "cancelled" => {
-                            cancelled = true;
-                            break;
-                        }
-                        "error" => {
-                            let msg = val
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown worker error")
-                                .to_owned();
-                            let tb = val
-                                .get("details")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_owned)
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| w.stderr_since(stderr_mark));
-                            failed += 1;
-                            failed_ids.insert(item_id.clone());
-                            on_event(QueueRunEvent::ItemFailed {
-                                work_item_id: item_id.clone(),
-                                message: msg.clone(),
-                                report: ExecutionReport {
-                                    work_item_id: item_id.clone(),
-                                    work_item_name: step.item.name.clone(),
-                                    stage: stage_label.clone(),
-                                    summary: msg,
-                                    details: tb,
-                                    exit_code: None,
-                                },
-                            });
-                            break;
-                        }
-                        _ => {}
+                        break;
                     }
+                    "cancelled" => {
+                        cancelled = true;
+                        break;
+                    }
+                    "error" => {
+                        let msg = val
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown worker error")
+                            .to_owned();
+                        let tb = val
+                            .get("details")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| w.stderr_since(stderr_mark));
+                        failed += 1;
+                        failed_ids.insert(item_id.clone());
+                        on_event(QueueRunEvent::ItemFailed {
+                            work_item_id: item_id.clone(),
+                            message: msg.clone(),
+                            report: ExecutionReport {
+                                work_item_id: item_id.clone(),
+                                work_item_name: step.item.name.clone(),
+                                stage: stage_label.clone(),
+                                summary: msg,
+                                details: tb,
+                                exit_code: None,
+                            },
+                        });
+                        break;
+                    }
+                    _ => {}
                 }
             }
         }

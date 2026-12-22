@@ -480,9 +480,15 @@ pub fn plan_variations_with_history(
         {
             var_step.item.audio.tuning.seed = a_seed;
         }
-        let mut out_path = crate::project::variation_output_path(&base_step.item.output_path, seed);
+        let base_out = crate::project::variation_output_path(&base_step.item.output_path, seed);
+        let mut out_path = base_out.clone();
+        let mut collision_n = 2usize;
         while !used_paths.insert(out_path.to_ascii_lowercase()) {
-            out_path = crate::project::variation_output_path(&base_step.item.output_path, seed);
+            out_path = match base_out.rsplit_once('.') {
+                Some((stem, ext)) => format!("{stem}-v{collision_n}.{ext}"),
+                None => format!("{base_out}-v{collision_n}"),
+            };
+            collision_n += 1;
         }
         var_step.item.output_path = out_path;
         var_step.skip_unchanged_output = None;

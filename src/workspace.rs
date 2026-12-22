@@ -583,6 +583,8 @@ pub struct WorkItemConfigPatch {
     pub prompt_format: PromptFormat,
     pub prompt_file: Option<String>,
     pub expand_prompt: bool,
+    #[serde(default)]
+    pub expand_negative_prompt: bool,
     pub inputs: Vec<WorkInput>,
     pub tuning: ModelTuning,
     pub output_path: String,
@@ -599,6 +601,7 @@ impl WorkItemConfigPatch {
             prompt_format: item.prompt_format,
             prompt_file: item.prompt_file.clone(),
             expand_prompt: item.expand_prompt,
+            expand_negative_prompt: item.expand_negative_prompt,
             inputs: item.inputs.clone(),
             tuning: item.tuning.clone(),
             output_path: item.output_path.clone(),
@@ -606,6 +609,12 @@ impl WorkItemConfigPatch {
     }
 
     pub fn apply_to(self, item: &mut WorkItem) {
+        let invalidate_expanded = item.model_id != self.model_id
+            || item.adapter != self.adapter
+            || item.prompt_format != self.prompt_format
+            || item.prompt_file != self.prompt_file
+            || item.inputs != self.inputs
+            || item.expand_negative_prompt != self.expand_negative_prompt;
         item.name = self.name;
         item.description = self.description;
         item.kind = self.kind;
@@ -614,9 +623,15 @@ impl WorkItemConfigPatch {
         item.prompt_format = self.prompt_format;
         item.prompt_file = self.prompt_file;
         item.expand_prompt = self.expand_prompt;
+        item.expand_negative_prompt = self.expand_negative_prompt;
         item.inputs = self.inputs;
         item.tuning = self.tuning;
         item.output_path = self.output_path;
+        if invalidate_expanded {
+            item.expanded_prompt = None;
+            item.expanded_negative_prompt = None;
+            item.expanded_source_hash = None;
+        }
     }
 }
 
@@ -752,7 +767,10 @@ pub fn apply_editor_text(
         TreeSelection::SystemConfig => {
             let parsed: SystemConfig = serde_json::from_str(text)
                 .map_err(|e| format!("Invalid SystemConfig JSON: {e}"))?;
-            project.system = parsed;
+            let mut candidate = project.clone();
+            candidate.system = parsed;
+            candidate.validate().map_err(|e| e.to_string())?;
+            *project = candidate;
             Ok(())
         }
         TreeSelection::WorkItemPrompt(id) => {

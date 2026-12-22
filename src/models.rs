@@ -314,9 +314,9 @@ pub fn snap_dimension_to_grid(adapter: ModelAdapter, value: u32) -> u32 {
 pub fn snap_video_frames(adapter: ModelAdapter, frames: u32) -> u32 {
     match adapter {
         ModelAdapter::MiniMaxH3 => {
-            let clamped = frames.clamp(22, 362);
+            let clamped = frames.clamp(124, 362);
             let n = ((clamped.saturating_sub(5)) as f32 / 17.0).round() as u32;
-            (n.max(1) * 17 + 5).clamp(22, 362)
+            (n * 17 + 5).clamp(124, 362)
         }
         ModelAdapter::LtxVideo => {
             let clamped = frames.clamp(9, 257);
