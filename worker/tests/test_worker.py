@@ -1049,6 +1049,147 @@ class WorkerProtocolTests(unittest.TestCase):
             else:
                 os.environ["HF_HOME"] = prev_hf_home
 
+    def test_apply_offload_sets_low_cpu_mem_usage_and_release_hooks_cleans_up(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import apply_offload, release_pipeline_hooks
+
+        class FakeTorch:
+            @staticmethod
+            def device(name: str) -> str:
+                return f"dev:{name}"
+
+        class FakeRegistry:
+            def __init__(self) -> None:
+                self.removed: list[str] = []
+
+            def remove_hook(self, name: str, recurse: bool = False) -> None:
+                self.removed.append(name)
+
+        class FakeMod:
+            def __init__(self) -> None:
+                self._diffusers_hook = FakeRegistry()
+
+            def modules(self):
+                return [self]
+
+        class FakePipe:
+            def __init__(self) -> None:
+                self.group_kwargs: dict = {}
+                self.removed_all = False
+                self.unloaded = False
+                self.mod = FakeMod()
+                self.components = {"transformer": self.mod}
+
+            def enable_group_offload(self, **kwargs) -> None:
+                self.group_kwargs = kwargs
+
+            def remove_all_hooks(self) -> None:
+                self.removed_all = True
+
+            def unload(self) -> None:
+                self.unloaded = True
+
+        pipe = FakePipe()
+        apply_offload(
+            pipe,
+            FakeTorch,
+            {
+                "offload_mode": "group_leaf",
+                "group_offload_non_blocking": True,
+                "group_offload_use_stream": False,
+            },
+            "cuda",
+        )
+        self.assertEqual(pipe.group_kwargs.get("offload_type"), "leaf_level")
+        self.assertTrue(pipe.group_kwargs.get("low_cpu_mem_usage"))
+
+        release_pipeline_hooks(pipe)
+        self.assertTrue(pipe.unloaded)
+        self.assertTrue(pipe.removed_all)
+        self.assertIn("group_offloading", pipe.mod._diffusers_hook.removed)
+
+    def test_worker_reuses_single_execution_thread_across_items(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import threading
+        from worker import main as worker_main
+
+        seen_threads: list[int] = []
+        cleanup_calls = 0
+
+        class FakeAdapter:
+            def load_pipeline(self, model_id, system, tuning):
+                return {"model_id": model_id}
+
+            def run_item(self, pipe, project_root, item, resolved_inputs, system, is_cancelled, on_progress):
+                seen_threads.append(threading.get_ident())
+                out = project_root / item["output_path"]
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"ok")
+                return out
+
+        orig_get = worker_main.get_adapter
+        orig_cleanup = worker_main.cleanup_gpu
+        orig_emit = worker_main.emit_event
+        events: list[dict] = []
+
+        def fake_cleanup():
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+
+        try:
+            worker_main.get_adapter = lambda _name: FakeAdapter()
+            worker_main.cleanup_gpu = fake_cleanup
+            worker_main.emit_event = lambda ev: events.append(ev)
+
+            with tempfile.TemporaryDirectory() as td:
+                cmds = [
+                    json.dumps(
+                        {
+                            "id": i,
+                            "op": "run_item",
+                            "project_root": td,
+                            "system": {"reuse_pipeline_across_items": True},
+                            "item": {
+                                "adapter": "mock",
+                                "model_id": "mock/wan",
+                                "kind": "video_generate",
+                                "output_path": f"outputs/v{i}.mp4",
+                                "tuning": {},
+                            },
+                            "resolved_inputs": [],
+                            "audio_resolved_inputs": [],
+                        }
+                    )
+                    for i in (1, 2)
+                ] + [json.dumps({"id": 0, "op": "shutdown"})]
+
+                orig_stdin = sys.stdin
+                orig_init = worker_main.init_protocol_stdout
+                orig_wd = worker_main._install_parent_death_watchdog
+                try:
+                    import io
+
+                    sys.stdin = io.StringIO("\n".join(cmds) + "\n")
+                    worker_main.init_protocol_stdout = lambda: None
+                    worker_main._install_parent_death_watchdog = lambda: None
+                    rc = worker_main.main()
+                    self.assertEqual(rc, 0)
+                finally:
+                    sys.stdin = orig_stdin
+                    worker_main.init_protocol_stdout = orig_init
+                    worker_main._install_parent_death_watchdog = orig_wd
+        finally:
+            worker_main.get_adapter = orig_get
+            worker_main.cleanup_gpu = orig_cleanup
+            worker_main.emit_event = orig_emit
+
+        self.assertEqual(len(seen_threads), 2)
+        self.assertEqual(seen_threads[0], seen_threads[1])
+        # cleanup_gpu runs after item 1, after item 2, and during shutdown unload.
+        self.assertGreaterEqual(cleanup_calls, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

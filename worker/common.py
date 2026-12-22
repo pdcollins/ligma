@@ -6,6 +6,7 @@ Note: call `configure_cuda_env(system)` before importing `torch` so
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import json
 import os
@@ -13,10 +14,12 @@ import re
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 _PROTO_LOCK = threading.Lock()
 _PROTO_OUT: Any = None
+_MALLOC_TRIM_FN: Any = None
+_MALLOC_TRIM_CHECKED = False
 
 
 class CancelledError(RuntimeError):
@@ -151,15 +154,87 @@ def apply_offload(pipe: Any, torch_mod: Any, system: dict[str, Any], device: str
     elif mode == "model_cpu":
         pipe.enable_model_cpu_offload()
     elif mode == "group_leaf":
-        pipe.enable_group_offload(
+        offload_kwargs = dict(
             onload_device=torch_mod.device(device),
             offload_device=torch_mod.device("cpu"),
             offload_type="leaf_level",
             non_blocking=bool(system.get("group_offload_non_blocking", True)),
             use_stream=bool(system.get("group_offload_use_stream", False)),
+            low_cpu_mem_usage=True,
         )
+        try:
+            pipe.enable_group_offload(**offload_kwargs)
+        except TypeError:
+            offload_kwargs.pop("low_cpu_mem_usage", None)
+            pipe.enable_group_offload(**offload_kwargs)
     else:
         pipe.enable_sequential_cpu_offload()
+
+
+def _trim_process_heap() -> None:
+    """Returns freed glibc heap pages back to the OS on Linux so multi-GB offloaded
+    models do not remain stranded in heap arenas across batch items or model switches."""
+    global _MALLOC_TRIM_FN, _MALLOC_TRIM_CHECKED
+    if sys.platform != "linux":
+        return
+    if not _MALLOC_TRIM_CHECKED:
+        _MALLOC_TRIM_CHECKED = True
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            fn = getattr(libc, "malloc_trim", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _MALLOC_TRIM_FN = fn
+        except Exception:
+            _MALLOC_TRIM_FN = None
+    if _MALLOC_TRIM_FN is not None:
+        try:
+            _MALLOC_TRIM_FN(0)
+        except Exception:
+            pass
+
+
+def release_pipeline_hooks(pipe: Any) -> None:
+    """Explicitly removes Accelerate and Diffusers HookRegistry hooks (including cyclic
+    `GroupOffloadingHook`/`ModuleGroup` references) before dropping a cached pipeline."""
+    if pipe is None:
+        return
+    if hasattr(pipe, "unload") and callable(pipe.unload):
+        try:
+            pipe.unload()
+        except Exception:
+            pass
+    if hasattr(pipe, "remove_all_hooks") and callable(pipe.remove_all_hooks):
+        try:
+            pipe.remove_all_hooks()
+        except Exception:
+            pass
+    components: list[Any] = []
+    if hasattr(pipe, "components") and isinstance(pipe.components, dict):
+        components.extend(pipe.components.values())
+    elif isinstance(pipe, dict):
+        components.extend(pipe.values())
+    else:
+        components.append(pipe)
+    for comp in components:
+        if comp is None or not hasattr(comp, "modules"):
+            continue
+        try:
+            for mod in comp.modules():
+                reg = getattr(mod, "_diffusers_hook", None)
+                if reg is not None and hasattr(reg, "remove_hook"):
+                    for hook_name in (
+                        "group_offloading",
+                        "lazy_prefetch_group_offloading",
+                        "layer_execution_tracker",
+                    ):
+                        try:
+                            reg.remove_hook(hook_name, recurse=False)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
 
 
 def cleanup_gpu() -> None:
@@ -169,10 +244,13 @@ def cleanup_gpu() -> None:
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
         elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
             torch.mps.empty_cache()
     except ImportError:
         pass
+    _trim_process_heap()
 
 
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}

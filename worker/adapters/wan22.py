@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import re
 import sys
@@ -309,6 +310,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             config=base_repo,
             subfolder="transformer",
         )
+        gc.collect()
         if low_gguf:
             pipe_extra["transformer_2"] = WanTransformer3DModel.from_single_file(
                 low_gguf,
@@ -317,10 +319,12 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
                 config=base_repo,
                 subfolder="transformer_2",
             )
+            gc.collect()
 
     text_encoder = UMT5EncoderModel.from_pretrained(
         base_repo, subfolder="text_encoder", torch_dtype=dtype, low_cpu_mem_usage=True
     )
+    gc.collect()
     vae = AutoencoderKLWan.from_pretrained(
         base_repo, subfolder="vae", torch_dtype=torch.float32, low_cpu_mem_usage=True
     )
@@ -357,17 +361,34 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     offload_mode = str(system.get("offload_mode", "group_leaf")).lower()
     if is_cuda_device(device) and offload_mode in ("group_leaf", "sequential_cpu"):
+        # Always set `low_cpu_mem_usage=True` so Diffusers keeps zero-copy CPU tensor
+        # references (`keep_cpu_copies=True`) instead of copying weights back GPU->CPU
+        # into fresh malloc'd buffers on every leaf forward (which causes massive glibc
+        # heap fragmentation / 2x RSS OOM across reused batch items) or pre-pinning all
+        # 30-40 GB of weights upfront when `use_stream=True`.
         offload_kwargs = dict(
             onload_device=torch.device(device),
             offload_device=torch.device("cpu"),
             offload_type="leaf_level",
             non_blocking=bool(system.get("group_offload_non_blocking", True)),
             use_stream=bool(system.get("group_offload_use_stream", False)),
+            low_cpu_mem_usage=True,
         )
-        pipe.transformer.enable_group_offload(**offload_kwargs)
-        if getattr(pipe, "transformer_2", None) is not None:
-            pipe.transformer_2.enable_group_offload(**offload_kwargs)
-        apply_group_offloading(pipe.text_encoder, **offload_kwargs)
+        try:
+            pipe.transformer.enable_group_offload(**offload_kwargs)
+            if getattr(pipe, "transformer_2", None) is not None:
+                pipe.transformer_2.enable_group_offload(**offload_kwargs)
+            apply_group_offloading(pipe.text_encoder, **offload_kwargs)
+            if getattr(pipe, "image_encoder", None) is not None:
+                apply_group_offloading(pipe.image_encoder, **offload_kwargs)
+        except TypeError:
+            offload_kwargs.pop("low_cpu_mem_usage", None)
+            pipe.transformer.enable_group_offload(**offload_kwargs)
+            if getattr(pipe, "transformer_2", None) is not None:
+                pipe.transformer_2.enable_group_offload(**offload_kwargs)
+            apply_group_offloading(pipe.text_encoder, **offload_kwargs)
+            if getattr(pipe, "image_encoder", None) is not None:
+                apply_group_offloading(pipe.image_encoder, **offload_kwargs)
         pipe.vae.to(device)
     elif is_cuda_device(device) and offload_mode == "model_cpu":
         pipe.enable_model_cpu_offload()
@@ -465,9 +486,11 @@ def run_item(
         raw_frames = active_pipe(**call_kwargs).frames[0]
 
     frames = [to_uint8_pil(f) for f in raw_frames]
+    del raw_frames
     if tuning.get("drop_first_frame", False) and len(frames) > 1:
         frames = frames[1:]
 
     out_path = project_root / str(item["output_path"])
     export_to_video_atomic(frames, out_path, fps=fps)
+    del frames
     return out_path

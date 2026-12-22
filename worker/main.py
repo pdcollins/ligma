@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import queue
 import signal
 import sys
 import threading
@@ -33,6 +34,7 @@ from worker.common import (
     init_protocol_stdout,
     mux_video_and_audio,
     probe_video_metadata,
+    release_pipeline_hooks,
 )
 
 
@@ -111,6 +113,7 @@ class PipelineManager:
 
     def unload(self) -> None:
         if self._pipe is not None:
+            release_pipeline_hooks(self._pipe)
             del self._pipe
             self._pipe = None
             self._key = None
@@ -338,6 +341,10 @@ def execute_run_item(
         audio_pipe = None
         if not system.get("reuse_pipeline_across_items", True):
             manager.unload()
+        else:
+            # Always reclaim transient frame tensors, CUDA allocator blocks, and Linux glibc
+            # heap pages between reused batch items so peak RAM/VRAM never creeps upward.
+            cleanup_gpu()
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         done_payload: dict[str, Any] = {
@@ -392,7 +399,33 @@ def main() -> int:
     _install_parent_death_watchdog()
     manager = PipelineManager()
     cancel_flag = threading.Event()
-    active_thread: threading.Thread | None = None
+    # Keep a single persistent execution thread across all items in the batch so Linux glibc
+    # allocations stay in one thread arena instead of stranding freed model buffers across
+    # per-item thread arenas.
+    work_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+    idle_event = threading.Event()
+    idle_event.set()
+
+    def _exec_loop() -> None:
+        while True:
+            kind, payload = work_queue.get()
+            try:
+                if kind == "shutdown":
+                    manager.unload()
+                    return
+                elif kind == "unload":
+                    manager.unload()
+                    emit_event(
+                        {"id": int(payload), "event": "status", "message": "Model unloaded"}
+                    )
+                elif kind == "run_item":
+                    execute_run_item(manager, payload, cancel_flag)
+            finally:
+                idle_event.set()
+                work_queue.task_done()
+
+    exec_thread = threading.Thread(target=_exec_loop, name="ligma-worker-exec", daemon=True)
+    exec_thread.start()
 
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -407,27 +440,20 @@ def main() -> int:
         op = cmd.get("op")
         if op == "shutdown":
             cancel_flag.set()
-            if active_thread is not None and active_thread.is_alive():
-                active_thread.join(timeout=5.0)
-            manager.unload()
+            work_queue.put(("shutdown", None))
+            exec_thread.join(timeout=5.0)
             break
         elif op == "cancel":
             cancel_flag.set()
         elif op == "unload":
-            if active_thread is not None and active_thread.is_alive():
-                active_thread.join()
-            manager.unload()
-            emit_event({"id": int(cmd.get("id", 0)), "event": "status", "message": "Model unloaded"})
+            idle_event.wait()
+            idle_event.clear()
+            work_queue.put(("unload", int(cmd.get("id", 0))))
         elif op == "run_item":
-            if active_thread is not None and active_thread.is_alive():
-                active_thread.join()
+            idle_event.wait()
+            idle_event.clear()
             cancel_flag.clear()
-            active_thread = threading.Thread(
-                target=execute_run_item,
-                args=(manager, cmd, cancel_flag),
-                daemon=True,
-            )
-            active_thread.start()
+            work_queue.put(("run_item", cmd))
         else:
             emit_event(
                 {
@@ -437,10 +463,10 @@ def main() -> int:
                 }
             )
 
-    if active_thread is not None and active_thread.is_alive():
+    if exec_thread.is_alive():
         cancel_flag.set()
-        active_thread.join(timeout=5.0)
-        manager.unload()
+        work_queue.put(("shutdown", None))
+        exec_thread.join(timeout=5.0)
     return 0
 
 

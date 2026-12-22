@@ -70,10 +70,7 @@ class _MiniMaxH3Handle:
         if self.pipe is not None and self.workflow == workflow:
             return self.pipe
         if self.pipe is not None:
-            del self.pipe
-            self.pipe = None
-            self.workflow = None
-            cleanup_gpu()
+            self.unload()
 
         import torch
         from diffusers import ComponentsManager, ModularPipeline
@@ -87,7 +84,7 @@ class _MiniMaxH3Handle:
         use_auto_offload = is_cuda_device(device) and mode != "none"
         if use_auto_offload:
             cm = ComponentsManager()
-            cm.enable_auto_cpu_offload(device="cuda")
+            cm.enable_auto_cpu_offload(device=device)
             load_kwargs["components_manager"] = cm
 
         pipe = ModularPipeline.from_pretrained(self.model_id, **load_kwargs)
@@ -98,6 +95,13 @@ class _MiniMaxH3Handle:
         self.pipe = pipe
         self.workflow = workflow
         return pipe
+
+    def unload(self) -> None:
+        if self.pipe is not None:
+            del self.pipe
+            self.pipe = None
+            self.workflow = None
+            cleanup_gpu()
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
