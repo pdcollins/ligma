@@ -66,6 +66,7 @@ pub enum ModelAdapter {
     TangoFlux,
     Bark,
     VideoConcat,
+    VideoPostProcess,
     Mock,
 }
 
@@ -95,6 +96,7 @@ pub struct ModelCapabilities {
     pub uses_audio_temperature: bool,
     pub uses_audio_top_k: bool,
     pub uses_voice_preset: bool,
+    pub uses_post_process: bool,
 }
 
 impl ModelCapabilities {
@@ -122,6 +124,7 @@ impl ModelCapabilities {
             uses_audio_temperature: false,
             uses_audio_top_k: false,
             uses_voice_preset: false,
+            uses_post_process: false,
         }
     }
 }
@@ -142,6 +145,7 @@ impl ModelAdapter {
                     | ModelAdapter::LtxVideo
                     | ModelAdapter::HunyuanVideo
                     | ModelAdapter::CogVideoX
+                    | ModelAdapter::VideoPostProcess
             ),
             WorkItemKind::AudioGenerate => matches!(
                 self,
@@ -196,6 +200,7 @@ impl ModelAdapter {
             ModelAdapter::TangoFlux => "tangoflux",
             ModelAdapter::Bark => "bark",
             ModelAdapter::VideoConcat => "video_concat",
+            ModelAdapter::VideoPostProcess => "video_post_process",
             ModelAdapter::Mock => "mock",
         }
     }
@@ -226,6 +231,7 @@ impl ModelAdapter {
             ModelAdapter::TangoFlux => "TangoFlux",
             ModelAdapter::Bark => "Suno Bark",
             ModelAdapter::VideoConcat => "Video Concat (ffmpeg)",
+            ModelAdapter::VideoPostProcess => "Video Post-Process",
             ModelAdapter::Mock => "Mock (Test)",
         }
     }
@@ -266,6 +272,7 @@ impl ModelAdapter {
             | ModelAdapter::HunyuanVideo
             | ModelAdapter::CogVideoX
             | ModelAdapter::VideoConcat => vec![ModelCategory::VideoGeneration],
+            ModelAdapter::VideoPostProcess => vec![ModelCategory::PostProcessing],
             ModelAdapter::StableAudio
             | ModelAdapter::AudioLdm2
             | ModelAdapter::MusicGen
@@ -535,6 +542,10 @@ impl ModelAdapter {
                 ..ModelCapabilities::base()
             },
             ModelAdapter::VideoConcat => ModelCapabilities::base(),
+            ModelAdapter::VideoPostProcess => ModelCapabilities {
+                uses_post_process: true,
+                ..ModelCapabilities::base()
+            },
             ModelAdapter::Mock => ModelCapabilities {
                 uses_prompt: true,
                 uses_seed_steps_size: true,
@@ -1034,6 +1045,12 @@ pub struct ModelTuning {
     /// Standalone audio speaker voice preset (Suno Bark).
     #[serde(default)]
     pub voice_preset: Option<String>,
+    /// Standalone video post-processing configuration (`ModelAdapter::VideoPostProcess`).
+    #[serde(
+        default,
+        skip_serializing_if = "super::VideoPostProcessConfig::is_default"
+    )]
+    pub post_process: super::VideoPostProcessConfig,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -1105,6 +1122,7 @@ impl Default for ModelTuning {
             top_k: None,
             audio_strength: None,
             voice_preset: None,
+            post_process: super::VideoPostProcessConfig::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -1147,9 +1165,25 @@ impl Default for WorkItem {
 }
 
 impl WorkItem {
-    /// Returns true when a model is selected (or the item is a model-free `VideoConcat`).
+    /// Returns true when this video work item is configured in Video Post-Process mode.
+    pub fn is_video_post_process(&self) -> bool {
+        self.kind == WorkItemKind::VideoGenerate && self.adapter == ModelAdapter::VideoPostProcess
+    }
+
+    /// Short tree pill badge (`IMG`, `VID`, `POST`, `AUD`, `CAT`).
+    pub fn badge(&self) -> &'static str {
+        if self.is_video_post_process() {
+            "POST"
+        } else {
+            self.kind.badge()
+        }
+    }
+
+    /// Returns true when a model is selected (or the item is a model-free `VideoConcat` or `VideoPostProcess`).
     pub fn has_model_selected(&self) -> bool {
-        self.kind == WorkItemKind::VideoConcat || !self.model_id.trim().is_empty()
+        self.kind == WorkItemKind::VideoConcat
+            || self.is_video_post_process()
+            || !self.model_id.trim().is_empty()
     }
 
     /// Updates `model_id` and `adapter` cleanly, resetting all tuning parameters to the new
@@ -1204,62 +1238,73 @@ impl WorkItem {
                 }
             }
             WorkItemKind::VideoGenerate => {
-                let timing = crate::workspace::video_timing_spec(next_adapter);
-                let (_, _, default_steps) =
-                    crate::workspace::steps_range_for_model(next_adapter, &self.model_id);
-                self.tuning.steps = default_steps;
-                self.tuning.num_frames = Some(timing.default_frames);
-                self.tuning.fps = Some(timing.default_fps);
-                match next_adapter {
-                    ModelAdapter::Wan22 => {
-                        if lower.contains("a14b") || lower.contains("1.3b") {
+                if next_adapter == ModelAdapter::VideoPostProcess {
+                    self.tuning.steps = 1;
+                    self.tuning.post_process = super::VideoPostProcessConfig::from_preset(
+                        super::PostProcessPreset::RealisticCinemaUpscale,
+                    );
+                    self.output_path = super::sync_video_output_extension(
+                        &self.output_path,
+                        self.tuning.post_process.encoding.codec,
+                    );
+                } else {
+                    let timing = crate::workspace::video_timing_spec(next_adapter);
+                    let (_, _, default_steps) =
+                        crate::workspace::steps_range_for_model(next_adapter, &self.model_id);
+                    self.tuning.steps = default_steps;
+                    self.tuning.num_frames = Some(timing.default_frames);
+                    self.tuning.fps = Some(timing.default_fps);
+                    match next_adapter {
+                        ModelAdapter::Wan22 => {
+                            if lower.contains("a14b") || lower.contains("1.3b") {
+                                self.tuning.width = 832;
+                                self.tuning.height = 480;
+                                self.tuning.num_frames = Some(81);
+                                self.tuning.fps = Some(16);
+                            } else {
+                                self.tuning.width = 704;
+                                self.tuning.height = 1280;
+                            }
+                            self.tuning.guidance_scale = Some(3.5);
+                            self.tuning.flow_shift = Some(3.5);
+                            self.tuning.scheduler = Some("unipc".to_owned());
+                        }
+                        ModelAdapter::MiniMaxH3 => {
+                            self.tuning.width = 1024;
+                            self.tuning.height = 576;
+                        }
+                        ModelAdapter::LtxVideo => {
                             self.tuning.width = 832;
                             self.tuning.height = 480;
-                            self.tuning.num_frames = Some(81);
-                            self.tuning.fps = Some(16);
-                        } else {
-                            self.tuning.width = 704;
-                            self.tuning.height = 1280;
+                            self.tuning.guidance_scale = Some(3.0);
                         }
-                        self.tuning.guidance_scale = Some(3.5);
-                        self.tuning.flow_shift = Some(3.5);
-                        self.tuning.scheduler = Some("unipc".to_owned());
+                        ModelAdapter::HunyuanVideo => {
+                            self.tuning.width = 848;
+                            self.tuning.height = 480;
+                        }
+                        ModelAdapter::CogVideoX => {
+                            self.tuning.width = 720;
+                            self.tuning.height = 480;
+                        }
+                        _ => {
+                            let (pw, ph) = crate::workspace::dimensions_for_preset(
+                                next_adapter,
+                                crate::workspace::AspectPreset::Landscape16x9,
+                                crate::workspace::SizePreset::Medium,
+                            );
+                            self.tuning.width = pw;
+                            self.tuning.height = ph;
+                        }
                     }
-                    ModelAdapter::MiniMaxH3 => {
-                        self.tuning.width = 1024;
-                        self.tuning.height = 576;
+                    if let Some(f) = self.tuning.num_frames {
+                        self.tuning.num_frames =
+                            Some(crate::models::snap_video_frames(next_adapter, f));
                     }
-                    ModelAdapter::LtxVideo => {
-                        self.tuning.width = 832;
-                        self.tuning.height = 480;
-                        self.tuning.guidance_scale = Some(3.0);
-                    }
-                    ModelAdapter::HunyuanVideo => {
-                        self.tuning.width = 848;
-                        self.tuning.height = 480;
-                    }
-                    ModelAdapter::CogVideoX => {
-                        self.tuning.width = 720;
-                        self.tuning.height = 480;
-                    }
-                    _ => {
-                        let (pw, ph) = crate::workspace::dimensions_for_preset(
-                            next_adapter,
-                            crate::workspace::AspectPreset::Landscape16x9,
-                            crate::workspace::SizePreset::Medium,
-                        );
-                        self.tuning.width = pw;
-                        self.tuning.height = ph;
-                    }
+                    self.tuning.width =
+                        crate::models::snap_dimension_to_grid(next_adapter, self.tuning.width);
+                    self.tuning.height =
+                        crate::models::snap_dimension_to_grid(next_adapter, self.tuning.height);
                 }
-                if let Some(f) = self.tuning.num_frames {
-                    self.tuning.num_frames =
-                        Some(crate::models::snap_video_frames(next_adapter, f));
-                }
-                self.tuning.width =
-                    crate::models::snap_dimension_to_grid(next_adapter, self.tuning.width);
-                self.tuning.height =
-                    crate::models::snap_dimension_to_grid(next_adapter, self.tuning.height);
             }
             WorkItemKind::ImageGenerate => {
                 let (_, _, default_steps) =
@@ -1396,6 +1441,43 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.wav"),
+        }
+    }
+
+    pub fn new_video_post_process(id: impl Into<String>, name: impl Into<String>) -> Self {
+        let id = id.into();
+        let name = name.into();
+        let slug = sanitize_name_for_output(&name, &id);
+        let post_process = super::VideoPostProcessConfig::from_preset(
+            super::PostProcessPreset::RealisticCinemaUpscale,
+        );
+        Self {
+            id,
+            name,
+            description: "Standalone video post-processing (upscale, interpolate, restore, polish)"
+                .to_owned(),
+            kind: WorkItemKind::VideoGenerate,
+            adapter: ModelAdapter::VideoPostProcess,
+            model_id: super::VIDEO_POST_PROCESS_MODEL_ID.to_owned(),
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
+            expanded_source_hash: None,
+            prompt_format: PromptFormat::Plain,
+            prompt_file: None,
+            expand_prompt: false,
+            expand_negative_prompt: false,
+            inputs: Vec::new(),
+            input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
+            tuning: ModelTuning {
+                steps: 1,
+                post_process,
+                ..ModelTuning::default()
+            },
+            audio: VideoAudioConfig::default(),
+            output_path: format!("outputs/{slug}.mp4"),
         }
     }
 
@@ -1761,6 +1843,11 @@ impl WorkItem {
         let mut parts: Vec<String> = Vec::new();
         if self.kind == WorkItemKind::VideoConcat {
             parts.push(format!("{} clip(s)", self.inputs.len()));
+        } else if self.is_video_post_process() {
+            parts.push(self.tuning.post_process.compact_summary());
+            if self.audio.enabled {
+                parts.push("+audio".to_owned());
+            }
         } else {
             let model_short = if self.model_id.trim().is_empty() {
                 "no model"
@@ -1823,9 +1910,29 @@ impl QueuedWorkItem {
         let mut lines = vec![format!(
             "{} [{}] (immutable snapshot)",
             self.item.name,
-            self.item.kind.badge()
+            self.item.badge()
         )];
-        if self.item.kind != WorkItemKind::VideoConcat {
+        if self.item.is_video_post_process() {
+            lines.push(format!(
+                "Post-Process: {}",
+                self.item.tuning.post_process.compact_summary()
+            ));
+            lines.push(format!(
+                "Codec: {} · Audio: {}",
+                self.item.tuning.post_process.encoding.codec.label(),
+                self.item.tuning.post_process.encoding.audio_mode.label()
+            ));
+            if self.item.audio.enabled {
+                lines.push(format!(
+                    "Post Audio: {}",
+                    if self.item.audio.model_id.trim().is_empty() {
+                        "<none>"
+                    } else {
+                        self.item.audio.model_id.as_str()
+                    }
+                ));
+            }
+        } else if self.item.kind != WorkItemKind::VideoConcat {
             let model = if self.item.model_id.trim().is_empty() {
                 "<none selected>"
             } else {

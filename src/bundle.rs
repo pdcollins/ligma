@@ -476,6 +476,11 @@ pub fn pack_job_bundle_to_writer<W: Write>(
         {
             rel_paths.insert(pf.trim().to_owned());
         }
+        if let Some(lut) = &step.item.tuning.post_process.polish.lut_path
+            && !lut.trim().is_empty()
+        {
+            rel_paths.insert(lut.trim().to_owned());
+        }
         if let Some(existing) = &step.skip_unchanged_output
             && !existing.trim().is_empty()
         {
@@ -596,6 +601,22 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
             && !gf.trim().is_empty()
         {
             validate_bundle_rel_path(gf)?;
+        }
+        if let Some(lut) = step.item.tuning.post_process.polish.lut_path.as_deref()
+            && !lut.trim().is_empty()
+        {
+            validate_bundle_rel_path(lut)?;
+        }
+        if let Some(repo) = step
+            .item
+            .tuning
+            .post_process
+            .upscale
+            .custom_model_repo
+            .as_deref()
+            && !repo.trim().is_empty()
+        {
+            validate_untrusted_model_id(repo)?;
         }
         for inp in step
             .resolved_inputs

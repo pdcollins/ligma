@@ -32,6 +32,7 @@ impl SuggestedModel {
             ModelCategory::LocalInference => "Text",
             ModelCategory::VideoGeneration => "Video",
             ModelCategory::AudioGeneration => "Audio",
+            ModelCategory::PostProcessing => "Post-FX",
             ModelCategory::Lora => "LoRA",
             ModelCategory::Other => "Other",
         }
@@ -156,6 +157,24 @@ const MID_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         summary: "MMAudio · frame-synced Video-to-Audio Foley",
         size_hint: "~2.5 GB",
     },
+    SuggestedModel {
+        repo_id: "skbhadra/ClearRealityV1",
+        category: ModelCategory::PostProcessing,
+        summary: "SPAN ClearReality 4× · fast realistic video upscaler",
+        size_hint: "~10 MB",
+    },
+    SuggestedModel {
+        repo_id: "nateraw/real-esrgan",
+        category: ModelCategory::PostProcessing,
+        summary: "Real-ESRGAN AnimeVideo v3 · fast anime video upscaler",
+        size_hint: "~3 MB",
+    },
+    SuggestedModel {
+        repo_id: "Kim2091/UltraSharp",
+        category: ModelCategory::PostProcessing,
+        summary: "4x-UltraSharp · high-detail realistic video upscaler",
+        size_hint: "~67 MB",
+    },
 ];
 
 const HIGH_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
@@ -207,6 +226,24 @@ const HIGH_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         summary: "MMAudio · frame-synced Video-to-Audio Foley",
         size_hint: "~2.5 GB",
     },
+    SuggestedModel {
+        repo_id: "Kim2091/UltraSharp",
+        category: ModelCategory::PostProcessing,
+        summary: "4x-UltraSharp · high-detail realistic video upscaler",
+        size_hint: "~67 MB",
+    },
+    SuggestedModel {
+        repo_id: "amd/realesrgan-x4plus-anime-6b",
+        category: ModelCategory::PostProcessing,
+        summary: "Real-ESRGAN Anime 6B · crisp 2D cel animation upscaler",
+        size_hint: "~18 MB",
+    },
+    SuggestedModel {
+        repo_id: "ByteDance-Seed/SeedVR2-3B",
+        category: ModelCategory::PostProcessing,
+        summary: "SeedVR2-3B · temporal diffusion video super-resolution",
+        size_hint: "~6 GB",
+    },
 ];
 
 const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
@@ -257,6 +294,24 @@ const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::AudioGeneration,
         summary: "TangoFlux · fast 44.1 kHz rectified-flow SFX",
         size_hint: "~2.5 GB",
+    },
+    SuggestedModel {
+        repo_id: "ByteDance-Seed/SeedVR2-3B",
+        category: ModelCategory::PostProcessing,
+        summary: "SeedVR2-3B · temporal diffusion video super-resolution",
+        size_hint: "~6 GB",
+    },
+    SuggestedModel {
+        repo_id: "JunhaoZhuang/FlashVSR-v1.1",
+        category: ModelCategory::PostProcessing,
+        summary: "FlashVSR v1.1 · streaming 1-step diffusion VSR",
+        size_hint: "~4 GB",
+    },
+    SuggestedModel {
+        repo_id: "Kim2091/UltraSharp",
+        category: ModelCategory::PostProcessing,
+        summary: "4x-UltraSharp · high-detail realistic video upscaler",
+        size_hint: "~67 MB",
     },
 ];
 

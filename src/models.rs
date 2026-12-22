@@ -20,6 +20,28 @@ pub fn is_ltx2_repo(lower: &str) -> bool {
     lower.contains("ltx-2") || lower.contains("ltx2") || lower.contains("ltx_2")
 }
 
+/// Returns true if `lower` identifies a curated or community video post-processing repository
+/// (Spandrel SR upscalers, RIFE VFI weights, CodeFormer/GFPGAN face restorers, YuNet, SeedVR2, FlashVSR).
+pub fn is_post_process_repo(lower: &str) -> bool {
+    lower.contains("realesrgan")
+        || lower.contains("real-esrgan")
+        || lower.contains("ultrasharp")
+        || lower.contains("clearreality")
+        || lower.contains("nomos8k")
+        || lower.contains("animevideo")
+        || lower.contains("seedvr2")
+        || lower.contains("flashvsr")
+        || lower.contains("codeformer")
+        || lower.contains("gfpgan")
+        || lower.contains("face_detection_yunet")
+        || lower.contains("rife-models")
+        || lower.contains("practical-rife")
+        || lower.contains("frame-interpolation")
+        || lower.contains("upscale_models")
+        || lower.contains("safetensored-upscalers")
+        || lower.contains("ai_upscalers")
+}
+
 /// Returns true if `lower` identifies an SDXL checkpoint or community fine-tune.
 pub fn is_sdxl_repo(lower: &str) -> bool {
     lower.contains("sdxl")
@@ -124,6 +146,14 @@ pub fn detect_supported_repo_id(repo_id: &str) -> Option<(ModelCategory, ModelAd
     let lower = repo_id.to_ascii_lowercase();
     if lower.starts_with("mock/") {
         return None;
+    }
+
+    // Video Post-Processing (checked before video so `realesr-animevideov3` / `SeedVR2_VideoUpscaler` / `FlashVSR` route cleanly).
+    if is_post_process_repo(&lower) {
+        return Some((
+            ModelCategory::PostProcessing,
+            ModelAdapter::VideoPostProcess,
+        ));
     }
 
     // Audio (checked before video so `HunyuanVideo-Foley` routes to Audio).
@@ -249,6 +279,13 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
     if kind == WorkItemKind::VideoConcat {
         return ModelAdapter::VideoConcat;
     }
+    if kind == WorkItemKind::VideoGenerate
+        && (lower == crate::project::VIDEO_POST_PROCESS_MODEL_ID
+            || lower == "video_post_process"
+            || lower == "post-process")
+    {
+        return ModelAdapter::VideoPostProcess;
+    }
     if lower.starts_with("mock/") {
         return ModelAdapter::Mock;
     }
@@ -340,6 +377,14 @@ pub fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
     } else {
         String::new()
     };
+    if lower == crate::project::VIDEO_POST_PROCESS_MODEL_ID || lower == "video_post_process" {
+        return "Video Post-Process: standalone upscaling (Spandrel / SeedVR2 / FlashVSR / Classical), RIFE frame interpolation & slow-mo, CodeFormer/GFPGAN face restoration, deflicker, stabilization, color/LUT grading, film grain, and encoding.".to_owned();
+    }
+    if is_post_process_repo(&lower) {
+        return format!(
+            "Video Post-Processing checkpoint `{repo_id}`{size}: used by Video Post-Process work items for upscaling, frame interpolation, or face restoration."
+        );
+    }
     if is_minimax_h3_repo(&lower) {
         return format!(
             "MiniMax-H3{size} — Omni-modal Video + 32 kHz stereo Audio (t2va / fl2va / ref2va, 17n+5 frames @ 24 fps, guidance-distilled). Usable for both Video generation and post-video Audio extraction."
@@ -484,6 +529,7 @@ pub fn adapter_supports_lora(adapter: ModelAdapter, model_id: &str) -> bool {
         | ModelAdapter::TangoFlux
         | ModelAdapter::Bark
         | ModelAdapter::VideoConcat
+        | ModelAdapter::VideoPostProcess
         | ModelAdapter::Mock => false,
     }
 }

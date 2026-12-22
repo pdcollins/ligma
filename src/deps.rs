@@ -64,7 +64,13 @@ impl DependencyReport {
                     && !d.installed
                     && matches!(
                         d.id.as_ref(),
-                        "gguf" | "opencv" | "audio_io" | "mmaudio" | "hunyuan_foley" | "tangoflux"
+                        "gguf"
+                            | "opencv"
+                            | "spandrel"
+                            | "audio_io"
+                            | "mmaudio"
+                            | "hunyuan_foley"
+                            | "tangoflux"
                     )
             })
     }
@@ -201,6 +207,7 @@ mods = [
     "torch", "torchaudio", "diffusers", "transformers", "accelerate",
     "PIL", "gguf", "cv2", "imageio", "imageio_ffmpeg",
     "huggingface_hub", "bitsandbytes", "ftfy",
+    "spandrel", "spandrel_extra_arches",
     "soundfile", "scipy", "torchsde", "librosa", "av",
     "mmaudio", "hunyuanvideo_foley", "tangoflux"
 ]
@@ -397,6 +404,8 @@ pub fn check_dependencies_with_updates(
     let (imageio_ff_ok, imageio_ff_det) = mod_status("imageio_ffmpeg");
     let (bnb_ok, bnb_det) = mod_status("bitsandbytes");
     let (ftfy_ok, ftfy_det) = mod_status("ftfy");
+    let (spandrel_ok, spandrel_det) = mod_status("spandrel");
+    let (spandrel_extra_ok, _) = mod_status("spandrel_extra_arches");
     let (sf_ok, sf_det) = mod_status("soundfile");
     let (scipy_ok, scipy_det) = mod_status("scipy");
     let (sde_ok, _sde_det) = mod_status("torchsde");
@@ -626,10 +635,33 @@ pub fn check_dependencies_with_updates(
             installed: cv2_ok,
             detail: cv2_det,
             tooltip: Cow::Borrowed(
-                "Required by Ideogram 4.6 image preprocessing and video frame utilities.",
+                "Required by Ideogram 4.6 image preprocessing, YuNet face detection, optical-flow stabilization, and video frame utilities.",
             ),
             update_available: if cv2_ok {
                 find_pypi_update(&["opencv-python"])
+            } else {
+                None
+            },
+        },
+        DependencyItem {
+            id: Cow::Borrowed("spandrel"),
+            name: Cow::Borrowed("Spandrel (Video Upscale & Face Restore)"),
+            required: false,
+            installed: spandrel_ok,
+            detail: if spandrel_ok {
+                if spandrel_extra_ok {
+                    format!("{spandrel_det} (+extra-arches)")
+                } else {
+                    spandrel_det
+                }
+            } else {
+                spandrel_det
+            },
+            tooltip: Cow::Borrowed(
+                "Pure-PyTorch loader for 40+ super-resolution & face restoration architectures (SPAN, Real-ESRGAN, UltraSharp, AnimeVideo v3, CodeFormer, GFPGAN) with zero basicsr/CUDA compilation.",
+            ),
+            update_available: if spandrel_ok {
+                find_pypi_update(&["spandrel", "spandrel-extra-arches"])
             } else {
                 None
             },
@@ -1060,6 +1092,8 @@ pub fn install_dependencies_blocking<F>(
         "einops",
         "pyyaml",
         "tiktoken",
+        "spandrel",
+        "spandrel-extra-arches",
     ];
     if hw.backend == GpuBackend::Cuda && (cfg!(target_os = "linux") || cfg!(target_os = "windows"))
     {

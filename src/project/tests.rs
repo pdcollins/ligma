@@ -596,6 +596,7 @@ fn infer_for_model_routes_all_supported_families_cleanly() {
         ModelAdapter::TangoFlux,
         ModelAdapter::Bark,
         ModelAdapter::VideoConcat,
+        ModelAdapter::VideoPostProcess,
         ModelAdapter::Mock,
     ];
     for adapter in all_adapters {
@@ -950,4 +951,86 @@ fn section_tree_rejects_missing_anchor_and_disambiguates_moved_folders() {
     // Validate rejects slashes in folder names.
     tree.folders[0].name = "bad/name".to_owned();
     assert!(tree.validate("assets_tree").is_err());
+}
+
+#[test]
+fn video_post_process_presets_serde_extension_sync_and_preflight() {
+    // 1. Default ModelTuning omits post_process in JSON for backwards compatibility.
+    let img = WorkItem::new_image("img-1", "Shot 1");
+    let img_json = serde_json::to_string(&img).unwrap();
+    assert!(!img_json.contains("\"post_process\""));
+
+    // 2. All 8 presets round-trip and produce non-empty summaries.
+    for preset in PostProcessPreset::ALL_RECIPES {
+        let cfg = VideoPostProcessConfig::from_preset(preset);
+        assert_eq!(cfg.preset, preset);
+        assert!(!cfg.compact_summary().is_empty());
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: VideoPostProcessConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    // 3. Extension synchronization tracks codec switches cleanly.
+    assert_eq!(
+        sync_video_output_extension("outputs/clip.mp4", VideoCodec::ProRes422Hq),
+        "outputs/clip.mov"
+    );
+    assert_eq!(
+        sync_video_output_extension("outputs/clip.mov", VideoCodec::Vp9),
+        "outputs/clip.webm"
+    );
+    assert_eq!(
+        sync_video_output_extension("outputs/clip.webm", VideoCodec::H265),
+        "outputs/clip.mp4"
+    );
+
+    // 4. WorkItem in VideoPostProcess mode hides prompts, uses POST badge, and detects changes.
+    let mut pp = WorkItem::new_video_post_process("post-1", "Enhance 1");
+    assert!(pp.is_video_post_process());
+    assert_eq!(pp.badge(), "POST");
+    assert!(pp.has_model_selected());
+    assert!(!pp.adapter.capabilities(&pp.model_id).uses_prompt);
+    assert!(pp.adapter.capabilities(&pp.model_id).uses_post_process);
+    assert_eq!(
+        crate::workspace::default_chain_role(&pp),
+        InputRole::VideoClip
+    );
+
+    let mut pp_changed = pp.clone();
+    pp_changed.tuning.post_process.interpolation.engine = VfiEngine::Rife425;
+    assert!(!pp.matches_prior_run(&pp_changed));
+
+    // 5. Preflight catches missing video input, untiled 4K on 12 GB VRAM, and non-4n+1 VSR chunks;
+    //    auto-adjust fixes tiling & 4n+1 alignment cleanly.
+    let hw = crate::hardware::HardwareProfile {
+        backend: crate::hardware::GpuBackend::Cuda,
+        gpu_name: Some("RTX 3080 Ti".to_owned()),
+        vram_mb: 12_288,
+        system_ram_mb: 32_768,
+        compute_cap: Some((8, 6)),
+        supports_bf16: true,
+        supports_fp8: false,
+        unified_memory: false,
+        tier: crate::hardware::HardwareTier::MidVram,
+    };
+    let mut proj = Project::new("PostTest");
+    pp.tuning.post_process.upscale.enabled = true;
+    pp.tuning.post_process.upscale.engine = UpscaleEngine::UltraSharp4x;
+    pp.tuning.post_process.upscale.target_height = 2160;
+    pp.tuning.post_process.upscale.tile_size = TileSizeMode::Off;
+    proj.work_items.push(pp.clone());
+
+    let steps =
+        crate::queue::plan_execution(&proj.work_items, &["post-1".to_owned()], true).unwrap();
+    let warns = crate::hardware::evaluate_queue_compatibility(&hw, &proj.system, &steps);
+    assert!(warns.iter().any(|w| w.title.contains("no input video")));
+    assert!(warns.iter().any(|w| w.title.contains("Untiled high-res")));
+
+    let fixes =
+        crate::hardware::auto_adjust_project_for_preflight(&hw, &mut proj, &["post-1".to_owned()]);
+    assert!(fixes.iter().any(|f| f.contains("Tile Size Off -> Auto")));
+    assert_eq!(
+        proj.work_items[0].tuning.post_process.upscale.tile_size,
+        TileSizeMode::Auto
+    );
 }

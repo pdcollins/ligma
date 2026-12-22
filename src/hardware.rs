@@ -551,12 +551,17 @@ pub fn evaluate_queue_compatibility(
 ) -> Vec<PreflightWarning> {
     let mut warnings = Vec::new();
     let has_gpu_work = steps.iter().any(|s| {
-        !matches!(
-            s.item.adapter,
-            ModelAdapter::VideoConcat | ModelAdapter::Mock
-        ) || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
-            && s.item.audio.enabled
-            && s.item.audio.effective_adapter() != ModelAdapter::Mock)
+        if s.item.adapter == ModelAdapter::VideoPostProcess {
+            s.item.tuning.post_process.needs_gpu()
+                || (s.item.audio.enabled && s.item.audio.effective_adapter() != ModelAdapter::Mock)
+        } else {
+            !matches!(
+                s.item.adapter,
+                ModelAdapter::VideoConcat | ModelAdapter::Mock
+            ) || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                && s.item.audio.enabled
+                && s.item.audio.effective_adapter() != ModelAdapter::Mock)
+        }
     });
 
     // Required-input checks (checked even for CPU-only VideoConcat items).
@@ -576,6 +581,43 @@ pub fn evaluate_queue_compatibility(
                         scope,
                         title: "Video Concat has no video clips attached".to_owned(),
                         suggestion: "Attach at least one Video Clip (drag a video item or output onto this Concat item in the project tree).".to_owned(),
+                    });
+                }
+            }
+            ModelAdapter::VideoPostProcess => {
+                let has_video = step.resolved_inputs.iter().any(|inp| {
+                    inp.role == crate::project::InputRole::VideoClip
+                        || matches!(
+                            std::path::Path::new(&inp.path)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.to_ascii_lowercase())
+                                .as_deref(),
+                            Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v")
+                        )
+                });
+                if !has_video {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope: scope.clone(),
+                        title: "Video Post-Process has no input video attached".to_owned(),
+                        suggestion: "Attach an input video clip (drag any video from Outputs, Assets, or an upstream Video/Concat work item, or click + Browse...).".to_owned(),
+                    });
+                }
+                let pp = &item.tuning.post_process;
+                if pp.upscale.enabled
+                    && pp.upscale.engine == crate::project::UpscaleEngine::CustomSpandrel
+                    && pp
+                        .upscale
+                        .custom_model_repo
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope,
+                        title: "Custom Spandrel upscaler selected without a model repo or path".to_owned(),
+                        suggestion: "Choose a cached Post-Processing checkpoint or enter a Hugging Face repo ID / .safetensors path in Tuning -> Spatial Upscaling.".to_owned(),
                     });
                 }
             }
@@ -702,6 +744,7 @@ pub fn evaluate_queue_compatibility(
     let any_vision_needed = system.vision_llm.enabled
         && steps.iter().any(|s| {
             !s.resolved_inputs.is_empty()
+                && !s.item.is_video_post_process()
                 && !matches!(
                     s.item.kind,
                     crate::project::WorkItemKind::VideoConcat
@@ -1556,6 +1599,56 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
+            ModelAdapter::VideoPostProcess => {
+                let pp = &item.tuning.post_process;
+                if pp.upscale.enabled && pp.upscale.engine.is_diffusion_vsr() {
+                    let min_vram = match pp.upscale.engine {
+                        crate::project::UpscaleEngine::SeedVr2 => 12.0,
+                        _ => 8.0,
+                    };
+                    if hw.backend != GpuBackend::CpuOnly && vram_gb > 0.0 && vram_gb < min_vram {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "{} Diffusion VSR recommends >= {:.0} GB VRAM (detected {:.1} GB)",
+                                pp.upscale.engine.short_label(),
+                                min_vram,
+                                vram_gb
+                            ),
+                            suggestion: "Enable CPU Offload in System Config, lower Temporal Chunk Frames to 9–13, or switch to fast SPAN / Real-ESRGAN upscaling.".to_owned(),
+                        });
+                    }
+                    let chunk = pp.upscale.diffusion_chunk_frames;
+                    if chunk < 5 || (chunk - 1) % 4 != 0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Diffusion VSR chunk size ({chunk}) is not 4n+1 aligned"
+                            ),
+                            suggestion: "Use a 4n+1 chunk size (e.g. 9, 13, 17, 21, 33) for smooth temporal VAE blending.".to_owned(),
+                        });
+                    }
+                }
+                if pp.upscale.enabled
+                    && pp.upscale.engine.is_spandrel()
+                    && pp.upscale.tile_size == crate::project::TileSizeMode::Off
+                    && vram_gb > 0.0
+                    && vram_gb <= 12.0
+                    && (pp.upscale.target_height >= 1440 || pp.upscale.scale_factor >= 3.0)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Untiled high-res neural upscaling on {:.1} GB VRAM may OOM",
+                            vram_gb
+                        ),
+                        suggestion: "Set Tile Size to Auto (or 512 px) in Post-Process Tuning -> Spatial Upscaling for seamless tiled inference.".to_owned(),
+                    });
+                }
+            }
             ModelAdapter::VideoConcat
             | ModelAdapter::Mock
             | ModelAdapter::StableAudio
@@ -1578,6 +1671,7 @@ pub fn evaluate_queue_compatibility(
                     | ModelAdapter::LtxVideo
                     | ModelAdapter::HunyuanVideo
                     | ModelAdapter::CogVideoX
+                    | ModelAdapter::VideoPostProcess
             )
         {
             warnings.push(PreflightWarning {
@@ -1951,6 +2045,33 @@ fn auto_adjust_system_and_items(
                         item.name
                     ));
                     item.tuning.num_frames = Some(snapped);
+                }
+            }
+            ModelAdapter::VideoPostProcess => {
+                let pp = &mut item.tuning.post_process;
+                if pp.upscale.enabled
+                    && pp.upscale.engine.is_spandrel()
+                    && pp.upscale.tile_size == crate::project::TileSizeMode::Off
+                    && vram_gb > 0.0
+                    && vram_gb <= 12.0
+                    && (pp.upscale.target_height >= 1440 || pp.upscale.scale_factor >= 3.0)
+                {
+                    pp.upscale.tile_size = crate::project::TileSizeMode::Auto;
+                    changes.push(format!("{}: Tile Size Off -> Auto", item.name));
+                }
+                if pp.upscale.enabled && pp.upscale.engine.is_diffusion_vsr() {
+                    let chunk = pp.upscale.diffusion_chunk_frames;
+                    if chunk < 5 || (chunk - 1) % 4 != 0 {
+                        let snapped = (((chunk.saturating_sub(1) + 2) / 4) * 4 + 1).max(5);
+                        pp.upscale.diffusion_chunk_frames = snapped;
+                        changes.push(format!(
+                            "{}: Diffusion VSR chunk {chunk} -> {snapped} (4n+1)",
+                            item.name
+                        ));
+                    }
+                    if hw.backend != GpuBackend::CpuOnly && vram_gb > 0.0 && vram_gb < 12.0 {
+                        need_offload_upgrade = true;
+                    }
                 }
             }
             ModelAdapter::VideoConcat

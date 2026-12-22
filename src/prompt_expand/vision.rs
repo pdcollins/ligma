@@ -249,7 +249,7 @@ pub fn build_vision_describe_messages(
         | ModelAdapter::TangoFlux => {
             "Target model: video-aligned audio generation. Describe the visual scene's implied acoustic environment, materials, surfaces, weather, and visible sound-producing actions in 1–2 concise sentences so downstream audio synthesis matches the scene."
         }
-        ModelAdapter::VideoConcat | ModelAdapter::Mock => {
+        ModelAdapter::VideoConcat | ModelAdapter::VideoPostProcess | ModelAdapter::Mock => {
             "Describe the main subject, appearance, colors, lighting, and setting in 1–3 clear, concrete sentences."
         }
     };

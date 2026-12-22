@@ -19,16 +19,18 @@ pub enum ModelCategory {
     ImageGeneration,
     VideoGeneration,
     AudioGeneration,
+    PostProcessing,
     Lora,
     Other,
 }
 
 impl ModelCategory {
-    pub const PRIMARY: [ModelCategory; 4] = [
+    pub const PRIMARY: [ModelCategory; 5] = [
         ModelCategory::LocalInference,
         ModelCategory::ImageGeneration,
         ModelCategory::VideoGeneration,
         ModelCategory::AudioGeneration,
+        ModelCategory::PostProcessing,
     ];
 
     pub fn label(self) -> &'static str {
@@ -37,6 +39,7 @@ impl ModelCategory {
             ModelCategory::ImageGeneration => "Image Generation",
             ModelCategory::VideoGeneration => "Video Generation",
             ModelCategory::AudioGeneration => "Audio Generation",
+            ModelCategory::PostProcessing => "Video Post-Processing",
             ModelCategory::Lora => "LoRA Adapters",
             ModelCategory::Other => "Other",
         }
@@ -382,6 +385,10 @@ pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory
     ];
     if audio_markers.iter().any(|m| lower.contains(m)) || lower.ends_with("/bark") {
         return ModelCategory::AudioGeneration;
+    }
+
+    if crate::models::is_post_process_repo(&lower) {
+        return ModelCategory::PostProcessing;
     }
 
     let video_markers = [

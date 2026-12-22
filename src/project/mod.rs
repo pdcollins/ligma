@@ -4,6 +4,7 @@
 
 mod config;
 mod paths;
+mod post_process;
 mod provenance;
 mod section_tree;
 mod work_item;
@@ -18,6 +19,7 @@ pub use paths::{
     is_uuid_v4_str, list_relative_files_with_sizes, sanitize_export_filename,
     strip_auto_name_suffixes, validate_relative_path, variation_output_path,
 };
+pub use post_process::*;
 pub use provenance::*;
 pub use section_tree::*;
 pub use work_item::*;

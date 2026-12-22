@@ -899,14 +899,18 @@ pub fn default_chain_role(downstream: &WorkItem) -> InputRole {
     match downstream.kind {
         WorkItemKind::ImageGenerate => InputRole::Reference,
         WorkItemKind::VideoGenerate => {
-            let has_first = downstream
-                .inputs
-                .iter()
-                .any(|i| i.role() == InputRole::FirstFrame);
-            if has_first {
-                InputRole::LastFrame
+            if downstream.is_video_post_process() {
+                InputRole::VideoClip
             } else {
-                InputRole::FirstFrame
+                let has_first = downstream
+                    .inputs
+                    .iter()
+                    .any(|i| i.role() == InputRole::FirstFrame);
+                if has_first {
+                    InputRole::LastFrame
+                } else {
+                    InputRole::FirstFrame
+                }
             }
         }
         WorkItemKind::AudioGenerate => {
@@ -1096,6 +1100,7 @@ pub fn dimensions_for_preset(
             (Square1x1, Large) => (768, 768),
         },
         ModelAdapter::VideoConcat
+        | ModelAdapter::VideoPostProcess
         | ModelAdapter::Mock
         | ModelAdapter::StableAudio
         | ModelAdapter::AudioLdm2
@@ -1158,7 +1163,10 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
         ModelAdapter::MmAudio | ModelAdapter::HunyuanFoley | ModelAdapter::TangoFlux => {
             (1.0, 10.0, 4.5)
         }
-        ModelAdapter::Bark | ModelAdapter::VideoConcat | ModelAdapter::Mock => (0.0, 10.0, 3.5),
+        ModelAdapter::Bark
+        | ModelAdapter::VideoConcat
+        | ModelAdapter::VideoPostProcess
+        | ModelAdapter::Mock => (0.0, 10.0, 3.5),
     }
 }
 
@@ -1202,7 +1210,10 @@ pub fn steps_range_for_model(adapter: ModelAdapter, model_id: &str) -> (u32, u32
         ModelAdapter::MmAudio | ModelAdapter::TangoFlux => (10, 60, 25),
         ModelAdapter::HunyuanFoley => (10, 60, 30),
         ModelAdapter::Mock => (1, 50, 4),
-        ModelAdapter::MusicGen | ModelAdapter::Bark | ModelAdapter::VideoConcat => (1, 50, 8),
+        ModelAdapter::MusicGen
+        | ModelAdapter::Bark
+        | ModelAdapter::VideoConcat
+        | ModelAdapter::VideoPostProcess => (1, 50, 8),
     }
 }
 
