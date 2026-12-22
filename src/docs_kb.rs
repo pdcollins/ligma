@@ -78,7 +78,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
             KbSection {
                 heading: "Proven Settings by VRAM Tier",
                 body: "• 4–8 GB VRAM (RTX 2060 / 3060 8G / 4060 8G / 16 GB Mac): Great for `SD 1.5`, `SDXL` / `SDXL-Turbo`, `FLUX.2-klein-4B` (Sequential CPU Offload), `LTX-Video 2B`, `AudioLDM 2`, `MusicGen Small`, and `Bark`. Enable VAE Tiling + VAE Slicing.\n\
-• 10–16 GB VRAM (e.g. RTX 3080 Ti 12 GB / 4070 / 4080 + 32–64 GB RAM): Use Sequential CPU Offload or Group Leaf Offload (`group_offload_use_stream: false`) + VAE Tiling + VAE Slicing + `max_reference_dim: 768–1024`. Runs `FLUX.2-klein-9b-kv`, `Z-Image-Turbo`, `SD 3.5`, `Qwen-Image-Edit` GGUF, `Wan 2.2 TI2V-5B`, `CogVideoX-2b/5b`, `HunyuanVideo-1.5`, and `MMAudio`. For `Ideogram 4.6` or `FLUX.2-dev`, 4-bit NF4 + Model CPU Offload is much faster than unquantized sequential offload.\n\
+• 10–16 GB VRAM (e.g. RTX 3080 Ti 12 GB / 4070 / 4080 + 32–64 GB RAM): Use Sequential CPU Offload or Group Leaf Offload (`group_offload_use_stream: false`) + VAE Tiling + VAE Slicing + `max_reference_dim: 768–1024`. Runs `FLUX.2-klein-9b-kv`, `Z-Image-Turbo`, `SD 3.5`, `Qwen-Image-Edit` GGUF, `Wan 2.2 TI2V-5B`, `Wan 2.2 I2V-A14B` GGUF (paired High + Low Noise Q4_K_M/Q5_K_M), `CogVideoX-2b/5b`, `HunyuanVideo-1.5`, and `MMAudio`. For `Ideogram 4.6` or `FLUX.2-dev`, 4-bit NF4 + Model CPU Offload is much faster than unquantized sequential offload.\n\
 • 20–24 GB VRAM (RTX 3090 / 4090 / 32 GB Mac): Model CPU Offload runs `FLUX.1`, `FLUX.2-klein`, `Qwen-Image`, `HiDream-I1`, `Wan 2.2 TI2V-5B`, `LTX-2.x`, and `HunyuanVideo-1.5` swiftly.\n\
 • 32–48+ GB VRAM (RTX 5090 / A6000 / 64 GB+ Mac): Set Offload Mode = None for maximum speed on most image/video models (keep offload ON for 61.7 GB `MiniMax-H3`).",
             },
@@ -116,7 +116,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
             },
             KbSection {
                 heading: "Video Models: Wan 2.2, MiniMax-H3, LTX-2 / LTX-Video, HunyuanVideo & CogVideoX",
-                body: "• Wan 2.2 / 2.1 (`TI2V-5B`, `I2V-A14B`): Pure T2V (`WanPipeline`) plus I2V and FLF2V (`WanImageToVideoPipeline`) with FP32 `AutoencoderKLWan`, `4n+1` frames, UniPC/FlowMatch schedulers, and dual CFG on A14B.\n\
+                body: "• Wan 2.2 / 2.1 (`TI2V-5B`, `I2V-A14B`, `T2V-A14B`, Diffusers & GGUF): Pure T2V (`WanPipeline`) plus I2V and FLF2V (`WanImageToVideoPipeline`) with FP32 `AutoencoderKLWan`, `4n+1` frames, UniPC/FlowMatch schedulers, dual CFG on A14B, and automatic paired High-Noise + Low-Noise GGUF loading for A14B MoE checkpoints. Note: `Wan2.2-TI2V-5B` uses first-frame timestep masking (`expand_timesteps`), so use `Wan2.2-I2V-A14B` (Diffusers or GGUF) or `MiniMax-H3` for First -> Last Frame bridging.\n\
 • MiniMax-H3 (`MiniMaxAI/MiniMax-H3`): Omni-modal `ModularPipeline` (`t2va`, `fl2va`, `ref2va` with `<Picture i>`/`<Video k>`/`<Audio j>` references) generating 24 fps video (`17n+5` frames, 5–15s, 32 px grid, guidance-distilled) + synchronized 32 kHz stereo audio. Selectable in both Video and Audio dropdowns.\n\
 • Lightricks LTX-2 / 2.3 / 2.5 & LTX-Video: Fast T2V/I2V on `8n+1` frames & 32 px grid (`LTX2Pipeline` / `LTXPipeline`). LTX-2.x synthesizes synchronized video + audio directly into MP4 and is selectable in both Video and Audio dropdowns; LTX-Video 2B runs fast on 8–12 GB GPUs.\n\
 • Tencent HunyuanVideo-1.5 & HunyuanVideo: Cinematic 480p/720p T2V & I2V (`HunyuanVideo15Pipeline` with negative prompts; v1 `HunyuanVideoPipeline` with CFG + NF4, `4n+1` frames, VAE tiling).\n\

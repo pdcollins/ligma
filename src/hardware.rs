@@ -965,6 +965,32 @@ pub fn evaluate_queue_compatibility(
                         suggestion: "Enable both VAE Tiling and VAE Slicing in System Config to prevent OOM during final video decode.".to_owned(),
                     });
                 }
+                let has_first = step.resolved_inputs.iter().any(|inp| {
+                    matches!(
+                        inp.role,
+                        crate::project::InputRole::FirstFrame
+                            | crate::project::InputRole::Reference
+                    )
+                });
+                let has_last = step
+                    .resolved_inputs
+                    .iter()
+                    .any(|inp| inp.role == crate::project::InputRole::LastFrame);
+                if has_last && !has_first {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope: scope.clone(),
+                        title: "Wan 2.2 Last Frame requires a First Frame input".to_owned(),
+                        suggestion: "Attach a First Frame (or Reference) image alongside Last Frame, or change this input's role to First Frame.".to_owned(),
+                    });
+                } else if has_last && (lower_model.contains("ti2v") || lower_model.contains("5b")) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: "Wan 2.2 TI2V-5B ignores Last Frame in diffusers".to_owned(),
+                        suggestion: "Wan2.2-TI2V-5B uses `expand_timesteps` (first-frame only). Use Wan2.2-I2V-A14B (Diffusers or GGUF) or MiniMax-H3 for First -> Last Frame bridging.".to_owned(),
+                    });
+                }
             }
             ModelAdapter::Flux2Dev => {
                 // 32B DiT + Mistral 3: ~62-80 GB BF16, ~24 GB in 4-bit BnB.
@@ -2278,5 +2304,115 @@ mod tests {
         let nf = fixed.tuning.num_frames.unwrap();
         assert_eq!((nf - 1) % 8, 0);
         assert_eq!(project.system.offload_mode, OffloadMode::GroupLeaf);
+    }
+
+    #[test]
+    fn preflight_warns_on_wan22_ti2v_5b_last_frame_and_last_without_first() {
+        let hw = rtx_3080_ti();
+        let sys = SystemConfig {
+            offload_mode: OffloadMode::GroupLeaf,
+            vae_tiling: true,
+            vae_slicing: true,
+            ..Default::default()
+        };
+
+        let mut ti2v = WorkItem::new_video("vid-wan5b", "Wan 5B Bridge");
+        ti2v.adapter = ModelAdapter::Wan22;
+        ti2v.model_id = "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned();
+        ti2v.tuning.width = 704;
+        ti2v.tuning.height = 1280;
+        ti2v.tuning.num_frames = Some(81);
+
+        let w_ti2v = evaluate_queue_compatibility(
+            &hw,
+            &sys,
+            &[PlannedStep {
+                item: ti2v.clone(),
+                resolved_inputs: vec![
+                    crate::queue::ResolvedInput {
+                        path: "assets/start.png".to_owned(),
+                        role: crate::project::InputRole::FirstFrame,
+                        from_work_item: None,
+                    },
+                    crate::queue::ResolvedInput {
+                        path: "assets/end.png".to_owned(),
+                        role: crate::project::InputRole::LastFrame,
+                        from_work_item: None,
+                    },
+                ],
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+            }],
+        );
+        assert!(
+            w_ti2v
+                .iter()
+                .any(|w| w.title.contains("TI2V-5B ignores Last Frame")),
+            "expected TI2V-5B last-frame warning, got: {w_ti2v:?}"
+        );
+
+        let mut a14b = ti2v;
+        a14b.model_id = "QuantStack/Wan2.2-I2V-A14B-GGUF".to_owned();
+        a14b.tuning.width = 480;
+        a14b.tuning.height = 832;
+
+        // A14B with both First + Last Frame has no last-frame warning
+        let w_a14b_ok = evaluate_queue_compatibility(
+            &hw,
+            &sys,
+            &[PlannedStep {
+                item: a14b.clone(),
+                resolved_inputs: vec![
+                    crate::queue::ResolvedInput {
+                        path: "assets/start.png".to_owned(),
+                        role: crate::project::InputRole::FirstFrame,
+                        from_work_item: None,
+                    },
+                    crate::queue::ResolvedInput {
+                        path: "assets/end.png".to_owned(),
+                        role: crate::project::InputRole::LastFrame,
+                        from_work_item: None,
+                    },
+                ],
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+            }],
+        );
+        assert!(
+            !w_a14b_ok.iter().any(|w| w.title.contains("Last Frame")),
+            "unexpected last-frame warning on A14B GGUF: {w_a14b_ok:?}"
+        );
+
+        // Last Frame without First Frame emits a Critical warning
+        let w_missing_first = evaluate_queue_compatibility(
+            &hw,
+            &sys,
+            &[PlannedStep {
+                item: a14b,
+                resolved_inputs: vec![crate::queue::ResolvedInput {
+                    path: "assets/end.png".to_owned(),
+                    role: crate::project::InputRole::LastFrame,
+                    from_work_item: None,
+                }],
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+            }],
+        );
+        assert!(
+            w_missing_first.iter().any(|w| {
+                w.severity == WarningSeverity::Critical
+                    && w.title.contains("Last Frame requires a First Frame")
+            }),
+            "expected critical warning for Last Frame without First Frame, got: {w_missing_first:?}"
+        );
     }
 }

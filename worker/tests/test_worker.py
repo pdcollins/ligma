@@ -935,6 +935,119 @@ class WorkerProtocolTests(unittest.TestCase):
             maybe_load_lora(p, {"loras": [{"repo_id": str(lora_file), "scale": 1.0}]}, {})
             self.assertNotIn("load_into_transformer_2", p.kwargs)
 
+    def test_wan22_gguf_resolution_pairs_dual_experts_and_handles_single_5b(self) -> None:
+        import os
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.adapters.wan22 import (
+            _default_wan_base_repo,
+            resolve_wan_gguf_sources,
+        )
+
+        # Base repo mapping for Diffusers config/VAE/UMT5
+        self.assertEqual(
+            _default_wan_base_repo("QuantStack/Wan2.2-I2V-A14B-GGUF"),
+            "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+        )
+        self.assertEqual(
+            _default_wan_base_repo("QuantStack/Wan2.2-T2V-A14B-GGUF"),
+            "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        )
+        self.assertEqual(
+            _default_wan_base_repo("QuantStack/Wan2.2-TI2V-5B-GGUF"),
+            "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        )
+        self.assertEqual(
+            _default_wan_base_repo("city96/Wan2.1-I2V-14B-480P-gguf"),
+            "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers",
+        )
+
+        # Non-GGUF Diffusers repo passes straight through
+        self.assertEqual(
+            resolve_wan_gguf_sources("Wan-AI/Wan2.2-I2V-A14B-Diffusers", None),
+            (None, None, "Wan-AI/Wan2.2-I2V-A14B-Diffusers"),
+        )
+
+        prev_hf_home = os.environ.get("HF_HOME")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                os.environ["HF_HOME"] = td
+                # 1. Dual-expert subfolder layout (QuantStack/Wan2.2-I2V-A14B-GGUF)
+                snap = (
+                    Path(td)
+                    / "hub"
+                    / "models--QuantStack--Wan2.2-I2V-A14B-GGUF"
+                    / "snapshots"
+                    / "abc123"
+                )
+                (snap / "HighNoise").mkdir(parents=True, exist_ok=True)
+                (snap / "LowNoise").mkdir(parents=True, exist_ok=True)
+                hi_q4 = snap / "HighNoise" / "Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf"
+                lo_q4 = snap / "LowNoise" / "Wan2.2-I2V-A14B-LowNoise-Q4_K_M.gguf"
+                hi_q6 = snap / "HighNoise" / "Wan2.2-I2V-A14B-HighNoise-Q6_K.gguf"
+                lo_q6 = snap / "LowNoise" / "Wan2.2-I2V-A14B-LowNoise-Q6_K.gguf"
+                umt5 = snap / "umt5-xxl-encoder-Q5_K_M.gguf"
+                for f in (hi_q4, lo_q4, hi_q6, lo_q6, umt5):
+                    f.write_bytes(b"GGUF")
+
+                # Auto-select prefers paired Q4_K_M and ignores umt5
+                h, l, base = resolve_wan_gguf_sources("QuantStack/Wan2.2-I2V-A14B-GGUF", None)
+                self.assertEqual(Path(h), hi_q4)
+                self.assertEqual(Path(l), lo_q4)
+                self.assertEqual(base, "Wan-AI/Wan2.2-I2V-A14B-Diffusers")
+
+                # Selecting HighNoise Q6_K pairs automatically with LowNoise Q6_K
+                h2, l2, _ = resolve_wan_gguf_sources(
+                    "QuantStack/Wan2.2-I2V-A14B-GGUF",
+                    "HighNoise/Wan2.2-I2V-A14B-HighNoise-Q6_K.gguf",
+                )
+                self.assertEqual(Path(h2), hi_q6)
+                self.assertEqual(Path(l2), lo_q6)
+
+                # Selecting LowNoise Q6_K pairs automatically with HighNoise Q6_K
+                h3, l3, _ = resolve_wan_gguf_sources(
+                    "QuantStack/Wan2.2-I2V-A14B-GGUF",
+                    "LowNoise/Wan2.2-I2V-A14B-LowNoise-Q6_K.gguf",
+                )
+                self.assertEqual(Path(h3), hi_q6)
+                self.assertEqual(Path(l3), lo_q6)
+
+                # 2. Missing partner expert raises actionable RuntimeError
+                snap_missing = (
+                    Path(td)
+                    / "hub"
+                    / "models--bullerwins--Wan2.2-I2V-A14B-GGUF"
+                    / "snapshots"
+                    / "def456"
+                )
+                snap_missing.mkdir(parents=True, exist_ok=True)
+                (snap_missing / "wan2.2_i2v_high_noise_14B_Q4_K_M.gguf").write_bytes(b"GGUF")
+                with self.assertRaises(RuntimeError) as ctx:
+                    resolve_wan_gguf_sources("bullerwins/Wan2.2-I2V-A14B-GGUF", None)
+                self.assertIn("Low-Noise", str(ctx.exception))
+
+                # 3. Single-transformer 5B GGUF returns (path, None, TI2V-5B base)
+                snap_5b = (
+                    Path(td)
+                    / "hub"
+                    / "models--QuantStack--Wan2.2-TI2V-5B-GGUF"
+                    / "snapshots"
+                    / "ghi789"
+                )
+                snap_5b.mkdir(parents=True, exist_ok=True)
+                f5b = snap_5b / "Wan2.2-TI2V-5B-Q4_K_M.gguf"
+                f5b.write_bytes(b"GGUF")
+                h5, l5, b5 = resolve_wan_gguf_sources("QuantStack/Wan2.2-TI2V-5B-GGUF", None)
+                self.assertEqual(Path(h5), f5b)
+                self.assertIsNone(l5)
+                self.assertEqual(b5, "Wan-AI/Wan2.2-TI2V-5B-Diffusers")
+        finally:
+            if prev_hf_home is None:
+                os.environ.pop("HF_HOME", None)
+            else:
+                os.environ["HF_HOME"] = prev_hf_home
+
 
 if __name__ == "__main__":
     unittest.main()

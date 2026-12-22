@@ -430,6 +430,7 @@ impl ModelAdapter {
                 uses_scheduler: true,
                 uses_video_timing: true,
                 uses_drop_first_frame: true,
+                uses_gguf_file: is_gguf,
                 uses_lora_weights: true,
                 ..ModelCapabilities::base()
             },

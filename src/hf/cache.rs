@@ -1460,7 +1460,8 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
     }
 
     // Build `CachedGgufVariant` list and flag missing GGUF shards.
-    let mut gguf_variants: Vec<CachedGgufVariant> = Vec::with_capacity(gguf_groups.len());
+    let mut raw_variants: Vec<(CachedGgufVariant, String, String)> =
+        Vec::with_capacity(gguf_groups.len());
     for (_, grp) in gguf_groups {
         let mut shard_list: Vec<(usize, String, u64)> = grp
             .shards
@@ -1479,13 +1480,34 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
         let files_vec: Vec<String> = shard_list.iter().map(|s| s.1.clone()).collect();
         let primary_file = files_vec.first().cloned().unwrap_or_default();
         let (label, _) = crate::hf::variants::extract_gguf_quant(&grp.stem, &grp.parent_dir);
-        gguf_variants.push(CachedGgufVariant {
-            label,
-            primary_file,
-            files: files_vec,
-            size_bytes: total_size,
-            incomplete: incomplete_shards,
-        });
+        raw_variants.push((
+            CachedGgufVariant {
+                label,
+                primary_file,
+                files: files_vec,
+                size_bytes: total_size,
+                incomplete: incomplete_shards,
+            },
+            grp.parent_dir,
+            grp.stem,
+        ));
+    }
+    // Disambiguate duplicate quant labels (e.g. Wan 2.2 HighNoise vs LowNoise experts).
+    let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (v, _, _) in &raw_variants {
+        *label_counts.entry(v.label.clone()).or_insert(0) += 1;
+    }
+    let mut gguf_variants: Vec<CachedGgufVariant> = Vec::with_capacity(raw_variants.len());
+    for (mut v, parent_dir, stem) in raw_variants {
+        if label_counts.get(&v.label).copied().unwrap_or(0) > 1 {
+            let disambig = if !parent_dir.is_empty() {
+                parent_dir
+            } else {
+                stem
+            };
+            v.label = format!("{} · {}", v.label, disambig);
+        }
+        gguf_variants.push(v);
     }
     gguf_variants.sort_by(|a, b| a.size_bytes.cmp(&b.size_bytes).then(a.label.cmp(&b.label)));
 

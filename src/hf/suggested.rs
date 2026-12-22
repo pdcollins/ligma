@@ -186,7 +186,7 @@ const HIGH_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
     SuggestedModel {
         repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
         category: ModelCategory::VideoGeneration,
-        summary: "Wan 2.2 TI2V 5B · 720p T2V/I2V/FLF2V video",
+        summary: "Wan 2.2 TI2V 5B · 720p T2V/I2V video",
         size_hint: "~11 GB",
     },
     SuggestedModel {
@@ -237,7 +237,7 @@ const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
     SuggestedModel {
         repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
         category: ModelCategory::VideoGeneration,
-        summary: "Wan 2.2 TI2V 5B · 720p T2V/I2V/FLF2V video",
+        summary: "Wan 2.2 TI2V 5B · 720p T2V/I2V video",
         size_hint: "~11 GB",
     },
     SuggestedModel {

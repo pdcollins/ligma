@@ -701,6 +701,11 @@ fn build_gguf_variants(entries: &[&RepoFileEntry]) -> Vec<RepoVariant> {
         ));
     }
 
+    // Pair dual-expert HighNoise + LowNoise GGUF variants (e.g. Wan2.2-I2V-A14B-GGUF) that
+    // share the same quantization and normalized stem into a single downloadable variant so
+    // users never accidentally download only one expert of a 2-expert MoE model.
+    let mut raw = pair_dual_noise_gguf_variants(raw);
+
     // Disambiguate any duplicate quant labels (e.g. two `IQ2_S` variants in different subfolders
     // or with different stems like `imatrix` vs standard).
     let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -730,6 +735,129 @@ fn build_gguf_variants(entries: &[&RepoFileEntry]) -> Vec<RepoVariant> {
             .then(a.id.cmp(&b.id))
     });
     variants
+}
+
+/// Classifies whether a GGUF variant path belongs to a High-Noise or Low-Noise MoE expert
+/// (e.g. `HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M` or `wan2.2_i2v_low_noise_14B_Q4_K_M`)
+/// and returns `(role, normalized_key_without_role)`.
+fn dual_noise_expert_key(parent_dir: &str, stem: &str) -> Option<(&'static str, String)> {
+    let dir_lower = parent_dir.to_ascii_lowercase();
+    let stem_lower = stem.to_ascii_lowercase();
+    let split_tokens = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let strip_role = |tokens: Vec<String>| -> (Option<&'static str>, Vec<String>) {
+        let mut role: Option<&'static str> = None;
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut i = 0;
+        while i < tokens.len() {
+            let t = tokens[i].as_str();
+            if t == "highnoise" {
+                role = Some("high");
+                i += 1;
+                continue;
+            }
+            if t == "lownoise" {
+                role = Some("low");
+                i += 1;
+                continue;
+            }
+            if t == "high" && tokens.get(i + 1).map(String::as_str) == Some("noise") {
+                role = Some("high");
+                i += 2;
+                continue;
+            }
+            if t == "low" && tokens.get(i + 1).map(String::as_str) == Some("noise") {
+                role = Some("low");
+                i += 2;
+                continue;
+            }
+            if t == "high" {
+                role = Some("high");
+                i += 1;
+                continue;
+            }
+            if t == "low" {
+                role = Some("low");
+                i += 1;
+                continue;
+            }
+            out.push(tokens[i].clone());
+            i += 1;
+        }
+        (role, out)
+    };
+
+    let (dir_role, dir_rest) = strip_role(split_tokens(&dir_lower));
+    let (stem_role, stem_rest) = strip_role(split_tokens(&stem_lower));
+    let role = stem_role.or(dir_role)?;
+    let mut combined = dir_rest;
+    combined.extend(stem_rest);
+    Some((role, combined.join("-")))
+}
+
+fn pair_dual_noise_gguf_variants(
+    raw: Vec<(RepoVariant, String, String)>,
+) -> Vec<(RepoVariant, String, String)> {
+    let mut high_by_key: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let mut low_by_key: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+
+    for (idx, (v, parent_dir, stem)) in raw.iter().enumerate() {
+        if let Some((role, norm_key)) = dual_noise_expert_key(parent_dir, stem) {
+            let map_key = (v.label.clone(), norm_key);
+            if role == "high" {
+                high_by_key.entry(map_key).or_default().push(idx);
+            } else {
+                low_by_key.entry(map_key).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut paired_high_to_low: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut consumed_low: BTreeSet<usize> = BTreeSet::new();
+    for (key, high_idxs) in &high_by_key {
+        if let Some(low_idxs) = low_by_key.get(key)
+            && high_idxs.len() == 1
+            && low_idxs.len() == 1
+        {
+            paired_high_to_low.insert(high_idxs[0], low_idxs[0]);
+            consumed_low.insert(low_idxs[0]);
+        }
+    }
+    if paired_high_to_low.is_empty() {
+        return raw;
+    }
+
+    let mut slots: Vec<Option<(RepoVariant, String, String)>> = raw.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(slots.len() - consumed_low.len());
+    for idx in 0..slots.len() {
+        if consumed_low.contains(&idx) {
+            continue;
+        }
+        let Some((mut v, parent_dir, stem)) = slots[idx].take() else {
+            continue;
+        };
+        if let Some(&low_idx) = paired_high_to_low.get(&idx)
+            && let Some((low_v, _, _)) = slots[low_idx].take()
+        {
+            v.files.extend(low_v.files);
+            v.shard_count += low_v.shard_count;
+            v.size_bytes = v.size_bytes.saturating_add(low_v.size_bytes);
+            v.detail = Some(if v.shard_count > 2 {
+                format!("High + Low Noise ({} files)", v.shard_count)
+            } else {
+                "High + Low Noise (2 experts)".to_owned()
+            });
+            out.push((v, String::new(), stem));
+        } else {
+            out.push((v, parent_dir, stem));
+        }
+    }
+    out
 }
 
 fn build_diffusers_variants(files: &[RepoFileEntry], total_repo_bytes: u64) -> Vec<RepoVariant> {
@@ -1386,5 +1514,59 @@ mod tests {
         assert_eq!(manifest.variants[0].label, "flux2_klein_9b_v1");
         assert_eq!(manifest.variants[1].kind, RepoVariantKind::LoraFile);
         assert_eq!(manifest.variants[2].kind, RepoVariantKind::FullRepo);
+    }
+
+    #[test]
+    fn wan22_dual_expert_gguf_repo_pairs_high_and_low_noise_into_single_variants() {
+        let files = vec![
+            RepoFileEntry {
+                path: "HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf".to_owned(),
+                size_bytes: 9 * GIB,
+            },
+            RepoFileEntry {
+                path: "LowNoise/Wan2.2-I2V-A14B-LowNoise-Q4_K_M.gguf".to_owned(),
+                size_bytes: 9 * GIB,
+            },
+            RepoFileEntry {
+                path: "HighNoise/Wan2.2-I2V-A14B-HighNoise-Q6_K.gguf".to_owned(),
+                size_bytes: 12 * GIB,
+            },
+            RepoFileEntry {
+                path: "LowNoise/Wan2.2-I2V-A14B-LowNoise-Q6_K.gguf".to_owned(),
+                size_bytes: 12 * GIB,
+            },
+        ];
+        let manifest = build_repo_manifest("QuantStack/Wan2.2-I2V-A14B-GGUF", &files);
+        assert!(manifest.is_gguf_repo);
+        assert_eq!(manifest.variants.len(), 2);
+
+        let q4 = manifest
+            .variants
+            .iter()
+            .find(|v| v.label == "Q4_K_M")
+            .unwrap();
+        assert_eq!(q4.files.len(), 2);
+        assert_eq!(q4.size_bytes, 18 * GIB);
+        assert_eq!(q4.detail.as_deref(), Some("High + Low Noise (2 experts)"));
+        assert_eq!(
+            q4.primary_gguf_path.as_deref(),
+            Some("HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf")
+        );
+
+        let flat_files = vec![
+            RepoFileEntry {
+                path: "wan2.2_i2v_high_noise_14B_Q5_K_M.gguf".to_owned(),
+                size_bytes: 10 * GIB,
+            },
+            RepoFileEntry {
+                path: "wan2.2_i2v_low_noise_14B_Q5_K_M.gguf".to_owned(),
+                size_bytes: 10 * GIB,
+            },
+        ];
+        let flat_manifest = build_repo_manifest("bullerwins/Wan2.2-I2V-A14B-GGUF", &flat_files);
+        assert_eq!(flat_manifest.variants.len(), 1);
+        assert_eq!(flat_manifest.variants[0].label, "Q5_K_M");
+        assert_eq!(flat_manifest.variants[0].files.len(), 2);
+        assert_eq!(flat_manifest.variants[0].size_bytes, 20 * GIB);
     }
 }

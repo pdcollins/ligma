@@ -6,14 +6,16 @@ Inference reference for local video generation using **Wan 2.2** (`WanPipeline` 
 
 | Model ID | Mode | Architecture | Target Res / Grid | Default Frames / FPS | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | T2V + I2V | 5B dense + high-compression 16×16×4 VAE | 720p (`704x1280`, **32 px** grid) | `121` frames / `24 fps` (~5s) | Best consumer-GPU Wan 2.2 default |
-| `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | I2V | MoE (14B active / 27B total: high-noise + low-noise experts) | 480p / 720p (**16 px** grid) | `81` frames / `16 fps` (~5s) | Supports dual `guidance_scale` + `guidance_scale_2` |
+| `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | T2V + I2V | 5B dense + high-compression 16×16×4 VAE | 720p (`704x1280`, **32 px** grid) | `121` frames / `24 fps` (~5s) | Best consumer-GPU Wan 2.2 default (`expand_timesteps=True`; first frame only) |
+| `Wan-AI/Wan2.2-I2V-A14B-Diffusers` (or `-GGUF`) | I2V + FLF2V | MoE (14B active / 27B total: high-noise + low-noise experts) | 480p / 720p (**16 px** grid) | `81` frames / `16 fps` (~5s) | Supports dual `guidance_scale` + `guidance_scale_2`, `last_image` FLF2V, and paired High/Low-Noise GGUF quants |
 | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | T2V | 1.3B dense (Wan 2.1) | `480x832` (**16 px** grid) | `81` frames / `16 fps` (~5s) | Lightweight dev/smoke-test starter |
 
 Key rules:
 - **FP32 VAE:** Load `AutoencoderKLWan` in `torch.float32` while keeping the transformer/text encoder in `torch.bfloat16` for stable color/temporal decode.
 - **Frame count formula:** `num_frames` must satisfy **`4n + 1`** (e.g., `49`, `81`, `121`).
 - **Pipeline choice:** Use `WanImageToVideoPipeline` when conditioning on a start frame (`image=pil_img`); use `WanPipeline` for pure text-to-video (`Wan2.2-TI2V-5B` or `Wan2.1-T2V-1.3B`).
+- **FLF2V (`last_image`):** Supported on channel-concat checkpoints (`Wan2.2-I2V-A14B` Diffusers/GGUF, `Wan2.1-FLF2V-14B`). `Wan2.2-TI2V-5B` uses `expand_timesteps=True`, where `diffusers` currently ignores `last_image` (first frame only). Always provide `image` (First Frame) alongside `last_image`.
+- **GGUF quantization (`worker/adapters/wan22.py`):** Supports both single-transformer Wan GGUFs (`Wan2.2-TI2V-5B-GGUF`, `Wan2.1-*-GGUF`) and dual-expert MoE GGUF repos (`QuantStack/Wan2.2-I2V-A14B-GGUF`, `bullerwins/Wan2.2-I2V-A14B-GGUF`, `Wan2.2-T2V-A14B-GGUF`) via `WanTransformer3DModel.from_single_file(..., quantization_config=GGUFQuantizationConfig(compute_dtype=dtype))`. Dual-expert repos auto-pair matching High-Noise (`transformer`) and Low-Noise (`transformer_2`) `.gguf` files both during HF download (`src/hf/variants.rs`) and runtime loading.
 - **Dual CFG on MoE (`A14B`):** `guidance_scale` governs the high-noise expert and `guidance_scale_2` governs the low-noise expert.
 - **Distilled/Lightning workflows (`CFG=1.0`):** When running 4–8 step Lightning LoRAs at `guidance_scale=1.0`, `negative_prompt` is bypassed mathematically — encode constraints directly in the positive prompt (see [wan22-prompting.md](wan22-prompting.md)).
 

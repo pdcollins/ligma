@@ -1,7 +1,10 @@
-"""Adapter for Wan 2.2 TI2V-5B / I2V-A14B (T2V, I2V, and FLF2V bridges)."""
+"""Adapter for Wan 2.2 TI2V-5B / I2V-A14B / T2V-A14B (Diffusers & GGUF: T2V, I2V, and FLF2V bridges)."""
 
 from __future__ import annotations
 
+import os
+import re
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,10 +25,245 @@ from ..common import (
     to_uint8_pil,
 )
 
+_HIGH_EXPERT_RE = re.compile(r"(?:^|[/\\._-])(high[\s_-]*noise|high)(?:[/\\._-]|$)")
+_LOW_EXPERT_RE = re.compile(r"(?:^|[/\\._-])(low[\s_-]*noise|low)(?:[/\\._-]|$)")
+_QUANT_RE = re.compile(
+    r"(?:^|[_.-])((?:ud[_-])?(?:iq[1-4](?:_[a-z0-9]+)?|q[2-8](?:_[01k](?:_[sml])?)?|f(?:p)?16|bf16|f32))(?:[_.-]|$)"
+)
+_QUANT_PREF = ("q4_k_m", "q5_k_m", "q6_k", "q8_0", "q4_0", "q5_0", "q3_k_m")
+
 
 def _is_i2v_only_repo(model_id: str) -> bool:
     lower = model_id.lower()
-    return "i2v" in lower and "ti2v" not in lower
+    return ("i2v" in lower or "flf2v" in lower) and "ti2v" not in lower
+
+
+def _is_dual_moe_wan(model_id: str) -> bool:
+    lower = model_id.lower()
+    return "a14b" in lower or (("wan2.2" in lower or "wan2_2" in lower) and "14b" in lower)
+
+
+def _default_wan_base_repo(model_id: str) -> str:
+    lower = model_id.lower()
+    if "ti2v" in lower or "5b" in lower:
+        return "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+    is_wan21 = "2.1" in lower or "2_1" in lower
+    if is_wan21:
+        if "1.3b" in lower or "1_3b" in lower:
+            return "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+        if "flf2v" in lower:
+            return "Wan-AI/Wan2.1-FLF2V-14B-720P-Diffusers"
+        if "i2v" in lower:
+            return (
+                "Wan-AI/Wan2.1-I2V-14B-720P-Diffusers"
+                if "720" in lower
+                else "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"
+            )
+        return "Wan-AI/Wan2.1-T2V-14B-Diffusers"
+    if "t2v" in lower and "ti2v" not in lower:
+        return "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+    if _is_i2v_only_repo(model_id) or _is_dual_moe_wan(model_id):
+        return "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
+    return "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+
+
+def _classify_wan_expert(path_str: str) -> str | None:
+    norm = path_str.replace("\\", "/").lower()
+    if _HIGH_EXPERT_RE.search(norm):
+        return "high"
+    if _LOW_EXPERT_RE.search(norm):
+        return "low"
+    return None
+
+
+def _extract_quant_token(path_str: str) -> str | None:
+    stem = Path(path_str).stem.lower()
+    m = _QUANT_RE.search(stem)
+    if not m:
+        return None
+    return m.group(1).replace("-", "_")
+
+
+def _quant_rank(path_str: str) -> tuple[int, str]:
+    q = _extract_quant_token(path_str) or ""
+    base_q = q[3:] if q.startswith("ud_") else q
+    try:
+        idx = _QUANT_PREF.index(base_q)
+    except ValueError:
+        idx = len(_QUANT_PREF)
+    return (idx, path_str.lower())
+
+
+def _is_wan_transformer_gguf(path: Path) -> bool:
+    name = path.name.lower()
+    if not name.endswith(".gguf"):
+        return False
+    return not any(tok in name for tok in ("mmproj", "umt5", "t5_xxl", "t5-xxl", "vae", "clip"))
+
+
+def _collect_wan_gguf_candidates(model_id: str, gguf_file: str | None) -> list[Path]:
+    seen: set[Path] = set()
+    candidates: list[Path] = []
+
+    def add_path(p: Path) -> None:
+        if p.is_file() and _is_wan_transformer_gguf(p):
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                candidates.append(p)
+
+    if gguf_file:
+        direct = Path(str(gguf_file))
+        if direct.is_file():
+            add_path(direct)
+            # Also scan sibling files / sibling expert directory (`HighNoise` <-> `LowNoise`)
+            # so selecting a single local GGUF file automatically pairs with its partner expert.
+            parent = direct.parent
+            search_root = parent.parent if _classify_wan_expert(parent.name) is not None else parent
+            if search_root.is_dir():
+                for p in sorted(search_root.rglob("*.gguf")):
+                    add_path(p)
+
+    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    snap_root = hf_home / "hub" / f"models--{model_id.replace('/', '--')}" / "snapshots"
+    if snap_root.is_dir():
+        for snap in sorted(snap_root.iterdir()):
+            if not snap.is_dir():
+                continue
+            for p in sorted(snap.rglob("*.gguf")):
+                add_path(p)
+
+    return candidates
+
+
+def _match_selected_candidate(candidates: list[Path], gguf_file: str) -> Path | None:
+    wanted_norm = str(gguf_file).replace("\\", "/").lstrip("./")
+    wanted_lower = wanted_norm.lower()
+    wanted_name = Path(wanted_norm).name.lower()
+
+    direct = Path(str(gguf_file))
+    if direct.is_file():
+        direct_res = direct.resolve()
+        for c in candidates:
+            if c.resolve() == direct_res:
+                return c
+        return direct
+
+    for c in candidates:
+        c_norm = str(c).replace("\\", "/").lower()
+        if c_norm.endswith("/" + wanted_lower) or c_norm == wanted_lower:
+            return c
+    for c in candidates:
+        if c.name.lower() == wanted_name:
+            return c
+    return None
+
+
+def resolve_wan_gguf_sources(
+    model_id: str,
+    gguf_file: str | None,
+) -> tuple[str | None, str | None, str]:
+    """Resolves `(transformer_gguf, transformer_2_gguf, base_diffusers_repo)` for Wan 2.2 / 2.1.
+
+    For dual-expert MoE checkpoints (`Wan2.2-I2V-A14B-GGUF`, `Wan2.2-T2V-A14B-GGUF`), resolves
+    and pairs both the High-Noise (`transformer`) and Low-Noise (`transformer_2`) `.gguf` files.
+    For single-transformer checkpoints (`Wan2.2-TI2V-5B-GGUF`, `Wan2.1-*-GGUF`), returns
+    `(transformer_gguf, None, base_repo)`.
+    """
+    lower = model_id.lower()
+    is_gguf_repo = "gguf" in lower
+    base_repo = _default_wan_base_repo(model_id) if is_gguf_repo else model_id
+
+    if not gguf_file and not is_gguf_repo:
+        return None, None, base_repo
+
+    candidates = _collect_wan_gguf_candidates(model_id, gguf_file)
+    high_files = [p for p in candidates if _classify_wan_expert(str(p)) == "high"]
+    low_files = [p for p in candidates if _classify_wan_expert(str(p)) == "low"]
+    is_dual = _is_dual_moe_wan(model_id) or (bool(high_files) and bool(low_files))
+
+    if is_dual:
+        high_pick: Path | None = None
+        low_pick: Path | None = None
+
+        if gguf_file:
+            selected = _match_selected_candidate(candidates, str(gguf_file))
+            if selected is not None:
+                role = _classify_wan_expert(str(selected))
+                sel_quant = _extract_quant_token(str(selected))
+                if role == "low":
+                    low_pick = selected
+                    same_q = [p for p in high_files if sel_quant and _extract_quant_token(str(p)) == sel_quant]
+                    pool = same_q or high_files
+                    if pool:
+                        high_pick = sorted(pool, key=lambda p: _quant_rank(str(p)))[0]
+                else:
+                    high_pick = selected
+                    same_q = [p for p in low_files if sel_quant and _extract_quant_token(str(p)) == sel_quant]
+                    pool = same_q or low_files
+                    if pool:
+                        low_pick = sorted(pool, key=lambda p: _quant_rank(str(p)))[0]
+
+        if high_pick is None and low_pick is None:
+            # Prefer a matching quantization pair (Q4_K_M -> Q5_K_M -> Q6_K -> Q8_0 -> ...).
+            by_quant_high: dict[str, list[Path]] = {}
+            for p in high_files:
+                q = _extract_quant_token(str(p)) or ""
+                by_quant_high.setdefault(q, []).append(p)
+            by_quant_low: dict[str, list[Path]] = {}
+            for p in low_files:
+                q = _extract_quant_token(str(p)) or ""
+                by_quant_low.setdefault(q, []).append(p)
+
+            paired_quants = sorted(
+                (q for q in by_quant_high if q in by_quant_low and q),
+                key=lambda q: _quant_rank(f"model-{q}.gguf"),
+            )
+            if paired_quants:
+                best_q = paired_quants[0]
+                high_pick = sorted(by_quant_high[best_q], key=lambda p: str(p).lower())[0]
+                low_pick = sorted(by_quant_low[best_q], key=lambda p: str(p).lower())[0]
+            else:
+                if high_files:
+                    high_pick = sorted(high_files, key=lambda p: _quant_rank(str(p)))[0]
+                if low_files:
+                    low_pick = sorted(low_files, key=lambda p: _quant_rank(str(p)))[0]
+
+        if high_pick is None or low_pick is None:
+            missing = (
+                "High-Noise and Low-Noise"
+                if (high_pick is None and low_pick is None)
+                else ("High-Noise" if high_pick is None else "Low-Noise")
+            )
+            raise RuntimeError(
+                f"Wan 2.2 A14B MoE GGUF requires BOTH High-Noise and Low-Noise expert `.gguf` files, "
+                f"but the {missing} expert was not found in `{model_id}`. "
+                f"Download a paired High + Low Noise quant in the Hugging Face drawer."
+            )
+
+        return str(high_pick), str(low_pick), base_repo
+
+    # Single-transformer Wan GGUF (e.g. Wan2.2-TI2V-5B-GGUF or Wan2.1-*-GGUF)
+    if gguf_file:
+        selected = _match_selected_candidate(candidates, str(gguf_file))
+        if selected is not None:
+            return str(selected), None, base_repo
+        try:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = hf_hub_download(repo_id=model_id, filename=str(gguf_file))
+            return str(downloaded), None, base_repo
+        except Exception:
+            return str(gguf_file), None, base_repo
+
+    if candidates:
+        best = sorted(candidates, key=lambda p: _quant_rank(str(p)))[0]
+        return str(best), None, base_repo
+
+    raise RuntimeError(
+        f"No transformer `.gguf` file was found in cached Hugging Face repo `{model_id}`. "
+        f"Download a GGUF quant in the Hugging Face drawer or select a Diffusers checkpoint."
+    )
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
@@ -49,19 +287,51 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     dtype = pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
+    high_gguf, low_gguf, base_repo = resolve_wan_gguf_sources(model_id, tuning.get("gguf_file"))
+
+    pipe_extra: dict[str, Any] = {}
+    if high_gguf:
+        try:
+            import gguf as _gguf  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "Loading Wan 2.2 GGUF checkpoints requires the 'gguf' Python package. "
+                "Install it via Settings -> Runtime Dependencies (or run `.venv/bin/pip install gguf`)."
+            ) from exc
+
+        from diffusers import GGUFQuantizationConfig, WanTransformer3DModel
+
+        quant_cfg = GGUFQuantizationConfig(compute_dtype=dtype)
+        pipe_extra["transformer"] = WanTransformer3DModel.from_single_file(
+            high_gguf,
+            quantization_config=quant_cfg,
+            torch_dtype=dtype,
+            config=base_repo,
+            subfolder="transformer",
+        )
+        if low_gguf:
+            pipe_extra["transformer_2"] = WanTransformer3DModel.from_single_file(
+                low_gguf,
+                quantization_config=quant_cfg,
+                torch_dtype=dtype,
+                config=base_repo,
+                subfolder="transformer_2",
+            )
+
     text_encoder = UMT5EncoderModel.from_pretrained(
-        model_id, subfolder="text_encoder", torch_dtype=dtype, low_cpu_mem_usage=True
+        base_repo, subfolder="text_encoder", torch_dtype=dtype, low_cpu_mem_usage=True
     )
     vae = AutoencoderKLWan.from_pretrained(
-        model_id, subfolder="vae", torch_dtype=torch.float32, low_cpu_mem_usage=True
+        base_repo, subfolder="vae", torch_dtype=torch.float32, low_cpu_mem_usage=True
     )
     pipe_cls = WanImageToVideoPipeline if _is_i2v_only_repo(model_id) else WanPipeline
     pipe = pipe_cls.from_pretrained(
-        model_id,
+        base_repo,
         text_encoder=text_encoder,
         vae=vae,
         torch_dtype=dtype,
         low_cpu_mem_usage=True,
+        **pipe_extra,
     )
 
     scheduler_name = str(tuning.get("scheduler") or "unipc").lower()
@@ -119,7 +389,6 @@ def run_item(
 ) -> Path:
     import torch
     from diffusers import WanImageToVideoPipeline, WanPipeline
-    from diffusers.utils import export_to_video
 
     tuning = item.get("tuning", {})
     prompt = resolve_prompt_text(project_root, item)
@@ -137,6 +406,11 @@ def run_item(
     if not first_paths:
         first_paths = inputs_by_role(project_root, resolved_inputs, "reference")
     last_paths = inputs_by_role(project_root, resolved_inputs, "last_frame")
+
+    if last_paths and not first_paths:
+        raise ValueError(
+            "Wan 2.2 Last Frame conditioning requires a First Frame (or Reference) image as well."
+        )
 
     call_kwargs: dict[str, Any] = {
         "prompt": prompt,
@@ -161,6 +435,12 @@ def run_item(
                 first_paths[0], size=(width, height), which="last"
             )
         if last_paths:
+            if getattr(getattr(active_pipe, "config", None), "expand_timesteps", False):
+                sys.stderr.write(
+                    "[ligma-worker] warning: Wan 2.2 TI2V-5B uses expand_timesteps=True, where "
+                    "diffusers currently ignores `last_image` (only First Frame is pinned). "
+                    "Use Wan2.2-I2V-A14B (Diffusers or GGUF) for First+Last Frame bridging.\n"
+                )
             call_kwargs["last_image"] = load_image_or_video_frame(
                 last_paths[0], size=(width, height), which="first"
             )
