@@ -246,7 +246,13 @@ def cleanup_gpu() -> None:
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
                 torch.cuda.ipc_collect()
-        elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        elif (
+            hasattr(torch, "backends")
+            and hasattr(torch.backends, "mps")
+            and torch.backends.mps.is_available()
+            and hasattr(torch, "mps")
+            and hasattr(torch.mps, "empty_cache")
+        ):
             torch.mps.empty_cache()
     except ImportError:
         pass
