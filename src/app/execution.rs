@@ -800,23 +800,30 @@ impl State {
         &self,
         base_work_item_id: &str,
     ) -> Option<&ActiveVariationRun> {
-        if let Some(run) = self
-            .active_variation_run
-            .as_ref()
-            .filter(|r| r.base_work_item_id == base_work_item_id)
+        let active_root = self.active_project.as_ref().map(|h| h.root.as_path());
+        if active_root.is_some()
+            && self.active_local_project_root.as_deref() == active_root
+            && let Some(run) = self
+                .active_variation_run
+                .as_ref()
+                .filter(|r| r.base_work_item_id == base_work_item_id)
         {
             return Some(run);
         }
         self.active_remote_jobs
             .iter()
             .rev()
+            .filter(|j| active_root.is_none_or(|r| j.project_root.as_path() == r))
             .filter_map(|j| j.variation_run.as_ref())
             .find(|r| r.base_work_item_id == base_work_item_id)
     }
 
-    pub(crate) fn collect_inflight_provenance_blobs(&self) -> std::collections::HashSet<String> {
+    pub(crate) fn collect_inflight_provenance_blobs_for(
+        &self,
+        project_root: &Path,
+    ) -> std::collections::HashSet<String> {
         let mut live = std::collections::HashSet::new();
-        let mut collect_queued = |snap: &QueuedWorkItem| {
+        fn collect_queued(snap: &QueuedWorkItem, live: &mut std::collections::HashSet<String>) {
             for wi in std::iter::once(&snap.item).chain(snap.upstream_snapshots.iter()) {
                 if let Some(pf) = &wi.prompt_file
                     && project::is_preserved_input_path(pf)
@@ -831,31 +838,159 @@ impl State {
                     }
                 }
             }
-        };
-        for snap in self.active_queue_snapshots.values() {
-            collect_queued(snap);
         }
-        for snap in self.failed_queue_snapshots.values() {
-            collect_queued(snap);
+        let mut project_step_ids: BTreeSet<&str> = BTreeSet::new();
+        let is_local_owner = self.active_local_project_root.as_deref() == Some(project_root);
+        if is_local_owner {
+            for step in &self.active_local_steps {
+                project_step_ids.insert(step.item.id.as_str());
+            }
+            live.extend(project::collect_provenance_blobs_from_steps(
+                &self.active_local_steps,
+            ));
         }
-        if let Some(pf) = &self.preflight_modal {
-            match &pf.target {
-                PreflightRunTarget::PendingQueue(items)
-                | PreflightRunTarget::RetrySnapshots(items) => {
-                    for snap in items {
-                        collect_queued(snap);
-                    }
+        for rj in &self.active_remote_jobs {
+            if rj.project_root.as_path() == project_root {
+                for sid in &rj.step_ids {
+                    project_step_ids.insert(sid.as_str());
                 }
-                PreflightRunTarget::WorkItemIds(_) => {}
+                live.extend(project::collect_provenance_blobs_from_steps(&rj.steps));
             }
         }
-        live.extend(project::collect_provenance_blobs_from_steps(
-            &self.active_local_steps,
-        ));
-        for rj in &self.active_remote_jobs {
-            live.extend(project::collect_provenance_blobs_from_steps(&rj.steps));
+        let is_active = self
+            .active_project
+            .as_ref()
+            .is_some_and(|h| h.root.as_path() == project_root);
+        for (k, snap) in &self.active_queue_snapshots {
+            if project_step_ids.contains(k.as_str())
+                || (is_active && project_step_ids.is_empty() && self.queue_running)
+            {
+                collect_queued(snap, &mut live);
+            }
+        }
+        if is_active {
+            for snap in self.failed_queue_snapshots.values() {
+                collect_queued(snap, &mut live);
+            }
+            if let Some(pf) = &self.preflight_modal {
+                match &pf.target {
+                    PreflightRunTarget::PendingQueue(items)
+                    | PreflightRunTarget::RetrySnapshots(items) => {
+                        for snap in items {
+                            collect_queued(snap, &mut live);
+                        }
+                    }
+                    PreflightRunTarget::WorkItemIds(_) => {}
+                }
+            }
         }
         live
+    }
+
+    /// Re-hydrates `work_item_states` (and step->source mappings) when switching back to a
+    /// project that already has active in-flight local or remote queue jobs running.
+    pub(crate) fn restore_inflight_work_item_states_for_active_project(&mut self) {
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let active_root = handle.root.clone();
+        let live_ids: BTreeSet<String> = handle
+            .project
+            .work_items
+            .iter()
+            .map(|w| w.id.clone())
+            .collect();
+
+        // 1. Restore states from any active remote LAN runners belonging to this project.
+        for rj in &self.active_remote_jobs {
+            if rj.project_root != active_root {
+                continue;
+            }
+            let summary_opt = self.remote_queue.iter().find(|q| q.job_id == rj.runner_id);
+            for step in &rj.steps {
+                let source_id = self
+                    .active_queue_source_map
+                    .get(&step.item.id)
+                    .cloned()
+                    .or_else(|| step.source_work_item_id.clone())
+                    .or_else(|| step.variation_of.clone())
+                    .unwrap_or_else(|| step.item.id.clone());
+                self.active_queue_source_map
+                    .entry(step.item.id.clone())
+                    .or_insert_with(|| source_id.clone());
+                self.active_queue_snapshots
+                    .entry(step.item.id.clone())
+                    .or_insert_with(|| QueuedWorkItem {
+                        id: step.item.id.clone(),
+                        source_work_item_id: source_id.clone(),
+                        item: step.item.clone(),
+                        upstream_snapshots: Vec::new(),
+                        linked_queue_deps: BTreeMap::new(),
+                        variation_of: step.variation_of.clone(),
+                        variation_batch_id: None,
+                        variation_index: None,
+                    });
+                if !live_ids.contains(&source_id) {
+                    continue;
+                }
+                let restored_state = summary_opt
+                    .and_then(|q| q.items.iter().find(|it| it.item_id == step.item.id))
+                    .map(|it| it.state.clone())
+                    .unwrap_or_else(|| {
+                        if rj.completed_step_ids.contains(&step.item.id) {
+                            WorkItemRunState::Completed
+                        } else {
+                            WorkItemRunState::Queued
+                        }
+                    });
+                // Prefer an active Running state over Queued/Completed when multiple snapshots share a source work item.
+                let overwrite = match self.work_item_states.get(&source_id) {
+                    None => true,
+                    Some(WorkItemRunState::Running { .. }) => false,
+                    Some(_) => !matches!(restored_state, WorkItemRunState::Idle),
+                };
+                if overwrite {
+                    self.work_item_states.insert(source_id, restored_state);
+                }
+            }
+        }
+
+        // 2. Restore states from the active local coordinator job if it belongs to this project.
+        if self.active_local_project_root.as_deref() == Some(active_root.as_path())
+            && let Some(local_job_id) = self.active_local_job_id.as_deref()
+        {
+            let summary_opt = self
+                .coordinator_queue
+                .iter()
+                .find(|q| q.job_id == local_job_id);
+            for step in &self.active_local_steps {
+                let source_id = self
+                    .active_queue_source_map
+                    .get(&step.item.id)
+                    .cloned()
+                    .or_else(|| step.source_work_item_id.clone())
+                    .or_else(|| step.variation_of.clone())
+                    .unwrap_or_else(|| step.item.id.clone());
+                self.active_queue_source_map
+                    .entry(step.item.id.clone())
+                    .or_insert_with(|| source_id.clone());
+                if !live_ids.contains(&source_id) {
+                    continue;
+                }
+                let restored_state = summary_opt
+                    .and_then(|q| q.items.iter().find(|it| it.item_id == step.item.id))
+                    .map(|it| it.state.clone())
+                    .unwrap_or(WorkItemRunState::Queued);
+                let overwrite = match self.work_item_states.get(&source_id) {
+                    None => true,
+                    Some(WorkItemRunState::Running { .. }) => false,
+                    Some(_) => !matches!(restored_state, WorkItemRunState::Idle),
+                };
+                if overwrite {
+                    self.work_item_states.insert(source_id, restored_state);
+                }
+            }
+        }
     }
 
     pub(crate) fn spawn_run_work_items(&mut self, target_ids: Vec<String>) {
@@ -1590,6 +1725,8 @@ impl State {
             let step_ids: BTreeSet<String> = steps.iter().map(|s| s.item.id.clone()).collect();
             self.active_remote_jobs.push(ActiveRemoteJob {
                 runner_id: runner_id.clone(),
+                server_job_id: None,
+                project_root: handle.root.clone(),
                 cancel: cancel.clone(),
                 step_ids,
                 completed_step_ids: BTreeSet::new(),
@@ -1671,6 +1808,7 @@ impl State {
         // Local execution goes through the shared `JobCoordinator` so local and incoming
         // remote LAN client jobs never contend on the GPU and both appear in the Visual Queue.
         self.active_variation_run = active_variation;
+        self.active_local_project_root = Some(handle.root.clone());
         self.active_local_steps = steps.clone();
         self.sync_node_snapshot();
         self.queue_running = true;
@@ -1722,11 +1860,17 @@ impl State {
 
         let mut reattached_count = 0usize;
         for mut pending in pending_jobs {
-            if self
-                .active_remote_jobs
-                .iter()
-                .any(|j| j.runner_id == pending.job_id)
-            {
+            let pending_step_ids: BTreeSet<&str> =
+                pending.steps.iter().map(|s| s.item.id.as_str()).collect();
+            let already_attached = self.active_remote_jobs.iter().any(|j| {
+                j.runner_id == pending.job_id
+                    || j.server_job_id.as_deref() == Some(pending.job_id.as_str())
+                    || (j.project_root == handle.root
+                        && j.step_ids
+                            .iter()
+                            .any(|sid| pending_step_ids.contains(sid.as_str())))
+            });
+            if already_attached {
                 continue;
             }
             if !pending.server_id.is_empty()
@@ -1801,6 +1945,8 @@ impl State {
             let runner_id = pending.job_id.clone();
             self.active_remote_jobs.push(ActiveRemoteJob {
                 runner_id: runner_id.clone(),
+                server_job_id: Some(pending.job_id.clone()),
+                project_root: handle.root.clone(),
                 cancel: cancel.clone(),
                 step_ids,
                 completed_step_ids: completed_step_ids.clone(),
@@ -1971,6 +2117,7 @@ impl State {
                 self.queue_running = false;
                 self.queue_cancel = None;
                 self.active_local_job_id = None;
+                self.active_local_project_root = None;
                 self.active_local_steps.clear();
                 self.active_variation_run = None;
                 self.active_remote_jobs.clear();
@@ -2012,10 +2159,15 @@ impl State {
             self.expanded_audio_sections.clear();
             self.work_item_states.clear();
             self.work_item_reports.clear();
-            self.active_local_steps.clear();
-            self.active_variation_run = None;
-            self.active_queue_source_map.clear();
-            self.active_queue_snapshots.clear();
+            if self.active_local_job_id.is_none() {
+                self.active_local_project_root = None;
+                self.active_local_steps.clear();
+                self.active_variation_run = None;
+            }
+            if !self.queue_running {
+                self.active_queue_source_map.clear();
+                self.active_queue_snapshots.clear();
+            }
             self.failed_queue_snapshots.clear();
             self.completed_queue_outputs.clear();
             self.deferred_lan_queue_ids.clear();

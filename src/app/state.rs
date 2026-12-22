@@ -93,7 +93,10 @@ pub(crate) enum AppEvent {
         result: Result<String, String>,
     },
     AutosaveTick(u64),
-    ProjectFilesScanned(ProjectFilesSnapshot),
+    ProjectFilesScanned {
+        project_root: PathBuf,
+        snapshot: ProjectFilesSnapshot,
+    },
     PromptFileLoaded {
         rel_path: String,
         result: Result<String, String>,
@@ -129,6 +132,13 @@ pub(crate) enum AppEvent {
         project_root: PathBuf,
         runner_id: String,
         event: QueueRunEvent,
+    },
+    /// Emitted when a background `ItemDone` finishes persisting an `OutputRecord` to a
+    /// non-active project's `project.json`, so if the user switched back to that project in
+    /// the meantime its in-memory `output_history` stays synchronized without reloading.
+    BackgroundOutputRecorded {
+        project_root: PathBuf,
+        record: Box<crate::project::OutputRecord>,
     },
     OnDemandReferenceDescribed {
         project_root: PathBuf,
@@ -637,6 +647,11 @@ pub(crate) struct GenerateVariationsModalState {
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveRemoteJob {
     pub(crate) runner_id: String,
+    /// Server-assigned job ID (e.g. `remote-0001`), populated via `RemoteJobAssigned` once
+    /// `POST /api/v1/jobs` succeeds (or immediately when re-attaching from `.ligma-remote-job.json`).
+    pub(crate) server_job_id: Option<String>,
+    /// Project directory this remote job belongs to (for project-switch dedup, state restore, and GC).
+    pub(crate) project_root: PathBuf,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) step_ids: BTreeSet<String>,
     pub(crate) completed_step_ids: BTreeSet<String>,
@@ -799,6 +814,8 @@ pub(crate) struct State {
     pub(crate) on_demand_gpu_task: Option<String>,
     pub(crate) on_demand_gpu_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_local_job_id: Option<String>,
+    /// Project directory the active local coordinator job belongs to (for project-switch restore & GC).
+    pub(crate) active_local_project_root: Option<PathBuf>,
     /// Frozen planned steps for the active local job (protects `.provenance/` inputs from GC).
     pub(crate) active_local_steps: Vec<crate::queue::PlannedStep>,
     pub(crate) node_snapshot: Arc<RwLock<LocalNodeSnapshot>>,
@@ -981,6 +998,7 @@ impl Default for State {
             on_demand_gpu_task: None,
             on_demand_gpu_cancel: None,
             active_local_job_id: None,
+            active_local_project_root: None,
             active_local_steps: Vec::new(),
             node_snapshot,
             job_coordinator,

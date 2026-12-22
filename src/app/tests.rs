@@ -6698,3 +6698,336 @@ fn headless_assets_and_outputs_folders_drag_drop_rename_keyboard_and_delete_moda
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn project_switch_during_active_remote_job_does_not_duplicate_or_fail() {
+    use crate::config::RememberedServer;
+    use crate::network::protocol::{PendingRemoteJob, upsert_pending_remote_job};
+    use crate::queue::WorkItemRunState;
+    use std::sync::Arc;
+
+    let base =
+        std::env::temp_dir().join(format!("ligma-proj-switch-remote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir_a = base.join("proj-a");
+    let dir_b = base.join("proj-b");
+    let mut handle_a = Project::create(&dir_a, "Project A").unwrap();
+    let handle_b = Project::create(&dir_b, "Project B").unwrap();
+
+    let mut wi_a = WorkItem::new_image("img-a", "Hero A");
+    wi_a.output_path = "outputs/hero-a.png".to_owned();
+    handle_a.project.work_items.push(wi_a.clone());
+    handle_a.project.system.execution_server_id = Some("srv-lan".to_owned());
+    handle_a.project.save(&dir_a).unwrap();
+    handle_b.project.save(&dir_b).unwrap();
+
+    let mut state = State::default();
+    state.config.upsert_remembered_server(RememberedServer {
+        id: "srv-lan".to_owned(),
+        name: "Desktop RTX".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port: 47820,
+        last_gpu_summary: "RTX 3080 Ti".to_owned(),
+        auth_token: Some("tok".to_owned()),
+    });
+    state.remote_server_states.insert(
+        "srv-lan".to_owned(),
+        crate::RemoteServerState::Connected(Box::new(ServerInfo {
+            server_id: "srv-lan".to_owned(),
+            server_name: "Desktop RTX".to_owned(),
+            hostname: "desktop".to_owned(),
+            app_version: "0.1.0".to_owned(),
+            port: 47820,
+            hardware: HardwareProfile::default(),
+            deps: DependencyReport::default(),
+            cached_models: vec![CachedModel {
+                repo_id: wi_a.model_id.clone(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 1_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![ModelCategory::ImageGeneration],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            }],
+            queue: Vec::new(),
+        })),
+    );
+    state.activate_project(handle_a.clone(), "Opened");
+    state.enqueue_work_item(0);
+    let q_id = state.active_project.as_ref().unwrap().project.queued_items[0]
+        .id
+        .clone();
+    let queued = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items
+        .clone();
+    state.execute_queued_items(queued, true);
+    assert_eq!(state.active_remote_jobs.len(), 1);
+    assert_eq!(state.remote_queue.len(), 1);
+    let runner_id = state.active_remote_jobs[0].runner_id.clone();
+    assert!(runner_id.starts_with("client-remote-"));
+    let submitted_steps = state.active_remote_jobs[0].steps.clone();
+
+    // Simulate POST /api/v1/jobs succeeding and persisting server job ID `remote-0001`.
+    let pending = PendingRemoteJob {
+        job_id: "remote-0001".to_owned(),
+        server_id: "srv-lan".to_owned(),
+        server_name: "Desktop RTX".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port: 47820,
+        auth_token: Some("tok".to_owned()),
+        project_name: "Project A".to_owned(),
+        steps: submitted_steps.clone(),
+        downloaded_keys: Vec::new(),
+        downloaded_local_paths: BTreeMap::new(),
+        submitted_at_unix: 1,
+    };
+    upsert_pending_remote_job(&dir_a, &pending).unwrap();
+
+    // Enable a dummy waker so `maybe_reattach_pending_remote_job` runs its dedup logic!
+    state.waker = Some(Arc::new(|| {}));
+
+    // 1. Switch A -> B -> A even BEFORE `RemoteJobAssigned` arrives (tests step-overlap dedup!).
+    state.activate_project(handle_b.clone(), "Opened");
+    assert!(state.active_queue_source_map.contains_key(&q_id));
+    assert!(state.active_queue_snapshots.contains_key(&q_id));
+    let reloaded_a = Project::load(&dir_a).unwrap();
+    state.activate_project(reloaded_a.clone(), "Opened");
+    assert_eq!(
+        state.active_remote_jobs.len(),
+        1,
+        "switching back before RemoteJobAssigned must NOT duplicate the active remote job"
+    );
+    assert_eq!(
+        state.remote_queue.len(),
+        1,
+        "remote_queue must NOT duplicate items when switching back to Project A"
+    );
+    assert!(
+        matches!(
+            state.work_item_states.get("img-a"),
+            Some(WorkItemRunState::Running { .. } | WorkItemRunState::Queued)
+        ),
+        "work item status badge must be restored on switching back to Project A"
+    );
+
+    // 2. Deliver `RemoteJobAssigned`, switch A -> B -> A again, and verify zero duplication.
+    state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir_a.clone(),
+        runner_id: runner_id.clone(),
+        event: QueueRunEvent::RemoteJobAssigned {
+            server_job_id: "remote-0001".to_owned(),
+        },
+    });
+    assert_eq!(
+        state.active_remote_jobs[0].server_job_id.as_deref(),
+        Some("remote-0001")
+    );
+    state.activate_project(handle_b, "Opened");
+    state.activate_project(reloaded_a, "Opened");
+    assert_eq!(state.active_remote_jobs.len(), 1);
+    assert_eq!(state.remote_queue.len(), 1);
+
+    // 3. Complete the item cleanly -> zero failed items, canonical ID normalized in output_history!
+    let mut produced = submitted_steps[0].item.clone();
+    produced.output_path = "outputs/hero-a.png".to_owned();
+    std::fs::write(dir_a.join("outputs/hero-a.png"), b"PNG").unwrap();
+    state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir_a.clone(),
+        runner_id: runner_id.clone(),
+        event: QueueRunEvent::ItemDone {
+            work_item_id: q_id.clone(),
+            output_path: "outputs/hero-a.png".to_owned(),
+            size_bytes: 3,
+            skipped: false,
+            elapsed_ms: 900,
+            produced_item: Box::new(produced),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+    state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir_a.clone(),
+        runner_id,
+        event: QueueRunEvent::QueueFinished {
+            completed: 1,
+            failed: 0,
+        },
+    });
+    assert_eq!(state.remote_queue.len(), 1);
+    assert_eq!(state.remote_queue[0].completed_items, 1);
+    assert_eq!(state.remote_queue[0].failed_items, 0);
+    assert!(state.work_item_reports.is_empty());
+    assert!(state.active_remote_jobs.is_empty());
+    let hist = &state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .output_history;
+    assert_eq!(hist.len(), 1);
+    assert_eq!(
+        hist[0].work_item_snapshot.id, "img-a",
+        "preserved active_queue_source_map must normalize QueuedWorkItem::id back to canonical img-a"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn project_switch_preserves_local_queue_and_persists_background_item_done() {
+    use crate::queue::WorkItemRunState;
+    use std::collections::BTreeSet;
+
+    let base = std::env::temp_dir().join(format!("ligma-proj-switch-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir_a = base.join("proj-a");
+    let dir_b = base.join("proj-b");
+    let mut handle_a = Project::create(&dir_a, "Project A").unwrap();
+    let mut handle_b = Project::create(&dir_b, "Project B").unwrap();
+
+    let mut wi_a = WorkItem::new_image("img-1", "Sunset Shot");
+    wi_a.output_path = "outputs/sunset.png".to_owned();
+    handle_a.project.work_items.push(wi_a.clone());
+    handle_a.project.save(&dir_a).unwrap();
+
+    let wi_b = WorkItem::new_image("img-1", "Different Project Shot");
+    handle_b.project.work_items.push(wi_b);
+    handle_b.project.save(&dir_b).unwrap();
+
+    let mut state = State::default();
+    state.activate_project(handle_a.clone(), "Opened");
+    let q_vars = state
+        .active_project
+        .as_mut()
+        .unwrap()
+        .project
+        .enqueue_variations_with_active("img-1", &[424242, 434343], None, &BTreeMap::new())
+        .unwrap();
+    let var_step_1 = q_vars[0].id.clone();
+    let var_step_2 = q_vars[1].id.clone();
+    let mut var_item_1 = wi_a.clone();
+    var_item_1.id = var_step_1.clone();
+    var_item_1.tuning.seed = 424242;
+    var_item_1.output_path = "outputs/var-1.png".to_owned();
+    std::fs::write(dir_a.join("outputs/var-1.png"), b"PNG1").unwrap();
+
+    // Simulate active local variation run on Project A.
+    state.queue_running = true;
+    state.active_local_job_id = Some("local-0001".to_owned());
+    state.active_local_project_root = Some(dir_a.clone());
+    state
+        .active_queue_source_map
+        .insert(var_step_1.clone(), "img-1".to_owned());
+    state
+        .active_queue_source_map
+        .insert(var_step_2.clone(), "img-1".to_owned());
+    state.active_variation_run = Some(crate::ActiveVariationRun {
+        base_work_item_id: "img-1".to_owned(),
+        base_work_item_name: "Sunset Shot".to_owned(),
+        total: 2,
+        completed: 0,
+        failed: 0,
+        step_indices: BTreeMap::from([(var_step_1.clone(), 1), (var_step_2.clone(), 2)]),
+        completed_step_ids: BTreeSet::new(),
+        current_variation: Some(1),
+    });
+
+    // Switch to Project B while Project A's local queue is running!
+    state.activate_project(handle_b.clone(), "Opened");
+    assert!(
+        state.active_variation_run_for_base("img-1").is_none(),
+        "Project A's variation run must NOT bleed onto Project B's work item with the same ID"
+    );
+    assert!(state.active_variation_run.is_some());
+    assert_eq!(
+        state.active_local_project_root.as_deref(),
+        Some(dir_a.as_path())
+    );
+
+    // Stale ProjectFilesScanned from Project A must be ignored while Project B is open.
+    let stale_scan = ProjectFilesSnapshot {
+        outputs: vec!["outputs/var-1.png".to_owned()],
+        ..ProjectFilesSnapshot::default()
+    };
+    assert!(!state.apply_event(AppEvent::ProjectFilesScanned {
+        project_root: dir_a.clone(),
+        snapshot: stale_scan,
+    }));
+    assert!(state.project_files.outputs.is_empty());
+
+    // Variation 1 finishes in background while Project B is open -> must persist to Project A on disk
+    // without touching Project B!
+    state.apply_event(AppEvent::QueueEvent {
+        project_root: dir_a.clone(),
+        event: QueueRunEvent::ItemDone {
+            work_item_id: var_step_1.clone(),
+            output_path: "outputs/var-1.png".to_owned(),
+            size_bytes: 4,
+            skipped: false,
+            elapsed_ms: 500,
+            produced_item: Box::new(var_item_1),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+    assert!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .output_history
+            .is_empty(),
+        "Project B must stay completely untouched by Project A's background ItemDone"
+    );
+    assert_eq!(state.active_variation_run.as_ref().unwrap().completed, 1);
+
+    // Switching back to Project A loads the persisted OutputRecord with clean display name & canonical ID!
+    let reloaded_a = Project::load(&dir_a).unwrap();
+    assert_eq!(reloaded_a.project.output_history.len(), 1);
+    assert_eq!(
+        reloaded_a.project.output_history[0].work_item_snapshot.id,
+        "img-1"
+    );
+    assert_eq!(
+        reloaded_a
+            .project
+            .output_display_name(&reloaded_a.project.output_history[0]),
+        "Sunset Shot · seed 424242"
+    );
+
+    // Dirty edits in Project B's prompt editor flush and persist before opening Project A.
+    state.editor_text = TextEdit::new("Edited prompt B");
+    state.project_dirty = true;
+    state.spawn_open_project(dir_a.clone());
+    assert!(!state.project_dirty);
+    let reloaded_b = Project::load(&dir_b).unwrap();
+    assert_eq!(reloaded_b.project.work_items[0].prompt, "Edited prompt B");
+
+    // Re-opening the already-active project is a safe no-op.
+    state.activate_project(reloaded_a, "Opened");
+    state.spawn_open_project(dir_a.clone());
+    assert!(state.status_text.contains("Project already open"));
+    assert!(matches!(
+        state.work_item_states.get("img-1"),
+        None | Some(
+            WorkItemRunState::Idle | WorkItemRunState::Queued | WorkItemRunState::Running { .. }
+        )
+    ));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

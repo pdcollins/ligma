@@ -700,6 +700,9 @@ pub fn run_remote_queue_blocking<F>(
         submitted_at_unix,
     };
     let _ = upsert_pending_remote_job(project_root, &pending);
+    on_event(QueueRunEvent::RemoteJobAssigned {
+        server_job_id: pending.job_id.clone(),
+    });
 
     // Transition uploaded batch from temporary "Uploading..." status into `Queued` until the
     // server starts running its first item (prevents pipelined Batch 2 from appearing stuck).

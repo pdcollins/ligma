@@ -125,10 +125,18 @@ impl State {
         }
         self.work_item_states.clear();
         self.work_item_reports.clear();
-        self.active_variation_run = None;
-        self.active_local_steps.clear();
-        self.active_queue_source_map.clear();
-        self.active_queue_snapshots.clear();
+        // Preserve in-flight queue bookkeeping while local or remote jobs are still running so
+        // switching A -> B -> A retains step->source ID normalization, variation tracking,
+        // provenance GC protection, and live work-item badges.
+        if self.active_local_job_id.is_none() {
+            self.active_variation_run = None;
+            self.active_local_project_root = None;
+            self.active_local_steps.clear();
+        }
+        if !self.queue_running {
+            self.active_queue_source_map.clear();
+            self.active_queue_snapshots.clear();
+        }
         self.failed_queue_snapshots.clear();
         self.completed_queue_outputs.clear();
         self.deferred_lan_queue_ids.clear();
@@ -145,6 +153,7 @@ impl State {
         self.config.last_project_path = Some(root);
         self.sync_settings_edits();
         self.active_project = Some(handle);
+        self.restore_inflight_work_item_states_for_active_project();
         self.sync_remote_monitor_targets();
         self.select_tree_node(first_sel);
         self.status_text = format!("{action} project: {name}");
@@ -163,7 +172,10 @@ impl State {
         let tx = self.event_tx.clone();
         let _ = rune::task::spawn("project-files-scan", move || {
             let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
-            let _ = tx.send(AppEvent::ProjectFilesScanned(snap));
+            let _ = tx.send(AppEvent::ProjectFilesScanned {
+                project_root: handle.root,
+                snapshot: snap,
+            });
             waker();
         });
     }
@@ -554,7 +566,7 @@ impl State {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
-        let extra_live = self.collect_inflight_provenance_blobs();
+        let extra_live = self.collect_inflight_provenance_blobs_for(&handle.root);
         let expected_epoch = project::current_provenance_epoch();
         let Some(waker) = self.waker.clone() else {
             let _ = project::prune_project_provenance_blobs_with_extra(
@@ -564,7 +576,10 @@ impl State {
                 Some(expected_epoch),
             );
             let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
-            self.apply_event(AppEvent::ProjectFilesScanned(snap));
+            self.apply_event(AppEvent::ProjectFilesScanned {
+                project_root: handle.root,
+                snapshot: snap,
+            });
             return;
         };
         let tx = self.event_tx.clone();
@@ -576,7 +591,10 @@ impl State {
                 Some(expected_epoch),
             );
             let snap = ProjectFilesSnapshot::scan(&handle.root, &handle.project);
-            let _ = tx.send(AppEvent::ProjectFilesScanned(snap));
+            let _ = tx.send(AppEvent::ProjectFilesScanned {
+                project_root: handle.root,
+                snapshot: snap,
+            });
             waker();
         });
     }

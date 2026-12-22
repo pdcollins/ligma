@@ -703,12 +703,41 @@ impl State {
     }
 
     pub(crate) fn spawn_open_project(&mut self, path: PathBuf) {
+        let target_root =
+            if path.file_name().and_then(|n| n.to_str()) == Some(crate::project::PROJECT_FILE) {
+                path.parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| path.clone())
+            } else {
+                path.clone()
+            };
+        if let Some(active) = self.active_project.as_ref()
+            && active.root == target_root
+        {
+            self.status_text = format!("Project already open: {}", active.project.name);
+            return;
+        }
+        // Flush and persist any pending edits on the outgoing project before loading the new one
+        // so switching away and back never reloads stale `project.json` (e.g. already-launched `queued_items`).
+        self.flush_active_editor_into_project();
+        let outgoing_save = if self.project_dirty {
+            self.project_dirty = false;
+            self.active_project.clone()
+        } else {
+            None
+        };
         let Some(waker) = self.waker.clone() else {
+            if let Some(out) = outgoing_save {
+                let _ = out.project.save(&out.root);
+            }
             return;
         };
         let tx = self.event_tx.clone();
         self.status_text = format!("Opening project {}...", path.display());
         let _ = rune::task::spawn("project-open", move || {
+            if let Some(out) = outgoing_save {
+                let _ = out.project.save(&out.root);
+            }
             let res = Project::load(&path).map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::ProjectOpened(res));
             waker();

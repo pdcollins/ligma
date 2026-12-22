@@ -20,6 +20,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
 static PROVENANCE_LOCK: Mutex<()> = Mutex::new(());
 static PROVENANCE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PROJECT_DISK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Returns the monotonic `.provenance/` mutation epoch used to abort stale background GC passes.
 pub fn current_provenance_epoch() -> u64 {
@@ -4820,7 +4821,7 @@ impl Project {
 
     /// Loads a project from either a project directory containing `project.json`
     /// or a direct path to `project.json`.
-    pub fn load(path: &Path) -> Result<ProjectHandle, ProjectError> {
+    fn load_unlocked(path: &Path) -> Result<ProjectHandle, ProjectError> {
         let (root, manifest_path) = if path.is_dir() {
             (path.to_path_buf(), path.join(PROJECT_FILE))
         } else if path.file_name().and_then(|n| n.to_str()) == Some(PROJECT_FILE) {
@@ -4850,8 +4851,12 @@ impl Project {
         Ok(ProjectHandle { root, project })
     }
 
-    /// Validates and atomically writes `project.json` inside `root`.
-    pub fn save(&self, root: &Path) -> Result<(), ProjectError> {
+    pub fn load(path: &Path) -> Result<ProjectHandle, ProjectError> {
+        let _guard = PROJECT_DISK_LOCK.lock().ok();
+        Self::load_unlocked(path)
+    }
+
+    fn save_unlocked(&self, root: &Path) -> Result<(), ProjectError> {
         self.validate()?;
         fs::create_dir_all(root)?;
         let json = self.to_export_json()?;
@@ -4866,6 +4871,38 @@ impl Project {
         self.assets_tree.validate("assets_tree")?;
         self.outputs_tree.validate("outputs_tree")?;
         Ok(())
+    }
+
+    /// Validates and atomically writes `project.json` inside `root`.
+    pub fn save(&self, root: &Path) -> Result<(), ProjectError> {
+        let _guard = PROJECT_DISK_LOCK.lock().ok();
+        self.save_unlocked(root)
+    }
+
+    /// Atomically loads `project.json` for a non-active background project, records a completed
+    /// `OutputRecord` (with full provenance & display name), and writes the updated manifest back
+    /// under `PROJECT_DISK_LOCK` so concurrent completions or project switches never race.
+    pub fn record_background_output_on_disk(
+        root: &Path,
+        output_path: String,
+        size_bytes: u64,
+        produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+        provenance_blobs: Vec<ProvenanceBlob>,
+        display_name_override: Option<String>,
+    ) -> Result<OutputRecord, ProjectError> {
+        let _guard = PROJECT_DISK_LOCK.lock().ok();
+        let mut handle = Self::load_unlocked(root)?;
+        let rec = handle.project.record_output_with_display_name(
+            output_path,
+            size_bytes,
+            produced_item,
+            upstream_items,
+            provenance_blobs,
+            display_name_override,
+        );
+        handle.project.save_unlocked(root)?;
+        Ok(rec)
     }
 
     /// Serializes a validated portable JSON manifest suitable for export.

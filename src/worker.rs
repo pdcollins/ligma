@@ -21,6 +21,12 @@ use crate::workspace::ExecutionReport;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueRunEvent {
+    /// Emitted by LAN clients as soon as `POST /api/v1/jobs` succeeds and returns the
+    /// server-assigned `job_id`, so the UI can bind its local `runner_id` to `server_job_id`
+    /// and never double-attach on project switch or server reconnect.
+    RemoteJobAssigned {
+        server_job_id: String,
+    },
     /// Emitted by LAN clients once a submitted batch is accepted by the server and queued
     /// behind earlier active jobs (so temporary upload status transitions cleanly to `Queued`).
     BatchQueued {

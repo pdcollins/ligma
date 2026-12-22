@@ -628,7 +628,8 @@ impl JobCoordinator {
                         let mut next_seq = guard.finish_seq;
                         if let Some(rec) = guard.records.get_mut(&job_id) {
                             match &ev {
-                                QueueRunEvent::BatchQueued { .. } => {}
+                                QueueRunEvent::RemoteJobAssigned { .. }
+                                | QueueRunEvent::BatchQueued { .. } => {}
                                 QueueRunEvent::ItemStarted { work_item_id } => {
                                     let st = WorkItemRunState::Running {
                                         step: 0,

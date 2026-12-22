@@ -275,8 +275,10 @@ impl State {
                             self.preview = PreviewContent::Empty;
                             self.work_item_states.clear();
                             self.work_item_reports.clear();
-                            self.active_queue_source_map.clear();
-                            self.active_queue_snapshots.clear();
+                            if !self.queue_running {
+                                self.active_queue_source_map.clear();
+                                self.active_queue_snapshots.clear();
+                            }
                             self.failed_queue_snapshots.clear();
                             self.completed_queue_outputs.clear();
                             self.deferred_lan_queue_ids.clear();
@@ -338,9 +340,20 @@ impl State {
                     false
                 }
             }
-            AppEvent::ProjectFilesScanned(snap) => {
-                self.project_files = snap;
-                true
+            AppEvent::ProjectFilesScanned {
+                project_root,
+                snapshot,
+            } => {
+                if self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root)
+                {
+                    self.project_files = snapshot;
+                    true
+                } else {
+                    false
+                }
             }
             AppEvent::PromptFileLoaded { rel_path, result } => {
                 match result {
@@ -637,6 +650,34 @@ impl State {
                 runner_id,
                 event: ev,
             } => self.handle_queue_event(project_root, Some(runner_id), ev),
+            AppEvent::BackgroundOutputRecorded {
+                project_root,
+                record,
+            } => {
+                let mut changed = false;
+                if let Some(handle) = self.active_project.as_mut()
+                    && handle.root == project_root
+                    && !handle
+                        .project
+                        .output_history
+                        .iter()
+                        .any(|r| r.id == record.id || r.path == record.path)
+                {
+                    let rec_id = record.id.clone();
+                    handle.project.output_history.insert(0, *record);
+                    if !handle.project.outputs_tree.is_empty() {
+                        handle
+                            .project
+                            .outputs_tree
+                            .insert_item_in_folder(rec_id, None, true);
+                    }
+                    changed = true;
+                }
+                if changed {
+                    self.spawn_scan_project_files();
+                }
+                changed
+            }
             AppEvent::OnDemandReferenceDescribed {
                 project_root,
                 work_item_id,
@@ -1131,11 +1172,22 @@ impl State {
             var_run
         } else {
             self.active_local_job_id = None;
+            self.active_local_project_root = None;
+            let local_step_ids: Vec<String> = self
+                .active_local_steps
+                .iter()
+                .map(|s| s.item.id.clone())
+                .collect();
             self.active_local_steps.clear();
             let var_run = self.active_variation_run.take();
             if self.active_remote_jobs.is_empty() {
                 self.active_queue_source_map.clear();
                 self.active_queue_snapshots.clear();
+            } else {
+                for step_id in &local_step_ids {
+                    self.active_queue_source_map.remove(step_id);
+                    self.active_queue_snapshots.remove(step_id);
+                }
             }
             var_run
         };
@@ -1155,13 +1207,29 @@ impl State {
         runner_id: Option<String>,
         ev: QueueRunEvent,
     ) -> bool {
+        if let QueueRunEvent::RemoteJobAssigned { server_job_id } = &ev {
+            if let Some(rid) = runner_id.as_deref()
+                && let Some(rj) = self
+                    .active_remote_jobs
+                    .iter_mut()
+                    .find(|j| j.runner_id == rid)
+            {
+                rj.server_job_id = Some(server_job_id.clone());
+            }
+            return false;
+        }
+
         let is_active_project = self
             .active_project
             .as_ref()
             .is_some_and(|h| h.root == project_root);
 
         // Mirror live progress/status into the matching client-side remote queue card.
-        if runner_id.is_some() || self.active_local_job_id.is_none() {
+        // Only match by `runner_id` for real remote runners (keeping legacy unit-test fallback
+        // only when neither a local job nor any active remote runner exists).
+        if runner_id.is_some()
+            || (self.active_local_job_id.is_none() && self.active_remote_jobs.is_empty())
+        {
             let remote_idx = if let Some(rid) = runner_id.as_deref() {
                 self.remote_queue
                     .iter()
@@ -1225,6 +1293,7 @@ impl State {
                 let finish_seq = &mut self.queue_finish_seq;
                 let job = &mut self.remote_queue[ridx];
                 match &ev {
+                    QueueRunEvent::RemoteJobAssigned { .. } => {}
                     QueueRunEvent::BatchQueued { message } => {
                         job.phase = crate::network::JobPhase::Queued;
                         job.active_item_name = None;
@@ -1428,8 +1497,97 @@ impl State {
         }
 
         if !is_active_project {
-            // Update runner bookkeeping without mutating whichever different project is open.
+            // Update runner bookkeeping and persist completed outputs to the background project's
+            // `project.json` without mutating whichever different project is currently open.
             match ev {
+                QueueRunEvent::ItemDone {
+                    work_item_id,
+                    output_path,
+                    size_bytes,
+                    skipped,
+                    mut produced_item,
+                    mut upstream_items,
+                    provenance_blobs,
+                    ..
+                } => {
+                    let is_queued_snapshot =
+                        self.active_queue_source_map.contains_key(&work_item_id);
+                    let var_base_id = self
+                        .variation_run_for_runner_mut(runner_id.as_deref())
+                        .and_then(|run| {
+                            run.step_indices.get(&work_item_id).copied().map(|_| {
+                                if run.completed_step_ids.insert(work_item_id.clone()) {
+                                    run.completed += 1;
+                                }
+                                run.base_work_item_id.clone()
+                            })
+                        });
+                    if !skipped {
+                        if is_queued_snapshot || var_base_id.is_some() {
+                            normalize_work_item_ids(
+                                &mut produced_item,
+                                &self.active_queue_source_map,
+                            );
+                            if let Some(base_id) = &var_base_id
+                                && produced_item.id == work_item_id
+                            {
+                                produced_item.id = base_id.clone();
+                            }
+                            for up in &mut upstream_items {
+                                normalize_work_item_ids(up, &self.active_queue_source_map);
+                            }
+                        }
+                        let clean_base =
+                            crate::project::strip_auto_name_suffixes(&produced_item.name)
+                                .to_owned();
+                        let display_override = if var_base_id.is_some() {
+                            Some(format!("{clean_base} · seed {}", produced_item.tuning.seed))
+                        } else {
+                            None
+                        };
+                        let bg_root = project_root.clone();
+                        let item_val = *produced_item;
+                        if let Some(waker) = self.waker.clone() {
+                            let tx = self.event_tx.clone();
+                            let _ = rune::task::spawn("bg-project-record-output", move || {
+                                if let Ok(rec) =
+                                    crate::project::Project::record_background_output_on_disk(
+                                        &bg_root,
+                                        output_path,
+                                        size_bytes,
+                                        item_val,
+                                        upstream_items,
+                                        provenance_blobs,
+                                        display_override,
+                                    )
+                                {
+                                    let _ = tx.send(AppEvent::BackgroundOutputRecorded {
+                                        project_root: bg_root,
+                                        record: Box::new(rec),
+                                    });
+                                    waker();
+                                }
+                            });
+                        } else if bg_root.join(crate::project::PROJECT_FILE).is_file() {
+                            let _ = crate::project::Project::record_background_output_on_disk(
+                                &bg_root,
+                                output_path,
+                                size_bytes,
+                                item_val,
+                                upstream_items,
+                                provenance_blobs,
+                                display_override,
+                            );
+                        }
+                    }
+                }
+                QueueRunEvent::ItemFailed { work_item_id, .. } => {
+                    if let Some(run) = self.variation_run_for_runner_mut(runner_id.as_deref())
+                        && run.step_indices.contains_key(&work_item_id)
+                    {
+                        run.failed += 1;
+                    }
+                }
                 QueueRunEvent::QueueFinished { completed, failed } => {
                     let _ = self.finish_runner_bookkeeping(runner_id.as_deref(), false);
                     self.status_text =
@@ -1451,6 +1609,7 @@ impl State {
         };
 
         match ev {
+            QueueRunEvent::RemoteJobAssigned { .. } => false,
             QueueRunEvent::BatchQueued { message } => {
                 if let Some(rid) = runner_id.as_deref()
                     && let Some(rj) = self.active_remote_jobs.iter().find(|j| j.runner_id == rid)
