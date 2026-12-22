@@ -11,6 +11,7 @@ from ..common import (
     configure_torch_runtime,
     export_to_video_atomic,
     inputs_by_role,
+    is_cuda_device,
     load_image_or_video_frame,
     maybe_load_lora,
     mux_video_and_audio,
@@ -83,7 +84,7 @@ class _MiniMaxH3Handle:
 
         mode = str(self.system.get("offload_mode", "sequential_cpu")).lower()
         load_kwargs: dict[str, Any] = {"workflow": workflow}
-        use_auto_offload = device == "cuda" and mode != "none"
+        use_auto_offload = is_cuda_device(device) and mode != "none"
         if use_auto_offload:
             cm = ComponentsManager()
             cm.enable_auto_cpu_offload(device="cuda")
@@ -173,7 +174,6 @@ def run_item(
 ) -> Path:
     import torch
     from diffusers.utils import export_to_video
-    from PIL import Image
 
     if is_cancelled():
         raise CancelledError("cancelled before MiniMax-H3 generation")
@@ -306,8 +306,8 @@ def run_audio(
 
     duration_s = min(15.0, target_audio_duration(audio_cfg, video_meta))
     num_frames = snap_minimax_frames(int(round(duration_s * MINIMAX_H3_FPS)))
-    steps = int(audio_tuning.get("steps") or 50)
-    seed = int(audio_tuning.get("seed") or 42)
+    steps = opt_int(audio_tuning, "steps", 50)
+    seed = opt_int(audio_tuning, "seed", 42)
 
     references: list[Any] = [MiniMaxH3VideoReference.from_file(str(video_path))]
     aud_refs = inputs_by_role(project_root, audio_resolved_inputs, "audio_reference")

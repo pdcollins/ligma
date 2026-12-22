@@ -8,6 +8,7 @@ from typing import Any, Callable
 from ..common import (
     CancelledError,
     configure_torch_runtime,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_audio_prompt_text,
@@ -58,7 +59,7 @@ def run_audio(
     prompt = resolve_audio_prompt_text(item, audio_cfg)
     voice_preset = str(tuning.get("voice_preset") or "").strip() or None
     temperature = float(0.7 if tuning.get("temperature") is None else tuning["temperature"])
-    seed = int(tuning.get("seed", 42))
+    seed = opt_int(tuning, "seed", 42)
     duration_s = target_audio_duration(audio_cfg, video_meta)
 
     torch.manual_seed(seed)

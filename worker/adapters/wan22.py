@@ -11,6 +11,7 @@ from ..common import (
     configure_torch_runtime,
     export_to_video_atomic,
     inputs_by_role,
+    is_cuda_device,
     load_image_or_video_frame,
     maybe_load_lora,
     opt_float,
@@ -69,21 +70,36 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         pipe.scheduler = UniPCMultistepScheduler.from_config(
             pipe.scheduler.config, flow_shift=flow_shift
         )
+    elif scheduler_name == "euler":
+        from diffusers import FlowMatchEulerDiscreteScheduler
+
+        pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config)
+    elif scheduler_name == "euler_a":
+        from diffusers import EulerAncestralDiscreteScheduler
+
+        pipe.scheduler = EulerAncestralDiscreteScheduler.from_config(pipe.scheduler.config)
+    elif scheduler_name == "dpmpp_2m":
+        from diffusers import DPMSolverMultistepScheduler
+
+        pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
 
     maybe_load_lora(pipe, tuning, system)
 
     offload_mode = str(system.get("offload_mode", "group_leaf")).lower()
-    if device == "cuda" and offload_mode in ("group_leaf", "sequential_cpu"):
+    if is_cuda_device(device) and offload_mode in ("group_leaf", "sequential_cpu"):
         offload_kwargs = dict(
-            onload_device=torch.device("cuda"),
+            onload_device=torch.device(device),
             offload_device=torch.device("cpu"),
             offload_type="leaf_level",
+            non_blocking=bool(system.get("group_offload_non_blocking", True)),
             use_stream=bool(system.get("group_offload_use_stream", False)),
         )
         pipe.transformer.enable_group_offload(**offload_kwargs)
+        if getattr(pipe, "transformer_2", None) is not None:
+            pipe.transformer_2.enable_group_offload(**offload_kwargs)
         apply_group_offloading(pipe.text_encoder, **offload_kwargs)
-        pipe.vae.to("cuda")
-    elif device == "cuda" and offload_mode == "model_cpu":
+        pipe.vae.to(device)
+    elif is_cuda_device(device) and offload_mode == "model_cpu":
         pipe.enable_model_cpu_offload()
     else:
         pipe.to(device)

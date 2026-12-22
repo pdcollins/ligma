@@ -8,6 +8,7 @@ from typing import Any, Callable
 from ..common import (
     CancelledError,
     configure_torch_runtime,
+    opt_int,
     pick_device,
     resolve_audio_prompt_text,
     resolve_standalone_audio_context,
@@ -63,7 +64,7 @@ def run_audio(
     duration_s = min(30.0, target_audio_duration(audio_cfg, video_meta))
     steps = max(1, int(tuning.get("steps") or 25))
     guidance = float(4.5 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
-    seed = int(tuning.get("seed", 42))
+    seed = opt_int(tuning, "seed", 42)
 
     torch.manual_seed(seed)
     if torch.cuda.is_available():

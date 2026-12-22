@@ -10,6 +10,7 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_audio,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_audio_prompt_text,
@@ -66,7 +67,7 @@ def run_audio(
     guidance = float(3.0 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
     temperature = float(1.0 if tuning.get("temperature") is None else tuning["temperature"])
     top_k = int(250 if tuning.get("top_k") is None else tuning["top_k"])
-    seed = int(tuning.get("seed", 42))
+    seed = opt_int(tuning, "seed", 42)
 
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -92,8 +93,10 @@ def run_audio(
                 mono = ref_arr.mean(axis=0) if ref_arr.ndim == 2 else ref_arr
                 proc_kwargs["audio"] = mono
                 proc_kwargs["sampling_rate"] = ref_sr
-            except Exception:
-                pass
+            except Exception as exc:
+                import sys
+
+                sys.stderr.write(f"[ligma-worker] MusicGen reference audio ignored: {exc}\n")
 
     inputs = processor(**proc_kwargs)
     inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}

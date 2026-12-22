@@ -29,26 +29,37 @@ def _install_linux_pdeathsig() -> None:
         pass
 
 
-def _terminate_child(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
+def _terminate_child(proc: subprocess.Popen[bytes], lock: threading.Lock) -> None:
+    if not lock.acquire(blocking=False):
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except Exception:
+        if proc.poll() is not None:
+            return
         try:
-            proc.terminate()
-        except Exception:
-            pass
-    try:
-        proc.wait(timeout=2.5)
-    except Exception:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            if sys.platform != "win32" and hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
         except Exception:
             try:
-                proc.kill()
+                proc.terminate()
             except Exception:
                 pass
+        try:
+            proc.wait(timeout=2.5)
+        except Exception:
+            try:
+                if sys.platform != "win32" and hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    finally:
+        lock.release()
 
 
 def main() -> int:
@@ -71,30 +82,35 @@ def main() -> int:
         start_new_session=True,
     )
     stop_event = threading.Event()
+    kill_lock = threading.Lock()
 
-    def _shutdown(*_a: object) -> None:
+    def _signal_handler(*_a: object) -> None:
+        # Keep signal handlers async-signal-safe: never call proc.wait() here.
         stop_event.set()
-        _terminate_child(proc)
 
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _signal_handler)
+    signal.signal(signal.SIGINT, _signal_handler)
 
     def _watch_parent() -> None:
         while not stop_event.is_set():
             if os.getppid() != orig_ppid:
-                _shutdown()
+                stop_event.set()
+                _terminate_child(proc, kill_lock)
                 return
             stop_event.wait(0.4)
+        _terminate_child(proc, kill_lock)
 
     def _watch_stdin_eof() -> None:
         try:
             while not stop_event.is_set():
                 chunk = sys.stdin.buffer.read(1)
                 if not chunk:
-                    _shutdown()
+                    stop_event.set()
+                    _terminate_child(proc, kill_lock)
                     return
         except Exception:
-            _shutdown()
+            stop_event.set()
+            _terminate_child(proc, kill_lock)
 
     threading.Thread(target=_watch_parent, daemon=True).start()
     if sys.stdin is not None and not sys.stdin.isatty():
@@ -104,7 +120,7 @@ def main() -> int:
         rc = proc.wait()
     finally:
         stop_event.set()
-        _terminate_child(proc)
+        _terminate_child(proc, kill_lock)
     return rc
 
 

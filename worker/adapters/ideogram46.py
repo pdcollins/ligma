@@ -12,7 +12,9 @@ from ..common import (
     apply_vae_memory_opts,
     configure_torch_runtime,
     inputs_by_role,
+    is_cuda_device,
     load_reference_image,
+    make_step_callback,
     maybe_load_lora,
     opt_float,
     opt_int,
@@ -54,7 +56,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     pipe = Ideogram46Pipeline.from_pretrained(model_id, **load_kwargs)
     maybe_load_lora(pipe, tuning, system, fuse_if_unquantized=True)
-    if quant == "bnb_nf4" and device == "cuda":
+    if quant == "bnb_nf4" and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)
@@ -105,13 +107,28 @@ def run_item(
         call_kwargs["height"] = opt_int(tuning, "height", 1024)
         call_kwargs["width"] = opt_int(tuning, "width", 1024)
 
-    if tuning.get("lora_weights") or tuning.get("loras") or tuning.get("guidance_scale") is not None:
+    has_turbo_lora = False
+    for entry in (tuning.get("loras") or []):
+        if isinstance(entry, dict):
+            hint = f"{entry.get('repo_id', '')} {entry.get('weight_name', '')}".lower()
+            if "turbo" in hint:
+                has_turbo_lora = True
+                break
+    if not has_turbo_lora and isinstance(tuning.get("lora_weights"), str):
+        has_turbo_lora = "turbo" in tuning["lora_weights"].lower()
+
+    if has_turbo_lora or tuning.get("guidance_scale") is not None:
         call_kwargs["guidance_scale"] = opt_float(tuning, "guidance_scale", 1.0)
 
     if is_cancelled():
         raise CancelledError("cancelled before Ideogram 4.6 run")
 
-    on_progress(1, steps, f"Running Ideogram 4.6 ({steps} steps)...")
+    call_kwargs["callback_on_step_end"] = make_step_callback(
+        "Ideogram 4.6", steps, is_cancelled, on_progress
+    )
+    call_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
+
+    on_progress(0, steps, f"Running Ideogram 4.6 ({steps} steps)...")
     with torch.inference_mode():
         result = pipe(**call_kwargs)
     on_progress(steps, steps, "Ideogram 4.6 complete")

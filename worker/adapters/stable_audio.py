@@ -11,6 +11,7 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_audio,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_audio_negative_prompt,
@@ -61,7 +62,7 @@ def run_audio(
     default_steps = 8 if is_small else 100
     steps = max(1, int(tuning.get("steps") or default_steps))
     guidance = float(7.0 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
-    seed = int(tuning.get("seed", 42))
+    seed = opt_int(tuning, "seed", 42)
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
         if is_cancelled():
@@ -92,8 +93,10 @@ def run_audio(
             ref_arr, ref_sr = load_reference_audio(ref_paths[0], sr_target)
             call_kwargs["initial_audio_waveforms"] = torch.from_numpy(ref_arr).unsqueeze(0)
             call_kwargs["initial_audio_sampling_rate"] = ref_sr
-        except Exception:
-            pass
+        except Exception as exc:
+            import sys
+
+            sys.stderr.write(f"[ligma-worker] StableAudio reference audio ignored: {exc}\n")
 
     with torch.inference_mode():
         result = pipe(**call_kwargs)

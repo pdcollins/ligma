@@ -9,6 +9,7 @@ from typing import Any, Callable
 from ..common import (
     CancelledError,
     configure_torch_runtime,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_audio_negative_prompt,
@@ -296,7 +297,7 @@ def run_audio(
     neg = resolve_audio_negative_prompt(audio_cfg)
     steps = max(1, int(tuning.get("steps") or 30))
     guidance = float(4.5 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
-    seed = int(tuning.get("seed", 42))
+    seed = opt_int(tuning, "seed", 42)
     _ = target_audio_duration(audio_cfg, video_meta)
 
     torch.manual_seed(seed)

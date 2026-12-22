@@ -65,15 +65,46 @@ def configure_cuda_env(system: dict[str, Any]) -> None:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", str(alloc_conf))
 
 
+def is_cuda_device(device: str) -> bool:
+    return device.lower().startswith("cuda")
+
+
+def cuda_device_index(device: str) -> int:
+    lower = device.lower()
+    if lower.startswith("cuda:"):
+        try:
+            return int(lower.split(":", 1)[1])
+        except ValueError:
+            return 0
+    return 0
+
+
+def make_step_callback(
+    label: str,
+    steps: int,
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int, str], None],
+) -> Callable[..., dict[str, Any]]:
+    def _cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
+        if is_cancelled():
+            raise CancelledError(f"cancelled during {label}")
+        on_progress(step_idx + 1, steps, f"{label} step {step_idx + 1}/{steps}")
+        return cb_kwargs
+
+    return _cb
+
+
 def configure_torch_runtime(torch_mod: Any, system: dict[str, Any], device: str) -> None:
-    if device == "cuda" and torch_mod.cuda.is_available():
+    if is_cuda_device(device) and torch_mod.cuda.is_available():
         allow_tf32 = bool(system.get("allow_tf32", True))
         torch_mod.backends.cuda.matmul.allow_tf32 = allow_tf32
         torch_mod.backends.cudnn.allow_tf32 = allow_tf32
         frac = system.get("cuda_memory_fraction")
         if isinstance(frac, (int, float)) and 0.1 <= float(frac) <= 1.0:
             try:
-                torch_mod.cuda.set_per_process_memory_fraction(float(frac), 0)
+                torch_mod.cuda.set_per_process_memory_fraction(
+                    float(frac), cuda_device_index(device)
+                )
             except Exception as exc:  # pragma: no cover
                 sys.stderr.write(f"[ligma-worker] memory fraction note: {exc}\n")
 
@@ -112,16 +143,16 @@ def apply_vae_memory_opts(pipe: Any, system: dict[str, Any]) -> None:
 
 def apply_offload(pipe: Any, torch_mod: Any, system: dict[str, Any], device: str) -> None:
     mode = str(system.get("offload_mode", "sequential_cpu")).lower()
-    if device != "cuda":
+    if not is_cuda_device(device):
         pipe.to(device)
         return
     if mode == "none":
-        pipe.to("cuda")
+        pipe.to(device)
     elif mode == "model_cpu":
         pipe.enable_model_cpu_offload()
     elif mode == "group_leaf":
         pipe.enable_group_offload(
-            onload_device=torch_mod.device("cuda"),
+            onload_device=torch_mod.device(device),
             offload_device=torch_mod.device("cpu"),
             offload_type="leaf_level",
             non_blocking=bool(system.get("group_offload_non_blocking", True)),
@@ -547,8 +578,6 @@ def _pick_weight_file_in_dir(root: Path, requested: str | None) -> str | None:
     if requested:
         if not _is_safe_rel_subpath(requested):
             raise ValueError(f"Unsafe LoRA weight_name path: `{requested}`")
-        if (root / requested).exists():
-            return requested
         return requested
     default_name = "pytorch_lora_weights.safetensors"
     if (root / default_name).exists():
@@ -759,7 +788,7 @@ def maybe_load_lora(
         )
 
     is_quantized = _is_pipeline_quantized(pipe, tuning, system)
-    has_transformer_2 = hasattr(pipe, "transformer_2")
+    has_transformer_2 = getattr(pipe, "transformer_2", None) is not None
     used_transformer_2 = False
 
     # Pre-resolve sources and detect LoKr checkpoints. When stacking standard unfused-QKV LoRAs
@@ -812,17 +841,19 @@ def maybe_load_lora(
                 load_kwargs["load_into_transformer_2"] = True
                 used_transformer_2 = True
 
-        def _invoke_load(kwargs: dict[str, Any]) -> None:
+        def _invoke_load(kwargs: dict[str, Any]) -> str:
             try:
                 pipe.load_lora_weights(source, **kwargs)
+                return str(kwargs.get("adapter_name", "default_0"))
             except TypeError:
                 # Fallback for custom pipelines whose `load_lora_weights` doesn't accept `adapter_name`.
                 fallback = dict(kwargs)
                 fallback.pop("adapter_name", None)
                 pipe.load_lora_weights(source, **fallback)
+                return "default_0"
 
         try:
-            _invoke_load(load_kwargs)
+            actual_name = _invoke_load(load_kwargs)
             if is_lokr:
                 loaded_lokr = True
         except Exception as exc:
@@ -844,12 +875,12 @@ def maybe_load_lora(
                 adapter_names.clear()
                 adapter_scales.clear()
                 baked_non_lokr = True
-                _invoke_load(load_kwargs)
+                actual_name = _invoke_load(load_kwargs)
                 loaded_lokr = True
             else:
                 raise
 
-        adapter_names.append(adapter_name)
+        adapter_names.append(actual_name)
         adapter_scales.append(float(entry.get("scale", 1.0)))
 
     # Always bake & unload `ParameterDict`-backed adapters (LoKr/LoHa/OFT) on unquantized pipelines
@@ -1087,6 +1118,37 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
     }
 
 
+def run_standalone_audio_item(
+    run_audio_fn: Callable[..., Path],
+    pipe: Any,
+    project_root: Path,
+    item: dict[str, Any],
+    resolved_inputs: list[dict[str, Any]],
+    system: dict[str, Any],
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int, str], None],
+) -> Path:
+    """Shared `run_item` wrapper for standalone `audio_generate` adapters."""
+    audio_cfg, video_path, video_meta = resolve_standalone_audio_context(
+        project_root, item, resolved_inputs
+    )
+    out_path = project_root / str(item["output_path"])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    return run_audio_fn(
+        pipe=pipe,
+        project_root=project_root,
+        item=item,
+        audio_cfg=audio_cfg,
+        video_path=video_path,
+        video_meta=video_meta,
+        audio_resolved_inputs=resolved_inputs,
+        system=system,
+        is_cancelled=is_cancelled,
+        on_progress=on_progress,
+        out_wav_path=out_path,
+    )
+
+
 def resolve_audio_prompt_text(item: dict[str, Any], audio_cfg: dict[str, Any]) -> str:
     """Resolves the effective audio prompt, honoring `expand_prompt` + `expanded_prompt` and
     audio reference descriptions, falling back to parent video prompt if audio prompt is blank."""
@@ -1098,6 +1160,13 @@ def resolve_audio_prompt_text(item: dict[str, Any], audio_cfg: dict[str, Any]) -
     descs = audio_cfg.get("input_descriptions") or []
     parts = [str(d).strip() for d in descs if isinstance(d, str) and str(d).strip()]
     base = str(audio_cfg.get("prompt", "")).strip()
+    if not base and audio_cfg.get("prompt_file"):
+        pf = Path(str(audio_cfg["prompt_file"]))
+        if pf.is_file():
+            try:
+                base = pf.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
     if base:
         parts.append(base)
     if parts:
@@ -1284,7 +1353,7 @@ def build_mux_command(
         a1_filter = f"[1:a]volume={gain:.2f}dB[a1]" if abs(gain) > 0.05 else "[1:a]anull[a1]"
         filter_complex = (
             f"[0:a]anull[a0];{a1_filter};"
-            "[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+            "[a0][a1]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
         )
         cmd += [
             "-filter_complex",
@@ -1296,8 +1365,9 @@ def build_mux_command(
         ]
     else:
         cmd += ["-map", "0:v:0", "-map", "1:a:0"]
-        if abs(gain) > 0.05:
-            cmd += ["-af", f"volume={gain:.2f}dB"]
+        af_parts = [f"volume={gain:.2f}dB"] if abs(gain) > 0.05 else []
+        af_parts.append("apad")
+        cmd += ["-af", ",".join(af_parts)]
 
     cmd += [
         "-c:v",

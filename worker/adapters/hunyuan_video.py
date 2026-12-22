@@ -10,11 +10,10 @@ from ..common import (
     apply_offload,
     apply_vae_memory_opts,
     configure_torch_runtime,
-    export_to_video_atomic,
     inputs_by_role,
+    is_cuda_device,
     load_image_or_video_frame,
     maybe_load_lora,
-    opt_float,
     opt_int,
     pick_device,
     pick_dtype,
@@ -82,7 +81,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     if not is_15:
         maybe_load_lora(pipe, tuning, system)
-    if quant == "bnb_nf4" and device == "cuda":
+    if quant == "bnb_nf4" and not is_15 and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)
@@ -100,8 +99,6 @@ def run_item(
     on_progress: Callable[[int, int, str], None],
 ) -> Path:
     import torch
-    from diffusers.utils import export_to_video
-    from PIL import Image
 
     tuning = item.get("tuning", {})
     model_id = str(item.get("model_id", ""))
@@ -149,15 +146,14 @@ def run_item(
             call_kwargs["height"] = height
 
     active_pipe = pipe
-    if first_paths:
+    if first_paths and is_15:
+        from diffusers import HunyuanVideo15ImageToVideoPipeline
+
         call_kwargs["image"] = load_image_or_video_frame(
             first_paths[0], size=(width, height), which="last"
         )
-        if is_15:
-            from diffusers import HunyuanVideo15ImageToVideoPipeline
-
-            if not isinstance(pipe, HunyuanVideo15ImageToVideoPipeline):
-                active_pipe = HunyuanVideo15ImageToVideoPipeline.from_pipe(pipe)
+        if not isinstance(pipe, HunyuanVideo15ImageToVideoPipeline):
+            active_pipe = HunyuanVideo15ImageToVideoPipeline.from_pipe(pipe)
 
     with torch.inference_mode():
         raw_frames = active_pipe(**call_kwargs).frames[0]

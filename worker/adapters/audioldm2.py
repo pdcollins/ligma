@@ -11,6 +11,7 @@ from ..common import (
     CancelledError,
     apply_offload,
     configure_torch_runtime,
+    opt_int,
     pick_device,
     pick_dtype,
     resolve_audio_negative_prompt,
@@ -148,7 +149,7 @@ def run_audio(
     steps = max(1, int(tuning.get("steps") or 100))
     default_guidance = 2.0 if is_musicldm else 3.5
     guidance = float(default_guidance if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
-    seed = int(tuning.get("seed", 42))
+    seed = opt_int(tuning, "seed", 42)
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
         if is_cancelled():

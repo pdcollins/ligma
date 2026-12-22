@@ -245,7 +245,9 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertIn("-filter_complex", cmd_mix)
         joined = " ".join(cmd_mix)
         self.assertIn("amix=inputs=2", joined)
+        self.assertIn("normalize=0", joined)
         self.assertIn("volume=-3.00dB", joined)
+        self.assertIn("apad", " ".join(cmd_replace))
 
     def test_opt_float_and_opt_int_preserve_zero_and_handle_none(self) -> None:
         if str(REPO_ROOT) not in sys.path:
@@ -878,6 +880,60 @@ class WorkerProtocolTests(unittest.TestCase):
                     ("unload",),
                 ],
             )
+
+    def test_cuda_helpers_and_audio_prompt_file_and_step_callback(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import (
+            CancelledError,
+            cuda_device_index,
+            is_cuda_device,
+            make_step_callback,
+            maybe_load_lora,
+            resolve_audio_prompt_text,
+        )
+
+        self.assertTrue(is_cuda_device("cuda"))
+        self.assertTrue(is_cuda_device("cuda:1"))
+        self.assertFalse(is_cuda_device("mps"))
+        self.assertFalse(is_cuda_device("cpu"))
+        self.assertEqual(cuda_device_index("cuda"), 0)
+        self.assertEqual(cuda_device_index("cuda:2"), 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            pf = Path(td) / "prompt.txt"
+            pf.write_text("rain on a tin roof", encoding="utf-8")
+            got = resolve_audio_prompt_text({}, {"prompt": "", "prompt_file": str(pf)})
+            self.assertEqual(got, "rain on a tin roof")
+
+        events = []
+        cb = make_step_callback("Test", 4, lambda: False, lambda s, t, m: events.append((s, t, m)))
+        cb(None, 0, None, {"latents": None})
+        self.assertEqual(events, [(1, 4, "Test step 1/4")])
+
+        cancel_cb = make_step_callback("Test", 4, lambda: True, lambda *_: None)
+        with self.assertRaises(CancelledError):
+            cancel_cb(None, 0, None, {})
+
+        # Single-transformer pipeline defining `transformer_2 = None` must NOT pass load_into_transformer_2.
+        class SingleWanPipe:
+            transformer_2 = None
+
+            def __init__(self):
+                self.kwargs = {}
+
+            def load_lora_weights(self, _src, **kwargs):
+                self.kwargs = kwargs
+
+            def set_adapters(self, *_args, **_kwargs):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            lora_file = Path(td) / "low_noise_style.safetensors"
+            lora_file.write_bytes(b"\x08\x00\x00\x00\x00\x00\x00\x00{}")
+            p = SingleWanPipe()
+            maybe_load_lora(p, {"loras": [{"repo_id": str(lora_file), "scale": 1.0}]}, {})
+            self.assertNotIn("load_into_transformer_2", p.kwargs)
 
 
 if __name__ == "__main__":

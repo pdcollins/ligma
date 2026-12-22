@@ -231,24 +231,8 @@ def run_item(
 
 def _extract_first_video_frame(video_path: Path, width: int, height: int) -> Any:
     """Extracts frame 0 of `video_path` as an RGB PIL image for LTX-2 I2V audio conditioning."""
-    from PIL import Image
-
     try:
-        import cv2
-
-        cap = cv2.VideoCapture(str(video_path))
-        ok, frame = cap.read()
-        cap.release()
-        if ok and frame is not None:
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            return Image.fromarray(rgb).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
-    except Exception:
-        pass
-    try:
-        import imageio.v3 as iio
-
-        frame = iio.imread(str(video_path), index=0)
-        return Image.fromarray(frame).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+        return load_image_or_video_frame(video_path, size=(width, height), which="first")
     except Exception:
         return None
 
@@ -285,8 +269,8 @@ def run_audio(
     raw_frames = max(25, int(round(duration_s * fps)))
     num_frames = ((raw_frames - 1 + 4) // 8) * 8 + 1
     width, height = 512, 320
-    steps = int(audio_tuning.get("steps") or 30)
-    seed = int(audio_tuning.get("seed") or 42)
+    steps = opt_int(audio_tuning, "steps", 30)
+    seed = opt_int(audio_tuning, "seed", 42)
     guidance = float(3.0 if audio_tuning.get("guidance_scale") is None else audio_tuning["guidance_scale"])
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -331,6 +315,8 @@ def run_audio(
     sample_rate_cfg = getattr(getattr(active_pipe, "vocoder", None), "config", None)
     sr = int(getattr(sample_rate_cfg, "output_sampling_rate", 24000))
     arr = audio_arr[0].detach().float().cpu().numpy() if hasattr(audio_arr[0], "detach") else np.asarray(audio_arr[0], dtype=np.float32)
+    while arr.ndim > 2:
+        arr = arr[0]
     if arr.ndim == 2 and arr.shape[0] <= 2 and arr.shape[1] > arr.shape[0]:
         arr = arr.T
     max_samples = max(1, int(round(duration_s * sr)))

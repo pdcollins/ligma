@@ -14,7 +14,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable
 
-from ..common import CancelledError
+from ..common import CancelledError, opt_int
 
 
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -95,9 +95,9 @@ def run_item(
         )
 
     tuning = item.get("tuning", {})
-    steps = max(1, min(int(tuning.get("steps", 4)), 8))
-    delay_ms = int(tuning.get("extra", {}).get("mock_step_delay_ms", 0))
-    seed = int(tuning.get("seed", 42))
+    steps = max(1, min(opt_int(tuning, "steps", 4), 8))
+    delay_ms = opt_int(tuning.get("extra", {}), "mock_step_delay_ms", 0)
+    seed = opt_int(tuning, "seed", 42)
 
     for step in range(1, steps + 1):
         if is_cancelled():
@@ -142,8 +142,8 @@ def run_audio(
             raise FileNotFoundError(f"missing chained/asset audio input: {entry['path']}")
 
     tuning = audio_cfg.get("tuning") or {}
-    steps = max(1, min(int(tuning.get("steps", 2)), 4))
-    seed = int(tuning.get("seed", 42))
+    steps = max(1, min(opt_int(tuning, "steps", 2), 4))
+    seed = opt_int(tuning, "seed", 42)
     duration_s = min(10.0, target_audio_duration(audio_cfg, video_meta))
 
     for step in range(1, steps + 1):

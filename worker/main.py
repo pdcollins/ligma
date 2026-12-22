@@ -47,6 +47,17 @@ class PipelineManager:
 
     @staticmethod
     def _system_signature(system: dict[str, Any], tuning: dict[str, Any]) -> str:
+        raw_loras = tuning.get("loras") or []
+        norm_loras = [
+            {
+                k: v
+                for k, v in entry.items()
+                if k not in ("trigger_word", "auto_apply_trigger")
+            }
+            if isinstance(entry, dict)
+            else entry
+            for entry in raw_loras
+        ]
         relevant = {
             "device": system.get("device"),
             "dtype": system.get("dtype"),
@@ -54,12 +65,14 @@ class PipelineManager:
             "quantization": system.get("quantization"),
             "vae_tiling": system.get("vae_tiling"),
             "vae_slicing": system.get("vae_slicing"),
+            "allow_tf32": system.get("allow_tf32"),
+            "cuda_memory_fraction": system.get("cuda_memory_fraction"),
             "group_offload_non_blocking": system.get("group_offload_non_blocking"),
             "group_offload_use_stream": system.get("group_offload_use_stream"),
             "bnb_skip_modules": system.get("bnb_skip_modules"),
             "gguf_file": tuning.get("gguf_file"),
             "lora_weights": tuning.get("lora_weights"),
-            "loras": tuning.get("loras"),
+            "loras": norm_loras,
             "scheduler": tuning.get("scheduler"),
             "flow_shift": tuning.get("flow_shift"),
         }
@@ -335,6 +348,10 @@ def execute_run_item(
     except CancelledError:
         pipe = None
         audio_pipe = None
+        if not system.get("reuse_pipeline_across_items", True):
+            manager.unload()
+        else:
+            cleanup_gpu()
         emit_event({"id": job_id, "event": "cancelled"})
     except Exception as exc:
         tb = traceback.format_exc()
@@ -416,7 +433,9 @@ def main() -> int:
             )
 
     if active_thread is not None and active_thread.is_alive():
+        cancel_flag.set()
         active_thread.join(timeout=5.0)
+        manager.unload()
     return 0
 
 

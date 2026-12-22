@@ -53,8 +53,6 @@ def run_item(
     on_progress: Callable[[int, int, str], None],
 ) -> Path:
     import torch
-    from diffusers.utils import export_to_video
-    from PIL import Image
 
     tuning = item.get("tuning", {})
     model_id = str(item.get("model_id", "")).lower()

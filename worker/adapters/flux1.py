@@ -11,6 +11,7 @@ from ..common import (
     apply_vae_memory_opts,
     configure_torch_runtime,
     inputs_by_role,
+    is_cuda_device,
     load_reference_image,
     maybe_load_lora,
     opt_float,
@@ -82,7 +83,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         pipe = FluxPipeline.from_pretrained(model_id, **load_kwargs)
 
     maybe_load_lora(pipe, tuning, system)
-    if quant == "bnb_nf4" and device == "cuda":
+    if quant == "bnb_nf4" and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)

@@ -56,7 +56,6 @@ def run_item(
     on_progress: Callable[[int, int, str], None],
 ) -> Path:
     import torch
-    from PIL import Image
 
     tuning = item.get("tuning", {})
     prompt = resolve_prompt_text(project_root, item)
@@ -92,6 +91,9 @@ def run_item(
     if "base" in model_lower and "kv" not in model_lower:
         if tuning.get("guidance_scale") is not None:
             call_kwargs["guidance_scale"] = opt_float(tuning, "guidance_scale", 4.0)
+        neg = str(item.get("negative_prompt", "")).strip()
+        if neg:
+            call_kwargs["negative_prompt"] = neg
 
     with torch.inference_mode():
         result = pipe(**call_kwargs)
