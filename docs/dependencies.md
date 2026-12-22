@@ -105,7 +105,8 @@ pip install --upgrade pip
 | `accelerate` | Required (local gen) | Device placement, `enable_model_cpu_offload()`, `enable_group_offload()`, `enable_sequential_cpu_offload()` |
 | `Pillow` | Required (local gen) | RGB image loading, resizing to 16/32 px grids, and saving PNG outputs |
 | `gguf` | Required (Qwen-Image-Edit) | Loading GGUF-quantized transformers via `GGUFQuantizationConfig` |
-| `opencv-python` | Required (Ideogram 4.6) | Image preprocessing required by `Ideogram46Pipeline` |
+| `opencv-python` | Required (Ideogram 4.6 / Video Post-Process) | Image preprocessing (`Ideogram46Pipeline`), OpenCV YuNet 5-point face detection, optical-flow video stabilization, and video frame utilities |
+| `spandrel` + `spandrel-extra-arches` | Optional (Video Post-Process) | Pure-PyTorch loader for 40+ super-resolution & face restoration models (SPAN, Real-ESRGAN, 4x-UltraSharp, AnimeVideo v3, Anime 6B, CodeFormer, GFPGAN) with zero `basicsr` / CUDA compilation (installed automatically by one-click `.venv` installer) |
 | `bitsandbytes` | Optional (≤16 GB VRAM) | 4-bit NF4 quantization (`BitsAndBytesConfig`) for `Ideogram-4.6-dev`, `FLUX.2`, `FLUX.1`, `SD 3.5`, `HiDream-I1`, and `HunyuanVideo` v1 on 12–16 GB GPUs (CUDA on Linux/Windows; note `HunyuanVideo-1.5` does not use NF4) |
 | `imageio` + `imageio-ffmpeg` | Required (video) | Exporting WAN frames to MP4 via `export_to_video` |
 | `ftfy` | Required (video) | Unicode prompt text normalization required by Diffusers `WanImageToVideoPipeline` / `WanPipeline` |

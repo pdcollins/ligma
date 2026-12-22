@@ -31,6 +31,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/ltx-video.md`](docs/context/ltx-video.md) — `LTX-2` / `2.3` / `2.5` (`LTX2Pipeline` audio-video) & `LTX-Video` (`LTXPipeline`, `8n+1` frames).
 - [`docs/context/hunyuan-and-cogvideo.md`](docs/context/hunyuan-and-cogvideo.md) — `HunyuanVideo-1.5` / `v1` (`HunyuanVideo15Pipeline`) & `CogVideoX` / `1.5` (`CogVideoXPipeline`).
 - [`docs/context/audio-models.md`](docs/context/audio-models.md) — Audio models (`StableAudio`, `AudioLDM2`/`MusicLDM`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, `Bark`) & FFmpeg video+audio muxing.
+- [`docs/context/video-post-processing.md`](docs/context/video-post-processing.md) — Standalone Video Post-Processing (`video_post_process`: Spandrel SR, SeedVR2/FlashVSR VSR, RIFE v4.x, CodeFormer/GFPGAN + YuNet, deflicker, stabilization, color/LUT/grain, encoding).
 
 **Prompt Engineering (for Local LLM Expansion & Agents):**
 - [`docs/context/prompt-engineering.md`](docs/context/prompt-engineering.md) — Cross-model image prompting across all supported image adapters.

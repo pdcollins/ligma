@@ -38,6 +38,7 @@ Distilled, low-token Markdown references for coding agents and local models with
 | [ltx-video.md](ltx-video.md) | `LTX-2` / `2.3` / `2.5` (`LTX2Pipeline` synchronized audio-video) & `LTX-Video` (`LTXPipeline`, `8n+1` frames, 32 px grid) | ~65 lines (~0.65k tok) |
 | [hunyuan-and-cogvideo.md](hunyuan-and-cogvideo.md) | `HunyuanVideo-1.5` / `v1` (`HunyuanVideo15Pipeline`) & `CogVideoX` / `1.5` (`CogVideoXPipeline`, `4n+1` frames) | ~60 lines (~0.6k tok) |
 | [audio-models.md](audio-models.md) | Audio generation adapters (`StableAudio`, `AudioLDM2`/`MusicLDM`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, `Bark`) & FFmpeg video+audio muxing | ~60 lines (~0.7k tok) |
+| [video-post-processing.md](video-post-processing.md) | Standalone `video_post_process` pipeline (`spandrel` SR, SeedVR2/FlashVSR diffusion VSR, RIFE v4.x, CodeFormer/GFPGAN + YuNet, deflicker/stabilize, FFmpeg look/grain/encoding) | ~55 lines (~0.65k tok) |
 
 ### Prompt Engineering (Local LLM Expansion & Agents)
 

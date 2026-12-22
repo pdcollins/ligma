@@ -441,6 +441,35 @@ Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **
         ],
         related: &["overview", "hardware", "system-config", "dependencies"],
     },
+    KbArticle {
+        id: "post-process",
+        category: "Workflows",
+        title: "Video Post-Processing (Upscale, RIFE, Face Restore & Polish)",
+        summary: "Standalone video enhancement pipeline decoupled from generation: Spandrel & Diffusion VSR upscaling, RIFE v4.x interpolation & slow-mo, CodeFormer/GFPGAN face restoration, deflicker, stabilization, color/LUT grading, film grain, and encoding.",
+        sections: &[
+            KbSection {
+                heading: "How Standalone Video Post-Processing Works",
+                body: "Add a **`+ Video`** work item and choose **`Video Post-Process (Upscale / VFI / Enhance)`** at the top of its Model dropdown — or right-click any video in **Outputs** or **Assets** and click **Post-Process Video...**. Because post-processing is decoupled from video generation, you can take a single generated clip, queue multiple immutable snapshots with different recipes (e.g. 2× Cinema vs. 4K 60fps vs. 0.5× Slow-Motion), and never re-run the upstream video model. The tree badge switches to **`POST`**, prompt fields hide automatically, and the collapsible **Audio** sub-section remains available if you also want to layer or replace Foley/music.",
+            },
+            KbSection {
+                heading: "Stage Order & Streaming Memory Architecture",
+                body: "Stages execute in optimal order while streaming frames directly into FFmpeg (keeping RAM low even at 4K 60fps):\n\
+1. **Stage 0 — Temporal Cleanup & Stabilization**: Optional pre-upscale `deflicker` / `atadenoise` / `hqdn3d` / `nlmeans` / Anime Clean + OpenCV optical-flow camera jitter stabilization.\n\
+2. **Stage 1 — Spatial Upscaling**: Runs *before* RIFE so heavy neural SR runs on native frames (2×–4× faster). Supports classical FFmpeg (`Lanczos`, `Spline36`, `FSR-Style CAS`), pure-PyTorch **Spandrel** models (`SPAN ClearReality`, `Real-ESRGAN x2plus/x4plus`, `4x-UltraSharp`, `4x-Nomos8kSC`, `Real-ESRGAN AnimeVideo v3`, `Real-ESRGAN Anime 6B`, or any custom `.safetensors`/`.pth` checkpoint) with seamless cosine-blended tiling & Detail Blend, plus **Phase 2 Diffusion VSR** (`SeedVR2-3B` & `FlashVSR v1.1`) with `4n+1` overlapping temporal chunking.\n\
+3. **Stage 2 — Face Restoration**: Zero-`basicsr` OpenCV **YuNet** 5-point detector + EMA temporal landmark smoothing + Spandrel **CodeFormer** (adjustable Fidelity `w`) or **GFPGAN v1.4** with feathered elliptical blending.\n\
+4. **Stage 3 — Frame Interpolation & Speed**: Pure-PyTorch **RIFE v4.25 / v4.26 / v4.22-lite** (plus zero-download FFmpeg MCI / Frame Blend) with Target FPS (`24`/`30`/`48`/`60`/`120`) or Multiplier (`2×`/`3×`/`4×`), Playback Speed (`0.25×`–`2.0×`), **Scene-Cut Guard**, **Anime Duplicate Dedup** (for animation on twos/threes), and optional **Ensemble/TTA**.\n\
+5. **Stage 4 & 5 — Look, Film Grain & Encoding**: Single-pass FFmpeg filtergraph applying **Debanding**, **CAS / Unsharp**, **Color Look presets + tone sliders + `.cube` 3D LUTs**, **Film Grain** (applied last to remove synthetic AI sheen), and **H.264 / H.265 (8/10-bit) / ProRes 422 HQ / VP9** encoding with lossless audio copy or `atempo` time-stretched audio preservation.",
+            },
+            KbSection {
+                heading: "Choosing the Right Recipe (Realistic vs. Animated)",
+                body: "• **Realistic AI Video (Wan 2.2 / LTX-2 / HunyuanVideo)**: Start with **Realistic — Cinema 2× Upscale** (`SPAN ClearReality` + `Subtle Deflicker` + `CAS` + `Fine 35mm Grain`). Dial **Detail Blend** to `0.80–0.90` if skin looks too crisp. Add **CodeFormer (Fidelity 0.75)** for medium/wide human shots, or use **SeedVR2-3B / FlashVSR** on 12+ GB GPUs for maximum temporal consistency.\n\
+• **Anime / 2D Animation**: Use **Anime / 2D — Crisp 1080p** (`AnimeVideo v3` + `Anime Clean` + `Deband`) or **Anime / 2D — Smooth 60fps** (`Anime 6B` + `RIFE v4.25` with **Anime Duplicate Dedup** ON).\n\
+• **Zero-Download / CPU-Only**: Choose **Quick Polish (No AI Download)** for instant `FSR-Style CAS` + `Deflicker` + `Deband` + `Film Grain` purely in FFmpeg.\n\
+• **Weights**: Curated small checkpoints (~2.5–67 MB SR, ~22 MB RIFE, ~350 MB face restore) appear under **Video Post-Processing** in the Hugging Face Drawer for pre-downloading and also auto-download cleanly on first run.",
+            },
+        ],
+        related: &["models", "work-items", "hardware", "audio", "dependencies"],
+    },
 ];
 
 pub fn find_article(id: &str) -> &'static KbArticle {
@@ -516,5 +545,7 @@ mod tests {
         assert!(custom_lora_hits.iter().any(|a| a.id == "loras"));
         let lokr_hits = search_articles("lokr sequential_cpu");
         assert!(lokr_hits.iter().any(|a| a.id == "loras"));
+        let pp_hits = search_articles("RIFE CodeFormer SeedVR2");
+        assert!(pp_hits.iter().any(|a| a.id == "post-process"));
     }
 }
