@@ -864,8 +864,10 @@ where
     }
 
     let mut right_row = row()
+        .shrink()
         .flex_wrap()
         .min_w(0.0)
+        .max_w_full()
         .items_center()
         .gap(6.0)
         .child(dec_btn)

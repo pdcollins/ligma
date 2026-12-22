@@ -280,6 +280,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 text(
                     "Use the Preview toggle below or right-click here to re-enable media previews.",
                 )
+                .max_w_full()
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
                 .wrap(),
@@ -1043,6 +1044,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 )
                 .child(
                     text(format!("Queue and run to generate {rel}"))
+                        .max_w_full()
                         .font(type_::MONO_CAPTION)
                         .color(t.text_secondary)
                         .wrap(),
@@ -1069,6 +1071,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                 )
                 .child(
                     text("Generated images, videos, and failure reports will appear here.")
+                        .max_w_full()
                         .font(type_::BODY)
                         .color(t.text_secondary)
                         .wrap(),
@@ -1081,8 +1084,10 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
             &s.preview,
             PreviewContent::Image { .. } | PreviewContent::Video { .. }
         );
+    let compact_footer =
+        s.active_menu.is_some() || s.window_size.0 * (1.0 - s.workspace_split_frac) < 420.0;
     let zoom_frac = ((s.preview_zoom - 1.0) / 5.0).clamp(0.0, 1.0);
-    let zoom_track_w = 76.0_f32;
+    let zoom_track_w = if compact_footer { 54.0_f32 } else { 76.0_f32 };
     let mut zoom_slider = el()
         .key("preview-zoom-slider")
         .role("slider")
@@ -1210,8 +1215,6 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
 
     let vdiv = || el().w(1.0).h(14.0).fill(t.separator);
 
-    let compact_footer =
-        s.active_menu.is_some() || s.window_size.0 * (1.0 - s.workspace_split_frac) < 420.0;
     let footer_hint = if !s.config.preview_enabled {
         "Media previews paused".to_owned()
     } else if s.preview_zoom > 1.01 {
@@ -1224,9 +1227,9 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
         .key("preview-footer-bar")
         .w_full()
         .h(30.0)
-        .px(10.0)
+        .px(if compact_footer { 6.0 } else { 10.0 })
         .items_center()
-        .gap(8.0)
+        .gap(if compact_footer { 4.0 } else { 8.0 })
         .fill(t.card.alpha(0.5));
     if compact_footer {
         preview_footer = preview_footer.justify_center();
@@ -1243,7 +1246,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
         .child(
             row()
                 .items_center()
-                .gap(6.0)
+                .gap(if compact_footer { 4.0 } else { 6.0 })
                 .child(tip(
                     zoom_out_btn,
                     tips,
@@ -2663,7 +2666,7 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
         .child(resource_meter_pill(
             "res-ram",
             "RAM",
-            32.0,
+            38.0,
             ram_str,
             68.0,
             ram_frac,
@@ -2710,7 +2713,7 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
             row_bottom = row_bottom.child(resource_meter_pill(
                 "res-vram",
                 "VRAM",
-                32.0,
+                38.0,
                 format!("{used_gb:.1}/{total_gb:.0}G"),
                 68.0,
                 (v_used as f32 / v_total as f32).clamp(0.0, 1.0),

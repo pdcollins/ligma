@@ -7112,3 +7112,79 @@ fn project_switch_preserves_local_queue_and_persists_background_item_done() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn wrapped_notes_and_empty_hints_stay_within_container_bounds() {
+    let mut state = State::default();
+    let mut handle = ProjectHandle {
+        root: PathBuf::from("/tmp/ligma-wrap-bounds-test"),
+        project: Project::new("Wrap Bounds Test"),
+    };
+    handle.project.system.execution_server_id = Some("lan-gpu-1".to_owned());
+    state
+        .config
+        .remembered_servers
+        .push(crate::config::RememberedServer {
+            id: "lan-gpu-1".to_owned(),
+            name: "Studio RTX Workstation".to_owned(),
+            host: "192.168.1.50".to_owned(),
+            port: 47820,
+            last_gpu_summary: "RTX 4090".to_owned(),
+            auth_token: Some("tok".to_owned()),
+        });
+    state.active_project = Some(handle);
+    state.active_menu = Some(MenuTab::HuggingFace);
+
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1000.0, 720.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // 1. HF remote-cache note wraps cleanly inside its padded card (multiple lines, not overflowing).
+    let (note_r, _) = rt
+        .presented("hf-remote-cache-note")
+        .expect("hf-remote-cache-note present");
+    let (cache_r, _) = rt
+        .presented("hf-cache-section")
+        .expect("hf-cache-section present");
+    assert!(
+        note_r[2] <= cache_r[2] + 1.0,
+        "hf-remote-cache-note width {} exceeded hf-cache-section width {}",
+        note_r[2],
+        cache_r[2]
+    );
+    assert!(
+        note_r[3] >= 34.0,
+        "hf-remote-cache-note should wrap onto multiple lines (got h={})",
+        note_r[3]
+    );
+
+    // 2. Empty Assets & Outputs hints wrap cleanly inside their workspace tree cards.
+    let (assets_hint_r, _) = rt
+        .presented("assets-empty-hint")
+        .expect("assets-empty-hint present");
+    let (assets_sec_r, _) = rt
+        .presented("section-assets")
+        .expect("section-assets present");
+    assert!(
+        assets_hint_r[2] <= assets_sec_r[2] + 1.0 && assets_hint_r[3] >= 28.0,
+        "assets-empty-hint must wrap inside section-assets: hint={assets_hint_r:?}, sec={assets_sec_r:?}"
+    );
+
+    let (outputs_hint_r, _) = rt
+        .presented("outputs-empty-hint")
+        .expect("outputs-empty-hint present");
+    let (outputs_sec_r, _) = rt
+        .presented("section-outputs")
+        .expect("section-outputs present");
+    assert!(
+        outputs_hint_r[2] <= outputs_sec_r[2] + 1.0 && outputs_hint_r[3] >= 28.0,
+        "outputs-empty-hint must wrap inside section-outputs: hint={outputs_hint_r:?}, sec={outputs_sec_r:?}"
+    );
+}

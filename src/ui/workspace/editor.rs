@@ -356,6 +356,7 @@ pub(super) fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
                 .center()
                 .child(
                     text("Select a prompt, Tuning, or System Config in the tree above to edit.")
+                        .max_w_full()
                         .font(type_::BODY)
                         .color(t.text_secondary)
                         .wrap(),

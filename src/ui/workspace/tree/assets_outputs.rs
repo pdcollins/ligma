@@ -215,7 +215,8 @@ pub(super) fn render_assets_section(
         let asset_danger = tok::accent(2, s.config.dark_mode);
         if !assets_has_any {
             assets_section = assets_section.child(
-                el().key("assets-empty-hint")
+                col()
+                    .key("assets-empty-hint")
                     .w_full()
                     .on_secondary_press(|s: &mut State, pos: PointerPress, _tx: &mut Tx| {
                         s.cancel_active_rename();
@@ -431,7 +432,8 @@ pub(super) fn render_outputs_section(
     if !s.outputs_collapsed {
         if !outputs_has_any {
             outputs_section = outputs_section.child(
-                el().key("outputs-empty-hint")
+                col()
+                    .key("outputs-empty-hint")
                     .w_full()
                     .on_secondary_press(|s: &mut State, pos: PointerPress, _tx: &mut Tx| {
                         s.cancel_active_rename();

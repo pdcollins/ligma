@@ -324,7 +324,8 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
     );
     if let Some((srv, _)) = s.selected_remote_server() {
         cache_section = cache_section.child(
-            el().key("hf-remote-cache-note")
+            col()
+                .key("hf-remote-cache-note")
                 .w_full()
                 .padding(8.0)
                 .radius(radius::SM)

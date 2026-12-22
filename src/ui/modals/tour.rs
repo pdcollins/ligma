@@ -195,6 +195,7 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                         .w_full()
                         .justify_between()
                         .items_center()
+                        .gap(8.0)
                         .child(text(item.name.clone()).font(type_::LABEL).color(t.text))
                         .child(
                             text(if item.installed {
@@ -206,8 +207,11 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                             } else {
                                 "Missing".to_owned()
                             })
+                            .shrink()
+                            .min_w(0.0)
                             .font(type_::MONO_CAPTION)
-                            .color(badge_col),
+                            .color(badge_col)
+                            .truncate(),
                         ),
                 );
             }

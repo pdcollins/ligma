@@ -36,6 +36,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             .center()
             .child(
                 text("Select a cached model in the work item tree above to configure tuning parameters.")
+                    .max_w_full()
                     .font(type_::BODY)
                     .color(t.text_secondary)
                     .wrap(),
@@ -82,7 +83,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 .child(
                     row()
                         .grow(1.0)
-                        .min_w(60.0)
+                        .min_w(0.0)
                         .px(8.0)
                         .py(5.0)
                         .radius(radius::SM)
@@ -101,8 +102,11 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                         )
                         .child(
                             text(item.adapter.label())
+                                .shrink()
+                                .min_w(0.0)
                                 .font(type_::MONO_CAPTION)
-                                .color(accent),
+                                .color(accent)
+                                .truncate(),
                         ),
                 ),
             tips,
@@ -431,7 +435,13 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         let active_size = matched_preset.map(|(_, sz)| sz);
 
         // Aspect Ratio radio buttons with icons (#14, #17)
-        let mut aspect_row = row().items_center().flex_wrap().gap(5.0);
+        let mut aspect_row = row()
+            .shrink()
+            .min_w(0.0)
+            .max_w_full()
+            .items_center()
+            .flex_wrap()
+            .gap(5.0);
         for aspect in AspectPreset::ALL {
             let selected = active_aspect == Some(aspect);
             let target_size = active_size.unwrap_or(SizePreset::Medium);
@@ -491,7 +501,13 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         }
 
         // Size radio buttons (Small / Medium / Large) (#14, #17)
-        let mut size_row = row().items_center().flex_wrap().gap(5.0);
+        let mut size_row = row()
+            .shrink()
+            .min_w(0.0)
+            .max_w_full()
+            .items_center()
+            .flex_wrap()
+            .gap(5.0);
         for sz in SizePreset::ALL {
             let selected = active_size == Some(sz);
             let target_aspect =
@@ -542,6 +558,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         // Exact Width / Height row (right-aligned to match all other controls; manual edits deselect preset radios & autosave)
         let wh_row = row()
             .w_full()
+            .flex_wrap()
             .justify_between()
             .items_center()
             .gap(8.0)
@@ -606,6 +623,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         let seed_row = tip(
             row()
                 .w_full()
+                .flex_wrap()
                 .items_center()
                 .gap(8.0)
                 .child(text("Seed").w(120.0).font(type_::LABEL).color(t.text))
@@ -1240,7 +1258,13 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         let (presets, def_dim) = workspace::max_ref_dim_spec(item.adapter);
         let cur_dim = item.tuning.max_reference_dim;
         let labels = ["Small", "Medium", "Large"];
-        let mut ref_dim_pills = row().items_center().flex_wrap().gap(5.0);
+        let mut ref_dim_pills = row()
+            .shrink()
+            .min_w(0.0)
+            .max_w_full()
+            .items_center()
+            .flex_wrap()
+            .gap(5.0);
         for (i, &dim) in presets.iter().enumerate() {
             let active = cur_dim == Some(dim);
             let id_rd = id_for_cb.clone();
@@ -2226,6 +2250,7 @@ fn lora_stack_section(
             row()
                 .key(format!("wi-lora-trigger-{idx}"))
                 .w_full()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(6.0)

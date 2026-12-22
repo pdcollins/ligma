@@ -36,6 +36,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             .center()
             .child(
                 text("Select a cached audio model in the Audio sub-item above to configure audio tuning parameters.")
+                    .max_w_full()
                     .font(type_::BODY)
                     .color(t.text_secondary)
                     .wrap(),
@@ -100,7 +101,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
                 .child(
                     row()
                         .grow(1.0)
-                        .min_w(60.0)
+                        .min_w(0.0)
                         .px(8.0)
                         .py(5.0)
                         .radius(radius::SM)
@@ -119,8 +120,11 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
                         )
                         .child(
                             text(adapter.label())
+                                .shrink()
+                                .min_w(0.0)
                                 .font(type_::MONO_CAPTION)
-                                .color(accent),
+                                .color(accent)
+                                .truncate(),
                         ),
                 ),
             tips,

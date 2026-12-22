@@ -229,7 +229,7 @@ fn render_markdown_body(body: &str, t: Theme, accent: Color) -> El {
                 .gap(6.0)
                 .child(text(marker).font(type_::MONO_CAPTION).color(accent))
                 .child(render_inline_md(&item, t).grow(1.0).min_w(0.0)),
-            MdBlock::CodeBlock(code) => el()
+            MdBlock::CodeBlock(code) => col()
                 .w_full()
                 .padding(8.0)
                 .radius(radius::SM)
