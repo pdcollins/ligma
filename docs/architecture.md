@@ -39,7 +39,7 @@ Native Rust GPU-rendered desktop application (built with [Rune](https://github.c
 
 ## Core Rust Modules (`src/`)
 
-- `main.rs` & `app/` — Application state, event loop, top-down modal `Escape` & `Ctrl+S` handling, project-scoped event isolation, background task orchestration, and unit tests.
+- `main.rs` & `app/` (`events.rs`, `queue_events.rs`, `execution.rs`, `hf.rs`, `networking.rs`, `preview.rs`, `state.rs`, `workspace.rs`, `tests.rs`) — Application state, event loop, top-down modal `Escape` & `Ctrl+S` handling, project-scoped event isolation, queue event reduction, background task orchestration, and unit tests.
 - `models.rs` — Unified authoritative model & LoRA compatibility registry: repo-ID & Diffusers/Transformers pipeline-class detection, LoRA base-model/sub-variant matching (`FLUX.2-klein 9B` vs `4B`, `Wan 2.2 5B` vs `14B`, `SD 3.5 Medium` vs `Large`), spatial (`16`/`32` px) & temporal (`4n+1`/`8n+1`/`17n+5`) grid snapping, and model dropdown tooltips.
 - `ui/` — Rune UI views:
   - `workspace/` (`mod.rs`, `tree.rs`, `system_form.rs`, `tuning_form.rs`, `audio_form.rs`, `editor.rs`) — Split project tree with collapsible Video `Audio` sub-section, recursive collapsible virtual folders and in-section drag-and-drop / `Shift+Up`/`Shift+Down` reordering for `ASSETS` and `OUTPUTS`, editable virtual display names (`F2` / double-click / context menu), inline `Restore` buttons, per-input Role switching & reordering, and Simple/Advanced forms.

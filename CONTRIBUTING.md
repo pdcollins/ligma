@@ -20,7 +20,7 @@ Thank you for considering contributing to **ligma**! We welcome bug reports, doc
 - **Pinned `rune` dependency:** Do not add `[patch.crates-io]`; keep `rune` pinned to a single commit revision in `Cargo.toml`.
 - **Never commit secrets or weights:** Never commit tokens, `.venv/`, model weights, local paths, or generated `outputs/` media.
 - **Follow the touch-point checklists:**
-  - **Adding a new model or adapter?** Follow [`docs/context/adding-models.md`](docs/context/adding-models.md) so context docs, Rust `ModelAdapter`/presets/preflight/HF cache, `prompt_expand.rs`, the Python adapter, UI/KB, and public docs all stay in sync.
+  - **Adding a new model or adapter?** Follow [`docs/context/adding-models.md`](docs/context/adding-models.md) so context docs, Rust `ModelAdapter`/presets/preflight/HF cache, `src/prompt_expand/`, the Python adapter, UI/KB, and public docs all stay in sync.
   - **Adding features, UI changes, or dependencies?** Follow [`docs/context/repo-polish-checklist.md`](docs/context/repo-polish-checklist.md) (`CHANGELOG.md`, `docs/dependencies.md`, `src/docs_kb.rs`, `README.md`, and refreshed `docs/media/` screenshots/`tour.gif` with no personal paths or hostnames).
 
 ## Verification Checklist (Before Opening a PR)

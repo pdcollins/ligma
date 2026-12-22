@@ -154,6 +154,7 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
+          cargo run -- --tree target/tree.json --settle
 
       - name: Check Python worker syntax and unit tests
         run: |
@@ -226,6 +227,7 @@ jobs:
           mkdir -p "$STAGE"
           cp target/release/ligma "$STAGE/ligma"
           cp -r worker "$STAGE/worker"
+          rm -rf "$STAGE/worker/tests"
           find "$STAGE/worker" -type d -name '__pycache__' -exec rm -rf {} +
           cp README.md LICENSE CHANGELOG.md "$STAGE/"
           tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
@@ -241,7 +243,9 @@ jobs:
           cp target/release/ligma "$APP_DIR/Contents/MacOS/ligma"
           chmod +x "$APP_DIR/Contents/MacOS/ligma"
           cp -r worker "$APP_DIR/Contents/Resources/worker"
+          rm -rf "$APP_DIR/Contents/Resources/worker/tests"
           find "$APP_DIR/Contents/Resources/worker" -type d -name '__pycache__' -exec rm -rf {} +
+          cp README.md LICENSE CHANGELOG.md "$APP_DIR/Contents/Resources/"
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -269,6 +273,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/ligma.exe" "$stage/ligma.exe"
           Copy-Item -Recurse "worker" "$stage/worker"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$stage/worker/tests"
           Get-ChildItem -Path "$stage/worker" -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
           Copy-Item "README.md", "LICENSE", "CHANGELOG.md" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
