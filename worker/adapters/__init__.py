@@ -28,6 +28,7 @@ from . import (
     stable_audio,
     tangoflux,
     video_concat,
+    video_post_process,
     wan22,
     z_image,
 )
@@ -57,6 +58,7 @@ ADAPTERS: dict[str, Any] = {
     "tangoflux": tangoflux,
     "bark": bark,
     "video_concat": video_concat,
+    "video_post_process": video_post_process,
     "mock": mock,
 }
 
