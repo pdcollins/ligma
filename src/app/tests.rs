@@ -6723,7 +6723,10 @@ fn project_switch_during_active_remote_job_does_not_duplicate_or_fail() {
     handle_a.project.save(&dir_a).unwrap();
     handle_b.project.save(&dir_b).unwrap();
 
-    let mut state = State::default();
+    let mut state = State {
+        config_path: base.join("config.json"),
+        ..State::default()
+    };
     state.config.upsert_remembered_server(RememberedServer {
         id: "srv-lan".to_owned(),
         name: "Desktop RTX".to_owned(),

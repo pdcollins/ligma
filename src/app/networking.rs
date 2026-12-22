@@ -689,6 +689,9 @@ impl State {
     }
 
     pub(crate) fn spawn_save_config(&mut self) {
+        if rune::is_headless() {
+            return;
+        }
         let Some(waker) = self.waker.clone() else {
             return;
         };

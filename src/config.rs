@@ -318,8 +318,16 @@ impl From<serde_json::Error> for ConfigError {
 }
 
 /// Resolves the default OS-appropriate path to `config.json`.
+///
+/// Under `cfg(test)`, always redirects into the OS temporary directory so unit tests can never
+/// read from or overwrite the user's real `config.json`.
 pub fn default_config_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("ligma-test-config-{}.json", std::process::id()))
+    }
+
+    #[cfg(all(not(test), target_os = "macos"))]
     {
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home)
@@ -330,7 +338,7 @@ pub fn default_config_path() -> PathBuf {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(not(test), target_os = "linux"))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
             && !xdg.is_empty()
@@ -345,7 +353,7 @@ pub fn default_config_path() -> PathBuf {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(not(test), target_os = "windows"))]
     {
         if let Some(appdata) = std::env::var_os("APPDATA")
             && !appdata.is_empty()
@@ -362,6 +370,7 @@ pub fn default_config_path() -> PathBuf {
         }
     }
 
+    #[cfg(not(test))]
     PathBuf::from("ligma-config.json")
 }
 
@@ -486,5 +495,15 @@ mod tests {
         assert!(json.contains("\"queue_behavior\":\"continuous\""));
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back.queue_behavior, QueueBehavior::Continuous);
+    }
+
+    #[test]
+    fn default_config_path_is_isolated_to_temp_dir_under_tests() {
+        let p = default_config_path();
+        assert!(
+            p.starts_with(std::env::temp_dir()),
+            "test default_config_path must stay inside temp_dir, got: {}",
+            p.display()
+        );
     }
 }
