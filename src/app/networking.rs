@@ -486,8 +486,8 @@ impl State {
         let Some(waker) = self.waker.clone() else {
             return;
         };
+        self.dep_checking = true;
         if check_updates {
-            self.dep_checking = true;
             self.dep_install_status =
                 "Checking installed dependencies & available updates...".to_owned();
             self.status_text = self.dep_install_status.clone();
@@ -717,15 +717,7 @@ impl State {
             self.status_text = format!("Project already open: {}", active.project.name);
             return;
         }
-        // Flush and persist any pending edits on the outgoing project before loading the new one
-        // so switching away and back never reloads stale `project.json` (e.g. already-launched `queued_items`).
-        self.flush_active_editor_into_project();
-        let outgoing_save = if self.project_dirty {
-            self.project_dirty = false;
-            self.active_project.clone()
-        } else {
-            None
-        };
+        let outgoing_save = self.take_dirty_outgoing_project();
         let Some(waker) = self.waker.clone() else {
             if let Some(out) = outgoing_save {
                 let _ = out.project.save(&out.root);
@@ -735,8 +727,13 @@ impl State {
         let tx = self.event_tx.clone();
         self.status_text = format!("Opening project {}...", path.display());
         let _ = rune::task::spawn("project-open", move || {
-            if let Some(out) = outgoing_save {
-                let _ = out.project.save(&out.root);
+            if let Some(out) = outgoing_save
+                && let Err(e) = out.project.save(&out.root)
+            {
+                let _ = tx.send(AppEvent::ProjectSaved {
+                    autosave: true,
+                    result: Err(e.to_string()),
+                });
             }
             let res = Project::load(&path).map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::ProjectOpened(res));
@@ -749,12 +746,24 @@ impl State {
             self.status_text = "Enter both a project name and directory path".to_owned();
             return;
         }
+        let outgoing_save = self.take_dirty_outgoing_project();
         let Some(waker) = self.waker.clone() else {
+            if let Some(out) = outgoing_save {
+                let _ = out.project.save(&out.root);
+            }
             return;
         };
         let tx = self.event_tx.clone();
         self.status_text = format!("Creating project '{name}'...");
         let _ = rune::task::spawn("project-create", move || {
+            if let Some(out) = outgoing_save
+                && let Err(e) = out.project.save(&out.root)
+            {
+                let _ = tx.send(AppEvent::ProjectSaved {
+                    autosave: true,
+                    result: Err(e.to_string()),
+                });
+            }
             let res = Project::create(&dir, name).map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::ProjectCreated(res));
             waker();
@@ -1150,6 +1159,7 @@ impl State {
     }
 
     pub(crate) fn open_export_project_bundle_dialog(&mut self, tx: &mut Tx) {
+        self.flush_active_editor_into_project();
         let Some(handle) = self.active_project.clone() else {
             self.status_text = "Open a project before exporting a bundle".to_owned();
             return;
@@ -1162,7 +1172,7 @@ impl State {
         };
         let opts = FileDialogOptions {
             title: "Export portable project bundle".to_owned(),
-            directory: std::env::var_os("HOME").map(PathBuf::from),
+            directory: crate::config::user_home_dir(),
             file_name: Some(default_name),
             filters: vec![("ligma Bundle".to_owned(), vec!["ligma-bundle".to_owned()])],
             ..FileDialogOptions::default()
@@ -1194,7 +1204,7 @@ impl State {
     pub(crate) fn open_import_project_bundle_dialog(&mut self, tx: &mut Tx) {
         let opts = FileDialogOptions {
             title: "Select .ligma-bundle file to import".to_owned(),
-            directory: std::env::var_os("HOME").map(PathBuf::from),
+            directory: crate::config::user_home_dir(),
             filters: vec![("ligma Bundle".to_owned(), vec!["ligma-bundle".to_owned()])],
             ..FileDialogOptions::default()
         };
@@ -1231,12 +1241,24 @@ impl State {
     }
 
     pub(crate) fn spawn_import_project_bundle(&mut self, bundle_path: PathBuf, dest_dir: PathBuf) {
+        let outgoing_save = self.take_dirty_outgoing_project();
         let Some(waker) = self.waker.clone() else {
+            if let Some(out) = outgoing_save {
+                let _ = out.project.save(&out.root);
+            }
             return;
         };
         let tx = self.event_tx.clone();
         self.status_text = format!("Importing bundle into {}...", dest_dir.display());
         let _ = rune::task::spawn("bundle-import", move || {
+            if let Some(out) = outgoing_save
+                && let Err(e) = out.project.save(&out.root)
+            {
+                let _ = tx.send(AppEvent::ProjectSaved {
+                    autosave: true,
+                    result: Err(e.to_string()),
+                });
+            }
             let res =
                 bundle::unpack_project_bundle(&bundle_path, &dest_dir).map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::BundleImported(res));
@@ -1278,6 +1300,7 @@ impl State {
         self.status_text = "Application settings updated".to_owned();
         self.spawn_save_config();
         if hf_changed {
+            self.sync_node_snapshot();
             self.spawn_scan_hf_cache();
         }
     }
@@ -1291,7 +1314,10 @@ impl State {
                 self.sync_settings_edits();
                 self.sync_node_snapshot();
                 if self.config.server.enabled {
-                    if self.lan_server.is_none() || prev_srv.port != self.config.server.port {
+                    if self.lan_server.is_none()
+                        || prev_srv.port != self.config.server.port
+                        || prev_srv.discovery_port != self.config.server.discovery_port
+                    {
                         self.start_lan_server();
                     }
                 } else if self.lan_server.is_some() {

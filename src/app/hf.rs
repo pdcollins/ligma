@@ -218,8 +218,14 @@ impl State {
     }
 
     pub(crate) fn spawn_delete_hf_model(&mut self, model: CachedModel) {
-        self.hf_confirm_delete = None;
         let repo_id = model.repo_id.clone();
+        if matches!(&self.hf_download, DownloadState::Downloading { repo_id: r, .. } if r == &repo_id)
+        {
+            self.hf_confirm_delete = None;
+            self.status_text = format!("Cannot delete {repo_id} while it is downloading");
+            return;
+        }
+        self.hf_confirm_delete = None;
         self.status_text = format!("Deleting cached model {repo_id}...");
         let Some(waker) = self.waker.clone() else {
             self.hf_cached_models.retain(|m| m.repo_id != repo_id);
@@ -239,8 +245,23 @@ impl State {
     }
 
     pub(crate) fn spawn_delete_hf_variant(&mut self, req: DeleteHfVariantConfirmState) {
-        self.hf_confirm_delete_variant = None;
         let repo_id = req.model.repo_id.clone();
+        if matches!(
+            &self.hf_download,
+            DownloadState::Downloading {
+                repo_id: r,
+                variant_label: dl_var,
+                ..
+            } if r == &repo_id && (dl_var.is_none() || dl_var.as_deref() == Some(req.variant_label.as_str()))
+        ) {
+            self.hf_confirm_delete_variant = None;
+            self.status_text = format!(
+                "Cannot delete {} from {repo_id} while it is downloading",
+                req.variant_label
+            );
+            return;
+        }
+        self.hf_confirm_delete_variant = None;
         let variant_label = req.variant_label.clone();
         self.status_text = format!("Deleting {repo_id} · {variant_label}...");
         let Some(waker) = self.waker.clone() else {
@@ -450,6 +471,12 @@ impl State {
 
     pub(crate) fn spawn_clean_hf_incomplete_blobs(&mut self, model: CachedModel) {
         let repo_id = model.repo_id.clone();
+        if matches!(&self.hf_download, DownloadState::Downloading { repo_id: r, .. } if r == &repo_id)
+        {
+            self.status_text =
+                format!("Cannot clean partial downloads for {repo_id} while downloading");
+            return;
+        }
         self.status_text = format!("Cleaning partial download blobs for {repo_id}...");
         let Some(waker) = self.waker.clone() else {
             if let Some(m) = self

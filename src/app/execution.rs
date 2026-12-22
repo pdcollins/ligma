@@ -1435,8 +1435,24 @@ impl State {
                             .any(|w| w.severity == WarningSeverity::Critical),
                     )
                 });
-            let has_unadjustable_critical =
-                missing_deps || (targeting_remote && !remote_connected) || post_adjust_critical;
+            let non_hw_critical = warnings.iter().any(|w| {
+                w.severity == WarningSeverity::Critical
+                    && !w.title.contains("VRAM")
+                    && !w.title.contains("RAM")
+                    && !w.title.contains("divisible")
+                    && !w.title.contains("multiple")
+                    && !w.title.contains("grid")
+                    && !w.title.contains("frames")
+                    && !w.title.contains("FPS")
+                    && !w.title.contains("fps")
+                    && !w.title.contains("offload")
+                    && !w.title.contains("Offload")
+                    && !w.title.contains("VAE")
+            });
+            let has_unadjustable_critical = missing_deps
+                || (targeting_remote && !remote_connected)
+                || post_adjust_critical
+                || (!auto_adjust_preview.is_empty() && non_hw_critical);
             self.preflight_modal = Some(PreflightPromptState {
                 target,
                 warnings,
@@ -2080,20 +2096,25 @@ impl State {
         let Some(handle) = self.active_project.as_ref() else {
             return;
         };
-        let to_unmark: Vec<String> = handle
-            .project
-            .queued_items
-            .iter()
-            .filter(|q| {
-                self.deferred_lan_queue_ids.contains(&q.id)
+        let mut aborted: BTreeSet<String> = aborted_step_ids.clone();
+        loop {
+            let mut newly_removed = Vec::new();
+            for q in &handle.project.queued_items {
+                if self.deferred_lan_queue_ids.contains(&q.id)
                     && q.linked_queue_deps
                         .values()
-                        .any(|dep| aborted_step_ids.contains(dep))
-            })
-            .map(|q| q.id.clone())
-            .collect();
-        for id in to_unmark {
-            self.deferred_lan_queue_ids.remove(&id);
+                        .any(|dep| aborted.contains(dep))
+                {
+                    newly_removed.push(q.id.clone());
+                }
+            }
+            if newly_removed.is_empty() {
+                break;
+            }
+            for id in newly_removed {
+                self.deferred_lan_queue_ids.remove(&id);
+                aborted.insert(id);
+            }
         }
     }
 
@@ -2150,16 +2171,9 @@ impl State {
             .as_ref()
             .is_some_and(|h| h.root.as_path() == path)
         {
-            self.clear_media_preview();
+            self.reset_project_scoped_state();
             self.active_project = None;
-            self.project_files = crate::workspace::ProjectFilesSnapshot::default();
-            self.project_dirty = false;
-            self.preview = crate::workspace::PreviewContent::Empty;
-            self.pending_preview_path = None;
-            self.expanded_items.clear();
-            self.expanded_audio_sections.clear();
-            self.work_item_states.clear();
-            self.work_item_reports.clear();
+            self.tree_selection = TreeSelection::None;
             if self.active_local_job_id.is_none() {
                 self.active_local_project_root = None;
                 self.active_local_steps.clear();
@@ -2169,15 +2183,11 @@ impl State {
                 self.active_queue_source_map.clear();
                 self.active_queue_snapshots.clear();
             }
+            self.work_item_states.clear();
+            self.work_item_reports.clear();
             self.failed_queue_snapshots.clear();
             self.completed_queue_outputs.clear();
             self.deferred_lan_queue_ids.clear();
-            self.variations_modal = None;
-            self.tree_selection = TreeSelection::None;
-            self.tree_nav_focus = None;
-            self.cancel_active_rename();
-            self.context_menu = None;
-            self.open_dropdown = None;
         }
         self.status_text = format!("Unlinked project: {}", path.display());
         self.spawn_save_config();

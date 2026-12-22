@@ -36,11 +36,13 @@ impl State {
         let Some(waker) = self.waker.clone() else {
             return;
         };
+        let project_root = handle.root.clone();
         let tx = self.event_tx.clone();
         let _ = rune::task::spawn("prompt-file-read", move || {
-            let full = handle.root.join(&rel_path);
+            let full = project_root.join(&rel_path);
             let res = std::fs::read_to_string(&full).map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::PromptFileLoaded {
+                project_root,
                 rel_path,
                 result: res,
             });
@@ -91,6 +93,7 @@ impl State {
         let Some(handle) = self.active_project.clone() else {
             return;
         };
+        let project_root = handle.root.clone();
         let full = handle.root.join(&rel_path);
         // Instant hot-cache display if this path was already decoded in our bounded image LRU.
         if let Some(pos) = self
@@ -99,6 +102,15 @@ impl State {
             .position(|e| e.abs_path == full)
             && let Some(entry) = self.preview_image_lru.remove(pos)
         {
+            let prev_rel = match &self.preview {
+                PreviewContent::Image { rel_path, .. }
+                | PreviewContent::Video { rel_path, .. }
+                | PreviewContent::Audio { rel_path, .. } => Some(rel_path.as_str()),
+                _ => None,
+            };
+            if prev_rel != Some(rel_path.as_str()) {
+                self.reset_preview_view();
+            }
             let img = entry.image.clone();
             let bytes_len = entry.bytes_len;
             self.preview_image_lru.push_back(entry);
@@ -118,9 +130,10 @@ impl State {
                 Ok(m) if m.is_file() => m,
                 _ => {
                     let _ = tx.send(AppEvent::PreviewLoaded {
+                        project_root,
                         rel_path,
                         abs_path: full,
-                        result: Ok(None),
+                        result: None,
                     });
                     waker();
                     return;
@@ -135,9 +148,10 @@ impl State {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let _ = tx.send(AppEvent::PreviewLoaded {
+                project_root,
                 rel_path,
                 abs_path: full,
-                result: Ok(Some((bytes_len, mtime_nanos, kind))),
+                result: Some((bytes_len, mtime_nanos, kind)),
             });
             waker();
         });
@@ -353,11 +367,12 @@ impl State {
             return false;
         }
 
-        // Self-heal any state where `PreviewContent::Video` is active without a matching `Player`
+        // Self-heal any state where `PreviewContent::Video` or `Audio` is active without a matching `Player`
         // (unless headless or an async `spawn_load_preview` for that exact path is already in flight).
         if !rune::is_headless()
             && self.waker.is_some()
-            && let PreviewContent::Video { rel_path, .. } = &self.preview
+            && let PreviewContent::Video { rel_path, .. } | PreviewContent::Audio { rel_path, .. } =
+                &self.preview
         {
             let needs_player = self.media_player.is_none()
                 || self.media_player_path.as_deref() != Some(rel_path.as_str());

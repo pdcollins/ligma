@@ -10,8 +10,8 @@ use crate::hf::hub::{DownloadEvent, DownloadState};
 use crate::project::{WorkInput, WorkItem};
 use crate::queue::WorkItemRunState;
 use crate::worker::QueueRunEvent;
-use crate::workspace::{self, PreviewContent, ProjectFilesSnapshot, TreeNavNode, TreeSelection};
-use crate::{AppEvent, MenuTab, PreviewMediaKind, RemoteServerState, State};
+use crate::workspace::{self, PreviewContent, TreeNavNode, TreeSelection};
+use crate::{ActiveRenameTarget, AppEvent, MenuTab, PreviewMediaKind, RemoteServerState, State};
 
 /// Normalizes ephemeral immutable-queue step IDs (`QueuedWorkItem::id` / `::dep::`) inside
 /// `item.id` and its `WorkInput::WorkItemOutput` references back to canonical project
@@ -156,8 +156,10 @@ impl State {
             AppEvent::ConfigSaved(Ok(())) => {
                 if self.status_text == "Theme: Dark" || self.status_text == "Theme: Light" {
                     self.status_text = "Settings saved".to_owned();
+                    true
+                } else {
+                    false
                 }
-                true
             }
             AppEvent::ConfigSaved(Err(err)) => {
                 self.status_text = format!("Config save failed: {err}");
@@ -238,6 +240,7 @@ impl State {
                     } else {
                         summary
                     };
+                    self.sync_node_snapshot();
                     true
                 }
             },
@@ -268,11 +271,9 @@ impl State {
                         let is_active =
                             self.active_project.as_ref().is_some_and(|h| h.root == path);
                         if is_active {
-                            self.clear_media_preview();
+                            self.reset_project_scoped_state();
                             self.active_project = None;
-                            self.project_files = ProjectFilesSnapshot::default();
                             self.tree_selection = TreeSelection::None;
-                            self.preview = PreviewContent::Empty;
                             self.work_item_states.clear();
                             self.work_item_reports.clear();
                             if !self.queue_running {
@@ -282,9 +283,6 @@ impl State {
                             self.failed_queue_snapshots.clear();
                             self.completed_queue_outputs.clear();
                             self.deferred_lan_queue_ids.clear();
-                            self.expanded_audio_sections.clear();
-                            self.cancel_active_rename();
-                            self.project_dirty = false;
                         }
                         self.config.unlink_project(&path);
                         self.spawn_save_config();
@@ -313,6 +311,7 @@ impl State {
                         }
                     }
                     Err(err) => {
+                        self.project_dirty = true;
                         self.status_text = format!("Save project failed: {err}");
                     }
                 }
@@ -332,7 +331,7 @@ impl State {
                         return false;
                     }
                 }
-                if epoch == self.autosave_gen || self.autosave_deadline.is_some() {
+                if epoch == self.autosave_gen {
                     self.autosave_deadline = None;
                     self.spawn_save_project_inner(true);
                     true
@@ -355,7 +354,17 @@ impl State {
                     false
                 }
             }
-            AppEvent::PromptFileLoaded { rel_path, result } => {
+            AppEvent::PromptFileLoaded {
+                project_root,
+                rel_path,
+                result,
+            } => {
+                if self.active_project.as_ref().map(|h| &h.root) != Some(&project_root) {
+                    return false;
+                }
+                if self.tree_selection != TreeSelection::PromptFile(rel_path.clone()) {
+                    return false;
+                }
                 match result {
                     Ok(content) => {
                         self.prompt_file_loaded_text = content.clone();
@@ -368,99 +377,117 @@ impl State {
                 }
                 true
             }
-            AppEvent::PromptFileSaved(Ok(rel)) => {
-                self.prompt_file_loaded_text = self.editor_text.text.clone();
-                self.status_text = format!("Saved {rel}");
-                true
-            }
-            AppEvent::PromptFileSaved(Err(err)) => {
-                self.editor_error = Some(format!("Save failed: {err}"));
-                true
-            }
+            AppEvent::PromptFileSaved {
+                project_root,
+                saved_text,
+                result,
+            } => match result {
+                Ok(rel) => {
+                    if self.active_project.as_ref().map(|h| &h.root) == Some(&project_root)
+                        && self.tree_selection == TreeSelection::PromptFile(rel.clone())
+                    {
+                        self.prompt_file_loaded_text = saved_text;
+                    }
+                    self.status_text = format!("Saved {rel}");
+                    true
+                }
+                Err(err) => {
+                    self.editor_error = Some(format!("Save failed: {err}"));
+                    true
+                }
+            },
             AppEvent::AssetImported {
+                project_root,
                 work_item_id,
                 is_audio,
                 target_folder_id,
                 result,
-            } => match result {
-                Ok(rels) => {
-                    let count = rels.len();
-                    let last_rel = rels.last().cloned();
-                    if let Some(wi_id) = work_item_id {
-                        let mut last_idx = None;
-                        if let Some(handle) = self.active_project.as_mut()
-                            && let Some(item) =
-                                handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
-                        {
-                            for rel in &rels {
-                                if is_audio {
-                                    let input = WorkInput::AssetFile {
-                                        path: rel.clone(),
-                                        role: crate::project::InputRole::AudioReference,
-                                    };
-                                    if !item.audio.inputs.contains(&input) {
-                                        item.audio.inputs.push(input);
+            } => {
+                if self.active_project.as_ref().map(|h| &h.root) != Some(&project_root) {
+                    return false;
+                }
+                match result {
+                    Ok(rels) => {
+                        let count = rels.len();
+                        let last_rel = rels.last().cloned();
+                        if let Some(wi_id) = work_item_id {
+                            let mut last_idx = None;
+                            if let Some(handle) = self.active_project.as_mut()
+                                && let Some(item) =
+                                    handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
+                            {
+                                for rel in &rels {
+                                    if is_audio {
+                                        let input = WorkInput::AssetFile {
+                                            path: rel.clone(),
+                                            role: crate::project::InputRole::AudioReference,
+                                        };
+                                        if !item.audio.inputs.contains(&input) {
+                                            item.audio.inputs.push(input);
+                                        }
+                                        last_idx = item.audio.inputs.len().checked_sub(1);
+                                    } else {
+                                        let role = workspace::default_chain_role(item);
+                                        let input = WorkInput::AssetFile {
+                                            path: rel.clone(),
+                                            role,
+                                        };
+                                        if !item.inputs.contains(&input) {
+                                            item.inputs.push(input);
+                                        }
+                                        last_idx = item.inputs.len().checked_sub(1);
                                     }
-                                    last_idx = item.audio.inputs.len().checked_sub(1);
-                                } else {
-                                    let role = workspace::default_chain_role(item);
-                                    let input = WorkInput::AssetFile {
-                                        path: rel.clone(),
-                                        role,
-                                    };
-                                    if !item.inputs.contains(&input) {
-                                        item.inputs.push(input);
-                                    }
-                                    last_idx = item.inputs.len().checked_sub(1);
                                 }
                             }
-                        }
-                        self.expanded_items.insert(wi_id.clone());
-                        if is_audio {
-                            self.expanded_audio_sections.insert(wi_id.clone());
-                        }
-                        if let Some(idx) = last_idx {
+                            self.expanded_items.insert(wi_id.clone());
                             if is_audio {
-                                self.select_tree_node(TreeSelection::WorkItemAudioInput {
-                                    work_item_id: wi_id,
-                                    input_idx: idx,
-                                });
-                            } else {
-                                self.select_tree_node(TreeSelection::WorkItemInput {
-                                    work_item_id: wi_id,
-                                    input_idx: idx,
-                                });
+                                self.expanded_audio_sections.insert(wi_id.clone());
                             }
-                        }
-                        self.mark_project_dirty();
-                        self.spawn_save_project();
-                    } else if let Some(handle) = self.active_project.as_mut() {
-                        let placed_in_tree =
-                            target_folder_id.is_some() || !handle.project.assets_tree.is_empty();
-                        if placed_in_tree {
-                            for rel in &rels {
-                                handle.project.assets_tree.insert_item_in_folder(
-                                    rel.clone(),
-                                    target_folder_id.as_deref(),
-                                    false,
-                                );
+                            self.sync_json_editor_from_selection();
+                            if let Some(idx) = last_idx {
+                                if is_audio {
+                                    self.select_tree_node(TreeSelection::WorkItemAudioInput {
+                                        work_item_id: wi_id,
+                                        input_idx: idx,
+                                    });
+                                } else {
+                                    self.select_tree_node(TreeSelection::WorkItemInput {
+                                        work_item_id: wi_id,
+                                        input_idx: idx,
+                                    });
+                                }
                             }
                             self.mark_project_dirty();
                             self.spawn_save_project();
+                        } else if let Some(handle) = self.active_project.as_mut() {
+                            let placed_in_tree = target_folder_id.is_some()
+                                || !handle.project.assets_tree.is_empty();
+                            if placed_in_tree {
+                                for rel in &rels {
+                                    handle.project.assets_tree.insert_item_in_folder(
+                                        rel.clone(),
+                                        target_folder_id.as_deref(),
+                                        false,
+                                    );
+                                }
+                                self.mark_project_dirty();
+                                self.spawn_save_project();
+                            }
                         }
+                        if let Some(rel) = last_rel {
+                            self.spawn_load_preview(rel);
+                        }
+                        self.status_text =
+                            format!("Imported {count} reference file(s) into project");
+                        self.spawn_scan_project_files();
+                        true
                     }
-                    if let Some(rel) = last_rel {
-                        self.spawn_load_preview(rel);
+                    Err(err) => {
+                        self.status_text = err;
+                        true
                     }
-                    self.status_text = format!("Imported {count} reference file(s) into project");
-                    self.spawn_scan_project_files();
-                    true
                 }
-                Err(err) => {
-                    self.status_text = err;
-                    true
-                }
-            },
+            }
             AppEvent::FileExported(Ok(dest)) => {
                 self.status_text = format!("Exported output to {}", dest.display());
                 true
@@ -481,7 +508,7 @@ impl State {
                 if let Some(handle) = self.active_project.as_mut()
                     && handle.root == project_root
                 {
-                    let rewrite = |inputs: &mut [WorkInput]| -> bool {
+                    let rewrite = |inputs: &mut Vec<WorkInput>| -> bool {
                         let mut changed = false;
                         for inp in inputs.iter_mut() {
                             let role = match inp {
@@ -504,6 +531,17 @@ impl State {
                                 };
                                 changed = true;
                             }
+                        }
+                        if changed {
+                            let mut seen = Vec::with_capacity(inputs.len());
+                            inputs.retain(|inp| {
+                                if seen.contains(inp) {
+                                    false
+                                } else {
+                                    seen.push(inp.clone());
+                                    true
+                                }
+                            });
                         }
                         changed
                     };
@@ -538,37 +576,66 @@ impl State {
                 }
                 updated
             }
-            AppEvent::OutputsCleared(Ok(count)) => {
-                if let Some(handle) = self.active_project.as_mut() {
-                    handle.project.output_history.clear();
-                    for list in handle.project.outputs_tree.children.values_mut() {
-                        list.retain(|e| matches!(e, crate::project::OrganizedEntry::Folder { .. }));
+            AppEvent::OutputsCleared {
+                project_root,
+                result,
+            } => {
+                if self.active_project.as_ref().map(|h| &h.root) != Some(&project_root) {
+                    return false;
+                }
+                match result {
+                    Ok(count) => {
+                        let output_dir = self
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.output_dir.clone())
+                            .unwrap_or_else(|| "outputs".to_owned());
+                        let out_prefix = format!("{}/", output_dir.trim_end_matches('/'));
+                        if let Some(handle) = self.active_project.as_mut() {
+                            handle.project.output_history.clear();
+                            for list in handle.project.outputs_tree.children.values_mut() {
+                                list.retain(|e| {
+                                    matches!(e, crate::project::OrganizedEntry::Folder { .. })
+                                });
+                            }
+                            handle.project.outputs_tree.display_names.clear();
+                        }
+                        self.preview_image_lru
+                            .retain(|e| !e.abs_path.starts_with(project_root.join(&output_dir)));
+                        let preview_is_output = match &self.preview {
+                            PreviewContent::Image { rel_path, .. }
+                            | PreviewContent::Video { rel_path, .. }
+                            | PreviewContent::Audio { rel_path, .. }
+                            | PreviewContent::Missing(rel_path) => {
+                                rel_path.starts_with(&out_prefix)
+                            }
+                            _ => false,
+                        };
+                        if preview_is_output {
+                            self.clear_media_preview();
+                            self.preview = PreviewContent::Empty;
+                        }
+                        if matches!(self.tree_selection, TreeSelection::OutputFile(_)) {
+                            self.tree_selection = TreeSelection::SystemConfig;
+                            self.tree_nav_focus = None;
+                        }
+                        if matches!(self.active_rename, Some(ActiveRenameTarget::Output { .. })) {
+                            self.cancel_active_rename();
+                        }
+                        self.completed_queue_outputs.clear();
+                        self.restore_output_modal = None;
+                        self.status_text =
+                            format!("Cleared {count} output file(s) and output history");
+                        self.mark_project_dirty();
+                        self.spawn_save_project();
+                        self.spawn_prune_provenance_and_rescan();
+                        true
                     }
-                    handle.project.outputs_tree.display_names.clear();
+                    Err(err) => {
+                        self.status_text = format!("Clear outputs failed: {err}");
+                        true
+                    }
                 }
-                self.preview_image_lru.clear();
-                if matches!(
-                    self.preview,
-                    PreviewContent::Image { .. }
-                        | PreviewContent::Video { .. }
-                        | PreviewContent::Audio { .. }
-                        | PreviewContent::Missing(_)
-                ) {
-                    self.clear_media_preview();
-                    self.preview = PreviewContent::Empty;
-                }
-                if matches!(self.tree_selection, TreeSelection::OutputFile(_)) {
-                    self.tree_selection = TreeSelection::None;
-                }
-                self.status_text = format!("Cleared {count} output file(s) and output history");
-                self.mark_project_dirty();
-                self.spawn_save_project();
-                self.spawn_prune_provenance_and_rescan();
-                true
-            }
-            AppEvent::OutputsCleared(Err(err)) => {
-                self.status_text = format!("Clear outputs failed: {err}");
-                true
             }
             AppEvent::FileRevealed(Ok(msg)) => {
                 self.status_text = msg;
@@ -579,11 +646,15 @@ impl State {
                 true
             }
             AppEvent::PreviewLoaded {
+                project_root,
                 rel_path,
                 abs_path,
                 result,
             } => {
                 if !self.config.preview_enabled {
+                    return false;
+                }
+                if self.active_project.as_ref().map(|h| &h.root) != Some(&project_root) {
                     return false;
                 }
                 if let Some(expected) = self.pending_preview_path.as_deref()
@@ -601,11 +672,11 @@ impl State {
                     self.reset_preview_view();
                 }
                 match result {
-                    Ok(None) => {
+                    None => {
                         self.clear_media_preview();
                         self.preview = PreviewContent::Missing(rel_path);
                     }
-                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Image))) => {
+                    Some((bytes_len, mtime_nanos, PreviewMediaKind::Image)) => {
                         self.clear_media_preview();
                         if let Some(img) =
                             self.lookup_or_load_preview_image(&abs_path, bytes_len, mtime_nanos)
@@ -619,24 +690,19 @@ impl State {
                             self.preview = PreviewContent::Missing(rel_path);
                         }
                     }
-                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Video))) => {
+                    Some((bytes_len, mtime_nanos, PreviewMediaKind::Video)) => {
                         self.preview = PreviewContent::Video {
                             rel_path: rel_path.clone(),
                             bytes_len,
                         };
                         self.open_native_media_preview(rel_path, abs_path, mtime_nanos, false);
                     }
-                    Ok(Some((bytes_len, mtime_nanos, PreviewMediaKind::Audio))) => {
+                    Some((bytes_len, mtime_nanos, PreviewMediaKind::Audio)) => {
                         self.preview = PreviewContent::Audio {
                             rel_path: rel_path.clone(),
                             bytes_len,
                         };
                         self.open_native_media_preview(rel_path, abs_path, mtime_nanos, true);
-                    }
-                    Err(err) => {
-                        self.clear_media_preview();
-                        self.status_text = format!("Preview load failed: {err}");
-                        self.preview = PreviewContent::Missing(rel_path);
                     }
                 }
                 true
@@ -661,7 +727,7 @@ impl State {
                         .project
                         .output_history
                         .iter()
-                        .any(|r| r.id == record.id || r.path == record.path)
+                        .any(|r| r.id == record.id)
                 {
                     let rec_id = record.id.clone();
                     handle.project.output_history.insert(0, *record);
@@ -1063,6 +1129,11 @@ impl State {
                             self.sync_settings_edits();
                         }
                         self.spawn_save_config();
+                    }
+                    if let Some(old_id) = remembered_id.as_deref()
+                        && old_id != srv_id
+                    {
+                        self.remote_server_states.remove(old_id);
                     }
                     self.remote_server_states
                         .insert(srv_id.clone(), RemoteServerState::Connected(Box::new(info)));
@@ -2088,7 +2159,7 @@ impl State {
                             .insert(base_id.clone(), report.clone());
                     }
                     if self.should_auto_preview_failed_item(&base_id) {
-                        self.preview = PreviewContent::Report(report);
+                        self.show_report_preview(report);
                     }
                     self.status_text =
                         format!("{base_name} variation {var_idx}/{var_total} failed: {message}");
@@ -2113,7 +2184,7 @@ impl State {
                             .insert(work_item_id.clone(), report.clone());
                     }
                     if self.should_auto_preview_failed_item(&source_id) {
-                        self.preview = PreviewContent::Report(report);
+                        self.show_report_preview(report);
                     }
                     self.status_text = format!("Work item `{}` failed: {message}", source_id);
                 }

@@ -98,11 +98,17 @@ pub(crate) enum AppEvent {
         snapshot: ProjectFilesSnapshot,
     },
     PromptFileLoaded {
+        project_root: PathBuf,
         rel_path: String,
         result: Result<String, String>,
     },
-    PromptFileSaved(Result<String, String>),
+    PromptFileSaved {
+        project_root: PathBuf,
+        saved_text: String,
+        result: Result<String, String>,
+    },
     AssetImported {
+        project_root: PathBuf,
         work_item_id: Option<String>,
         is_audio: bool,
         target_folder_id: Option<String>,
@@ -117,12 +123,16 @@ pub(crate) enum AppEvent {
         blob_path: String,
     },
     FileExported(Result<PathBuf, String>),
-    OutputsCleared(Result<usize, String>),
+    OutputsCleared {
+        project_root: PathBuf,
+        result: Result<usize, String>,
+    },
     FileRevealed(Result<String, String>),
     PreviewLoaded {
+        project_root: PathBuf,
         rel_path: String,
         abs_path: PathBuf,
-        result: Result<Option<(u64, u128, PreviewMediaKind)>, String>,
+        result: Option<(u64, u128, PreviewMediaKind)>,
     },
     QueueEvent {
         project_root: PathBuf,

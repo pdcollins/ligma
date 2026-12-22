@@ -284,8 +284,17 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.save_current_work();
         return true;
     }
-    if ev.key == Key::Enter && s.is_renaming() {
+    if ev.key == Key::Enter && s.is_renaming() && !has_blocking_modal(s) {
+        let anchor = s.active_rename_nav_anchor();
         s.commit_active_rename();
+        if !s.is_renaming()
+            && let Some(node) = anchor
+        {
+            s.tree_nav_focus = Some(node.clone());
+            if let Some((_, key)) = s.visible_tree_nodes().into_iter().find(|(n, _)| *n == node) {
+                tx.focus_when_shown(key, false);
+            }
+        }
         return true;
     }
     if ev.key == Key::Function(2)

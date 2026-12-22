@@ -3903,9 +3903,10 @@ fn workspace_tree_arrow_navigation_respects_collapse_preview_and_text_inputs() {
         Some("outputs/cat-2.png")
     );
     let applied_hidden = rt.state.apply_event(AppEvent::PreviewLoaded {
+        project_root: dir.clone(),
         rel_path: "outputs/cat-2.png".to_owned(),
         abs_path: dir.join("outputs/cat-2.png"),
-        result: Ok(None),
+        result: None,
     });
     assert!(
         !applied_hidden,
@@ -3915,9 +3916,10 @@ fn workspace_tree_arrow_navigation_respects_collapse_preview_and_text_inputs() {
 
     rt.state.config.preview_enabled = true;
     let applied_stale = rt.state.apply_event(AppEvent::PreviewLoaded {
+        project_root: dir.clone(),
         rel_path: "outputs/cat.png".to_owned(),
         abs_path: dir.join("outputs/cat.png"),
-        result: Ok(None),
+        result: None,
     });
     assert!(
         !applied_stale,
@@ -6885,6 +6887,85 @@ fn project_switch_during_active_remote_job_does_not_duplicate_or_fail() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn activate_project_never_flushes_outgoing_editor_into_incoming_shared_id() {
+    let base = std::env::temp_dir().join(format!("ligma-switch-iso-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir_a = base.join("proj-a");
+    let dir_b = base.join("proj-b");
+
+    let mut ha = Project::create(&dir_a, "Project A").unwrap();
+    let mut wi_a = WorkItem::new_image("shared-1", "Shot A");
+    wi_a.prompt = "Prompt A".to_owned();
+    ha.project.work_items.push(wi_a);
+    ha.project.save(&dir_a).unwrap();
+
+    let mut hb = Project::create(&dir_b, "Project B").unwrap();
+    let mut wi_b = WorkItem::new_image("shared-1", "Shot B");
+    wi_b.prompt = "Original Prompt B".to_owned();
+    hb.project.work_items.push(wi_b);
+    hb.project.save(&dir_b).unwrap();
+
+    let mut state = State::default();
+    state.activate_project(ha, "Opened");
+    state.select_tree_node(TreeSelection::WorkItemPrompt("shared-1".to_owned()));
+    state.editor_text = TextEdit::new("Dirty Prompt A");
+
+    state.activate_project(hb, "Opened");
+    assert_eq!(
+        state.active_project.as_ref().unwrap().project.work_items[0].prompt,
+        "Original Prompt B",
+        "switching projects must never flush Project A's editor into Project B's matching work item ID"
+    );
+    let reloaded_b = Project::load(&dir_b).unwrap();
+    assert_eq!(reloaded_b.project.work_items[0].prompt, "Original Prompt B");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn clear_deferred_dependents_is_transitive_across_chains() {
+    let mut state = State::default();
+    let mut p = Project::new("Chain");
+    let mk = |id: &str, dep: Option<(&str, &str)>| {
+        let mut wi = WorkItem::new_image(id, id);
+        let mut linked = BTreeMap::new();
+        if let Some((src, qid)) = dep {
+            wi.inputs.push(WorkInput::WorkItemOutput {
+                work_item_id: src.to_owned(),
+                role: crate::project::InputRole::Reference,
+            });
+            linked.insert(src.to_owned(), qid.to_owned());
+        }
+        crate::project::QueuedWorkItem {
+            id: format!("q-{id}"),
+            source_work_item_id: id.to_owned(),
+            item: wi,
+            upstream_snapshots: Vec::new(),
+            linked_queue_deps: linked,
+            variation_of: None,
+            variation_batch_id: None,
+            variation_index: None,
+        }
+    };
+    p.queued_items.push(mk("1", None));
+    p.queued_items.push(mk("2", Some(("1", "q-1"))));
+    p.queued_items.push(mk("3", Some(("2", "q-2"))));
+    state.active_project = Some(ProjectHandle {
+        root: PathBuf::from("/tmp/ligma-chain-test"),
+        project: p,
+    });
+    state.deferred_lan_queue_ids.insert("q-2".to_owned());
+    state.deferred_lan_queue_ids.insert("q-3".to_owned());
+
+    let aborted: std::collections::BTreeSet<String> = ["q-1".to_owned()].into_iter().collect();
+    state.clear_deferred_dependents_of(&aborted);
+    assert!(
+        state.deferred_lan_queue_ids.is_empty(),
+        "both direct (q-2) and transitive (q-3) deferred dependents must be cleared"
+    );
 }
 
 #[test]
