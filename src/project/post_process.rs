@@ -506,6 +506,16 @@ impl TileSizeMode {
     pub const ALL: [TileSizeMode; 5] =
         [Self::Auto, Self::Px256, Self::Px512, Self::Px768, Self::Off];
 
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Px256 => "px256",
+            Self::Px512 => "px512",
+            Self::Px768 => "px768",
+            Self::Off => "off",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
@@ -780,6 +790,15 @@ pub enum DebandMode {
 impl DebandMode {
     pub const ALL: [DebandMode; 4] = [Self::Off, Self::Subtle, Self::Medium, Self::Strong];
 
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Subtle => "subtle",
+            Self::Medium => "medium",
+            Self::Strong => "strong",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
@@ -801,6 +820,14 @@ pub enum SharpenMode {
 
 impl SharpenMode {
     pub const ALL: [SharpenMode; 3] = [Self::Off, Self::Cas, Self::Unsharp];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Cas => "cas",
+            Self::Unsharp => "unsharp",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -885,6 +912,15 @@ pub enum FilmGrainPreset {
 impl FilmGrainPreset {
     pub const ALL: [FilmGrainPreset; 4] =
         [Self::Off, Self::Fine35mm, Self::MediumFilm, Self::Heavy16mm];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fine35mm => "fine_35mm",
+            Self::MediumFilm => "medium_film",
+            Self::Heavy16mm => "heavy_16mm",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1038,17 +1074,22 @@ impl VideoQualityPreset {
         Self::Custom,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
-            Self::WebCompact => "Web (CRF 23)",
-            Self::HighQuality => "High (CRF 18)",
-            Self::NearLossless => "Archival (CRF 14)",
-            Self::Custom => "Custom",
+            Self::WebCompact => "web_compact",
+            Self::HighQuality => "high_quality",
+            Self::NearLossless => "near_lossless",
+            Self::Custom => "custom",
         }
     }
 
-    pub fn default_crf(self) -> u32 {
-        self.default_crf_for(VideoCodec::H264)
+    pub fn label_for(self, codec: VideoCodec) -> String {
+        match self {
+            Self::WebCompact => format!("Web (CRF {})", self.default_crf_for(codec)),
+            Self::HighQuality => format!("High (CRF {})", self.default_crf_for(codec)),
+            Self::NearLossless => format!("Archival (CRF {})", self.default_crf_for(codec)),
+            Self::Custom => "Custom".to_owned(),
+        }
     }
 
     pub fn default_crf_for(self, codec: VideoCodec) -> u32 {
@@ -1076,6 +1117,15 @@ pub enum PostProcessAudioMode {
 }
 
 impl PostProcessAudioMode {
+    pub const ALL: [PostProcessAudioMode; 2] = [Self::KeepOriginal, Self::StripAudio];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::KeepOriginal => "keep_original",
+            Self::StripAudio => "strip_audio",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::KeepOriginal => "Keep Original Audio",
@@ -1376,6 +1426,132 @@ impl VideoPostProcessConfig {
             }
         }
         self.preset = PostProcessPreset::Custom;
+    }
+
+    /// Per-stage status badges used by collapsible Post-Process Tuning headers.
+    pub fn upscale_status(&self) -> (bool, String) {
+        if !self.upscale.enabled {
+            return (false, "OFF".to_owned());
+        }
+        let tgt = match self.upscale.target_mode {
+            UpscaleTargetMode::ScaleFactor => format!("{:.1}×", self.upscale.scale_factor),
+            UpscaleTargetMode::TargetResolution => format!("{}p", self.upscale.target_height),
+        };
+        (
+            true,
+            format!("ON · {tgt} {}", self.upscale.engine.short_label()),
+        )
+    }
+
+    pub fn vfi_status(&self) -> (bool, String) {
+        let speed_changed = (self.interpolation.speed_factor - 1.0).abs() > 0.02;
+        if self.interpolation.engine != VfiEngine::Off {
+            let rate = match self.interpolation.rate_mode {
+                VfiRateMode::Multiplier => format!("{}×", self.interpolation.multiplier),
+                VfiRateMode::TargetFps => format!("{}fps", self.interpolation.target_fps),
+            };
+            let badge = if speed_changed {
+                format!(
+                    "ON · {rate} {} · {:.2}× spd",
+                    self.interpolation.engine.short_label(),
+                    self.interpolation.speed_factor
+                )
+            } else {
+                format!("ON · {rate} {}", self.interpolation.engine.short_label())
+            };
+            (true, badge)
+        } else if speed_changed {
+            (
+                true,
+                format!("SPEED · {:.2}×", self.interpolation.speed_factor),
+            )
+        } else {
+            (false, "OFF".to_owned())
+        }
+    }
+
+    pub fn face_status(&self) -> (bool, String) {
+        match self.face_restore.engine {
+            FaceRestoreEngine::Off => (false, "OFF".to_owned()),
+            FaceRestoreEngine::CodeFormer => (
+                true,
+                format!(
+                    "ON · CodeFormer ({:.0}%)",
+                    self.face_restore.blend_strength * 100.0
+                ),
+            ),
+            FaceRestoreEngine::GfpganV14 => (
+                true,
+                format!(
+                    "ON · GFPGAN ({:.0}%)",
+                    self.face_restore.blend_strength * 100.0
+                ),
+            ),
+        }
+    }
+
+    pub fn cleanup_status(&self) -> (bool, String) {
+        match (
+            self.temporal_cleanup.mode != TemporalCleanupMode::Off,
+            self.temporal_cleanup.stabilize,
+        ) {
+            (true, true) => (
+                true,
+                format!("ON · {} + Stabilize", self.temporal_cleanup.mode.label()),
+            ),
+            (true, false) => (true, format!("ON · {}", self.temporal_cleanup.mode.label())),
+            (false, true) => (true, "ON · Stabilize".to_owned()),
+            (false, false) => (false, "OFF".to_owned()),
+        }
+    }
+
+    pub fn polish_status(&self) -> (bool, String) {
+        let active = self.polish.deband != DebandMode::Off
+            || self.polish.sharpen_mode != SharpenMode::Off
+            || self.polish.color_preset != ColorLookPreset::None
+            || self.polish.film_grain != FilmGrainPreset::Off
+            || self.polish.lut_path.is_some()
+            || self.polish.brightness.abs() > 0.01
+            || (self.polish.contrast - 1.0).abs() > 0.01
+            || (self.polish.saturation - 1.0).abs() > 0.01
+            || (self.polish.gamma - 1.0).abs() > 0.01
+            || self.polish.temperature.abs() > 0.01
+            || self.polish.vignette > 0.01;
+        if !active {
+            return (false, "OFF".to_owned());
+        }
+        let mut tags = Vec::new();
+        if self.polish.deband != DebandMode::Off {
+            tags.push("Deband");
+        }
+        match self.polish.sharpen_mode {
+            SharpenMode::Cas => tags.push("CAS"),
+            SharpenMode::Unsharp => tags.push("Unsharp"),
+            SharpenMode::Off => {}
+        }
+        if self.polish.color_preset != ColorLookPreset::None || self.polish.lut_path.is_some() {
+            tags.push("Grade");
+        }
+        if self.polish.film_grain != FilmGrainPreset::Off {
+            tags.push("Grain");
+        }
+        if tags.is_empty() {
+            (true, "ON · Custom Tone".to_owned())
+        } else {
+            (true, format!("ON · {}", tags.join(" + ")))
+        }
+    }
+
+    pub fn encoding_status(&self) -> String {
+        format!(
+            "{} · {}",
+            self.encoding.codec.short_label(),
+            if self.encoding.codec.supports_crf() {
+                format!("CRF {}", self.encoding.crf)
+            } else {
+                "422 HQ".to_owned()
+            }
+        )
     }
 
     /// Compact single-line summary for tree rows and Working Queue badges.

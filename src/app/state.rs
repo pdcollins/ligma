@@ -114,6 +114,11 @@ pub(crate) enum AppEvent {
         target_folder_id: Option<String>,
         result: Result<Vec<String>, String>,
     },
+    LutImported {
+        project_root: PathBuf,
+        work_item_id: String,
+        result: Result<String, String>,
+    },
     WorkItemInputArchived {
         project_root: PathBuf,
         work_item_id: String,
@@ -492,6 +497,8 @@ impl SimpleTuningEdits {
             let lut_trimmed = self.pp_lut_path.text.trim();
             item.tuning.post_process.polish.lut_path =
                 (!lut_trimmed.is_empty()).then(|| lut_trimmed.to_owned());
+            item.tuning.post_process.sanitize();
+            item.tuning.post_process.sync_preset_match();
         }
         Ok(())
     }

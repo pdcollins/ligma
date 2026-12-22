@@ -286,6 +286,31 @@ impl State {
                     true
                 }
             },
+            AppEvent::LutImported {
+                project_root,
+                work_item_id,
+                result,
+            } => {
+                if self.active_project.as_ref().map(|h| &h.root) != Some(&project_root) {
+                    return false;
+                }
+                match result {
+                    Ok(rel_path) => {
+                        self.mutate_work_item_autosave(&work_item_id, |wi| {
+                            wi.tuning.post_process.polish.lut_path = Some(rel_path.clone());
+                            wi.tuning.post_process.sanitize();
+                            wi.tuning.post_process.sync_preset_match();
+                        });
+                        self.sync_simple_edits_from_selection();
+                        self.spawn_scan_project_files();
+                        self.status_text = format!("Attached 3D LUT: {rel_path}");
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Failed to import LUT: {err}");
+                    }
+                }
+                true
+            }
             AppEvent::AssetImported {
                 project_root,
                 work_item_id,
@@ -302,10 +327,13 @@ impl State {
                         let last_rel = rels.last().cloned();
                         if let Some(wi_id) = work_item_id {
                             let mut last_idx = None;
+                            let mut target_is_post_process = false;
+                            let mut rejected_non_video = false;
                             if let Some(handle) = self.active_project.as_mut()
                                 && let Some(item) =
                                     handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
                             {
+                                target_is_post_process = item.is_video_post_process();
                                 for rel in &rels {
                                     if is_audio {
                                         let input = WorkInput::AssetFile {
@@ -316,6 +344,21 @@ impl State {
                                             item.audio.inputs.push(input);
                                         }
                                         last_idx = item.audio.inputs.len().checked_sub(1);
+                                    } else if target_is_post_process {
+                                        if !crate::project::is_video_path(rel) {
+                                            rejected_non_video = true;
+                                            continue;
+                                        }
+                                        let role = workspace::default_chain_role(item);
+                                        let input = WorkInput::AssetFile {
+                                            path: rel.clone(),
+                                            role,
+                                        };
+                                        item.inputs.clear();
+                                        item.input_descriptions.clear();
+                                        item.input_description_hashes.clear();
+                                        item.inputs.push(input);
+                                        last_idx = Some(0);
                                     } else {
                                         let role = workspace::default_chain_role(item);
                                         let input = WorkInput::AssetFile {
@@ -340,12 +383,19 @@ impl State {
                                         work_item_id: wi_id,
                                         input_idx: idx,
                                     });
+                                } else if target_is_post_process {
+                                    // Keep the Post-Process Tuning form focused after picking a video.
+                                    self.select_tree_node(TreeSelection::WorkItemConfig(wi_id));
                                 } else {
                                     self.select_tree_node(TreeSelection::WorkItemInput {
                                         work_item_id: wi_id,
                                         input_idx: idx,
                                     });
                                 }
+                            } else if rejected_non_video {
+                                self.status_text =
+                                    "Video Post-Process requires a video file (.mp4, .mov, .mkv, .webm, .avi, .m4v)"
+                                        .to_owned();
                             }
                             self.mark_project_dirty();
                             self.spawn_save_project();

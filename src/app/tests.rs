@@ -7265,3 +7265,151 @@ fn video_post_process_dropdown_tuning_presets_codec_sync_and_context_menu_work()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn video_post_process_review_ui_section_toggles_preset_sync_lut_and_idle_poll() {
+    use crate::project::{PostProcessPreset, VideoCodec, VideoQualityPreset};
+
+    let dir = std::env::temp_dir().join(format!("ligma-pp-ui-review-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "PostProcess Review UI").unwrap();
+    let pp_wi = WorkItem::new_video_post_process("post-1", "Post 1");
+    handle.project.work_items.push(pp_wi);
+
+    let mut init_state = State {
+        active_project: Some(handle),
+        ..State::default()
+    };
+    init_state.expanded_items.insert("post-1".to_owned());
+    init_state.select_tree_node(TreeSelection::WorkItemConfig("post-1".to_owned()));
+    init_state.workspace_editor_split_frac = 0.22;
+
+    let mut rt = Runtime::new(
+        init_state,
+        view,
+        (1280.0, 1080.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // 1. Clicking section toggle collapses & re-expands `upscale` cleanly.
+    assert!(rt.state.expanded_post_process_sections.contains("upscale"));
+    rt.click("pp-sec-toggle-upscale");
+    assert!(!rt.state.expanded_post_process_sections.contains("upscale"));
+    rt.click("pp-sec-toggle-upscale");
+    assert!(rt.state.expanded_post_process_sections.contains("upscale"));
+
+    // 2. Switching encoding codec to VP9 flips preset -> Custom and updates CRF to VP9 default (28).
+    rt.state.expanded_post_process_sections.clear();
+    rt.state
+        .expanded_post_process_sections
+        .insert("encoding".to_owned());
+    rt.frame(0.0);
+    rt.click("dd-pp-codec");
+    rt.click("dd-opt-pp-codec-3"); // VP9
+    let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(wi.tuning.post_process.encoding.codec, VideoCodec::Vp9);
+    assert_eq!(wi.tuning.post_process.encoding.crf, 28);
+    assert_eq!(wi.tuning.post_process.preset, PostProcessPreset::Custom);
+    assert_eq!(wi.output_path, "outputs/post-1.webm");
+
+    // Switching back to H.264 restores High Quality CRF 18 and automatically matches recipe again!
+    rt.click("dd-pp-codec");
+    rt.click("dd-opt-pp-codec-0"); // H.264
+    let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(wi.tuning.post_process.encoding.codec, VideoCodec::H264);
+    assert_eq!(
+        wi.tuning.post_process.encoding.quality,
+        VideoQualityPreset::HighQuality
+    );
+    assert_eq!(wi.tuning.post_process.encoding.crf, 18);
+    assert_eq!(
+        wi.tuning.post_process.preset,
+        PostProcessPreset::RealisticCinemaUpscale
+    );
+
+    // 3. Dropping a PNG onto VPP is rejected; dropping an MP4 attaches it, and dropping a
+    //    second MP4 replaces the single input cleanly (never stacking extra clips).
+    rt.state.attach_dropped_item_to_work_item(
+        "post-1",
+        &crate::LigmaDragItem::Asset {
+            rel_path: "assets/photo.png".to_owned(),
+        },
+    );
+    assert!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .inputs
+            .is_empty()
+    );
+    assert!(rt.state.status_text.contains("only accepts video"));
+
+    rt.state.attach_dropped_item_to_work_item(
+        "post-1",
+        &crate::LigmaDragItem::Asset {
+            rel_path: "assets/clip1.mp4".to_owned(),
+        },
+    );
+    rt.state.attach_dropped_item_to_work_item(
+        "post-1",
+        &crate::LigmaDragItem::Asset {
+            rel_path: "assets/clip2.mov".to_owned(),
+        },
+    );
+    let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(wi.inputs.len(), 1);
+    assert!(matches!(
+        &wi.inputs[0],
+        WorkInput::AssetFile { path, .. } if path == "assets/clip2.mov"
+    ));
+
+    // 4. Async AssetImported for VPP keeps WorkItemConfig selected (does not jump to WorkItemInput).
+    rt.state.apply_event(AppEvent::AssetImported {
+        project_root: dir.clone(),
+        work_item_id: Some("post-1".to_owned()),
+        is_audio: false,
+        target_folder_id: None,
+        result: Ok(vec!["assets/imported.mp4".to_owned()]),
+    });
+    assert_eq!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemConfig("post-1".to_owned())
+    );
+
+    // 5. Async LutImported attaches LUT & flips preset -> Custom; stale project_root is ignored.
+    rt.state.apply_event(AppEvent::LutImported {
+        project_root: dir.join("other-project"),
+        work_item_id: "post-1".to_owned(),
+        result: Ok("assets/stale.cube".to_owned()),
+    });
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .post_process
+            .polish
+            .lut_path,
+        None
+    );
+    rt.state.apply_event(AppEvent::LutImported {
+        project_root: dir.clone(),
+        work_item_id: "post-1".to_owned(),
+        result: Ok("assets/film.cube".to_owned()),
+    });
+    let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(
+        wi.tuning.post_process.polish.lut_path.as_deref(),
+        Some("assets/film.cube")
+    );
+    assert_eq!(wi.tuning.post_process.preset, PostProcessPreset::Custom);
+
+    // 6. Idle poll remains completely quiet after settling (no live-editor or media churn).
+    rt.frame(0.0);
+    assert!(
+        !rt.state.sync_live_editor_state() && !rt.state.poll_media_player(0.016),
+        "VPP idle poll must remain quiet"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

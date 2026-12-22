@@ -592,33 +592,44 @@ impl State {
         };
         tx.open_file::<State>(opts, move |s, result, _tx| match result {
             Ok(Some(src_path)) => {
-                let Some(handle) = s.active_project.as_ref() else {
-                    return;
-                };
-                match project::import_asset_file(
-                    &handle.root,
-                    &handle.project.assets_dir,
-                    &src_path,
-                ) {
-                    Ok(rel_path) => {
-                        s.mutate_work_item_autosave(&work_item_id, |wi| {
-                            wi.tuning.post_process.polish.lut_path = Some(rel_path.clone());
-                            wi.tuning.post_process.preset = project::PostProcessPreset::Custom;
-                        });
-                        s.sync_simple_edits_from_selection();
-                        s.spawn_scan_project_files();
-                        s.status_text = format!("Attached 3D LUT: {rel_path}");
-                    }
-                    Err(err) => {
-                        s.status_text = format!("Failed to import LUT: {err}");
-                    }
-                }
+                s.spawn_import_lut_file(work_item_id.clone(), src_path);
             }
             Ok(None) => {}
             Err(err) => {
                 s.status_text = format!("LUT picker unavailable: {err}");
             }
         });
+    }
+
+    pub(crate) fn spawn_import_lut_file(&mut self, work_item_id: String, src_path: PathBuf) {
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let project_root = handle.root.clone();
+        let assets_dir = handle.project.assets_dir.clone();
+        self.status_text = "Importing 3D LUT...".to_owned();
+        if let Some(waker) = self.waker.clone() {
+            let tx = self.event_tx.clone();
+            let _ = rune::task::spawn("import-lut", move || {
+                let result = project::import_asset_file(&project_root, &assets_dir, &src_path)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(AppEvent::LutImported {
+                    project_root,
+                    work_item_id,
+                    result,
+                });
+                waker();
+            });
+        } else {
+            // Headless test fallback when no Runtime Waker is installed
+            let result = project::import_asset_file(&project_root, &assets_dir, &src_path)
+                .map_err(|e| e.to_string());
+            self.apply_event(AppEvent::LutImported {
+                project_root,
+                work_item_id,
+                result,
+            });
+        }
     }
 
     /// 1-click right-click shortcut: creates a new standalone Video Post-Process work item
@@ -665,17 +676,26 @@ impl State {
             .as_ref()
             .map(|h| h.project.next_work_item_id("post"))
             .unwrap_or_else(project::new_uuid_v4);
+        let default_ext = project::VideoPostProcessConfig::from_preset(
+            project::PostProcessPreset::RealisticCinemaUpscale,
+        )
+        .encoding
+        .codec
+        .extension();
         let (label, out_path) = self
             .active_project
             .as_ref()
             .map(|h| {
-                h.project
-                    .next_unique_work_item_name_and_path(Some(&h.root), "Post-Process", "mp4")
+                h.project.next_unique_work_item_name_and_path(
+                    Some(&h.root),
+                    "Post-Process",
+                    default_ext,
+                )
             })
             .unwrap_or_else(|| {
                 (
                     "Post-Process 1".to_owned(),
-                    "outputs/post-process-1.mp4".to_owned(),
+                    format!("outputs/post-process-1.{default_ext}"),
                 )
             });
         let mut item = WorkItem::new_video_post_process(id.clone(), label.clone());
@@ -1002,6 +1022,37 @@ impl State {
                 }),
             _ => None,
         };
+        let target_is_post_process = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == target_work_item_id)
+            .is_some_and(WorkItem::is_video_post_process);
+        if target_is_post_process {
+            let valid_video = match dragged {
+                LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
+                    project::is_video_path(rel_path)
+                }
+                LigmaDragItem::WorkItem { work_item_id } => handle
+                    .project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *work_item_id)
+                    .is_some_and(|w| {
+                        matches!(
+                            w.kind,
+                            WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat
+                        )
+                    }),
+                LigmaDragItem::Folder { .. } => false,
+            };
+            if !valid_video {
+                self.status_text =
+                    "Video Post-Process only accepts video files or Video/Concat work items"
+                        .to_owned();
+                return;
+            }
+        }
         let Some(item) = handle
             .project
             .work_items
@@ -1058,6 +1109,12 @@ impl State {
         if item.inputs.contains(&next_input) {
             self.status_text = format!("Input already attached to '{target_name}'");
             return;
+        }
+        if item.is_video_post_process() {
+            // Video Post-Process takes a single source video clip — replace cleanly.
+            item.inputs.clear();
+            item.input_descriptions.clear();
+            item.input_description_hashes.clear();
         }
         item.inputs.push(next_input);
         self.expanded_items.insert(target_work_item_id.to_owned());

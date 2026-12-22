@@ -10,10 +10,12 @@ use rune::{
 
 use crate::hf::cache::{self, ModelCategory};
 use crate::project::{
-    ColorLookPreset, DebandMode, FaceRestoreEngine, FilmGrainPreset, PostProcessAudioMode,
-    PostProcessPreset, SharpenMode, TemporalCleanupMode, TileSizeMode, UpscaleEngine,
-    UpscaleTargetMode, VfiEngine, VfiRateMode, VideoCodec, VideoPostProcessConfig,
-    VideoQualityPreset, WorkInput, sync_video_output_extension,
+    BRIGHTNESS_RANGE, CONTRAST_RANGE, ColorLookPreset, DebandMode, FaceRestoreEngine,
+    FilmGrainPreset, GAMMA_RANGE, PostProcessAudioMode, PostProcessPreset, SATURATION_RANGE,
+    SCENE_CUT_RANGE, SharpenMode, TEMPERATURE_RANGE, TemporalCleanupMode, TileSizeMode,
+    UNIT_STRENGTH_RANGE, UpscaleEngine, UpscaleTargetMode, VfiEngine, VfiRateMode, VideoCodec,
+    VideoPostProcessConfig, VideoQualityPreset, WorkInput, WorkItemKind, is_video_path,
+    sync_video_output_extension,
 };
 use crate::ui::widgets::{
     secondary_button_tx, section_header_with_help, simple_dropdown, simple_field_row,
@@ -21,6 +23,165 @@ use crate::ui::widgets::{
 };
 use crate::workspace;
 use crate::{DragHoverTarget, LigmaDragItem, State};
+
+const LABEL_W: f32 = 108.0;
+
+/// Applies a mutation to a work item's `VideoPostProcessConfig`, sanitizing numeric bounds,
+/// updating `preset` automatically (matching recipe or `Custom`), and syncing the output
+/// container extension whenever `encoding.codec` changes.
+fn mutate_pp(s: &mut State, item_id: &str, f: impl FnOnce(&mut VideoPostProcessConfig)) {
+    let mut codec_changed = false;
+    s.mutate_work_item_autosave(item_id, |wi| {
+        let prev_codec = wi.tuning.post_process.encoding.codec;
+        f(&mut wi.tuning.post_process);
+        wi.tuning.post_process.sanitize();
+        wi.tuning.post_process.sync_preset_match();
+        let next_codec = wi.tuning.post_process.encoding.codec;
+        if next_codec != prev_codec {
+            wi.output_path = sync_video_output_extension(&wi.output_path, next_codec);
+            codec_changed = true;
+        }
+    });
+    if codec_changed {
+        s.sync_simple_edits_from_selection();
+    }
+}
+
+/// Returns true if a cached `PostProcessing` repo matches the selected upscaler family
+/// (excluding RIFE, Face Restoration, and YuNet repos from Spandrel SR dropdowns).
+fn cached_repo_matches_upscaler(repo_id: &str, engine: UpscaleEngine) -> bool {
+    let lower = repo_id.to_ascii_lowercase();
+    let is_vsr = lower.contains("seedvr2") || lower.contains("flashvsr");
+    let is_non_sr = lower.contains("rife")
+        || lower.contains("codeformer")
+        || lower.contains("gfpgan")
+        || lower.contains("yunet");
+    if engine.is_diffusion_vsr() {
+        is_vsr
+    } else {
+        !is_vsr && !is_non_sr
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pp_toggle(
+    item_id: &str,
+    key: &'static str,
+    knob_key: &'static str,
+    label: &'static str,
+    tooltip: &'static str,
+    value: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    toggle: impl Fn(&mut VideoPostProcessConfig) + 'static,
+) -> El {
+    let id = item_id.to_owned();
+    simple_toggle_row(
+        key,
+        knob_key,
+        label,
+        tooltip,
+        value,
+        tips,
+        t,
+        accent,
+        move |s| {
+            mutate_pp(s, &id, |pp| toggle(pp));
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pp_slider(
+    item_id: &str,
+    key: &'static str,
+    label: &'static str,
+    tooltip: &'static str,
+    cur: f32,
+    range: (f32, f32),
+    step: f32,
+    default: f32,
+    integer: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    set: impl Fn(&mut VideoPostProcessConfig, f32) + Clone + 'static,
+) -> El {
+    let id_set = item_id.to_owned();
+    let id_def = item_id.to_owned();
+    let set_def = set.clone();
+    let default_label = if integer {
+        format!("{}", default.round() as i64)
+    } else {
+        format!("{default:.2}")
+    };
+    let is_default = if integer {
+        (cur - default).abs() < 0.5
+    } else {
+        (cur - default).abs() < 0.005
+    };
+    let out_of_range = !(range.0..=range.1).contains(&cur);
+    let inv_step = if step > 0.0 { 1.0 / step } else { 1.0 };
+
+    simple_slider_row(
+        key,
+        label,
+        tooltip,
+        cur,
+        range.0,
+        range.1,
+        step,
+        integer,
+        is_default,
+        out_of_range,
+        default_label,
+        tips,
+        t,
+        accent,
+        move |s, v| {
+            let snapped = ((v * inv_step).round() * step).clamp(range.0, range.1);
+            mutate_pp(s, &id_set, |pp| set(pp, snapped));
+        },
+        Some(move |s: &mut State| {
+            mutate_pp(s, &id_def, |pp| set_def(pp, default));
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pp_pills<T: Copy + PartialEq + 'static>(
+    item_id: &str,
+    group_label: &'static str,
+    group_tooltip: &'static str,
+    key_prefix: &'static str,
+    current: T,
+    options: impl IntoIterator<Item = (T, String, String, String)>,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    set: impl Fn(&mut VideoPostProcessConfig, T) + Clone + 'static,
+) -> El {
+    let mut pills = Vec::new();
+    for (val, id_suffix, lbl, item_tip) in options {
+        let wi_id = item_id.to_owned();
+        let set_cb = set.clone();
+        pills.push(pill_button(
+            format!("{key_prefix}-{id_suffix}"),
+            format!("{group_label}: {lbl}"),
+            lbl,
+            current == val,
+            item_tip,
+            tips,
+            t,
+            accent,
+            move |s| {
+                mutate_pp(s, &wi_id, |pp| set_cb(pp, val));
+            },
+        ));
+    }
+    pill_row(group_label, group_tooltip, pills, tips, t)
+}
 
 pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
@@ -67,7 +228,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
     form = form.child(simple_dropdown(
         "pp-preset",
         "Recipe Preset",
-        "Apply a curated post-processing recipe for realistic video, anime/2D animation, slow-motion, diffusion VSR, or zero-download FFmpeg polish",
+        "Apply a curated post-processing recipe for realistic video, anime/2D animation, slow-motion, or zero-download FFmpeg polish",
         pp.preset.label().to_owned(),
         preset_opts,
         s.open_dropdown.as_deref() == Some("pp-preset"),
@@ -128,38 +289,24 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         |s| &mut s.simple_tuning.output_path,
     ));
 
-    // Input Video section (prominent at the top so users immediately attach a video!)
+    // Input Video section
     form = form.child(input_video_card(s, handle, item, tips, t, accent));
 
     // =========================================================================
     // STAGE 1: SPATIAL UPSCALING
     // =========================================================================
-    let up_status = if pp.upscale.enabled {
-        let tgt = match pp.upscale.target_mode {
-            UpscaleTargetMode::ScaleFactor => format!("{:.1}×", pp.upscale.scale_factor),
-            UpscaleTargetMode::TargetResolution => format!("{}p", pp.upscale.target_height),
-        };
-        format!("ON · {tgt} {}", pp.upscale.engine.short_label())
-    } else {
-        "OFF".to_owned()
-    };
-    let mut up_body = col().w_full().gap(8.0);
-    let id_up_en = id_base.clone();
-    up_body = up_body.child(simple_toggle_row(
+    let (up_on, up_status) = pp.upscale_status();
+    let mut up_body = col().w_full().gap(8.0).child(pp_toggle(
+        &id_base,
         "pp-upscale-enable",
         "pp-upscale-enable-knob",
         "Enable Upscaling",
-        "Upscale video resolution using neural Spandrel SR, Phase 2 Diffusion VSR (SeedVR2 / FlashVSR), or classical FFmpeg scalers",
+        "Upscale video resolution using neural Spandrel SR, classical FFmpeg scalers, or experimental Diffusion VSR",
         pp.upscale.enabled,
         tips,
         t,
         accent,
-        move |s| {
-            s.mutate_work_item_autosave(&id_up_en, |wi| {
-                wi.tuning.post_process.upscale.enabled = !wi.tuning.post_process.upscale.enabled;
-                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-            });
-        },
+        |pp| pp.upscale.enabled = !pp.upscale.enabled,
     ));
 
     if pp.upscale.enabled {
@@ -177,7 +324,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         up_body = up_body.child(simple_dropdown(
             "pp-upscale-engine",
             "Upscaler Model",
-            "Choose a realistic, anime/2D, Phase 2 Diffusion VSR (SeedVR2 / FlashVSR), custom Spandrel, or classical FFmpeg upscaler",
+            "Choose a realistic, anime/2D, custom Spandrel, classical FFmpeg, or experimental Diffusion VSR upscaler",
             pp.upscale.engine.label().to_owned(),
             engine_opts,
             s.open_dropdown.as_deref() == Some("pp-upscale-engine"),
@@ -186,25 +333,25 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
             accent,
             move |s, val| {
                 let eng = UpscaleEngine::from_id(&val);
-                s.mutate_work_item_autosave(&id_eng, |wi| {
-                    wi.tuning.post_process.upscale.engine = eng;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
+                mutate_pp(s, &id_eng, |pp| pp.upscale.engine = eng);
             },
         ));
 
-        // Custom Spandrel model picker or Diffusion VSR repo override
+        // Custom Spandrel model picker or Diffusion VSR repo override (engine-filtered)
         if pp.upscale.engine == UpscaleEngine::CustomSpandrel
             || pp.upscale.engine.is_diffusion_vsr()
         {
             let cached_pp: Vec<(String, String, String)> = eff_models
                 .iter()
-                .filter(|m| m.category == ModelCategory::PostProcessing)
+                .filter(|m| {
+                    m.category == ModelCategory::PostProcessing
+                        && cached_repo_matches_upscaler(&m.repo_id, pp.upscale.engine)
+                })
                 .map(|m| {
                     (
                         m.repo_id.clone(),
                         format!("{} ({})", m.repo_id, cache::format_bytes(m.size_bytes)),
-                        format!("Use cached post-processing repo `{}`", m.repo_id),
+                        format!("Use cached checkpoint `{}`", m.repo_id),
                     )
                 })
                 .collect();
@@ -233,7 +380,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
                 up_body = up_body.child(simple_dropdown(
                     "pp-upscale-custom-dd",
                     "Cached Weight",
-                    "Pick a downloaded Hugging Face Post-Processing checkpoint",
+                    "Pick a downloaded Hugging Face upscaler checkpoint matching this engine",
                     cur_lbl,
                     opts,
                     s.open_dropdown.as_deref() == Some("pp-upscale-custom-dd"),
@@ -241,10 +388,8 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
                     t,
                     accent,
                     move |s, val| {
-                        s.mutate_work_item_autosave(&id_cust, |wi| {
-                            wi.tuning.post_process.upscale.custom_model_repo =
-                                (!val.trim().is_empty()).then_some(val);
-                            wi.tuning.post_process.preset = PostProcessPreset::Custom;
+                        mutate_pp(s, &id_cust, |pp| {
+                            pp.upscale.custom_model_repo = (!val.trim().is_empty()).then_some(val);
                         });
                         s.sync_simple_edits_from_selection();
                     },
@@ -265,180 +410,141 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
             ));
         }
 
-        // Target Mode pills (Scale Factor vs Resolution Preset)
-        let id_tm_scale = id_base.clone();
-        let id_tm_res = id_base.clone();
-        up_body = up_body.child(pill_row(
+        // Target Mode pills
+        up_body = up_body.child(pp_pills(
+            &id_base,
             "Target Mode",
             "Choose relative scale multiplier (e.g. 2×) or a standard target resolution height (e.g. 1080p, 4K) preserving aspect ratio",
-            vec![
-                pill_button(
-                    "pp-tm-scale",
-                    "Scale Factor",
-                    pp.upscale.target_mode == UpscaleTargetMode::ScaleFactor,
-                    "Scale video width & height by a relative factor (1.5×, 2×, 3×, 4×)",
-                    tips,
-                    t,
-                    accent,
-                    move |s| {
-                        s.mutate_work_item_autosave(&id_tm_scale, |wi| {
-                            wi.tuning.post_process.upscale.target_mode =
-                                UpscaleTargetMode::ScaleFactor;
-                            wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                        });
-                    },
+            "pp-tm",
+            pp.upscale.target_mode,
+            [
+                (
+                    UpscaleTargetMode::ScaleFactor,
+                    "scale".to_owned(),
+                    "Scale Factor".to_owned(),
+                    "Scale video width & height by a relative factor (1.5×, 2×, 3×, 4×)".to_owned(),
                 ),
-                pill_button(
-                    "pp-tm-res",
-                    "Target Resolution",
-                    pp.upscale.target_mode == UpscaleTargetMode::TargetResolution,
-                    "Scale to a standard vertical resolution (720p, 1080p, 1440p, 4K) preserving aspect ratio",
-                    tips,
-                    t,
-                    accent,
-                    move |s| {
-                        s.mutate_work_item_autosave(&id_tm_res, |wi| {
-                            wi.tuning.post_process.upscale.target_mode =
-                                UpscaleTargetMode::TargetResolution;
-                            wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                        });
-                    },
+                (
+                    UpscaleTargetMode::TargetResolution,
+                    "res".to_owned(),
+                    "Target Resolution".to_owned(),
+                    "Scale to a standard vertical resolution (720p, 1080p, 1440p, 4K) preserving aspect ratio".to_owned(),
                 ),
             ],
             tips,
             t,
+            accent,
+            |pp, mode| pp.upscale.target_mode = mode,
         ));
 
         match pp.upscale.target_mode {
             UpscaleTargetMode::ScaleFactor => {
-                let mut pills = Vec::new();
-                for (lbl, val) in [("1.5×", 1.5f32), ("2×", 2.0), ("3×", 3.0), ("4×", 4.0)] {
-                    let id_sc = id_base.clone();
-                    let sel = (pp.upscale.scale_factor - val).abs() < 0.05;
-                    pills.push(pill_button(
-                        format!("pp-scale-{lbl}"),
-                        lbl,
-                        sel,
-                        format!("Scale output dimensions by {lbl} (even H.264-aligned pixels)"),
-                        tips,
-                        t,
-                        accent,
-                        move |s| {
-                            s.mutate_work_item_autosave(&id_sc, |wi| {
-                                wi.tuning.post_process.upscale.scale_factor = val;
-                                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                            });
-                        },
-                    ));
-                }
-                up_body = up_body.child(pill_row(
+                let scale_idx = [1.5f32, 2.0, 3.0, 4.0]
+                    .iter()
+                    .position(|v| (pp.upscale.scale_factor - *v).abs() < 0.05)
+                    .unwrap_or(usize::MAX);
+                up_body = up_body.child(pp_pills(
+                    &id_base,
                     "Scale Factor",
                     "Multiplier relative to input video dimensions",
-                    pills,
+                    "pp-scale",
+                    scale_idx,
+                    [
+                        (0usize, "1_5x", "1.5×", 1.5f32),
+                        (1, "2x", "2×", 2.0),
+                        (2, "3x", "3×", 3.0),
+                        (3, "4x", "4×", 4.0),
+                    ]
+                    .into_iter()
+                    .map(|(i, key, lbl, _)| {
+                        (
+                            i,
+                            key.to_owned(),
+                            lbl.to_owned(),
+                            format!("Scale output dimensions by {lbl} (even H.264-aligned pixels)"),
+                        )
+                    }),
                     tips,
                     t,
+                    accent,
+                    |pp, idx| {
+                        pp.upscale.scale_factor = [1.5f32, 2.0, 3.0, 4.0][idx];
+                    },
                 ));
             }
             UpscaleTargetMode::TargetResolution => {
-                let mut pills = Vec::new();
-                for (lbl, h) in [
-                    ("720p", 720u32),
-                    ("1080p", 1080),
-                    ("1440p (2K)", 1440),
-                    ("2160p (4K)", 2160),
-                ] {
-                    let id_h = id_base.clone();
-                    let sel = pp.upscale.target_height == h;
-                    pills.push(pill_button(
-                        format!("pp-res-{h}"),
-                        lbl,
-                        sel,
-                        format!("Target short/standard resolution {lbl} preserving original aspect ratio"),
-                        tips,
-                        t,
-                        accent,
-                        move |s| {
-                            s.mutate_work_item_autosave(&id_h, |wi| {
-                                wi.tuning.post_process.upscale.target_height = h;
-                                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                            });
-                        },
-                    ));
-                }
-                up_body = up_body.child(pill_row(
+                up_body = up_body.child(pp_pills(
+                    &id_base,
                     "Resolution",
                     "Target resolution preset (aspect ratio preserved; supersamples cleanly down if neural model outputs higher)",
-                    pills,
+                    "pp-res",
+                    pp.upscale.target_height,
+                    [
+                        (720u32, "720p"),
+                        (1080, "1080p"),
+                        (1440, "1440p (2K)"),
+                        (2160, "2160p (4K)"),
+                    ]
+                    .into_iter()
+                    .map(|(h, lbl)| {
+                        (
+                            h,
+                            h.to_string(),
+                            lbl.to_owned(),
+                            format!(
+                                "Target short/standard resolution {lbl} preserving original aspect ratio"
+                            ),
+                        )
+                    }),
                     tips,
                     t,
+                    accent,
+                    |pp, h| pp.upscale.target_height = h,
                 ));
             }
         }
 
         if !pp.upscale.engine.is_classical() {
-            let cur_blend = pp.upscale.detail_blend;
-            let id_bl_set = id_base.clone();
-            let id_bl_def = id_base.clone();
-            up_body = up_body.child(simple_slider_row(
+            up_body = up_body.child(pp_slider(
+                &id_base,
                 "pp-detail-blend",
                 "Detail Blend",
                 "Mix between neural upscaler (1.00) and smooth Lanczos reference (0.00). 0.80–0.90 tames over-sharpened skin textures.",
-                cur_blend,
-                0.0,
-                1.0,
+                pp.upscale.detail_blend,
+                UNIT_STRENGTH_RANGE,
                 0.05,
+                1.0,
                 false,
-                (cur_blend - 1.0).abs() < 0.005,
-                !(0.0..=1.0).contains(&cur_blend),
-                "1.00".to_owned(),
                 tips,
                 t,
                 accent,
-                move |s, v| {
-                    let snapped = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
-                    s.mutate_work_item_autosave(&id_bl_set, |wi| {
-                        wi.tuning.post_process.upscale.detail_blend = snapped;
-                        wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                    });
-                },
-                Some(move |s: &mut State| {
-                    s.mutate_work_item_autosave(&id_bl_def, |wi| {
-                        wi.tuning.post_process.upscale.detail_blend = 1.0;
-                    });
-                }),
+                |pp, v| pp.upscale.detail_blend = v,
             ));
         }
 
         if pp.upscale.engine.is_spandrel() {
-            let mut tile_pills = Vec::new();
-            for mode in TileSizeMode::ALL {
-                let id_t = id_base.clone();
-                tile_pills.push(pill_button(
-                    format!("pp-tile-{}", mode.label()),
-                    mode.label(),
-                    pp.upscale.tile_size == mode,
-                    "Cosine-blended tile size for VRAM-safe 1080p/4K neural upscaling (Auto adapts to your GPU)",
-                    tips,
-                    t,
-                    accent,
-                    move |s| {
-                        s.mutate_work_item_autosave(&id_t, |wi| {
-                            wi.tuning.post_process.upscale.tile_size = mode;
-                            wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                        });
-                    },
-                ));
-            }
-            up_body = up_body.child(pill_row(
+            up_body = up_body.child(pp_pills(
+                &id_base,
                 "Tile Size",
                 "Split large frames into overlapping tiles to avoid GPU OOM on 8–16 GB cards",
-                tile_pills,
+                "pp-tile",
+                pp.upscale.tile_size,
+                TileSizeMode::ALL.into_iter().map(|mode| {
+                    (
+                        mode,
+                        mode.id().to_owned(),
+                        mode.label().to_owned(),
+                        "Cosine-blended tile size for VRAM-safe 1080p/4K neural upscaling (Auto adapts to your GPU)".to_owned(),
+                    )
+                }),
                 tips,
                 t,
+                accent,
+                |pp, mode| pp.upscale.tile_size = mode,
             ));
 
-            let id_fp16 = id_base.clone();
-            up_body = up_body.child(simple_toggle_row(
+            up_body = up_body.child(pp_toggle(
+                &id_base,
                 "pp-half-precision",
                 "pp-half-precision-knob",
                 "Half Precision (FP16)",
@@ -447,69 +553,51 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
                 tips,
                 t,
                 accent,
-                move |s| {
-                    s.mutate_work_item_autosave(&id_fp16, |wi| {
-                        wi.tuning.post_process.upscale.half_precision =
-                            !wi.tuning.post_process.upscale.half_precision;
-                        wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                    });
-                },
+                |pp| pp.upscale.half_precision = !pp.upscale.half_precision,
             ));
         }
 
         if pp.upscale.engine.is_diffusion_vsr() {
-            let mut chunk_pills = Vec::new();
-            for ch in [9u32, 13, 17, 21, 33] {
-                let id_ch = id_base.clone();
-                chunk_pills.push(pill_button(
-                    format!("pp-vsr-chunk-{ch}"),
-                    format!("{ch}f"),
-                    pp.upscale.diffusion_chunk_frames == ch,
-                    format!("Process {ch} frames per temporal 4n+1 diffusion chunk (smaller uses less VRAM)"),
-                    tips,
-                    t,
-                    accent,
-                    move |s| {
-                        s.mutate_work_item_autosave(&id_ch, |wi| {
-                            wi.tuning.post_process.upscale.diffusion_chunk_frames = ch;
-                            wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                        });
-                    },
-                ));
-            }
-            up_body = up_body.child(pill_row(
+            up_body = up_body.child(pp_pills(
+                &id_base,
                 "Chunk Frames",
-                "Temporal 4n+1 window size for SeedVR2 / FlashVSR diffusion upscaling (lower = less VRAM)",
-                chunk_pills,
+                "Temporal 4n+1 window size for experimental Diffusion VSR upscaling (lower = less VRAM)",
+                "pp-vsr-chunk",
+                pp.upscale.diffusion_chunk_frames,
+                [9u32, 13, 17, 21, 33].into_iter().map(|ch| {
+                    (
+                        ch,
+                        ch.to_string(),
+                        format!("{ch}f"),
+                        format!(
+                            "Process {ch} frames per temporal 4n+1 diffusion chunk (smaller uses less VRAM)"
+                        ),
+                    )
+                }),
                 tips,
                 t,
+                accent,
+                |pp, ch| pp.upscale.diffusion_chunk_frames = ch,
             ));
 
-            let mut step_pills = Vec::new();
-            for st in [1u32, 2, 4] {
-                let id_st = id_base.clone();
-                step_pills.push(pill_button(
-                    format!("pp-vsr-steps-{st}"),
-                    format!("{st} step{}", if st == 1 { "" } else { "s" }),
-                    pp.upscale.diffusion_steps == st,
-                    "One-step diffusion is default for SeedVR2 & FlashVSR; 2–4 steps add extra detail on hero shots",
-                    tips,
-                    t,
-                    accent,
-                    move |s| {
-                        s.mutate_work_item_autosave(&id_st, |wi| {
-                            wi.tuning.post_process.upscale.diffusion_steps = st;
-                            wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                        });
-                    },
-                ));
-            }
-            up_body = up_body.child(pill_row(
+            up_body = up_body.child(pp_pills(
+                &id_base,
                 "VSR Steps",
                 "Diffusion restoration steps (1 step is native for SeedVR2 / FlashVSR)",
-                step_pills,
+                "pp-vsr-steps",
+                pp.upscale.diffusion_steps,
+                [1u32, 2, 4].into_iter().map(|st| {
+                    (
+                        st,
+                        st.to_string(),
+                        format!("{st} step{}", if st == 1 { "" } else { "s" }),
+                        "One-step diffusion is default for SeedVR2 & FlashVSR; 2–4 steps add extra detail on hero shots".to_owned(),
+                    )
+                }),
                 tips,
                 t,
+                accent,
+                |pp, st| pp.upscale.diffusion_steps = st,
             ));
         }
     }
@@ -519,7 +607,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         "upscale",
         "SPATIAL UPSCALING",
         up_status,
-        pp.upscale.enabled,
+        up_on,
         up_body,
         tips,
         t,
@@ -529,29 +617,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
     // =========================================================================
     // STAGE 2: FRAME INTERPOLATION & SPEED
     // =========================================================================
-    let vfi_active = pp.interpolation.engine != VfiEngine::Off
-        || (pp.interpolation.speed_factor - 1.0).abs() > 0.02;
-    let vfi_status = if pp.interpolation.engine != VfiEngine::Off {
-        let rate = match pp.interpolation.rate_mode {
-            VfiRateMode::Multiplier => format!("{}×", pp.interpolation.multiplier),
-            VfiRateMode::TargetFps => format!("{}fps", pp.interpolation.target_fps),
-        };
-        if (pp.interpolation.speed_factor - 1.0).abs() > 0.02 {
-            format!(
-                "ON · {rate} {} · {:.2}× spd",
-                pp.interpolation.engine.short_label(),
-                pp.interpolation.speed_factor
-            )
-        } else {
-            format!("ON · {rate} {}", pp.interpolation.engine.short_label())
-        }
-    } else if (pp.interpolation.speed_factor - 1.0).abs() > 0.02 {
-        format!("SPEED · {:.2}×", pp.interpolation.speed_factor)
-    } else {
-        "OFF".to_owned()
-    };
-
-    let mut vfi_body = col().w_full().gap(8.0);
+    let (vfi_active, vfi_status) = pp.vfi_status();
     let vfi_opts: Vec<(String, String, String)> = VfiEngine::ALL
         .iter()
         .map(|e| {
@@ -563,7 +629,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         })
         .collect();
     let id_vfi = id_base.clone();
-    vfi_body = vfi_body.child(simple_dropdown(
+    let mut vfi_body = col().w_full().gap(8.0).child(simple_dropdown(
         "pp-vfi-engine",
         "Interpolation",
         "Choose neural RIFE v4.x frame interpolation or zero-download FFmpeg optical flow / blending",
@@ -575,221 +641,159 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         accent,
         move |s, val| {
             let eng = VfiEngine::from_id(&val);
-            s.mutate_work_item_autosave(&id_vfi, |wi| {
-                wi.tuning.post_process.interpolation.engine = eng;
-                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-            });
+            mutate_pp(s, &id_vfi, |pp| pp.interpolation.engine = eng);
         },
     ));
 
     if pp.interpolation.engine != VfiEngine::Off {
-        let id_rm_fps = id_base.clone();
-        let id_rm_mult = id_base.clone();
-        vfi_body = vfi_body.child(pill_row(
+        vfi_body = vfi_body.child(pp_pills(
+            &id_base,
             "Rate Mode",
             "Target an exact output FPS (arbitrary timestep) or multiply source frame count (2×/3×/4×)",
-            vec![
-                pill_button(
-                    "pp-vfi-mode-fps",
-                    "Target FPS",
-                    pp.interpolation.rate_mode == VfiRateMode::TargetFps,
-                    "Interpolate smoothly to exact target FPS (e.g. 16fps -> 24/30/60fps)",
-                    tips,
-                    t,
-                    accent,
-                    move |s| {
-                        s.mutate_work_item_autosave(&id_rm_fps, |wi| {
-                            wi.tuning.post_process.interpolation.rate_mode = VfiRateMode::TargetFps;
-                            wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                        });
-                    },
+            "pp-vfi-mode",
+            pp.interpolation.rate_mode,
+            [
+                (
+                    VfiRateMode::TargetFps,
+                    "fps".to_owned(),
+                    "Target FPS".to_owned(),
+                    "Interpolate smoothly to exact target FPS (e.g. 16fps -> 24/30/60fps)".to_owned(),
                 ),
-                pill_button(
-                    "pp-vfi-mode-mult",
-                    "Multiplier",
-                    pp.interpolation.rate_mode == VfiRateMode::Multiplier,
-                    "Multiply frame count by 2×, 3×, or 4× (ideal for slow-motion)",
-                    tips,
-                    t,
-                    accent,
-                    move |s| {
-                        s.mutate_work_item_autosave(&id_rm_mult, |wi| {
-                            wi.tuning.post_process.interpolation.rate_mode =
-                                VfiRateMode::Multiplier;
-                            wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                        });
-                    },
+                (
+                    VfiRateMode::Multiplier,
+                    "mult".to_owned(),
+                    "Multiplier".to_owned(),
+                    "Multiply frame count by 2×, 3×, or 4× (ideal for slow-motion)".to_owned(),
                 ),
             ],
             tips,
             t,
+            accent,
+            |pp, mode| pp.interpolation.rate_mode = mode,
         ));
 
         match pp.interpolation.rate_mode {
             VfiRateMode::TargetFps => {
-                let mut fps_pills = Vec::new();
-                for fps in [24u32, 30, 48, 60, 120] {
-                    let id_f = id_base.clone();
-                    fps_pills.push(pill_button(
-                        format!("pp-vfi-fps-{fps}"),
-                        format!("{fps} fps"),
-                        pp.interpolation.target_fps == fps,
-                        format!("Interpolate output stream to {fps} fps"),
-                        tips,
-                        t,
-                        accent,
-                        move |s| {
-                            s.mutate_work_item_autosave(&id_f, |wi| {
-                                wi.tuning.post_process.interpolation.target_fps = fps;
-                                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                            });
-                        },
-                    ));
-                }
-                vfi_body = vfi_body.child(pill_row(
+                vfi_body = vfi_body.child(pp_pills(
+                    &id_base,
                     "Target FPS",
                     "Output frames per second",
-                    fps_pills,
+                    "pp-vfi-fps",
+                    pp.interpolation.target_fps,
+                    [24u32, 30, 48, 60, 120].into_iter().map(|fps| {
+                        (
+                            fps,
+                            fps.to_string(),
+                            format!("{fps} fps"),
+                            format!("Interpolate output stream to {fps} fps"),
+                        )
+                    }),
                     tips,
                     t,
+                    accent,
+                    |pp, fps| pp.interpolation.target_fps = fps,
                 ));
             }
             VfiRateMode::Multiplier => {
-                let mut mult_pills = Vec::new();
-                for mult in [2u32, 3, 4] {
-                    let id_m = id_base.clone();
-                    mult_pills.push(pill_button(
-                        format!("pp-vfi-mult-{mult}"),
-                        format!("{mult}×"),
-                        pp.interpolation.multiplier == mult,
-                        format!("Generate {mult}× frames from input clip"),
-                        tips,
-                        t,
-                        accent,
-                        move |s| {
-                            s.mutate_work_item_autosave(&id_m, |wi| {
-                                wi.tuning.post_process.interpolation.multiplier = mult;
-                                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                            });
-                        },
-                    ));
-                }
-                vfi_body = vfi_body.child(pill_row(
+                vfi_body = vfi_body.child(pp_pills(
+                    &id_base,
                     "Multiplier",
                     "Frame count multiplier",
-                    mult_pills,
+                    "pp-vfi-mult",
+                    pp.interpolation.multiplier,
+                    [2u32, 3, 4].into_iter().map(|mult| {
+                        (
+                            mult,
+                            mult.to_string(),
+                            format!("{mult}×"),
+                            format!("Generate {mult}× frames from input clip"),
+                        )
+                    }),
                     tips,
                     t,
+                    accent,
+                    |pp, mult| pp.interpolation.multiplier = mult,
                 ));
             }
         }
 
         if pp.interpolation.engine.is_rife() {
-            let cur_sc = pp.interpolation.scene_cut_threshold;
-            let id_sc_set = id_base.clone();
-            let id_sc_def = id_base.clone();
-            vfi_body = vfi_body.child(simple_slider_row(
-                "pp-vfi-scenecut",
-                "Scene-Cut Guard",
-                "Skips morphing across hard cuts when frame change exceeds threshold (0.00 = off, 0.30 = balanced)",
-                cur_sc,
-                0.0,
-                0.8,
-                0.05,
-                false,
-                (cur_sc - 0.30).abs() < 0.005,
-                !(0.0..=1.0).contains(&cur_sc),
-                "0.30".to_owned(),
-                tips,
-                t,
-                accent,
-                move |s, v| {
-                    let snapped = ((v * 20.0).round() / 20.0).clamp(0.0, 0.8);
-                    s.mutate_work_item_autosave(&id_sc_set, |wi| {
-                        wi.tuning.post_process.interpolation.scene_cut_threshold = snapped;
-                        wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                    });
-                },
-                Some(move |s: &mut State| {
-                    s.mutate_work_item_autosave(&id_sc_def, |wi| {
-                        wi.tuning.post_process.interpolation.scene_cut_threshold = 0.30;
-                    });
-                }),
-            ));
-
-            let id_ad = id_base.clone();
-            vfi_body = vfi_body.child(simple_toggle_row(
-                "pp-vfi-anime-dedup",
-                "pp-vfi-anime-dedup-knob",
-                "Anime Duplicate Dedup",
-                "Detects repeated static frames ('animated on twos/threes') and interpolates cleanly between unique drawings",
-                pp.interpolation.anime_dedup,
-                tips,
-                t,
-                accent,
-                move |s| {
-                    s.mutate_work_item_autosave(&id_ad, |wi| {
-                        wi.tuning.post_process.interpolation.anime_dedup =
-                            !wi.tuning.post_process.interpolation.anime_dedup;
-                        wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                    });
-                },
-            ));
-
-            let id_ens = id_base.clone();
-            vfi_body = vfi_body.child(simple_toggle_row(
-                "pp-vfi-ensemble",
-                "pp-vfi-ensemble-knob",
-                "Ensemble / TTA Mode",
-                "Runs bidirectional optical-flow averaging for higher quality on tricky fast motion (~2× RIFE time)",
-                pp.interpolation.ensemble,
-                tips,
-                t,
-                accent,
-                move |s| {
-                    s.mutate_work_item_autosave(&id_ens, |wi| {
-                        wi.tuning.post_process.interpolation.ensemble =
-                            !wi.tuning.post_process.interpolation.ensemble;
-                        wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                    });
-                },
-            ));
+            vfi_body = vfi_body
+                .child(pp_slider(
+                    &id_base,
+                    "pp-vfi-scenecut",
+                    "Scene-Cut Guard",
+                    "Skips morphing across hard cuts when frame change exceeds threshold (0.00 = off, 0.30 = balanced)",
+                    pp.interpolation.scene_cut_threshold,
+                    SCENE_CUT_RANGE,
+                    0.05,
+                    0.30,
+                    false,
+                    tips,
+                    t,
+                    accent,
+                    |pp, v| pp.interpolation.scene_cut_threshold = v,
+                ))
+                .child(pp_toggle(
+                    &id_base,
+                    "pp-vfi-anime-dedup",
+                    "pp-vfi-anime-dedup-knob",
+                    "Anime Duplicate Dedup",
+                    "Detects repeated static frames ('animated on twos/threes') and interpolates cleanly between unique drawings",
+                    pp.interpolation.anime_dedup,
+                    tips,
+                    t,
+                    accent,
+                    |pp| pp.interpolation.anime_dedup = !pp.interpolation.anime_dedup,
+                ))
+                .child(pp_toggle(
+                    &id_base,
+                    "pp-vfi-ensemble",
+                    "pp-vfi-ensemble-knob",
+                    "Ensemble / TTA Mode",
+                    "Runs bidirectional optical-flow averaging for higher quality on tricky fast motion (~2× RIFE time)",
+                    pp.interpolation.ensemble,
+                    tips,
+                    t,
+                    accent,
+                    |pp| pp.interpolation.ensemble = !pp.interpolation.ensemble,
+                ));
         }
     }
 
-    // Speed / Slow-motion control (works standalone or paired with RIFE)
-    let mut speed_pills = Vec::new();
-    for (lbl, spd) in [
-        ("0.25×", 0.25f32),
-        ("0.5×", 0.5),
-        ("0.75×", 0.75),
-        ("1.0×", 1.0),
-        ("1.5×", 1.5),
-        ("2.0×", 2.0),
-    ] {
-        let id_sp = id_base.clone();
-        speed_pills.push(pill_button(
-            format!("pp-speed-{lbl}"),
-            lbl,
-            (pp.interpolation.speed_factor - spd).abs() < 0.02,
-            format!("Set playback speed to {lbl} (pair 0.5× with 2× RIFE for smooth slow-motion)"),
-            tips,
-            t,
-            accent,
-            move |s| {
-                s.mutate_work_item_autosave(&id_sp, |wi| {
-                    wi.tuning.post_process.interpolation.speed_factor = spd;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-        ));
-    }
-    vfi_body = vfi_body.child(pill_row(
+    // Speed / Slow-motion control
+    let speed_vals = [0.25f32, 0.5, 0.75, 1.0, 1.5, 2.0];
+    let speed_idx = speed_vals
+        .iter()
+        .position(|v| (pp.interpolation.speed_factor - *v).abs() < 0.02)
+        .unwrap_or(usize::MAX);
+    vfi_body = vfi_body.child(pp_pills(
+        &id_base,
         "Playback Speed",
         "Slow-motion (<1.0×) or time-lapse (>1.0×); audio is pitch-preserved via atempo when Keep Audio is active",
-        speed_pills,
+        "pp-speed",
+        speed_idx,
+        [
+            (0usize, "0_25x", "0.25×"),
+            (1, "0_5x", "0.5×"),
+            (2, "0_75x", "0.75×"),
+            (3, "1_0x", "1.0×"),
+            (4, "1_5x", "1.5×"),
+            (5, "2_0x", "2.0×"),
+        ]
+        .into_iter()
+        .map(|(i, key, lbl)| {
+            (
+                i,
+                key.to_owned(),
+                lbl.to_owned(),
+                format!("Set playback speed to {lbl} (pair 0.5× with 2× RIFE for smooth slow-motion)"),
+            )
+        }),
         tips,
         t,
+        accent,
+        move |pp, idx| pp.interpolation.speed_factor = speed_vals[idx],
     ));
 
     form = form.child(collapsible_stage_card(
@@ -807,21 +811,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
     // =========================================================================
     // STAGE 3: FACE RESTORATION
     // =========================================================================
-    let face_on = pp.face_restore.engine != FaceRestoreEngine::Off;
-    let face_status = if face_on {
-        format!(
-            "ON · {} ({:.0}%)",
-            match pp.face_restore.engine {
-                FaceRestoreEngine::CodeFormer => "CodeFormer",
-                FaceRestoreEngine::GfpganV14 => "GFPGAN",
-                FaceRestoreEngine::Off => "",
-            },
-            pp.face_restore.blend_strength * 100.0
-        )
-    } else {
-        "OFF".to_owned()
-    };
-    let mut face_body = col().w_full().gap(8.0);
+    let (face_on, face_status) = pp.face_status();
     let face_opts: Vec<(String, String, String)> = FaceRestoreEngine::ALL
         .iter()
         .map(|e| {
@@ -833,7 +823,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         })
         .collect();
     let id_face = id_base.clone();
-    face_body = face_body.child(simple_dropdown(
+    let mut face_body = col().w_full().gap(8.0).child(simple_dropdown(
         "pp-face-engine",
         "Face Restorer",
         "Restore soft or warped faces in realistic video using Spandrel CodeFormer / GFPGAN + OpenCV YuNet 5-point alignment",
@@ -845,125 +835,76 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         accent,
         move |s, val| {
             let eng = FaceRestoreEngine::from_id(&val);
-            s.mutate_work_item_autosave(&id_face, |wi| {
-                wi.tuning.post_process.face_restore.engine = eng;
-                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-            });
+            mutate_pp(s, &id_face, |pp| pp.face_restore.engine = eng);
         },
     ));
 
     if face_on {
         if pp.face_restore.engine == FaceRestoreEngine::CodeFormer {
-            let cur_fid = pp.face_restore.fidelity;
-            let id_fid_set = id_base.clone();
-            let id_fid_def = id_base.clone();
-            face_body = face_body.child(simple_slider_row(
+            face_body = face_body.child(pp_slider(
+                &id_base,
                 "pp-face-fidelity",
                 "Fidelity (w)",
                 "CodeFormer balance: 1.00 = strictly preserve source identity, 0.00 = maximum detail reconstruction (0.70–0.85 recommended for video)",
-                cur_fid,
-                0.0,
-                1.0,
+                pp.face_restore.fidelity,
+                UNIT_STRENGTH_RANGE,
                 0.05,
+                0.75,
                 false,
-                (cur_fid - 0.75).abs() < 0.005,
-                !(0.0..=1.0).contains(&cur_fid),
-                "0.75".to_owned(),
                 tips,
                 t,
                 accent,
-                move |s, v| {
-                    let snapped = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
-                    s.mutate_work_item_autosave(&id_fid_set, |wi| {
-                        wi.tuning.post_process.face_restore.fidelity = snapped;
-                        wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                    });
-                },
-                Some(move |s: &mut State| {
-                    s.mutate_work_item_autosave(&id_fid_def, |wi| {
-                        wi.tuning.post_process.face_restore.fidelity = 0.75;
-                    });
+                |pp, v| pp.face_restore.fidelity = v,
+            ));
+        }
+
+        face_body = face_body
+            .child(pp_slider(
+                &id_base,
+                "pp-face-blend",
+                "Blend Strength",
+                "Feathered elliptical alpha blend of restored face back into frame (0.70–0.85 preserves natural skin lighting)",
+                pp.face_restore.blend_strength,
+                UNIT_STRENGTH_RANGE,
+                0.05,
+                0.80,
+                false,
+                tips,
+                t,
+                accent,
+                |pp, v| pp.face_restore.blend_strength = v,
+            ))
+            .child(pp_toggle(
+                &id_base,
+                "pp-face-temporal",
+                "pp-face-temporal-knob",
+                "Temporal Landmark Smooth",
+                "Applies exponential moving average (EMA) across frames to prevent restored face bounding-box jitter",
+                pp.face_restore.temporal_smoothing,
+                tips,
+                t,
+                accent,
+                |pp| pp.face_restore.temporal_smoothing = !pp.face_restore.temporal_smoothing,
+            ))
+            .child(pp_pills(
+                &id_base,
+                "Min Face Size",
+                "Skip tiny background crowd faces to prevent flicker",
+                "pp-face-min",
+                pp.face_restore.min_face_px,
+                [16u32, 32, 48, 64].into_iter().map(|px| {
+                    (
+                        px,
+                        px.to_string(),
+                        format!("{px} px"),
+                        format!("Ignore detected faces smaller than {px}×{px} pixels"),
+                    )
                 }),
-            ));
-        }
-
-        let cur_fb = pp.face_restore.blend_strength;
-        let id_fb_set = id_base.clone();
-        let id_fb_def = id_base.clone();
-        face_body = face_body.child(simple_slider_row(
-            "pp-face-blend",
-            "Blend Strength",
-            "Feathered elliptical alpha blend of restored face back into frame (0.70–0.85 preserves natural skin lighting)",
-            cur_fb,
-            0.1,
-            1.0,
-            0.05,
-            false,
-            (cur_fb - 0.80).abs() < 0.005,
-            !(0.0..=1.0).contains(&cur_fb),
-            "0.80".to_owned(),
-            tips,
-            t,
-            accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.1, 1.0);
-                s.mutate_work_item_autosave(&id_fb_set, |wi| {
-                    wi.tuning.post_process.face_restore.blend_strength = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_fb_def, |wi| {
-                    wi.tuning.post_process.face_restore.blend_strength = 0.80;
-                });
-            }),
-        ));
-
-        let id_ts = id_base.clone();
-        face_body = face_body.child(simple_toggle_row(
-            "pp-face-temporal",
-            "pp-face-temporal-knob",
-            "Temporal Landmark Smooth",
-            "Applies exponential moving average (EMA) across frames to prevent restored face bounding-box jitter",
-            pp.face_restore.temporal_smoothing,
-            tips,
-            t,
-            accent,
-            move |s| {
-                s.mutate_work_item_autosave(&id_ts, |wi| {
-                    wi.tuning.post_process.face_restore.temporal_smoothing =
-                        !wi.tuning.post_process.face_restore.temporal_smoothing;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-        ));
-
-        let mut min_pills = Vec::new();
-        for px in [16u32, 32, 48, 64] {
-            let id_px = id_base.clone();
-            min_pills.push(pill_button(
-                format!("pp-face-min-{px}"),
-                format!("{px} px"),
-                pp.face_restore.min_face_px == px,
-                format!("Ignore detected faces smaller than {px}×{px} pixels"),
                 tips,
                 t,
                 accent,
-                move |s| {
-                    s.mutate_work_item_autosave(&id_px, |wi| {
-                        wi.tuning.post_process.face_restore.min_face_px = px;
-                        wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                    });
-                },
+                |pp, px| pp.face_restore.min_face_px = px,
             ));
-        }
-        face_body = face_body.child(pill_row(
-            "Min Face Size",
-            "Skip tiny background crowd faces to prevent flicker",
-            min_pills,
-            tips,
-            t,
-        ));
     }
 
     form = form.child(collapsible_stage_card(
@@ -981,18 +922,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
     // =========================================================================
     // STAGE 4: TEMPORAL CLEANUP & STABILIZATION
     // =========================================================================
-    let clean_on =
-        pp.temporal_cleanup.mode != TemporalCleanupMode::Off || pp.temporal_cleanup.stabilize;
-    let clean_status = match (
-        pp.temporal_cleanup.mode != TemporalCleanupMode::Off,
-        pp.temporal_cleanup.stabilize,
-    ) {
-        (true, true) => format!("ON · {} + Stabilize", pp.temporal_cleanup.mode.label()),
-        (true, false) => format!("ON · {}", pp.temporal_cleanup.mode.label()),
-        (false, true) => "ON · Stabilize".to_owned(),
-        (false, false) => "OFF".to_owned(),
-    };
-    let mut clean_body = col().w_full().gap(8.0);
+    let (clean_on, clean_status) = pp.cleanup_status();
     let clean_opts: Vec<(String, String, String)> = TemporalCleanupMode::ALL
         .iter()
         .map(|m| {
@@ -1004,7 +934,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         })
         .collect();
     let id_cl = id_base.clone();
-    clean_body = clean_body.child(simple_dropdown(
+    let mut clean_body = col().w_full().gap(8.0).child(simple_dropdown(
         "pp-clean-mode",
         "Deflicker / Denoise",
         "Pre-upscale temporal flicker & diffusion noise reduction (runs at native resolution)",
@@ -1016,48 +946,29 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         accent,
         move |s, val| {
             let m = TemporalCleanupMode::from_id(&val);
-            s.mutate_work_item_autosave(&id_cl, |wi| {
-                wi.tuning.post_process.temporal_cleanup.mode = m;
-                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-            });
+            mutate_pp(s, &id_cl, |pp| pp.temporal_cleanup.mode = m);
         },
     ));
     if pp.temporal_cleanup.mode != TemporalCleanupMode::Off {
-        let cur_cs = pp.temporal_cleanup.strength;
-        let id_cs_set = id_base.clone();
-        let id_cs_def = id_base.clone();
-        clean_body = clean_body.child(simple_slider_row(
+        clean_body = clean_body.child(pp_slider(
+            &id_base,
             "pp-clean-strength",
             "Cleanup Strength",
             "Intensity of temporal deflicker / denoising (0.3–0.5 preserves fine motion detail)",
-            cur_cs,
+            pp.temporal_cleanup.strength,
+            UNIT_STRENGTH_RANGE,
             0.05,
-            1.0,
-            0.05,
+            0.50,
             false,
-            (cur_cs - 0.50).abs() < 0.005,
-            !(0.0..=1.0).contains(&cur_cs),
-            "0.50".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.05, 1.0);
-                s.mutate_work_item_autosave(&id_cs_set, |wi| {
-                    wi.tuning.post_process.temporal_cleanup.strength = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_cs_def, |wi| {
-                    wi.tuning.post_process.temporal_cleanup.strength = 0.50;
-                });
-            }),
+            |pp, v| pp.temporal_cleanup.strength = v,
         ));
     }
 
-    let id_stab = id_base.clone();
-    clean_body = clean_body.child(simple_toggle_row(
+    clean_body = clean_body.child(pp_toggle(
+        &id_base,
         "pp-stabilize",
         "pp-stabilize-knob",
         "Camera Stabilization",
@@ -1066,45 +977,23 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         tips,
         t,
         accent,
-        move |s| {
-            s.mutate_work_item_autosave(&id_stab, |wi| {
-                wi.tuning.post_process.temporal_cleanup.stabilize =
-                    !wi.tuning.post_process.temporal_cleanup.stabilize;
-                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-            });
-        },
+        |pp| pp.temporal_cleanup.stabilize = !pp.temporal_cleanup.stabilize,
     ));
     if pp.temporal_cleanup.stabilize {
-        let cur_st = pp.temporal_cleanup.stabilize_smoothing;
-        let id_st_set = id_base.clone();
-        let id_st_def = id_base.clone();
-        clean_body = clean_body.child(simple_slider_row(
+        clean_body = clean_body.child(pp_slider(
+            &id_base,
             "pp-stab-smooth",
             "Stabilize Smooth",
             "Higher values lock camera more firmly (with slightly more edge zoom to hide borders)",
-            cur_st,
-            0.1,
-            1.0,
+            pp.temporal_cleanup.stabilize_smoothing,
+            UNIT_STRENGTH_RANGE,
             0.05,
+            0.50,
             false,
-            (cur_st - 0.50).abs() < 0.005,
-            !(0.0..=1.0).contains(&cur_st),
-            "0.50".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.1, 1.0);
-                s.mutate_work_item_autosave(&id_st_set, |wi| {
-                    wi.tuning.post_process.temporal_cleanup.stabilize_smoothing = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_st_def, |wi| {
-                    wi.tuning.post_process.temporal_cleanup.stabilize_smoothing = 0.50;
-                });
-            }),
+            |pp, v| pp.temporal_cleanup.stabilize_smoothing = v,
         ));
     }
 
@@ -1123,131 +1012,65 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
     // =========================================================================
     // STAGE 5: LOOK, COLOR & FILM GRAIN
     // =========================================================================
-    let polish_on = pp.polish.deband != DebandMode::Off
-        || pp.polish.sharpen_mode != SharpenMode::Off
-        || pp.polish.color_preset != ColorLookPreset::None
-        || pp.polish.film_grain != FilmGrainPreset::Off
-        || pp.polish.lut_path.is_some()
-        || pp.polish.brightness.abs() > 0.01
-        || (pp.polish.contrast - 1.0).abs() > 0.01
-        || (pp.polish.saturation - 1.0).abs() > 0.01
-        || (pp.polish.gamma - 1.0).abs() > 0.01
-        || pp.polish.temperature.abs() > 0.01
-        || pp.polish.vignette > 0.01;
-    let mut polish_tags = Vec::new();
-    if pp.polish.deband != DebandMode::Off {
-        polish_tags.push("Deband");
-    }
-    if pp.polish.sharpen_mode != SharpenMode::Off {
-        polish_tags.push(match pp.polish.sharpen_mode {
-            SharpenMode::Cas => "CAS",
-            SharpenMode::Unsharp => "Unsharp",
-            SharpenMode::Off => "",
-        });
-    }
-    if pp.polish.color_preset != ColorLookPreset::None || pp.polish.lut_path.is_some() {
-        polish_tags.push("Grade");
-    }
-    if pp.polish.film_grain != FilmGrainPreset::Off {
-        polish_tags.push("Grain");
-    }
-    let polish_status = if polish_on {
-        if polish_tags.is_empty() {
-            "ON · Custom Tone".to_owned()
-        } else {
-            format!("ON · {}", polish_tags.join(" + "))
-        }
-    } else {
-        "OFF".to_owned()
-    };
-
-    let mut polish_body = col().w_full().gap(8.0);
-    // Debanding pills
-    let mut db_pills = Vec::new();
-    for db in DebandMode::ALL {
-        let id_db = id_base.clone();
-        db_pills.push(pill_button(
-            format!("pp-deband-{}", db.label()),
-            db.label(),
-            pp.polish.deband == db,
-            "Smooth 8-bit gradient banding in skies, shadows, and flat anime backgrounds",
+    let (polish_on, polish_status) = pp.polish_status();
+    let mut polish_body = col()
+        .w_full()
+        .gap(8.0)
+        .child(pp_pills(
+            &id_base,
+            "Debanding",
+            "Removes 8-bit gradient banding artifacts",
+            "pp-deband",
+            pp.polish.deband,
+            DebandMode::ALL.into_iter().map(|db| {
+                (
+                    db,
+                    db.id().to_owned(),
+                    db.label().to_owned(),
+                    "Smooth 8-bit gradient banding in skies, shadows, and flat anime backgrounds"
+                        .to_owned(),
+                )
+            }),
             tips,
             t,
             accent,
-            move |s| {
-                s.mutate_work_item_autosave(&id_db, |wi| {
-                    wi.tuning.post_process.polish.deband = db;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-        ));
-    }
-    polish_body = polish_body.child(pill_row(
-        "Debanding",
-        "Removes 8-bit gradient banding artifacts",
-        db_pills,
-        tips,
-        t,
-    ));
-
-    // Sharpening pills + slider
-    let mut sh_pills = Vec::new();
-    for sh in SharpenMode::ALL {
-        let id_sh = id_base.clone();
-        sh_pills.push(pill_button(
-            format!("pp-sharpen-{}", sh.label()),
-            sh.label(),
-            pp.polish.sharpen_mode == sh,
-            "CAS adds halo-free micro-contrast (best for realistic video); Unsharp enhances crisp cel edges",
+            |pp, db| pp.polish.deband = db,
+        ))
+        .child(pp_pills(
+            &id_base,
+            "Sharpening",
+            "Post-upscale adaptive sharpening",
+            "pp-sharpen",
+            pp.polish.sharpen_mode,
+            SharpenMode::ALL.into_iter().map(|sh| {
+                (
+                    sh,
+                    sh.id().to_owned(),
+                    sh.label().to_owned(),
+                    "CAS adds halo-free micro-contrast (best for realistic video); Unsharp enhances crisp cel edges".to_owned(),
+                )
+            }),
             tips,
             t,
             accent,
-            move |s| {
-                s.mutate_work_item_autosave(&id_sh, |wi| {
-                    wi.tuning.post_process.polish.sharpen_mode = sh;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
+            |pp, sh| pp.polish.sharpen_mode = sh,
         ));
-    }
-    polish_body = polish_body.child(pill_row(
-        "Sharpening",
-        "Post-upscale adaptive sharpening",
-        sh_pills,
-        tips,
-        t,
-    ));
+
     if pp.polish.sharpen_mode != SharpenMode::Off {
-        let cur_sh = pp.polish.sharpen_strength;
-        let id_sh_set = id_base.clone();
-        let id_sh_def = id_base.clone();
-        polish_body = polish_body.child(simple_slider_row(
+        polish_body = polish_body.child(pp_slider(
+            &id_base,
             "pp-sharpen-str",
             "Sharpen Amount",
             "Sharpening intensity (0.15–0.35 recommended to avoid crunchy halos)",
-            cur_sh,
+            pp.polish.sharpen_strength,
+            UNIT_STRENGTH_RANGE,
             0.05,
-            1.0,
-            0.05,
+            0.25,
             false,
-            (cur_sh - 0.25).abs() < 0.005,
-            !(0.0..=1.0).contains(&cur_sh),
-            "0.25".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.05, 1.0);
-                s.mutate_work_item_autosave(&id_sh_set, |wi| {
-                    wi.tuning.post_process.polish.sharpen_strength = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_sh_def, |wi| {
-                    wi.tuning.post_process.polish.sharpen_strength = 0.25;
-                });
-            }),
+            |pp, v| pp.polish.sharpen_strength = v,
         ));
     }
 
@@ -1263,219 +1086,112 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         })
         .collect();
     let id_col = id_base.clone();
-    polish_body = polish_body.child(simple_dropdown(
-        "pp-color-look",
-        "Color Look",
-        "Built-in film & animation color grading looks (stackable with fine sliders and custom .cube LUTs)",
-        pp.polish.color_preset.label().to_owned(),
-        color_opts,
-        s.open_dropdown.as_deref() == Some("pp-color-look"),
-        tips,
-        t,
-        accent,
-        move |s, val| {
-            let c = ColorLookPreset::from_id(&val);
-            s.mutate_work_item_autosave(&id_col, |wi| {
-                wi.tuning.post_process.polish.color_preset = c;
-                wi.tuning.post_process.preset = PostProcessPreset::Custom;
-            });
-        },
-    ));
-
-    // Tone sliders (Contrast, Saturation, Brightness, Gamma, Temperature, Vignette)
-    {
-        let cur_con = pp.polish.contrast;
-        let id_set = id_base.clone();
-        let id_def = id_base.clone();
-        polish_body = polish_body.child(simple_slider_row(
+    polish_body = polish_body
+        .child(simple_dropdown(
+            "pp-color-look",
+            "Color Look",
+            "Built-in film & animation color grading looks (stackable with fine sliders and custom .cube LUTs)",
+            pp.polish.color_preset.label().to_owned(),
+            color_opts,
+            s.open_dropdown.as_deref() == Some("pp-color-look"),
+            tips,
+            t,
+            accent,
+            move |s, val| {
+                let c = ColorLookPreset::from_id(&val);
+                mutate_pp(s, &id_col, |pp| pp.polish.color_preset = c);
+            },
+        ))
+        .child(pp_slider(
+            &id_base,
             "pp-contrast",
             "Contrast",
             "Midtone contrast multiplier (1.00 = neutral)",
-            cur_con,
-            0.5,
-            1.5,
+            pp.polish.contrast,
+            CONTRAST_RANGE,
             0.05,
+            1.0,
             false,
-            (cur_con - 1.0).abs() < 0.005,
-            !(0.5..=1.5).contains(&cur_con),
-            "1.00".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.5, 1.5);
-                s.mutate_work_item_autosave(&id_set, |wi| {
-                    wi.tuning.post_process.polish.contrast = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_def, |wi| {
-                    wi.tuning.post_process.polish.contrast = 1.0;
-                });
-            }),
-        ));
-
-        let cur_sat = pp.polish.saturation;
-        let id_set = id_base.clone();
-        let id_def = id_base.clone();
-        polish_body = polish_body.child(simple_slider_row(
+            |pp, v| pp.polish.contrast = v,
+        ))
+        .child(pp_slider(
+            &id_base,
             "pp-saturation",
             "Saturation",
             "Color vibrancy multiplier (0.00 = B&W, 1.00 = neutral, 1.15–1.30 = vivid)",
-            cur_sat,
-            0.0,
-            2.0,
+            pp.polish.saturation,
+            SATURATION_RANGE,
             0.05,
+            1.0,
             false,
-            (cur_sat - 1.0).abs() < 0.005,
-            !(0.0..=2.0).contains(&cur_sat),
-            "1.00".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.0, 2.0);
-                s.mutate_work_item_autosave(&id_set, |wi| {
-                    wi.tuning.post_process.polish.saturation = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_def, |wi| {
-                    wi.tuning.post_process.polish.saturation = 1.0;
-                });
-            }),
-        ));
-
-        let cur_bri = pp.polish.brightness;
-        let id_set = id_base.clone();
-        let id_def = id_base.clone();
-        polish_body = polish_body.child(simple_slider_row(
+            |pp, v| pp.polish.saturation = v,
+        ))
+        .child(pp_slider(
+            &id_base,
             "pp-brightness",
             "Exposure",
-            "Brightness / exposure lift (-0.30 darker to +0.30 brighter, 0.00 neutral)",
-            cur_bri,
-            -0.3,
-            0.3,
+            "Brightness / exposure lift (-0.50 darker to +0.50 brighter, 0.00 neutral)",
+            pp.polish.brightness,
+            BRIGHTNESS_RANGE,
             0.02,
+            0.0,
             false,
-            cur_bri.abs() < 0.005,
-            !(-0.5..=0.5).contains(&cur_bri),
-            "0.00".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 50.0).round() / 50.0).clamp(-0.3, 0.3);
-                s.mutate_work_item_autosave(&id_set, |wi| {
-                    wi.tuning.post_process.polish.brightness = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_def, |wi| {
-                    wi.tuning.post_process.polish.brightness = 0.0;
-                });
-            }),
-        ));
-
-        let cur_gam = pp.polish.gamma;
-        let id_set = id_base.clone();
-        let id_def = id_base.clone();
-        polish_body = polish_body.child(simple_slider_row(
+            |pp, v| pp.polish.brightness = v,
+        ))
+        .child(pp_slider(
+            &id_base,
             "pp-gamma",
             "Gamma",
             "Midtone brightness curve (1.00 = neutral, >1.0 lifts shadows)",
-            cur_gam,
-            0.5,
-            1.8,
+            pp.polish.gamma,
+            GAMMA_RANGE,
             0.05,
+            1.0,
             false,
-            (cur_gam - 1.0).abs() < 0.005,
-            !(0.5..=2.0).contains(&cur_gam),
-            "1.00".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.5, 1.8);
-                s.mutate_work_item_autosave(&id_set, |wi| {
-                    wi.tuning.post_process.polish.gamma = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_def, |wi| {
-                    wi.tuning.post_process.polish.gamma = 1.0;
-                });
-            }),
-        ));
-
-        let cur_tmp = pp.polish.temperature;
-        let id_set = id_base.clone();
-        let id_def = id_base.clone();
-        polish_body = polish_body.child(simple_slider_row(
+            |pp, v| pp.polish.gamma = v,
+        ))
+        .child(pp_slider(
+            &id_base,
             "pp-temperature",
             "Temperature",
             "Color balance shift: negative = cool blue, positive = warm golden",
-            cur_tmp,
-            -0.5,
-            0.5,
+            pp.polish.temperature,
+            TEMPERATURE_RANGE,
             0.05,
+            0.0,
             false,
-            cur_tmp.abs() < 0.005,
-            !(-1.0..=1.0).contains(&cur_tmp),
-            "0.00".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(-0.5, 0.5);
-                s.mutate_work_item_autosave(&id_set, |wi| {
-                    wi.tuning.post_process.polish.temperature = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_def, |wi| {
-                    wi.tuning.post_process.polish.temperature = 0.0;
-                });
-            }),
-        ));
-
-        let cur_vig = pp.polish.vignette;
-        let id_set = id_base.clone();
-        let id_def = id_base.clone();
-        polish_body = polish_body.child(simple_slider_row(
+            |pp, v| pp.polish.temperature = v,
+        ))
+        .child(pp_slider(
+            &id_base,
             "pp-vignette",
             "Vignette",
             "Subtle lens edge darkening (0.00 = off)",
-            cur_vig,
-            0.0,
-            1.0,
+            pp.polish.vignette,
+            UNIT_STRENGTH_RANGE,
             0.05,
+            0.0,
             false,
-            cur_vig.abs() < 0.005,
-            !(0.0..=1.0).contains(&cur_vig),
-            "0.00".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
-                s.mutate_work_item_autosave(&id_set, |wi| {
-                    wi.tuning.post_process.polish.vignette = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_def, |wi| {
-                    wi.tuning.post_process.polish.vignette = 0.0;
-                });
-            }),
+            |pp, v| pp.polish.vignette = v,
         ));
-    }
 
     // Custom 3D LUT (.cube) row
     let id_lut_browse = id_base.clone();
@@ -1486,7 +1202,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         .gap(6.0)
         .child(
             text("3D LUT (.cube)")
-                .w(108.0)
+                .w(LABEL_W)
                 .font(type_::LABEL)
                 .color(t.text),
         )
@@ -1518,7 +1234,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
                 },
             ),
             tips,
-            "Select a .cube 3D LUT file (copied into project assets/ so it bundles cleanly over LAN)",
+            "Select a .cube 3D LUT file (copied into project assets/ asynchronously so it bundles cleanly over LAN)",
         ));
     if pp.polish.lut_path.is_some() {
         lut_row = lut_row.child(tip(
@@ -1533,9 +1249,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
                 .fill(t.control_track)
                 .hover_fill(t.hover)
                 .on_press(move |s: &mut State| {
-                    s.mutate_work_item_autosave(&id_lut_clear, |wi| {
-                        wi.tuning.post_process.polish.lut_path = None;
-                    });
+                    mutate_pp(s, &id_lut_clear, |pp| pp.polish.lut_path = None);
                     s.sync_simple_edits_from_selection();
                 })
                 .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
@@ -1543,66 +1257,40 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
             "Remove the attached 3D LUT",
         ));
     }
-    polish_body = polish_body.child(lut_row);
-
-    // Film Grain pills + strength slider
-    let mut fg_pills = Vec::new();
-    for fg in FilmGrainPreset::ALL {
-        let id_fg = id_base.clone();
-        fg_pills.push(pill_button(
-            format!("pp-grain-{}", fg.label()),
-            fg.label(),
-            pp.polish.film_grain == fg,
-            "Adds subtle organic film grain AFTER upscaling & interpolation to eliminate glossy 'AI plastic' texture",
-            tips,
-            t,
-            accent,
-            move |s| {
-                s.mutate_work_item_autosave(&id_fg, |wi| {
-                    wi.tuning.post_process.polish.film_grain = fg;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-        ));
-    }
-    polish_body = polish_body.child(pill_row(
+    polish_body = polish_body.child(lut_row).child(pp_pills(
+        &id_base,
         "Film Grain",
         "Organic film texture applied as a final finishing pass",
-        fg_pills,
+        "pp-grain",
+        pp.polish.film_grain,
+        FilmGrainPreset::ALL.into_iter().map(|fg| {
+            (
+                fg,
+                fg.id().to_owned(),
+                fg.label().to_owned(),
+                "Adds subtle organic film grain AFTER upscaling & interpolation to eliminate glossy 'AI plastic' texture".to_owned(),
+            )
+        }),
         tips,
         t,
+        accent,
+        |pp, fg| pp.polish.film_grain = fg,
     ));
     if pp.polish.film_grain != FilmGrainPreset::Off {
-        let cur_fg = pp.polish.film_grain_strength;
-        let id_fg_set = id_base.clone();
-        let id_fg_def = id_base.clone();
-        polish_body = polish_body.child(simple_slider_row(
+        polish_body = polish_body.child(pp_slider(
+            &id_base,
             "pp-grain-str",
             "Grain Strength",
             "Film grain visibility (0.20–0.40 is subtle and photographic)",
-            cur_fg,
+            pp.polish.film_grain_strength,
+            UNIT_STRENGTH_RANGE,
             0.05,
-            1.0,
-            0.05,
+            0.35,
             false,
-            (cur_fg - 0.35).abs() < 0.005,
-            !(0.0..=1.0).contains(&cur_fg),
-            "0.35".to_owned(),
             tips,
             t,
             accent,
-            move |s, v| {
-                let snapped = ((v * 20.0).round() / 20.0).clamp(0.05, 1.0);
-                s.mutate_work_item_autosave(&id_fg_set, |wi| {
-                    wi.tuning.post_process.polish.film_grain_strength = snapped;
-                    wi.tuning.post_process.preset = PostProcessPreset::Custom;
-                });
-            },
-            Some(move |s: &mut State| {
-                s.mutate_work_item_autosave(&id_fg_def, |wi| {
-                    wi.tuning.post_process.polish.film_grain_strength = 0.35;
-                });
-            }),
+            |pp, v| pp.polish.film_grain_strength = v,
         ));
     }
 
@@ -1621,16 +1309,8 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
     // =========================================================================
     // STAGE 6: ENCODING & AUDIO
     // =========================================================================
-    let enc_status = format!(
-        "{} · {}",
-        pp.encoding.codec.short_label(),
-        if pp.encoding.codec.supports_crf() {
-            format!("CRF {}", pp.encoding.crf)
-        } else {
-            "422 HQ".to_owned()
-        }
-    );
-    let mut enc_body = col().w_full().gap(8.0);
+    let enc_status = pp.encoding_status();
+    let codec = pp.encoding.codec;
     let codec_opts: Vec<(String, String, String)> = VideoCodec::ALL
         .iter()
         .map(|c| {
@@ -1646,152 +1326,111 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         })
         .collect();
     let id_cod = id_base.clone();
-    enc_body = enc_body.child(simple_dropdown(
+    let mut enc_body = col().w_full().gap(8.0).child(simple_dropdown(
         "pp-codec",
         "Video Codec",
         "Output video codec & container (auto-updates output path extension to match)",
-        pp.encoding.codec.label().to_owned(),
+        codec.label().to_owned(),
         codec_opts,
         s.open_dropdown.as_deref() == Some("pp-codec"),
         tips,
         t,
         accent,
         move |s, val| {
-            let codec = VideoCodec::from_id(&val);
-            s.mutate_work_item_autosave(&id_cod, |wi| {
-                wi.tuning.post_process.encoding.codec = codec;
-                if !codec.supports_10bit() {
-                    wi.tuning.post_process.encoding.bit_depth_10bit = false;
-                }
-                wi.output_path = sync_video_output_extension(&wi.output_path, codec);
+            let next_codec = VideoCodec::from_id(&val);
+            mutate_pp(s, &id_cod, |pp| {
+                pp.encoding.codec = next_codec;
             });
-            s.sync_simple_edits_from_selection();
         },
     ));
 
-    if pp.encoding.codec.supports_crf() {
-        let mut q_pills = Vec::new();
-        for q in VideoQualityPreset::ALL {
-            let id_q = id_base.clone();
-            q_pills.push(pill_button(
-                format!("pp-qual-{}", q.label()),
-                q.label(),
-                pp.encoding.quality == q,
-                "Constant Rate Factor quality preset (lower CRF = higher fidelity & larger file)",
-                tips,
-                t,
-                accent,
-                move |s| {
-                    s.mutate_work_item_autosave(&id_q, |wi| {
-                        wi.tuning.post_process.encoding.quality = q;
-                        if q != VideoQualityPreset::Custom {
-                            wi.tuning.post_process.encoding.crf = q.default_crf();
-                        }
-                    });
-                },
-            ));
-        }
-        enc_body = enc_body.child(pill_row(
+    if codec.supports_crf() {
+        enc_body = enc_body.child(pp_pills(
+            &id_base,
             "Quality",
-            "Output compression quality preset",
-            q_pills,
+            "Output compression quality preset (per-codec CRF scale)",
+            "pp-qual",
+            pp.encoding.quality,
+            VideoQualityPreset::ALL.into_iter().map(|q| {
+                (
+                    q,
+                    q.id().to_owned(),
+                    q.label_for(codec),
+                    "Constant Rate Factor quality preset (lower CRF = higher fidelity & larger file)".to_owned(),
+                )
+            }),
             tips,
             t,
+            accent,
+            |pp, q| {
+                pp.encoding.quality = q;
+                if q != VideoQualityPreset::Custom {
+                    pp.encoding.crf = q.default_crf_for(pp.encoding.codec);
+                }
+            },
         ));
 
         if pp.encoding.quality == VideoQualityPreset::Custom {
-            let cur_crf = pp.encoding.crf;
-            let id_crf_set = id_base.clone();
-            let id_crf_def = id_base.clone();
-            enc_body = enc_body.child(simple_slider_row(
+            let (crf_min, crf_max) = codec.crf_range();
+            let def_crf = VideoQualityPreset::HighQuality.default_crf_for(codec);
+            enc_body = enc_body.child(pp_slider(
+                &id_base,
                 "pp-crf",
                 "Custom CRF",
-                "Constant Rate Factor (10 = near-lossless, 18 = high quality, 23 = compact web)",
-                cur_crf as f32,
-                10.0,
-                30.0,
+                "Constant Rate Factor (lower = higher fidelity & larger file)",
+                pp.encoding.crf as f32,
+                (crf_min as f32, crf_max as f32),
                 1.0,
+                def_crf as f32,
                 true,
-                cur_crf == 18,
-                !(10..=30).contains(&cur_crf),
-                "18".to_owned(),
                 tips,
                 t,
                 accent,
-                move |s, v| {
-                    let crf = v.round().clamp(10.0, 30.0) as u32;
-                    s.mutate_work_item_autosave(&id_crf_set, |wi| {
-                        wi.tuning.post_process.encoding.crf = crf;
-                    });
-                },
-                Some(move |s: &mut State| {
-                    s.mutate_work_item_autosave(&id_crf_def, |wi| {
-                        wi.tuning.post_process.encoding.crf = 18;
-                    });
-                }),
+                |pp, v| pp.encoding.crf = v.round() as u32,
             ));
         }
     }
 
-    if pp.encoding.codec.supports_10bit() {
-        let id_10b = id_base.clone();
-        enc_body = enc_body.child(simple_toggle_row(
+    if codec.supports_10bit() {
+        enc_body = enc_body.child(pp_toggle(
+            &id_base,
             "pp-10bit",
             "pp-10bit-knob",
             "10-bit Color Depth",
-            "Encode in 10-bit pixel format (yuv420p10le / yuv422p10le) to prevent gradient banding in archival exports",
+            "Encode in 10-bit pixel format (yuv420p10le / yuv422p10le) to preserve Stage 4 deband/color-grade precision and reduce banding",
             pp.encoding.bit_depth_10bit,
             tips,
             t,
             accent,
-            move |s| {
-                s.mutate_work_item_autosave(&id_10b, |wi| {
-                    wi.tuning.post_process.encoding.bit_depth_10bit =
-                        !wi.tuning.post_process.encoding.bit_depth_10bit;
-                });
-            },
+            |pp| pp.encoding.bit_depth_10bit = !pp.encoding.bit_depth_10bit,
         ));
     }
 
-    let id_aud_keep = id_base.clone();
-    let id_aud_strip = id_base.clone();
-    enc_body = enc_body.child(pill_row(
+    enc_body = enc_body.child(pp_pills(
+        &id_base,
         "Source Audio",
-        "Preserve source video's audio track (stream-copied at 1.0× or pitch-preserved atempo for slow-mo) or strip it. You can still toggle the Audio sub-section in the tree to layer/replace with generated Foley or music.",
-        vec![
-            pill_button(
-                "pp-audio-keep",
-                PostProcessAudioMode::KeepOriginal.label(),
-                pp.encoding.audio_mode == PostProcessAudioMode::KeepOriginal,
-                "Keep source video's original audio (time-stretched smoothly when speed != 1.0×)",
-                tips,
-                t,
-                accent,
-                move |s| {
-                    s.mutate_work_item_autosave(&id_aud_keep, |wi| {
-                        wi.tuning.post_process.encoding.audio_mode =
-                            PostProcessAudioMode::KeepOriginal;
-                    });
+        "Preserve source video's audio track (stream-copied for MP4-compatible codecs at 1.0× or pitch-preserved atempo for slow-mo) or strip it. You can still toggle the Audio sub-section in the tree to layer/replace with generated Foley or music.",
+        "pp-audio",
+        pp.encoding.audio_mode,
+        PostProcessAudioMode::ALL.into_iter().map(|mode| {
+            (
+                mode,
+                mode.id().to_owned(),
+                mode.label().to_owned(),
+                match mode {
+                    PostProcessAudioMode::KeepOriginal => {
+                        "Keep source video's original audio (time-stretched smoothly when speed != 1.0×)".to_owned()
+                    }
+                    PostProcessAudioMode::StripAudio => {
+                        "Drop source audio track and write a silent video".to_owned()
+                    }
                 },
-            ),
-            pill_button(
-                "pp-audio-strip",
-                PostProcessAudioMode::StripAudio.label(),
-                pp.encoding.audio_mode == PostProcessAudioMode::StripAudio,
-                "Drop source audio track and write a silent video",
-                tips,
-                t,
-                accent,
-                move |s| {
-                    s.mutate_work_item_autosave(&id_aud_strip, |wi| {
-                        wi.tuning.post_process.encoding.audio_mode =
-                            PostProcessAudioMode::StripAudio;
-                    });
-                },
-            ),
-        ],
+            )
+        }),
         tips,
         t,
+        accent,
+        |pp, mode| pp.encoding.audio_mode = mode,
     ));
 
     form.child(collapsible_stage_card(
@@ -1821,6 +1460,7 @@ fn input_video_card(
     let drop_f = drop_target.clone();
     let id_drop_p = item.id.clone();
     let id_drop_f = item.id.clone();
+    let id_accept = item.id.clone();
     let is_hovered = s.drag_hover_target.as_ref() == Some(&drop_target);
 
     let mut card = col()
@@ -1835,10 +1475,31 @@ fn input_video_card(
             t.card.alpha(0.45)
         })
         .border(1.0, if is_hovered { accent } else { t.card_border })
-        .accepts_payload(|_: &State, payload| {
-            payload
-                .downcast_ref::<LigmaDragItem>()
-                .is_some_and(|d| !matches!(d, LigmaDragItem::Folder { .. }))
+        .accepts_payload(move |st: &State, payload| {
+            let Some(dragged) = payload.downcast_ref::<LigmaDragItem>() else {
+                return false;
+            };
+            match dragged {
+                LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
+                    is_video_path(rel_path)
+                }
+                LigmaDragItem::WorkItem { work_item_id } => {
+                    *work_item_id != id_accept
+                        && st.active_project.as_ref().is_some_and(|h| {
+                            h.project
+                                .work_items
+                                .iter()
+                                .find(|w| w.id == *work_item_id)
+                                .is_some_and(|w| {
+                                    matches!(
+                                        w.kind,
+                                        WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat
+                                    )
+                                })
+                        })
+                }
+                LigmaDragItem::Folder { .. } => false,
+            }
         })
         .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
             if hover.phase() == PayloadHoverPhase::Leave {
@@ -1976,8 +1637,7 @@ fn input_video_card(
             w.id != item.id
                 && matches!(
                     w.kind,
-                    crate::project::WorkItemKind::VideoGenerate
-                        | crate::project::WorkItemKind::VideoConcat
+                    WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat
                 )
         })
         .map(|w| {
@@ -2004,21 +1664,17 @@ fn input_video_card(
             t,
             accent,
             move |s, up_id| {
-                if let Some(h) = s.active_project.as_mut()
-                    && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == id_up)
-                {
+                s.mutate_work_item_autosave(&id_up, |wi| {
                     let role = workspace::default_chain_role(wi);
                     let next = WorkInput::WorkItemOutput {
                         work_item_id: up_id,
                         role,
                     };
-                    if !wi.inputs.contains(&next) {
-                        wi.inputs.push(next);
-                        s.sync_json_editor_from_selection();
-                        s.mark_project_dirty();
-                        s.schedule_autosave();
-                    }
-                }
+                    wi.inputs.clear();
+                    wi.input_descriptions.clear();
+                    wi.input_description_hashes.clear();
+                    wi.inputs.push(next);
+                });
             },
         ));
     }
@@ -2055,11 +1711,12 @@ fn collapsible_stage_card(
     let expanded = s.expanded_post_process_sections.contains(section_id);
     let chevron = if expanded { "▾" } else { "▸" };
     let sec_key = section_id.to_owned();
+    let state_word = if expanded { "expanded" } else { "collapsed" };
 
     let header = tip(
         el().key(format!("pp-sec-toggle-{section_id}"))
             .role("button")
-            .label(format!("Toggle {title} section"))
+            .label(format!("{title} section ({state_word})"))
             .focusable(true)
             .cursor(Cursor::Pointer)
             .w_full()
@@ -2092,7 +1749,9 @@ fn collapsible_stage_card(
                             .truncate(),
                     )
                     .child(
-                        el().px(6.0)
+                        el().shrink()
+                            .min_w(0.0)
+                            .px(6.0)
                             .py(2.0)
                             .radius(4.0)
                             .fill(if active {
@@ -2102,8 +1761,11 @@ fn collapsible_stage_card(
                             })
                             .child(
                                 text(status_badge)
+                                    .shrink()
+                                    .min_w(0.0)
                                     .font(type_::MONO_CAPTION)
-                                    .color(if active { accent } else { t.text_secondary }),
+                                    .color(if active { accent } else { t.text_secondary })
+                                    .truncate(),
                             ),
                     ),
             ),
@@ -2157,7 +1819,7 @@ fn pill_row(
             .justify_between()
             .items_center()
             .gap(8.0)
-            .child(text(label).w(108.0).font(type_::LABEL).color(t.text))
+            .child(text(label).w(LABEL_W).font(type_::LABEL).color(t.text))
             .child(strip),
         tips,
         tooltip,
@@ -2167,6 +1829,7 @@ fn pill_row(
 #[allow(clippy::too_many_arguments)]
 fn pill_button(
     key: impl Into<String>,
+    a11y_label: impl Into<String>,
     label: impl Into<String>,
     selected: bool,
     tooltip: impl Into<String>,
@@ -2180,7 +1843,7 @@ fn pill_button(
         el().key(key.into())
             .role("radio")
             .checked(selected)
-            .label(lbl.clone())
+            .label(a11y_label.into())
             .focusable(true)
             .cursor(Cursor::Pointer)
             .px(8.0)
