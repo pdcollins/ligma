@@ -221,12 +221,16 @@ pub(super) fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
         && (s.main_split_w <= 1.0 || s.main_split_w * s.workspace_split_frac >= 460.0)
     {
         header = header.child(tip(
-            text("Autosaves · Ctrl+S")
-                .key("tuning-autosave-badge")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary),
+            text(if cfg!(target_os = "macos") {
+                "Autosaves · Cmd+S"
+            } else {
+                "Autosaves · Ctrl+S"
+            })
+            .key("tuning-autosave-badge")
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary),
             tips,
-            "Changes autosave automatically when editing or switching items. Press Ctrl+S (Cmd+S) anytime to save immediately.",
+            "Changes autosave automatically when editing or switching items. Press Cmd+S / Ctrl+S anytime to save immediately.",
         ));
     }
 
@@ -249,6 +253,8 @@ pub(super) fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
                 .fill(tok::accent(2, s.config.dark_mode).alpha(0.15))
                 .child(
                     text(err.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
                         .font(type_::MONO_CAPTION)
                         .color(tok::accent(2, s.config.dark_mode))
                         .wrap(),

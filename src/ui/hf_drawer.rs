@@ -100,6 +100,7 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
                     .child(
                         col()
                             .shrink()
+                            .min_w(0.0)
                             .gap(2.0)
                             .child(
                                 text("Waiting for browser sign-in...")
@@ -518,6 +519,10 @@ pub(crate) fn hf_drawer_content(s: &State, t: Theme, accent: Color) -> El {
         )
         .child(auth_card)
         .child(tab_bar);
+
+    if let Some(banner) = hf_download_banner(s, t, accent) {
+        drawer = drawer.child(banner);
+    }
 
     if s.hf_loras_tab {
         drawer = drawer.child(hf_loras_section(s, t, accent));
@@ -1025,18 +1030,6 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                 accent,
             ));
         section = section.child(filter_bar);
-    }
-
-    let is_downloading_lora = s.hf_download.active_repo().is_some_and(|active| {
-        s.hf_lora_search_results
-            .iter()
-            .any(|r| r.repo_id.eq_ignore_ascii_case(active))
-            || s.hf_cached_models.iter().any(|m| {
-                m.category == ModelCategory::Lora && m.repo_id.eq_ignore_ascii_case(active)
-            })
-    });
-    if !is_downloading_lora && let Some(banner) = hf_download_banner(s, t, accent) {
-        section = section.child(banner);
     }
 
     if let Some(err) = &s.hf_search_error {
@@ -2780,18 +2773,6 @@ fn hf_loras_section(s: &State, t: Theme, accent: Color) -> El {
         .child(search_row)
         .child(adapter_bar);
 
-    let is_downloading_lora = s.hf_download.active_repo().is_some_and(|active| {
-        s.hf_lora_search_results
-            .iter()
-            .any(|r| r.repo_id.eq_ignore_ascii_case(active))
-            || s.hf_cached_models.iter().any(|m| {
-                m.category == ModelCategory::Lora && m.repo_id.eq_ignore_ascii_case(active)
-            })
-    });
-    if is_downloading_lora && let Some(banner) = hf_download_banner(s, t, accent) {
-        section = section.child(banner);
-    }
-
     if let Some(err) = &s.hf_lora_search_error {
         section = section.child(
             text(err.clone())
@@ -3099,13 +3080,63 @@ fn hf_loras_section(s: &State, t: Theme, accent: Color) -> El {
                 .w_full()
                 .justify_between()
                 .items_center()
+                .gap(8.0)
                 .child(text("Downloaded LoRAs").font(type_::LABEL).color(t.text))
                 .child(
-                    text(cached_loras.len().to_string())
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary),
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(cached_loras.len().to_string())
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        )
+                        .child(if s.hf_cache_scanning {
+                            el().key("hf-lora-cache-refresh")
+                                .role("button")
+                                .label("Scanning Hugging Face cache")
+                                .aria_disabled(true)
+                                .w(74.0)
+                                .h(24.0)
+                                .radius(radius::SM)
+                                .center()
+                                .fill(t.card)
+                                .border(1.0, t.card_border)
+                                .opacity(0.7)
+                                .child(
+                                    text("Syncing...")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                )
+                        } else {
+                            tip(
+                                secondary_button(
+                                    "hf-lora-cache-refresh",
+                                    "Refresh",
+                                    t,
+                                    accent,
+                                    |s: &mut State| s.spawn_scan_hf_cache(),
+                                )
+                                .w(74.0)
+                                .h(24.0),
+                                tips,
+                                "Rescan the local Hugging Face hub cache for downloaded LoRAs",
+                            )
+                        }),
                 ),
         );
+    if let Some((srv, _)) = s.selected_remote_server() {
+        lora_card = lora_card.child(
+            text(format!(
+                "Showing local cache. Remote server {} cache is synced automatically when connected.",
+                srv.display_name()
+            ))
+            .key("hf-lora-remote-cache-note")
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary)
+            .wrap(),
+        );
+    }
 
     if cached_loras.is_empty() {
         lora_card = lora_card.child(
@@ -3269,7 +3300,7 @@ fn hf_loras_section(s: &State, t: Theme, accent: Color) -> El {
                         .radius(3.0)
                         .fill(t.control_track)
                         .child(
-                            text("Not supported")
+                            text("Unsupported")
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text_secondary),
                         ),

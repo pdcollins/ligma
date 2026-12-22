@@ -524,12 +524,12 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                     })
                     .child(
                         text(if c == 8192 {
-                            "8192 (Rec)".to_owned()
+                            "8K (rec)".to_owned()
                         } else {
-                            c.to_string()
+                            format!("{}K", c / 1024)
                         })
                         .font(type_::MONO_CAPTION)
-                        .color(if active { Color::WHITE } else { t.text }),
+                        .color(if active { t.knob } else { t.text }),
                     ),
             );
         }
@@ -598,7 +598,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                         }
                     })
                     .child(text(label).font(type_::MONO_CAPTION).color(if active {
-                        Color::WHITE
+                        t.knob
                     } else {
                         t.text
                     })),
@@ -847,7 +847,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                         }
                     })
                     .child(text(label).font(type_::MONO_CAPTION).color(if active {
-                        Color::WHITE
+                        t.knob
                     } else {
                         t.text
                     })),
@@ -879,7 +879,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                         }
                     })
                     .child(text(label).font(type_::MONO_CAPTION).color(if active {
-                        Color::WHITE
+                        t.knob
                     } else {
                         t.text
                     })),
@@ -916,7 +916,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                         }
                     })
                     .child(text(label).font(type_::MONO_CAPTION).color(if active {
-                        Color::WHITE
+                        t.knob
                     } else {
                         t.text
                     })),

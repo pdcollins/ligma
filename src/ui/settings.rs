@@ -7,7 +7,7 @@ use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, hairline, row, text, text
 use crate::config::{QueueBehavior, RestoreBehavior};
 use crate::ui::widgets::{
     field_input, mode_segmented_toggle, primary_button, secondary_button, secondary_button_tx,
-    section_header_with_help, simple_field_row, simple_toggle_row, tip, toggle_switch,
+    section_header_with_help, simple_field_row, simple_toggle_row, tip,
 };
 use crate::workspace::ConfigEditMode;
 use crate::{RemoteServerState, State};
@@ -60,6 +60,8 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                 .fill(danger.alpha(0.15))
                 .child(
                     text(err.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
                         .font(type_::MONO_CAPTION)
                         .color(danger)
                         .wrap(),
@@ -145,27 +147,45 @@ pub(crate) fn settings_drawer_content(s: &State, t: Theme, accent: Color) -> El 
                                             .color(t.text_secondary),
                                         ),
                                 )
-                                .child(toggle_switch(
-                                    "theme-switch",
-                                    "theme-knob",
-                                    "Dark mode",
-                                    s.config.dark_mode,
-                                    t,
-                                    accent,
-                                    |s: &mut State| {
-                                        s.config.dark_mode = !s.config.dark_mode;
-                                        s.settings_json_edit = rune::TextEdit::new(
-                                            serde_json::to_string_pretty(&s.config)
-                                                .unwrap_or_default(),
-                                        );
-                                        s.status_text = if s.config.dark_mode {
-                                            "Theme: Dark".to_owned()
+                                .child({
+                                    let on = s.config.dark_mode;
+                                    let knob = el()
+                                        .key("theme-knob")
+                                        .size(18.0, 18.0)
+                                        .radius(9.0)
+                                        .fill(t.knob)
+                                        .shadow(0.0, 1.0, t.shadow)
+                                        .absolute(if on { 20.0 } else { 2.0 }, 2.0);
+                                    el().key("theme-switch")
+                                        .role("switch")
+                                        .label("Dark mode")
+                                        .checked(on)
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .size(40.0, 22.0)
+                                        .radius(11.0)
+                                        .fill(if on { accent } else { t.control_off })
+                                        .hover_fill(if on {
+                                            accent.mix(Color::WHITE, 0.12)
                                         } else {
-                                            "Theme: Light".to_owned()
-                                        };
-                                        s.spawn_save_config();
-                                    },
-                                )),
+                                            t.control_off.mix(t.text, 0.12)
+                                        })
+                                        .motion(rune::tok::motion::SNAPPY)
+                                        .on_press(|s: &mut State| {
+                                            s.config.dark_mode = !s.config.dark_mode;
+                                            s.settings_json_edit = rune::TextEdit::new(
+                                                serde_json::to_string_pretty(&s.config)
+                                                    .unwrap_or_default(),
+                                            );
+                                            s.status_text = if s.config.dark_mode {
+                                                "Theme: Dark".to_owned()
+                                            } else {
+                                                "Theme: Light".to_owned()
+                                            };
+                                            s.spawn_save_config();
+                                        })
+                                        .child(knob)
+                                }),
                             tips,
                             "Switch between dark and light UI themes",
                         ),
@@ -1282,6 +1302,7 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
                 .key("deps-install-log")
                 .w_full()
                 .max_h(130.0)
+                .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .padding(8.0)
                 .radius(radius::SM)
@@ -1335,6 +1356,7 @@ fn settings_hardware_and_deps_section(s: &State, t: Theme, accent: Color) -> El 
                     .child(
                         col()
                             .shrink()
+                            .min_w(0.0)
                             .gap(1.0)
                             .child(
                                 text(dep.name.as_ref())

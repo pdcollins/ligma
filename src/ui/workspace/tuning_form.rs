@@ -159,6 +159,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                             wi.tuning.gguf_file = (!val.is_empty()).then_some(val);
                             s.sync_json_editor_from_selection();
                             s.mark_project_dirty();
+                            s.schedule_autosave();
                         }
                     },
                 ));
@@ -1138,10 +1139,16 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             );
         }
 
-        let frame_tip = if item.adapter == ModelAdapter::LtxVideo {
-            "Video frame count — LTX requires 8n+1 frames (49, 81, 97, 121, 161). For custom frame counts, use Advanced JSON."
-        } else {
-            "Video frame count — requires 4n+1 frames (e.g. 49, 61, 81, 121). For custom frame counts, use Advanced JSON."
+        let frame_tip = match item.adapter {
+            ModelAdapter::LtxVideo => {
+                "Video frame count — LTX requires 8n+1 frames (49, 81, 97, 121, 161). For custom frame counts, use Advanced JSON."
+            }
+            ModelAdapter::MiniMaxH3 => {
+                "Video frame count — MiniMax-H3 requires 17n+5 frames (124–362 @ 24 fps, 5–15 s). For custom frame counts, use Advanced JSON."
+            }
+            _ => {
+                "Video frame count — requires 4n+1 frames (e.g. 49, 61, 81, 121). For custom frame counts, use Advanced JSON."
+            }
         };
         form = form
             .child(tip(
@@ -2137,7 +2144,7 @@ fn lora_stack_section(
                             });
                         })
                         .child(text(opt_lbl).font(type_::MONO_CAPTION).color(if selected {
-                            Color::WHITE
+                            t.knob
                         } else {
                             t.text
                         })),

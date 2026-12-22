@@ -218,8 +218,8 @@ Because duration, FPS, and resolution are inferred automatically from the video,
                 heading: "Built-In Video Audio, Multi-Function Models & Replace / Mix Merging",
                 body: "• Multi-function models like `MiniMaxAI/MiniMax-H3` and `LTX-2 / 2.3 / 2.5` synthesize joint video + audio natively when `Audio` is OFF (`built-in (MiniMax-H3)` / `built-in (LTX-2)` badge), AND also appear in the **Audio** dropdown on *any* Video work item (for example, using `MiniMax-H3` `ref2va` to extract a 32 kHz stereo soundtrack conditioned on a rendered `Wan 2.2` clip).\n\
 • When `Audio` is ON, ligma merges the synthesized WAV into the final MP4 via FFmpeg:\n\
-  - **Replace Audio**: replaces any existing audio stream with the generated track.\n\
-  - **Mix with Video Audio**: blends the generated track with the video's original soundtrack (`amix`), honoring your **Track Gain (dB)** offset (`-12 dB` to `+6 dB`).",
+  - **Replace**: replaces any existing audio stream with the generated track.\n\
+  - **Mix**: blends the generated track with the video's original soundtrack (`amix`), honoring your **Track Gain (dB)** offset (`-12 dB` to `+6 dB`).",
             },
             KbSection {
                 heading: "Audio Prompt Expansion with Video Context",
@@ -395,7 +395,7 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
             KbSection {
                 heading: "Fixing 'No module named torch'",
                 body: "This error means ligma's isolated Python virtual environment (`.venv/` in a git checkout, or OS app-data `.venv` in packaged builds) hasn't been created or populated with PyTorch yet.\n\
-Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **Install Required Dependencies** (or **Check for Updates** / **Update** anytime to pull the latest compatible `diffusers`, `transformers`, `mmaudio`, `hunyuanvideo_foley`, and `tangoflux`).",
+Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **Install Required Dependencies** (or **Check** / **Update** anytime to pull the latest compatible `diffusers`, `transformers`, `mmaudio`, `hunyuanvideo_foley`, and `tangoflux`).",
             },
             KbSection {
                 heading: "How the Stack Fits Together",

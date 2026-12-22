@@ -699,6 +699,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                     .center()
                     .child(
                         col()
+                            .max_w(440.0)
                             .padding(18.0)
                             .gap(8.0)
                             .radius(radius::MD)
@@ -709,10 +710,18 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                             .drag_preview_label(format!("Audio: {fname}"))
                             .child(
                                 row()
+                                    .w_full()
                                     .items_center()
                                     .gap(8.0)
                                     .child(icon(&ICON_MUSIC, 20.0).color(accent))
-                                    .child(text(fname).font(type_::LABEL).color(t.text)),
+                                    .child(
+                                        text(fname)
+                                            .shrink()
+                                            .min_w(0.0)
+                                            .font(type_::LABEL)
+                                            .color(t.text)
+                                            .truncate(),
+                                    ),
                             )
                             .child(
                                 text(format!(
@@ -720,7 +729,8 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                     cache::format_bytes(*bytes_len)
                                 ))
                                 .font(type_::MONO_CAPTION)
-                                .color(t.text_secondary),
+                                .color(t.text_secondary)
+                                .truncate(),
                             )
                             .child(
                                 text(if let Some(err) = audio_failed_msg.as_ref() {
@@ -886,6 +896,7 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                                     .items_center()
                                     .gap(8.0)
                                     .shrink()
+                                    .min_w(0.0)
                                     .child(
                                         el().px(7.0)
                                             .py(2.0)
@@ -1069,6 +1080,9 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
     let zoom_track_w = 76.0_f32;
     let mut zoom_slider = el()
         .key("preview-zoom-slider")
+        .role("slider")
+        .label("Preview zoom level")
+        .a11y_value(format!("{:.0}%", s.preview_zoom * 100.0))
         .w(zoom_track_w)
         .h(18.0)
         .cursor(if zoom_enabled {
@@ -1626,8 +1640,8 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 .label("Run queued work items")
                 .focusable(true)
                 .cursor(Cursor::Pointer)
-                .px(10.0)
-                .py(4.0)
+                .px(12.0)
+                .py(6.0)
                 .radius(radius::SM)
                 .center()
                 .fill(accent)
@@ -1635,7 +1649,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 .press_fill(accent.mix(Color::BLACK, 0.14))
                 .motion(motion::SNAPPY)
                 .on_press(|s: &mut State| s.spawn_run_queue())
-                .child(text(label).font(type_::MONO_CAPTION).color(t.knob)),
+                .child(text(label).font(type_::LABEL).color(t.knob)),
             tips,
             tooltip,
         )
@@ -1678,9 +1692,13 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
             ));
         }
         header_actions = header_actions.child(tip(
-            secondary_button("queue-cancel-btn", "Cancel", t, accent, |s: &mut State| {
-                s.cancel_queue_run()
-            }),
+            secondary_button(
+                "queue-cancel-btn",
+                "Cancel",
+                t,
+                tok::accent(2, s.config.dark_mode),
+                |s: &mut State| s.cancel_queue_run(),
+            ),
             tips,
             "Stop active batch run(s) and free GPU memory",
         ));
@@ -2443,7 +2461,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                                 .on_press(move |s: &mut State, tx: &mut Tx| {
                                     s.export_error_report(rep_export.clone(), tx);
                                 })
-                                .child(text("Export").font(type_::MONO_CAPTION).color(accent)),
+                                .child(text("Export...").font(type_::MONO_CAPTION).color(accent)),
                             tips,
                             "Export this error report to a text file",
                         ));
@@ -2841,6 +2859,8 @@ fn media_transport_bar(
             } else {
                 "Enable playback loop"
             })
+            .role("button")
+            .checked(looping)
             .focusable(true)
             .cursor(Cursor::Pointer)
             .px(6.0)

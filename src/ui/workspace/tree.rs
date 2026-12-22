@@ -1452,7 +1452,11 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             if audio_on {
                                 "Audio generation enabled — runs after video renders and merges into the final MP4"
                             } else if item.has_builtin_video_audio() {
-                                "Using LTX-2 built-in synchronized audio — toggle on to replace or mix with a dedicated audio model"
+                                if item.adapter == ModelAdapter::MiniMaxH3 {
+                                    "Using MiniMax-H3 built-in synchronized audio — toggle on to replace or mix with a dedicated audio model"
+                                } else {
+                                    "Using LTX-2 built-in synchronized audio — toggle on to replace or mix with a dedicated audio model"
+                                }
                             } else {
                                 "Enable post-video audio generation (Foley, SFX, ambience, music, or speech) and merge into final MP4"
                             },
@@ -2457,6 +2461,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     let assets_header = row()
         .key("tree-assets-header")
         .w_full()
+        .flex_wrap()
         .justify_between()
         .items_center()
         .gap(6.0)
@@ -2585,7 +2590,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
                             s.open_add_asset_file_dialog(tx);
                         })
                         .child(
-                            text("+ Add Reference")
+                            text("+ Add Reference...")
                                 .font(type_::MONO_CAPTION)
                                 .color(accent),
                         ),
@@ -2736,6 +2741,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
     let outputs_header = row()
         .key("tree-outputs-header")
         .w_full()
+        .flex_wrap()
         .justify_between()
         .items_center()
         .gap(6.0)
@@ -4053,6 +4059,7 @@ fn tree_model_dropdown(
             .key(format!("dd-menu-{dropdown_id}"))
             .w_full()
             .max_h(180.0)
+            .min_h(0.0)
             .scroll(ScrollSpec::default())
             .padding(4.0)
             .gap(2.0)

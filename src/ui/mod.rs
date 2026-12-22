@@ -40,9 +40,11 @@ pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
     let dark = s.config.dark_mode;
     let tips = s.config.enable_tooltips;
     let t = tok::theme(dark);
-    let accent = tok::accent(0, dark);
-    let warn_color = tok::accent(3, dark);
-    let danger_color = tok::accent(2, dark);
+    let sc = crate::ui::widgets::semantic_colors(dark);
+    let accent = sc.accent;
+    let warn_color = sc.warn;
+    let danger_color = sc.danger;
+    let ok_color = sc.ok;
 
     let mut warning_pills = row().items_center().gap(6.0);
 
@@ -53,7 +55,6 @@ pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
             .iter()
             .filter(|j| j.owner.is_remote() && j.phase.is_active())
             .count();
-        let ok_color = tok::accent(4, dark);
         let pill_label = if active_remote > 0 {
             format!("LAN :{} · {} remote", srv_handle.port, active_remote)
         } else {

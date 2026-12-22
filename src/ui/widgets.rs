@@ -7,6 +7,25 @@ use rune::{
 
 use crate::{State, workspace::ConfigEditMode};
 
+/// Centralized semantic accent tokens so status/warning/danger styling stays consistent across
+/// all panels and modals.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SemanticColors {
+    pub accent: Color,
+    pub ok: Color,
+    pub warn: Color,
+    pub danger: Color,
+}
+
+pub(crate) fn semantic_colors(dark: bool) -> SemanticColors {
+    SemanticColors {
+        accent: rune::tok::accent(0, dark),
+        danger: rune::tok::accent(2, dark),
+        warn: rune::tok::accent(3, dark),
+        ok: rune::tok::accent(4, dark),
+    }
+}
+
 pub(crate) fn tip(el: El, enabled: bool, msg: impl Into<String>) -> El {
     if enabled { el.help(msg) } else { el }
 }
@@ -244,20 +263,31 @@ pub(crate) fn section_header_with_help(
     t: Theme,
     accent: Color,
 ) -> El {
+    let title_str: String = title.into();
+    let slug: String = title_str
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
     row()
         .w_full()
         .justify_between()
         .items_center()
         .gap(6.0)
         .child(
-            text(title.into())
+            text(title_str)
                 .shrink()
                 .font(type_::SECTION)
                 .color(t.text_secondary)
                 .truncate(),
         )
         .child(tip(
-            el().key(format!("kb-jump-{kb_id}"))
+            el().key(format!("kb-jump-{kb_id}-{slug}"))
                 .role("button")
                 .label(format!("Open Knowledge Base: {kb_id}"))
                 .focusable(true)
@@ -355,6 +385,7 @@ where
             .key(format!("dd-menu-{dropdown_id}"))
             .w_full()
             .max_h(180.0)
+            .min_h(0.0)
             .scroll(ScrollSpec::default())
             .padding(4.0)
             .gap(2.0)
@@ -666,40 +697,6 @@ pub(crate) fn panel_header_with_meta(title: &'static str, meta: Option<String>, 
 
 pub(crate) fn vertical_divider(color: Color) -> El {
     el().w(1.0).h_full().fill(color)
-}
-
-pub(crate) fn toggle_switch(
-    key: &'static str,
-    knob_key: &'static str,
-    label: &'static str,
-    on: bool,
-    t: Theme,
-    accent: Color,
-    on_press: fn(&mut State),
-) -> El {
-    let knob = el()
-        .key(knob_key)
-        .size(18.0, 18.0)
-        .radius(9.0)
-        .fill(t.knob)
-        .absolute(if on { 18.0 } else { 2.0 }, 2.0);
-    el().key(key)
-        .role("switch")
-        .label(label)
-        .checked(on)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .size(38.0, 22.0)
-        .radius(11.0)
-        .fill(if on { accent } else { t.control_off })
-        .hover_fill(if on {
-            accent.mix(Color::WHITE, 0.12)
-        } else {
-            t.control_off.mix(t.text, 0.12)
-        })
-        .motion(motion::SNAPPY)
-        .on_press(on_press)
-        .child(knob)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -479,6 +479,17 @@ pub(crate) fn delete_folder_confirm_modal(
                     accent,
                     |s: &mut State| s.delete_folder_confirm = None,
                 ))
+                .child(secondary_button(
+                    "delete-folder-keep-items",
+                    "Delete Folder Only",
+                    t,
+                    accent,
+                    |s: &mut State| {
+                        if let Some(c) = s.delete_folder_confirm.clone() {
+                            s.execute_delete_folder(c.section, c.folder_id, false);
+                        }
+                    },
+                ))
                 .child(primary_button(
                     "delete-folder-and-contents",
                     "Delete Folder & Contents",
@@ -487,17 +498,6 @@ pub(crate) fn delete_folder_confirm_modal(
                     |s: &mut State| {
                         if let Some(c) = s.delete_folder_confirm.clone() {
                             s.execute_delete_folder(c.section, c.folder_id, true);
-                        }
-                    },
-                ))
-                .child(primary_button(
-                    "delete-folder-keep-items",
-                    "Delete Folder Only",
-                    accent,
-                    Color::WHITE,
-                    |s: &mut State| {
-                        if let Some(c) = s.delete_folder_confirm.clone() {
-                            s.execute_delete_folder(c.section, c.folder_id, false);
                         }
                     },
                 )),
@@ -519,7 +519,7 @@ pub(crate) fn model_change_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let warn = tok::accent(1, dark);
+    let warn = tok::accent(3, dark);
     let dont_ask = confirm.dont_ask_again;
     let title = if confirm.is_audio {
         "Change Audio Model & Reset Tuning?"
@@ -778,7 +778,18 @@ pub(crate) fn context_menu_overlay(
     accent: Color,
 ) -> El {
     let menu_w = 216.0;
-    let menu_h = 264.0;
+    let est_rows: usize = match &menu.target {
+        ContextMenuTarget::WorkItem { .. } => 10,
+        ContextMenuTarget::Output { .. } => 7,
+        ContextMenuTarget::ReferenceInput { .. } => 4,
+        ContextMenuTarget::PreviewArea => 2,
+        ContextMenuTarget::Asset { .. } => 6,
+        ContextMenuTarget::Folder { .. } => 5,
+        ContextMenuTarget::SectionHeader { .. } => 3,
+        ContextMenuTarget::HfModel { .. } => 5,
+        ContextMenuTarget::ErrorReport { .. } => 3,
+    };
+    let menu_h = (est_rows as f32 * 30.0 + 18.0).clamp(64.0, 360.0);
     let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
     let top = menu.y.clamp(8.0, (s.window_size.1 - menu_h - 8.0).max(8.0));
     let danger = tok::accent(2, s.config.dark_mode);
@@ -1717,6 +1728,8 @@ pub(crate) fn clear_outputs_confirm_modal(s: &State, t: Theme, accent: Color) ->
         .child(
             row()
                 .w_full()
+                .flex_wrap()
+                .gap(8.0)
                 .justify_between()
                 .items_center()
                 .child(
@@ -1801,6 +1814,8 @@ pub(crate) fn hf_delete_confirm_modal(
         .child(
             row()
                 .w_full()
+                .flex_wrap()
+                .gap(8.0)
                 .justify_between()
                 .items_center()
                 .child(
@@ -1858,15 +1873,36 @@ pub(crate) fn hf_delete_variant_confirm_modal(
     let danger = tok::accent(2, dark);
     let req_to_delete = req.clone();
     let size_label = cache::format_bytes(req.size_bytes);
-    let remaining_variants = req.model.gguf_variants.len().saturating_sub(1);
-    let extra_note = if remaining_variants == 0 {
-        "This is the last cached quantization in this repository, so the repository folder will also be removed."
-            .to_owned()
+    let extra_note = if req.model.category == crate::hf::cache::ModelCategory::Lora
+        || req.model.lora.is_some()
+    {
+        let total_lora_files = req
+            .model
+            .lora
+            .as_ref()
+            .map(|l| l.weight_files.len())
+            .unwrap_or(0);
+        let remaining_files = total_lora_files.saturating_sub(req.files.len());
+        if remaining_files == 0 {
+            "This is the last cached weight file in this LoRA repository, so the repository folder will also be removed."
+                .to_owned()
+        } else {
+            format!(
+                "Other cached weight file(s) ({remaining_files} remaining) in {} will be kept intact.",
+                req.model.repo_id
+            )
+        }
     } else {
-        format!(
-            "Other cached quantization(s) ({remaining_variants} remaining) and Vision mmproj files in {} will be kept intact.",
-            req.model.repo_id
-        )
+        let remaining_variants = req.model.gguf_variants.len().saturating_sub(1);
+        if remaining_variants == 0 {
+            "This is the last cached quantization in this repository, so the repository folder will also be removed."
+                .to_owned()
+        } else {
+            format!(
+                "Other cached quantization(s) ({remaining_variants} remaining) and Vision mmproj files in {} will be kept intact.",
+                req.model.repo_id
+            )
+        }
     };
 
     let dialog = col()
@@ -1904,6 +1940,8 @@ pub(crate) fn hf_delete_variant_confirm_modal(
         .child(
             row()
                 .w_full()
+                .flex_wrap()
+                .gap(8.0)
                 .justify_between()
                 .items_center()
                 .child(
@@ -1965,6 +2003,7 @@ pub(crate) fn preflight_warning_modal(
     let mut list = col()
         .w_full()
         .max_h(280.0)
+        .min_h(0.0)
         .scroll(ScrollSpec::default())
         .gap(8.0);
 
@@ -1997,6 +2036,7 @@ pub(crate) fn preflight_warning_modal(
                         .child(
                             text(format!("[{}] {}", w.scope, w.title))
                                 .shrink()
+                                .min_w(0.0)
                                 .font(type_::LABEL)
                                 .color(t.text)
                                 .wrap(),
@@ -2084,7 +2124,8 @@ pub(crate) fn preflight_warning_modal(
 
     let dialog = col()
         .key("preflight-modal")
-        .w(620.0)
+        .w_full()
+        .max_w(620.0)
         .padding(18.0)
         .gap(12.0)
         .radius(radius::LG)
@@ -2118,6 +2159,8 @@ pub(crate) fn preflight_warning_modal(
         .child(
             row()
                 .w_full()
+                .flex_wrap()
+                .gap(8.0)
                 .justify_between()
                 .items_center()
                 .child(
