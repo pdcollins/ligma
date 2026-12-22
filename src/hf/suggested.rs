@@ -23,7 +23,6 @@ pub struct SuggestedModel {
     pub category: ModelCategory,
     pub summary: &'static str,
     pub size_hint: &'static str,
-    pub requires_login: bool,
 }
 
 impl SuggestedModel {
@@ -54,21 +53,18 @@ const UNSUPPORTED_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::ImageGeneration,
         summary: "SD 1.5 · lightweight 512px T2I",
         size_hint: "~4 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen3-1.7B-GGUF",
         category: ModelCategory::LocalInference,
         summary: "Qwen3 1.7B GGUF · fast CPU prompt expansion",
         size_hint: "~1.3 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "facebook/musicgen-small",
         category: ModelCategory::AudioGeneration,
         summary: "MusicGen Small · 300M lightweight music generation",
         size_hint: "~1.5 GB",
-        requires_login: false,
     },
 ];
 
@@ -78,35 +74,30 @@ const LOW_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::ImageGeneration,
         summary: "SDXL 1.0 · 1024px T2I & img2img",
         size_hint: "~6.5 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "black-forest-labs/FLUX.2-klein-4B",
         category: ModelCategory::ImageGeneration,
         summary: "FLUX.2-klein 4B · 4-step T2I & edit (offload)",
         size_hint: "~8 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen3-4B-GGUF",
         category: ModelCategory::LocalInference,
         summary: "Qwen3 4B GGUF · lightweight prompt expansion",
         size_hint: "~2.5 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "cvssp/audioldm2",
         category: ModelCategory::AudioGeneration,
         summary: "AudioLDM 2 · open SFX, ambience & audio",
         size_hint: "~3 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "facebook/musicgen-small",
         category: ModelCategory::AudioGeneration,
         summary: "MusicGen Small · fast instrumental scores",
         size_hint: "~1.5 GB",
-        requires_login: false,
     },
 ];
 
@@ -116,63 +107,54 @@ const MID_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::ImageGeneration,
         summary: "FLUX.2-klein 4B · fast 4-step T2I & edit",
         size_hint: "~8 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Tongyi-MAI/Z-Image-Turbo",
         category: ModelCategory::ImageGeneration,
         summary: "Z-Image-Turbo 6B · 8-step photoreal & text",
         size_hint: "~12 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen3-8B-GGUF",
         category: ModelCategory::LocalInference,
         summary: "Qwen3 8B GGUF · balanced prompt expansion",
         size_hint: "~5 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen2.5-VL-7B-Instruct-GGUF",
         category: ModelCategory::LocalInference,
         summary: "Qwen2.5-VL 7B GGUF · Vision I2T reference captions",
         size_hint: "~6 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Lightricks/LTX-Video",
         category: ModelCategory::VideoGeneration,
         summary: "LTX-Video 2B · fast 8n+1 T2V/I2V video",
         size_hint: "~5 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "zai-org/CogVideoX-2b",
         category: ModelCategory::VideoGeneration,
         summary: "CogVideoX 2B · consumer-GPU T2V video",
         size_hint: "~6 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "cvssp/audioldm2-large",
         category: ModelCategory::AudioGeneration,
         summary: "AudioLDM 2 Large · rich SFX, Foley & ambience",
         size_hint: "~5 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "facebook/musicgen-stereo-medium",
         category: ModelCategory::AudioGeneration,
         summary: "MusicGen Stereo Medium · 32 kHz stereo scores",
         size_hint: "~3.5 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "hkchengrex/MMAudio",
         category: ModelCategory::AudioGeneration,
         summary: "MMAudio · frame-synced Video-to-Audio Foley",
         size_hint: "~2.5 GB",
-        requires_login: false,
     },
 ];
 
@@ -182,56 +164,48 @@ const HIGH_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::ImageGeneration,
         summary: "Z-Image-Turbo 6B · 8-step photoreal & text",
         size_hint: "~12 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "black-forest-labs/FLUX.1-schnell",
         category: ModelCategory::ImageGeneration,
         summary: "FLUX.1-schnell 12B · 4-step open T2I",
         size_hint: "~24 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen3-14B-GGUF",
         category: ModelCategory::LocalInference,
         summary: "Qwen3 14B GGUF · rich prompt expansion",
         size_hint: "~9 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen2.5-VL-7B-Instruct-GGUF",
         category: ModelCategory::LocalInference,
         summary: "Qwen2.5-VL 7B GGUF · Vision I2T reference captions",
         size_hint: "~6 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
         category: ModelCategory::VideoGeneration,
         summary: "Wan 2.2 TI2V 5B · 720p T2V/I2V/FLF2V video",
         size_hint: "~11 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Lightricks/LTX-Video",
         category: ModelCategory::VideoGeneration,
         summary: "LTX-Video 2B · fast 8n+1 T2V/I2V video",
         size_hint: "~5 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "facebook/musicgen-stereo-large",
         category: ModelCategory::AudioGeneration,
         summary: "MusicGen Stereo Large · flagship 3.3B stereo music",
         size_hint: "~7 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "hkchengrex/MMAudio",
         category: ModelCategory::AudioGeneration,
         summary: "MMAudio · frame-synced Video-to-Audio Foley",
         size_hint: "~2.5 GB",
-        requires_login: false,
     },
 ];
 
@@ -241,56 +215,48 @@ const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
         category: ModelCategory::ImageGeneration,
         summary: "FLUX.1-schnell 12B · 4-step open T2I",
         size_hint: "~24 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen-Image-2512",
         category: ModelCategory::ImageGeneration,
         summary: "Qwen-Image 2512 · 20B T2I & typography",
         size_hint: "~40 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen3-32B-GGUF",
         category: ModelCategory::LocalInference,
         summary: "Qwen3 32B GGUF · flagship prompt expansion",
         size_hint: "~19 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Qwen/Qwen2.5-VL-7B-Instruct-GGUF",
         category: ModelCategory::LocalInference,
         summary: "Qwen2.5-VL 7B GGUF · Vision I2T reference captions",
         size_hint: "~6 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
         category: ModelCategory::VideoGeneration,
         summary: "Wan 2.2 TI2V 5B · 720p T2V/I2V/FLF2V video",
         size_hint: "~11 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "facebook/musicgen-stereo-large",
         category: ModelCategory::AudioGeneration,
         summary: "MusicGen Stereo Large · flagship 3.3B stereo music",
         size_hint: "~7 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "hkchengrex/MMAudio",
         category: ModelCategory::AudioGeneration,
         summary: "MMAudio · frame-synced Video-to-Audio Foley",
         size_hint: "~2.5 GB",
-        requires_login: false,
     },
     SuggestedModel {
         repo_id: "declare-lab/TangoFlux",
         category: ModelCategory::AudioGeneration,
         summary: "TangoFlux · fast 44.1 kHz rectified-flow SFX",
         size_hint: "~2.5 GB",
-        requires_login: false,
     },
 ];
 
@@ -354,11 +320,6 @@ mod tests {
                 "tier {tier:?} must include at least 1 audio model"
             );
             for m in models {
-                assert!(
-                    !m.requires_login,
-                    "suggested model `{}` must not require HF login",
-                    m.repo_id
-                );
                 assert_eq!(
                     classify_model(m.repo_id, &[]),
                     m.category,

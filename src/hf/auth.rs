@@ -560,7 +560,7 @@ pub fn generate_pkce_and_state() -> (String, String, String) {
     (verifier, challenge, state)
 }
 
-fn url_encode_component(s: &str) -> String {
+pub(crate) fn url_encode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -572,7 +572,7 @@ fn url_encode_component(s: &str) -> String {
     out
 }
 
-fn url_decode_component(s: &str) -> String {
+pub(crate) fn url_decode_component(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

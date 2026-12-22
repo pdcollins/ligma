@@ -5,6 +5,7 @@ mod execution;
 mod hf;
 mod networking;
 mod preview;
+mod queue_events;
 mod state;
 #[cfg(test)]
 mod tests;

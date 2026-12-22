@@ -1,14 +1,14 @@
 //! Strongly-typed Ideogram 4.6 JSON prompt schemas, canonical-order serialization,
 //! strict validation, and `llama-server` `response_format` JSON Schema builders.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// Compact character cap ensuring serialized JSON stays safely under `Ideogram46Pipeline`'s
 /// hard 2,048-token `max_sequence_length` (`ValueError` threshold).
 pub const MAX_IDEOGRAM_JSON_CHARS: usize = 4_500;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdeogramPhotoStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aesthetics: Option<String>,
@@ -21,7 +21,7 @@ pub struct IdeogramPhotoStyle {
     pub color_palette: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdeogramArtStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aesthetics: Option<String>,
@@ -90,7 +90,7 @@ pub struct IdeogramT2iPrompt {
     pub compositional_deconstruction: IdeogramCompositionalDeconstruction,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdeogramInstructionItem {
     #[serde(rename = "type")]
     pub kind: String,
@@ -100,7 +100,7 @@ pub struct IdeogramInstructionItem {
 /// Canonical Edit (`instruction_caption`) JSON key order (strictly no `bbox`):
 /// `high_level_instruction -> content_change_instructions -> content_that_stay_the_same
 ///  -> style_change_instructions -> style_that_stay_the_same`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdeogramEditPrompt {
     pub high_level_instruction: String,
     pub content_change_instructions: Vec<IdeogramInstructionItem>,

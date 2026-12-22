@@ -489,40 +489,12 @@ fn write_json_response<T: Serialize>(stream: &mut TcpStream, status: &str, value
     }
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 pub(crate) fn percent_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+    input
+        .split('/')
+        .map(crate::hf::auth::url_encode_component)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -530,7 +502,7 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         if let Some((k, v)) = pair.split_once('=')
             && k == key
         {
-            return Some(percent_decode(v));
+            return Some(crate::hf::auth::url_decode_component(v));
         }
     }
     None

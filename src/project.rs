@@ -4004,35 +4004,12 @@ impl Project {
     /// Collects every `.provenance/...` relative blob path currently kept alive by
     /// `output_history`, live `work_items`, or immutable `queued_items`.
     pub fn collect_live_provenance_blobs(&self) -> HashSet<String> {
-        let mut live = HashSet::new();
+        let mut live = self.collect_active_item_provenance_blobs();
         for rec in &self.output_history {
             for blob in &rec.provenance_blobs {
                 if is_preserved_input_path(&blob.blob_path) {
                     live.insert(blob.blob_path.clone());
                 }
-            }
-        }
-        let mut collect_item = |wi: &WorkItem| {
-            if let Some(pf) = &wi.prompt_file
-                && is_preserved_input_path(pf)
-            {
-                live.insert(pf.clone());
-            }
-            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
-                if let WorkInput::AssetFile { path, .. } = inp
-                    && is_preserved_input_path(path)
-                {
-                    live.insert(path.clone());
-                }
-            }
-        };
-        for wi in &self.work_items {
-            collect_item(wi);
-        }
-        for q in &self.queued_items {
-            collect_item(&q.item);
-            for up in &q.upstream_snapshots {
-                collect_item(up);
             }
         }
         live
