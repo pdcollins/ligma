@@ -16,7 +16,7 @@ use crate::network::protocol::{
 };
 use crate::project::SystemConfig;
 use crate::queue::{PlannedStep, WorkItemRunState};
-use crate::worker::{self, QueueRunEvent};
+use crate::worker::{self, QueueCancelControl, QueueRunEvent};
 use crate::workspace::ExecutionReport;
 
 // ---------------------------------------------------------------------------
@@ -31,7 +31,7 @@ struct JobRecord {
     expanded_audio_prompts: BTreeMap<String, (String, Option<String>)>,
     reports: BTreeMap<String, ExecutionReport>,
     outputs: Vec<RemoteOutputMeta>,
-    cancel: Arc<AtomicBool>,
+    control: QueueCancelControl,
     staging_dir: Option<PathBuf>,
 }
 
@@ -42,7 +42,7 @@ struct PendingJobTask {
     project_root: PathBuf,
     system: SystemConfig,
     steps: Vec<PlannedStep>,
-    cancel: Arc<AtomicBool>,
+    control: QueueCancelControl,
     local_cb: Option<LocalEventCallback>,
 }
 
@@ -277,7 +277,7 @@ impl JobCoordinator {
                     expanded_audio_prompts: BTreeMap::new(),
                     reports: BTreeMap::new(),
                     outputs: Vec::new(),
-                    cancel: Arc::clone(&cancel),
+                    control: QueueCancelControl::from_flag(Arc::clone(&cancel)),
                     staging_dir: None,
                 },
             );
@@ -326,7 +326,8 @@ impl JobCoordinator {
         F: FnMut(QueueRunEvent) + Send + 'static,
     {
         let job_id = Self::next_job_id("local");
-        let cancel = Arc::new(AtomicBool::new(false));
+        let control = QueueCancelControl::new();
+        let cancel = control.flag();
         let mut item_states = BTreeMap::new();
         for s in &steps {
             item_states.insert(s.item.id.clone(), WorkItemRunState::Queued);
@@ -360,7 +361,7 @@ impl JobCoordinator {
                     expanded_audio_prompts: BTreeMap::new(),
                     reports: BTreeMap::new(),
                     outputs: Vec::new(),
-                    cancel: Arc::clone(&cancel),
+                    control: control.clone(),
                     staging_dir: None,
                 },
             );
@@ -369,7 +370,7 @@ impl JobCoordinator {
                 project_root,
                 system,
                 steps,
-                cancel: Arc::clone(&cancel),
+                control,
                 local_cb: Some(Box::new(on_event)),
             });
             cv.notify_one();
@@ -386,7 +387,7 @@ impl JobCoordinator {
         mut spec: JobBundleSpec,
     ) -> String {
         let job_id = Self::next_job_id("remote");
-        let cancel = Arc::new(AtomicBool::new(false));
+        let control = QueueCancelControl::new();
 
         // Never trust client-supplied executable paths or extra CLI arguments on the server.
         // Always resolve the server host's own Python venv & llama-server binaries.
@@ -435,7 +436,7 @@ impl JobCoordinator {
                     expanded_audio_prompts: BTreeMap::new(),
                     reports: BTreeMap::new(),
                     outputs: Vec::new(),
-                    cancel: Arc::clone(&cancel),
+                    control: control.clone(),
                     staging_dir: Some(staging_dir.clone()),
                 },
             );
@@ -444,7 +445,7 @@ impl JobCoordinator {
                 project_root: staging_dir,
                 system: spec.system,
                 steps: spec.steps,
-                cancel,
+                control,
                 local_cb: None,
             });
             cv.notify_one();
@@ -461,7 +462,7 @@ impl JobCoordinator {
             let mut next_seq = guard.finish_seq;
             if let Some(rec) = guard.records.get_mut(job_id) {
                 found = true;
-                rec.cancel.store(true, Ordering::Relaxed);
+                rec.control.cancel_all();
                 if rec.summary.phase == JobPhase::Queued {
                     rec.summary.phase = JobPhase::Cancelled;
                     rec.summary.active_message = "Cancelled before start".to_owned();
@@ -485,6 +486,81 @@ impl JobCoordinator {
             // If still waiting in pending queue, drop it immediately and invoke its callback
             // AFTER releasing the coordinator mutex to prevent re-entrant deadlocks.
             if let Some(pos) = guard.pending.iter().position(|t| t.job_id == job_id)
+                && let Some(task) = guard.pending.remove(pos)
+            {
+                cancelled_cb = task.local_cb;
+            }
+        }
+        if let Some(mut cb) = cancelled_cb {
+            cb(QueueRunEvent::QueueCancelled);
+        }
+        if found {
+            Self::fire_notify(&self.notify);
+        }
+        found
+    }
+
+    /// Kills or skips a single item inside an active or queued job without aborting independent
+    /// remaining items in the batch. For a single-item job, delegates to `cancel_job`.
+    pub fn cancel_job_item(&self, job_id: &str, item_id: &str) -> bool {
+        let should_cancel_whole_job = {
+            let (lock, _) = &*self.inner;
+            let Ok(guard) = lock.lock() else {
+                return false;
+            };
+            let Some(rec) = guard.records.get(job_id) else {
+                return false;
+            };
+            if !rec.summary.phase.is_active() {
+                return false;
+            }
+            rec.summary.items.len() <= 1
+        };
+        if should_cancel_whole_job {
+            return self.cancel_job(job_id);
+        }
+
+        let mut found = false;
+        let mut cancelled_cb = None;
+        let (lock, _) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            let mut next_seq = guard.finish_seq;
+            let mut all_items_terminal_while_queued = false;
+            if let Some(rec) = guard.records.get_mut(job_id)
+                && rec.summary.phase.is_active()
+                && let Some(item) = rec
+                    .summary
+                    .items
+                    .iter_mut()
+                    .find(|i| i.item_id == item_id && !i.state.is_terminal())
+            {
+                found = true;
+                rec.control.cancel_item(item_id);
+                match &mut item.state {
+                    WorkItemRunState::Running { message, .. } => {
+                        *message = "Killing item...".to_owned();
+                        rec.summary.active_message = "Killing item...".to_owned();
+                    }
+                    WorkItemRunState::Queued | WorkItemRunState::Idle => {
+                        next_seq += 1;
+                        item.state = WorkItemRunState::Cancelled;
+                        item.finish_seq = next_seq;
+                        rec.item_states
+                            .insert(item_id.to_owned(), WorkItemRunState::Cancelled);
+                    }
+                    _ => {}
+                }
+                if rec.summary.phase == JobPhase::Queued
+                    && rec.summary.items.iter().all(|i| i.state.is_terminal())
+                {
+                    rec.summary.phase = JobPhase::Cancelled;
+                    rec.summary.active_message = "Cancelled before start".to_owned();
+                    all_items_terminal_while_queued = true;
+                }
+            }
+            guard.finish_seq = next_seq;
+            if all_items_terminal_while_queued
+                && let Some(pos) = guard.pending.iter().position(|t| t.job_id == job_id)
                 && let Some(task) = guard.pending.remove(pos)
             {
                 cancelled_cb = task.local_cb;
@@ -630,13 +706,13 @@ impl JobCoordinator {
                 .collect();
 
             let job_id = task.job_id.clone();
-            worker::run_queue_blocking(
+            worker::run_queue_blocking_with_control(
                 &task.project_root,
                 &task.system,
                 &task.steps,
                 hf_token.as_deref(),
                 hf_home.as_deref(),
-                &task.cancel,
+                &task.control,
                 |ev| {
                     if let Ok(mut guard) = lock.lock() {
                         let mut next_seq = guard.finish_seq;
@@ -881,6 +957,27 @@ impl JobCoordinator {
                                     rec.summary.active_step = 0;
                                     rec.summary.active_total = 0;
                                 }
+                                QueueRunEvent::ItemCancelled {
+                                    work_item_id,
+                                    message,
+                                } => {
+                                    rec.item_states
+                                        .insert(work_item_id.clone(), WorkItemRunState::Cancelled);
+                                    if let Some(item) = rec
+                                        .summary
+                                        .items
+                                        .iter_mut()
+                                        .find(|i| i.item_id == *work_item_id)
+                                        && !item.state.is_terminal()
+                                    {
+                                        next_seq += 1;
+                                        item.state = WorkItemRunState::Cancelled;
+                                        item.finish_seq = next_seq;
+                                    }
+                                    rec.summary.active_message = format!("Cancelled: {message}");
+                                    rec.summary.active_step = 0;
+                                    rec.summary.active_total = 0;
+                                }
                                 QueueRunEvent::QueueFinished { completed, failed } => {
                                     rec.summary.completed_items = *completed;
                                     rec.summary.failed_items = *failed;
@@ -936,7 +1033,7 @@ impl Drop for JobCoordinator {
         if let Ok(mut guard) = lock.lock() {
             guard.shutdown = true;
             for rec in guard.records.values() {
-                rec.cancel.store(true, Ordering::Relaxed);
+                rec.control.cancel_all();
                 if let Some(dir) = &rec.staging_dir {
                     dirs_to_clean.push(dir.clone());
                 }
@@ -1047,5 +1144,62 @@ mod tests {
 
         coord.clear_finished();
         assert!(coord.snapshot_queue().is_empty());
+    }
+
+    #[test]
+    fn coordinator_cancel_job_item_cancels_single_queued_item_without_aborting_batch() {
+        let node = Arc::new(RwLock::new(LocalNodeSnapshot::default()));
+        let coord = JobCoordinator::new(node);
+        // Hold the GPU slot with a synthetic remote LLM task so the queued multi-item job
+        // stays in `JobPhase::Queued` while we test per-item cancellation.
+        let _guard = coord
+            .begin_remote_llm_task(
+                "client".to_owned(),
+                "127.0.0.1".to_owned(),
+                "Proj".to_owned(),
+                "Hold".to_owned(),
+                "LLM",
+                "test".to_owned(),
+                "Busy...".to_owned(),
+            )
+            .expect("hold GPU slot");
+
+        let mut wi1 = crate::project::WorkItem::new_video("vid-1", "Clip 1");
+        wi1.adapter = crate::project::ModelAdapter::Mock;
+        let mut wi2 = crate::project::WorkItem::new_video("vid-2", "Clip 2");
+        wi2.adapter = crate::project::ModelAdapter::Mock;
+        let steps = crate::queue::plan_execution(
+            &[wi1, wi2],
+            &["vid-1".to_owned(), "vid-2".to_owned()],
+            true,
+        )
+        .unwrap();
+
+        let (job_id, _cancel) = coord.enqueue_local(
+            PathBuf::from("/tmp/ligma-coord-item-cancel"),
+            "Batch".to_owned(),
+            SystemConfig::default(),
+            steps,
+            |_| {},
+        );
+
+        assert!(coord.cancel_job_item(&job_id, "vid-1"));
+        let snap = coord.snapshot_queue();
+        let job = snap
+            .iter()
+            .find(|j| j.job_id == job_id)
+            .expect("job present");
+        assert_eq!(job.phase, JobPhase::Queued);
+        assert_eq!(job.items[0].state, WorkItemRunState::Cancelled);
+        assert_eq!(job.items[1].state, WorkItemRunState::Queued);
+
+        // Cancelling the final remaining item while queued cancels the entire queued job.
+        assert!(coord.cancel_job_item(&job_id, "vid-2"));
+        let snap2 = coord.snapshot_queue();
+        let job2 = snap2
+            .iter()
+            .find(|j| j.job_id == job_id)
+            .expect("job present");
+        assert_eq!(job2.phase, JobPhase::Cancelled);
     }
 }

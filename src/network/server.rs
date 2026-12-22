@@ -998,6 +998,25 @@ fn handle_http_connection(
                         );
                     }
                 }
+            } else if let Some(prefix) = rest.strip_suffix("/cancel")
+                && let Some((job_id, raw_item_id)) = prefix.split_once("/items/")
+                && head.method == "POST"
+            {
+                let item_id = decode_url_component(raw_item_id);
+                if coordinator.cancel_job_item(job_id, &item_id) {
+                    write_json_response(
+                        &mut writer_stream,
+                        "200 OK",
+                        &serde_json::json!({ "cancelled": true }),
+                    );
+                } else {
+                    let _ = write_http_response(
+                        &mut writer_stream,
+                        "404 Not Found",
+                        "text/plain",
+                        b"job or item not found",
+                    );
+                }
             } else if let Some(job_id) = rest.strip_suffix("/cancel")
                 && head.method == "POST"
             {
@@ -1051,4 +1070,24 @@ fn handle_http_connection(
             );
         }
     }
+}
+
+fn decode_url_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

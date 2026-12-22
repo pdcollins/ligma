@@ -2101,6 +2101,96 @@ impl State {
         }
     }
 
+    /// Cancels or force-kills a single item inside an active/queued batch without stopping
+    /// independent remaining items in the same batch.
+    pub(crate) fn cancel_queue_item(
+        &mut self,
+        job_id: &str,
+        item_id: &str,
+        is_client_remote: bool,
+    ) {
+        if !is_client_remote {
+            if self.job_coordinator.cancel_job_item(job_id, item_id) {
+                self.coordinator_queue = self.job_coordinator.snapshot_queue();
+                let mut cancelled_set = BTreeSet::new();
+                cancelled_set.insert(item_id.to_owned());
+                self.clear_deferred_dependents_of(&cancelled_set);
+                self.status_text = format!("Killing/cancelling item in {job_id}...");
+            }
+            return;
+        }
+
+        let Some(rj) = self
+            .active_remote_jobs
+            .iter()
+            .find(|j| j.runner_id == job_id)
+        else {
+            self.cancel_remote_job(job_id);
+            return;
+        };
+        if rj.step_ids.len() <= 1 {
+            self.cancel_remote_job(job_id);
+            return;
+        }
+        let Some(server_job_id) = rj.server_job_id.clone() else {
+            self.cancel_remote_job(job_id);
+            return;
+        };
+
+        let remote_conn = self
+            .selected_remote_server()
+            .map(|(s, _)| (s.host.clone(), s.port, s.auth_token.clone()))
+            .or_else(|| {
+                self.config
+                    .remembered_servers
+                    .first()
+                    .map(|s| (s.host.clone(), s.port, s.auth_token.clone()))
+            });
+
+        if let Some(summary) = self
+            .remote_queue
+            .iter_mut()
+            .find(|j| j.job_id == job_id && j.phase.is_active())
+            && let Some(item) = summary
+                .items
+                .iter_mut()
+                .find(|i| i.item_id == item_id && !i.state.is_terminal())
+        {
+            match &mut item.state {
+                WorkItemRunState::Running { message, .. } => {
+                    *message = "Killing item on server...".to_owned();
+                    summary.active_message = "Killing item on server...".to_owned();
+                }
+                WorkItemRunState::Queued | WorkItemRunState::Idle => {
+                    self.queue_finish_seq += 1;
+                    item.state = WorkItemRunState::Cancelled;
+                    item.finish_seq = self.queue_finish_seq;
+                }
+                _ => {}
+            }
+        }
+
+        let mut cancelled_set = BTreeSet::new();
+        cancelled_set.insert(item_id.to_owned());
+        self.clear_deferred_dependents_of(&cancelled_set);
+        self.status_text = format!("Cancelling item on remote server ({job_id})...");
+
+        if let Some((host, port, token)) = remote_conn
+            && self.waker.is_some()
+        {
+            let item_owned = item_id.to_owned();
+            let _ = rune::task::spawn("cancel-remote-job-item", move || {
+                let _ = network::cancel_remote_job_item(
+                    &host,
+                    port,
+                    token.as_deref(),
+                    &server_job_id,
+                    &item_owned,
+                );
+            });
+        }
+    }
+
     /// Cancels a single pipelined remote LAN job by its client `runner_id`.
     pub(crate) fn cancel_remote_job(&mut self, runner_id: &str) {
         let mut removed_steps = BTreeSet::new();

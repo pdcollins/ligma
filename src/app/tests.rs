@@ -6825,7 +6825,7 @@ fn project_switch_during_active_remote_job_does_not_duplicate_or_fail() {
     assert!(
         matches!(
             state.work_item_states.get("img-a"),
-            Some(WorkItemRunState::Running { .. } | WorkItemRunState::Queued)
+            Some(crate::queue::WorkItemRunState::Running { .. } | WorkItemRunState::Queued)
         ),
         "work item status badge must be restored on switching back to Project A"
     );
@@ -7110,7 +7110,9 @@ fn project_switch_preserves_local_queue_and_persists_background_item_done() {
     assert!(matches!(
         state.work_item_states.get("img-1"),
         None | Some(
-            WorkItemRunState::Idle | WorkItemRunState::Queued | WorkItemRunState::Running { .. }
+            WorkItemRunState::Idle
+                | WorkItemRunState::Queued
+                | crate::queue::WorkItemRunState::Running { .. }
         )
     ));
 
@@ -7412,4 +7414,86 @@ fn video_post_process_review_ui_section_toggles_preset_sync_lut_and_idle_poll() 
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn working_queue_renders_kill_item_and_waiting_item_cancel_controls_for_active_batch() {
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Wan Batch");
+    proj.work_items
+        .push(WorkItem::new_video("vid-1", "Wan Clip 1"));
+    proj.work_items
+        .push(WorkItem::new_video("vid-2", "Wan Clip 2"));
+
+    let mut state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/wan-batch"),
+            project: proj,
+        }),
+        queue_running: true,
+        ..State::default()
+    };
+    state
+        .coordinator_queue
+        .push(crate::network::QueuedJobSummary {
+            job_id: "local-0001".to_owned(),
+            owner: crate::network::JobOwner::Local,
+            project_name: "Wan Batch".to_owned(),
+            phase: crate::network::JobPhase::Running,
+            total_items: 2,
+            completed_items: 0,
+            failed_items: 0,
+            active_item_name: Some("Wan Clip 1".to_owned()),
+            active_message: "Wan 2.2 step 8/30".to_owned(),
+            active_step: 8,
+            active_total: 30,
+            items: vec![
+                crate::network::QueuedJobItemSummary {
+                    item_id: "vid-1".to_owned(),
+                    name: "Wan Clip 1".to_owned(),
+                    kind_badge: "VID".to_owned(),
+                    subtitle: "Wan2.2-I2V-A14B-GGUF".to_owned(),
+                    state: crate::queue::WorkItemRunState::Running {
+                        step: 8,
+                        total: 30,
+                        message: "Wan 2.2 step 8/30".to_owned(),
+                    },
+                    output_path: None,
+                    elapsed_ms: None,
+                    finish_seq: 0,
+                    dismissed: false,
+                },
+                crate::network::QueuedJobItemSummary {
+                    item_id: "vid-2".to_owned(),
+                    name: "Wan Clip 2".to_owned(),
+                    kind_badge: "VID".to_owned(),
+                    subtitle: "Wan2.2-I2V-A14B-GGUF".to_owned(),
+                    state: crate::queue::WorkItemRunState::Queued,
+                    output_path: None,
+                    elapsed_ms: None,
+                    finish_seq: 0,
+                    dismissed: false,
+                },
+            ],
+        });
+
+    let mut rt = Runtime::new(state, view, (1440.0, 900.0), env);
+    rt.frame(0.0);
+
+    // Multi-item active batch exposes Kill Item, Stop All, and per-item waiting cancel (`x`).
+    assert!(
+        rt.find("queue-active-kill-item-0").is_some(),
+        "Kill Item button must render for active multi-item batch"
+    );
+    assert!(
+        rt.find("queue-active-cancel-0").is_some(),
+        "Stop All button must render for active multi-item batch"
+    );
+    assert!(
+        rt.find("queue-submitted-item-cancel-0").is_some(),
+        "Waiting item cancel button must render for queued items inside an active batch"
+    );
 }

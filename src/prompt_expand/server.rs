@@ -294,6 +294,7 @@ pub(crate) fn spawn_llama_server(
         ),
         exit_code: None,
     })?;
+    crate::worker::raise_child_oom_score_adj(child.id(), 500);
 
     let stderr_log = Arc::new(Mutex::new(Vec::<String>::new()));
     if let Some(stderr) = child.stderr.take() {

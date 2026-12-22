@@ -827,6 +827,43 @@ pub fn run_remote_queue_blocking<F>(
     attach_remote_job_blocking(pending, project_root, cancel, on_event);
 }
 
+fn encode_url_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Requests immediate per-item cancellation/kill on a remote LAN server without aborting
+/// independent remaining items in the same batch.
+pub fn cancel_remote_job_item(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+    job_id: &str,
+    item_id: &str,
+) -> Result<bool, String> {
+    let host_port = format_host_port_for_url(host, port);
+    let encoded_item = encode_url_component(item_id);
+    let url = format!("http://{host_port}/api/v1/jobs/{job_id}/items/{encoded_item}/cancel");
+    let agent = short_http_agent(10);
+    let req = apply_bearer_auth(agent.post(&url), auth_token);
+    let resp = req.send_empty().map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        Ok(true)
+    } else if status == 404 {
+        Ok(false)
+    } else {
+        Err(format!("Server returned HTTP {status}"))
+    }
+}
+
 /// Attaches to an already-submitted remote LAN job (either right after submission or after
 /// re-opening a project / recovering from a disconnect), streams live progress and reports,
 /// downloads completed outputs with HTTP Range resume, and only cleans up the server job
@@ -856,6 +893,7 @@ pub fn attach_remote_job_blocking<F>(
     let mut emitted_expanded: BTreeSet<String> = BTreeSet::new();
     let mut emitted_audio_expanded: BTreeSet<String> = BTreeSet::new();
     let mut emitted_failed: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_cancelled: BTreeSet<String> = BTreeSet::new();
     let mut downloaded_outputs: BTreeSet<String> =
         pending.downloaded_keys.iter().cloned().collect();
     let mut completed_step_ids: BTreeSet<String> = pending
@@ -1080,25 +1118,36 @@ pub fn attach_remote_job_blocking<F>(
         for (id, st) in &status.item_states {
             if last_states.get(id) != Some(st) {
                 last_states.insert(id.clone(), st.clone());
-                if let WorkItemRunState::Running {
-                    step,
-                    total,
-                    message,
-                } = st
-                {
-                    if *total > 0 {
-                        on_event(QueueRunEvent::ItemProgress {
+                match st {
+                    WorkItemRunState::Running {
+                        step,
+                        total,
+                        message,
+                    } => {
+                        if *total > 0 {
+                            on_event(QueueRunEvent::ItemProgress {
+                                work_item_id: id.clone(),
+                                step: *step,
+                                total: *total,
+                                message: message.clone(),
+                            });
+                        } else {
+                            on_event(QueueRunEvent::ItemStatus {
+                                work_item_id: id.clone(),
+                                message: format!("[{server_display_name}] {message}"),
+                            });
+                        }
+                    }
+                    WorkItemRunState::Cancelled
+                        if status.summary.phase != JobPhase::Cancelled
+                            && emitted_cancelled.insert(id.clone()) =>
+                    {
+                        on_event(QueueRunEvent::ItemCancelled {
                             work_item_id: id.clone(),
-                            step: *step,
-                            total: *total,
-                            message: message.clone(),
-                        });
-                    } else {
-                        on_event(QueueRunEvent::ItemStatus {
-                            work_item_id: id.clone(),
-                            message: format!("[{server_display_name}] {message}"),
+                            message: "Cancelled on server".to_owned(),
                         });
                     }
+                    _ => {}
                 }
             }
         }

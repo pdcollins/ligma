@@ -19,6 +19,134 @@ use crate::prompt_expand::{self, ExpansionEvent, VisionDescribeEvent};
 use crate::queue::{PlannedStep, ResolvedInput};
 use crate::workspace::ExecutionReport;
 
+/// Shared cancellation handle supporting both whole-batch cancellation and targeted
+/// per-item kill/skip inside an active batch.
+#[derive(Clone, Debug, Default)]
+pub struct QueueCancelControl {
+    cancel_all: Arc<AtomicBool>,
+    cancelled_items: Arc<Mutex<HashSet<String>>>,
+}
+
+impl QueueCancelControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_flag(cancel_all: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel_all,
+            cancelled_items: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_all)
+    }
+
+    pub fn cancel_all(&self) {
+        self.cancel_all.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_all_cancelled(&self) -> bool {
+        self.cancel_all.load(Ordering::Relaxed)
+    }
+
+    pub fn cancel_item(&self, item_id: &str) {
+        if let Ok(mut guard) = self.cancelled_items.lock() {
+            guard.insert(item_id.to_owned());
+        }
+    }
+
+    pub fn is_item_cancelled(&self, item_id: &str) -> bool {
+        self.cancelled_items
+            .lock()
+            .map(|guard| guard.contains(item_id))
+            .unwrap_or(false)
+    }
+}
+
+/// Raises a child process's Linux `oom_score_adj` (unprivileged when raising above the parent's
+/// score) so if the kernel OOM killer fires, it always sacrifices only the heavy Python/LLM
+/// worker subprocess rather than terminating the parent `ligma` desktop application.
+pub(crate) fn raise_child_oom_score_adj(pid: u32, score: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        let clamped = score.clamp(0, 1000);
+        let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), format!("{clamped}\n"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, score);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostRamSample {
+    total_mb: u64,
+    available_mb: u64,
+    worker_rss_mb: u64,
+}
+
+/// Parses `MemTotal` and `MemAvailable` (in MiB) from Linux `/proc/meminfo` contents.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_meminfo_mb(contents: &str) -> Option<(u64, u64)> {
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+        if total_kb.is_some() && avail_kb.is_some() {
+            break;
+        }
+    }
+    Some((total_kb? / 1024, avail_kb? / 1024))
+}
+
+/// Parses `VmRSS` (in MiB) from Linux `/proc/<pid>/status` contents.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_status_rss_mb(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+/// Returns true when host available RAM has dropped below a critical safety floor (4% of total
+/// RAM, clamped to `[768 MiB, 2048 MiB]`) while the worker itself holds significant RSS (>= 1 GiB).
+fn is_ram_critically_low(sample: HostRamSample) -> bool {
+    if sample.total_mb == 0 || sample.worker_rss_mb < 1024 {
+        return false;
+    }
+    let floor_mb = (sample.total_mb / 25).clamp(768, 2048);
+    sample.available_mb < floor_mb
+}
+
+fn sample_host_and_worker_ram(worker_pid: u32) -> Option<HostRamSample> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let (total_mb, available_mb) = parse_proc_meminfo_mb(&meminfo)?;
+        let status = std::fs::read_to_string(format!("/proc/{worker_pid}/status")).ok()?;
+        let worker_rss_mb = parse_proc_status_rss_mb(&status)?;
+        Some(HostRamSample {
+            total_mb,
+            available_mb,
+            worker_rss_mb,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = worker_pid;
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueueRunEvent {
     /// Emitted by LAN clients as soon as `POST /api/v1/jobs` succeeds and returns the
@@ -75,6 +203,10 @@ pub enum QueueRunEvent {
         work_item_id: String,
         message: String,
         report: ExecutionReport,
+    },
+    ItemCancelled {
+        work_item_id: String,
+        message: String,
     },
     QueueFinished {
         completed: usize,
@@ -252,6 +384,7 @@ impl ManagedWorker {
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn `{python_bin}`: {err}"))?;
+        raise_child_oom_score_adj(child.id(), 500);
 
         let stdin = child
             .stdin
@@ -381,6 +514,7 @@ impl Drop for ManagedWorker {
 ///    FFmpeg muxing when `item.audio.enabled` is true). If an item fails or the Python worker
 ///    crashes, records a detailed `ExecutionReport`, skips only downstream dependents of failed
 ///    items, automatically respawns a fresh worker if needed, and continues independent items.
+#[cfg(test)]
 pub fn run_queue_blocking<F>(
     project_root: &Path,
     system: &SystemConfig,
@@ -388,10 +522,34 @@ pub fn run_queue_blocking<F>(
     hf_token: Option<&str>,
     hf_home: Option<&Path>,
     cancel: &Arc<AtomicBool>,
+    on_event: F,
+) where
+    F: FnMut(QueueRunEvent),
+{
+    let control = QueueCancelControl::from_flag(Arc::clone(cancel));
+    run_queue_blocking_with_control(
+        project_root,
+        system,
+        steps,
+        hf_token,
+        hf_home,
+        &control,
+        on_event,
+    );
+}
+
+pub fn run_queue_blocking_with_control<F>(
+    project_root: &Path,
+    system: &SystemConfig,
+    steps: &[PlannedStep],
+    hf_token: Option<&str>,
+    hf_home: Option<&Path>,
+    control: &QueueCancelControl,
     mut on_event: F,
 ) where
     F: FnMut(QueueRunEvent),
 {
+    let cancel = &control.flag();
     let mut working_steps: Vec<PlannedStep> = steps.to_vec();
     for step in &mut working_steps {
         // Preserve persisted `adapter` (including `detected_adapter` from `model_index.json`
@@ -405,6 +563,7 @@ pub fn run_queue_blocking<F>(
         }
     }
     let mut failed_ids: HashSet<String> = HashSet::new();
+    let mut cancelled_ids: HashSet<String> = HashSet::new();
     let mut completed = 0usize;
     let mut failed = 0usize;
     let mut cancelled = false;
@@ -597,14 +756,45 @@ pub fn run_queue_blocking<F>(
     let mut produced_prov_sources: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
 
     for (idx, step) in working_steps.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
+        if control.is_all_cancelled() {
             cancelled = true;
             break;
         }
 
         let item_id = step.item.id.clone();
-        if failed_ids.contains(&item_id) {
-            // Already failed during Phase 1 prompt expansion.
+        if failed_ids.contains(&item_id) || cancelled_ids.contains(&item_id) {
+            // Already failed during Phase 1 prompt expansion or cancelled earlier.
+            continue;
+        }
+
+        if control.is_item_cancelled(&item_id) {
+            cancelled_ids.insert(item_id.clone());
+            on_event(QueueRunEvent::ItemCancelled {
+                work_item_id: item_id,
+                message: "Cancelled before start".to_owned(),
+            });
+            continue;
+        }
+
+        // Check if any upstream work item dependency (primary or audio) was cancelled.
+        if let Some(cancelled_dep) = step
+            .resolved_inputs
+            .iter()
+            .chain(step.audio_resolved_inputs.iter())
+            .find_map(|inp| {
+                inp.from_work_item
+                    .as_ref()
+                    .filter(|dep| cancelled_ids.contains(*dep))
+                    .cloned()
+            })
+        {
+            cancelled_ids.insert(item_id.clone());
+            on_event(QueueRunEvent::ItemCancelled {
+                work_item_id: item_id,
+                message: format!(
+                    "Skipped because upstream work item `{cancelled_dep}` was cancelled"
+                ),
+            });
             continue;
         }
 
@@ -888,6 +1078,8 @@ pub fn run_queue_blocking<F>(
         let mut worker_crashed = false;
         let mut last_stderr_emit = Instant::now() - Duration::from_secs(1);
         let mut last_stderr_msg = String::new();
+        let mut last_ram_check = Instant::now();
+        let mut low_ram_streak: u32 = 0;
         // Discard any stale stderr progress lines left over from a previous item.
         while w.stderr_status_rx.try_recv().is_ok() {}
 
@@ -908,7 +1100,7 @@ pub fn run_queue_blocking<F>(
                 });
             }
 
-            if cancel.load(Ordering::Relaxed) {
+            if control.is_all_cancelled() {
                 if cancel_sent_at.is_none() {
                     cancel_sent_at = Some(Instant::now());
                     if let Some(sin) = w.stdin.as_mut() {
@@ -925,15 +1117,76 @@ pub fn run_queue_blocking<F>(
                     worker_crashed = true;
                     break;
                 }
+            } else if control.is_item_cancelled(&item_id) {
+                // Targeted per-item kill: terminate the worker child immediately so RAM/VRAM
+                // is reclaimed without waiting on heavy kernels/model loads, then respawn a
+                // clean worker for the remaining independent items in the batch.
+                w.kill_now();
+                worker_crashed = true;
+                cancelled_ids.insert(item_id.clone());
+                on_event(QueueRunEvent::ItemCancelled {
+                    work_item_id: item_id.clone(),
+                    message: "Killed by user".to_owned(),
+                });
+                break;
+            } else if last_ram_check.elapsed() >= Duration::from_millis(500) {
+                last_ram_check = Instant::now();
+                if let Some(sample) = sample_host_and_worker_ram(w.child.id()) {
+                    if is_ram_critically_low(sample) {
+                        low_ram_streak += 1;
+                        if low_ram_streak >= 2 {
+                            w.kill_now();
+                            worker_crashed = true;
+                            failed += 1;
+                            failed_ids.insert(item_id.clone());
+                            let summary = format!(
+                                "Aborted to prevent system OOM ({} MiB RAM left; worker RSS {} MiB)",
+                                sample.available_mb, sample.worker_rss_mb
+                            );
+                            let details = format!(
+                                "System RAM watchdog terminated the Python worker before the OS OOM killer could terminate ligma.\n\
+                                 Host RAM total: {} MiB\n\
+                                 Host RAM available: {} MiB\n\
+                                 Worker RSS: {} MiB\n\
+                                 Try lowering resolution/frame count, choosing a smaller GGUF quant, disabling CUDA stream prefetch, or disabling pipeline reuse.",
+                                sample.total_mb, sample.available_mb, sample.worker_rss_mb
+                            );
+                            on_event(QueueRunEvent::ItemFailed {
+                                work_item_id: item_id.clone(),
+                                message: summary.clone(),
+                                report: ExecutionReport {
+                                    work_item_id: item_id.clone(),
+                                    work_item_name: step.item.name.clone(),
+                                    stage: "System RAM Watchdog".to_owned(),
+                                    summary,
+                                    details,
+                                    exit_code: Some(137),
+                                },
+                            });
+                            break;
+                        }
+                    } else {
+                        low_ram_streak = 0;
+                    }
+                }
             }
 
             let raw = match w.stdout_rx.recv_timeout(Duration::from_millis(80)) {
                 Ok(line) => line,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    if cancel.load(Ordering::Relaxed) {
+                    if control.is_all_cancelled() {
                         cancelled = true;
                         worker_crashed = true;
+                        break;
+                    }
+                    if control.is_item_cancelled(&item_id) {
+                        worker_crashed = true;
+                        cancelled_ids.insert(item_id.clone());
+                        on_event(QueueRunEvent::ItemCancelled {
+                            work_item_id: item_id.clone(),
+                            message: "Killed by user".to_owned(),
+                        });
                         break;
                     }
                     // Wait for child exit & stderr reader EOF so crash output is never truncated.
@@ -1598,5 +1851,193 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proc_ram_parsers_and_critical_low_ram_watchdog_thresholds() {
+        let meminfo = "\
+MemTotal:       32768000 kB\n\
+MemFree:          250000 kB\n\
+MemAvailable:    1000000 kB\n";
+        assert_eq!(parse_proc_meminfo_mb(meminfo), Some((32_000, 976)));
+
+        let status = "\
+Name:\tpython\n\
+VmSize:\t30000000 kB\n\
+VmRSS:\t24576000 kB\n";
+        assert_eq!(parse_proc_status_rss_mb(status), Some(24_000));
+
+        // 32 GiB RAM -> 4% floor = 1280 MiB. 976 MiB available + 24 GiB worker RSS -> triggers!
+        assert!(is_ram_critically_low(HostRamSample {
+            total_mb: 32_000,
+            available_mb: 976,
+            worker_rss_mb: 24_000,
+        }));
+        // Plenty of RAM available -> does not trigger.
+        assert!(!is_ram_critically_low(HostRamSample {
+            total_mb: 32_000,
+            available_mb: 4_000,
+            worker_rss_mb: 24_000,
+        }));
+        // Tiny worker (< 1 GiB RSS) -> never triggers even if another app consumed RAM.
+        assert!(!is_ram_critically_low(HostRamSample {
+            total_mb: 32_000,
+            available_mb: 500,
+            worker_rss_mb: 256,
+        }));
+    }
+
+    #[test]
+    fn cancel_single_item_skips_dependents_and_continues_remaining_batch() {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ligma-worker-item-cancel-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut handle = Project::create(&dir, "Per-Item Cancel Test").unwrap();
+        handle.project.system.python_bin = "python3".to_owned();
+        handle.project.system.skip_existing_outputs = false;
+
+        let mut wi_skip = WorkItem::new_image("wi-skip", "Skipped Root");
+        wi_skip.adapter = ModelAdapter::Mock;
+        wi_skip.model_id = "mock/flux2".to_owned();
+        wi_skip.output_path = "outputs/skip.png".to_owned();
+
+        let mut wi_dep = WorkItem::new_image("wi-dep", "Dependent of Skipped");
+        wi_dep.adapter = ModelAdapter::Mock;
+        wi_dep.model_id = "mock/flux2".to_owned();
+        wi_dep.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "wi-skip".to_owned(),
+            role: InputRole::Reference,
+        });
+        wi_dep.output_path = "outputs/dep.png".to_owned();
+
+        let mut wi_keep = WorkItem::new_image("wi-keep", "Independent Survivor");
+        wi_keep.adapter = ModelAdapter::Mock;
+        wi_keep.model_id = "mock/flux2".to_owned();
+        wi_keep.tuning.steps = 2;
+        wi_keep.tuning.width = 32;
+        wi_keep.tuning.height = 32;
+        wi_keep.output_path = "outputs/keep.png".to_owned();
+
+        let items = vec![wi_skip, wi_dep, wi_keep];
+        let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+        let steps = plan_execution(&items, &ids, true).unwrap();
+
+        let control = QueueCancelControl::new();
+        control.cancel_item("wi-skip");
+
+        let mut events = Vec::new();
+        run_queue_blocking_with_control(
+            &dir,
+            &handle.project.system,
+            &steps,
+            None,
+            None,
+            &control,
+            |ev| events.push(ev),
+        );
+
+        assert!(!dir.join("outputs/skip.png").exists());
+        assert!(!dir.join("outputs/dep.png").exists());
+        assert!(dir.join("outputs/keep.png").is_file());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            QueueRunEvent::ItemCancelled { work_item_id, .. } if work_item_id == "wi-skip"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            QueueRunEvent::ItemCancelled { work_item_id, .. } if work_item_id == "wi-dep"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            QueueRunEvent::QueueFinished {
+                completed: 1,
+                failed: 0
+            }
+        )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kill_inflight_item_terminates_worker_and_completes_next_item() {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ligma-worker-inflight-kill-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut handle = Project::create(&dir, "In-Flight Kill Test").unwrap();
+        handle.project.system.python_bin = "python3".to_owned();
+        handle.project.system.skip_existing_outputs = false;
+
+        let mut wi_slow = WorkItem::new_image("wi-slow", "Slow Item");
+        wi_slow.adapter = ModelAdapter::Mock;
+        wi_slow.model_id = "mock/flux2".to_owned();
+        wi_slow.tuning.steps = 8;
+        wi_slow
+            .tuning
+            .extra
+            .insert("mock_step_delay_ms".to_owned(), serde_json::json!(250));
+        wi_slow.tuning.width = 32;
+        wi_slow.tuning.height = 32;
+        wi_slow.output_path = "outputs/slow.png".to_owned();
+
+        let mut wi_next = WorkItem::new_image("wi-next", "Next Healthy Item");
+        wi_next.adapter = ModelAdapter::Mock;
+        wi_next.model_id = "mock/flux2".to_owned();
+        wi_next.tuning.steps = 2;
+        wi_next.tuning.width = 32;
+        wi_next.tuning.height = 32;
+        wi_next.output_path = "outputs/next.png".to_owned();
+
+        let items = vec![wi_slow, wi_next];
+        let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+        let steps = plan_execution(&items, &ids, true).unwrap();
+
+        let control = QueueCancelControl::new();
+        let control_cb = control.clone();
+        let mut killed = false;
+        let mut events = Vec::new();
+        run_queue_blocking_with_control(
+            &dir,
+            &handle.project.system,
+            &steps,
+            None,
+            None,
+            &control,
+            |ev| {
+                if !killed
+                    && matches!(
+                        &ev,
+                        QueueRunEvent::ItemProgress { work_item_id, .. }
+                        | QueueRunEvent::ItemStatus { work_item_id, .. }
+                            if work_item_id == "wi-slow"
+                    )
+                {
+                    killed = true;
+                    control_cb.cancel_item("wi-slow");
+                }
+                events.push(ev);
+            },
+        );
+
+        assert!(!dir.join("outputs/slow.png").exists());
+        assert!(dir.join("outputs/next.png").is_file());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            QueueRunEvent::ItemCancelled { work_item_id, .. } if work_item_id == "wi-slow"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            QueueRunEvent::QueueFinished {
+                completed: 1,
+                failed: 0
+            }
+        )));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

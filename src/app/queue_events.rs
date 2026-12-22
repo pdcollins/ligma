@@ -434,6 +434,22 @@ impl State {
                             item.finish_seq = *finish_seq;
                         }
                     }
+                    QueueRunEvent::ItemCancelled {
+                        work_item_id,
+                        message,
+                    } => {
+                        job.active_message = format!("Cancelled: {message}");
+                        job.active_step = 0;
+                        job.active_total = 0;
+                        if let Some(item) =
+                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                            && !item.state.is_terminal()
+                        {
+                            *finish_seq += 1;
+                            item.state = WorkItemRunState::Cancelled;
+                            item.finish_seq = *finish_seq;
+                        }
+                    }
                     QueueRunEvent::QueueFinished { completed, failed } => {
                         job.completed_items = *completed;
                         job.failed_items = *failed;
@@ -556,6 +572,15 @@ impl State {
                     {
                         run.failed += 1;
                     }
+                }
+                QueueRunEvent::ItemCancelled {
+                    work_item_id,
+                    message,
+                } => {
+                    let mut cancelled_set = BTreeSet::new();
+                    cancelled_set.insert(work_item_id);
+                    self.clear_deferred_dependents_of(&cancelled_set);
+                    self.status_text = format!("Background item cancelled: {message}");
                 }
                 QueueRunEvent::QueueFinished { completed, failed } => {
                     let _ = self.finish_runner_bookkeeping(runner_id.as_deref(), false);
@@ -1086,6 +1111,27 @@ impl State {
                     }
                     self.status_text = format!("Work item `{}` failed: {message}", source_id);
                 }
+                true
+            }
+            QueueRunEvent::ItemCancelled {
+                work_item_id,
+                message,
+            } => {
+                let mut cancelled_set = BTreeSet::new();
+                cancelled_set.insert(work_item_id.clone());
+                self.clear_deferred_dependents_of(&cancelled_set);
+
+                let source_id = self
+                    .variation_run_for_runner(runner_id.as_deref())
+                    .filter(|r| r.step_indices.contains_key(&work_item_id))
+                    .map(|r| r.base_work_item_id.clone())
+                    .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
+                    .unwrap_or_else(|| work_item_id.clone());
+                if live_work_item_exists(self, &source_id) {
+                    self.work_item_states
+                        .insert(source_id.clone(), WorkItemRunState::Cancelled);
+                }
+                self.status_text = format!("Item `{source_id}` cancelled: {message}");
                 true
             }
             QueueRunEvent::QueueFinished { completed, failed } => {

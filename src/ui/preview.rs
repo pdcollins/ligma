@@ -1421,6 +1421,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
     struct ActiveRow {
         is_client_remote: bool,
         job_id: String,
+        batch_has_other_items: bool,
         owner_badge: String,
         owner_color: Color,
         project_name: String,
@@ -1486,6 +1487,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
 
         let mut job_has_running = false;
         let mut job_queued_items: Vec<QueuedJobItemSummary> = Vec::new();
+        let batch_has_other_items = items.len() > 1;
 
         for item in items {
             if item.dismissed {
@@ -1497,6 +1499,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                     in_progress_rows.push(ActiveRow {
                         is_client_remote,
                         job_id: job.job_id.clone(),
+                        batch_has_other_items,
                         owner_badge: owner_badge.clone(),
                         owner_color,
                         project_name: job.project_name.clone(),
@@ -1936,8 +1939,16 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         .label(format!("Cancel job {}", active.job_id))
                         .focusable(true)
                         .cursor(Cursor::Pointer)
-                        .px(7.0)
-                        .py(3.0)
+                        .px(if active.batch_has_other_items {
+                            6.0
+                        } else {
+                            7.0
+                        })
+                        .py(if active.batch_has_other_items {
+                            2.0
+                        } else {
+                            3.0
+                        })
                         .radius(4.0)
                         .fill(danger_color.alpha(0.16))
                         .hover_fill(danger_color.alpha(0.32))
@@ -1956,10 +1967,52 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                                 s.coordinator_queue = s.job_coordinator.snapshot_queue();
                             }
                         })
-                        .child(text("Cancel").font(type_::MONO_CAPTION).color(danger_color)),
+                        .child(
+                            text(if active.batch_has_other_items {
+                                "Stop All"
+                            } else {
+                                "Cancel"
+                            })
+                            .font(type_::MONO_CAPTION)
+                            .color(danger_color),
+                        ),
                     tips,
-                    "Cancel this active batch run",
+                    if active.batch_has_other_items {
+                        "Cancel this entire active batch run"
+                    } else {
+                        "Stop this active item and free GPU/system memory"
+                    },
                 );
+
+                let action_controls = if active.batch_has_other_items {
+                    let kill_job_id = active.job_id.clone();
+                    let kill_item_id = active.item.item_id.clone();
+                    let kill_btn = tip(
+                        el().key(format!("queue-active-kill-item-{idx}"))
+                            .role("button")
+                            .label(format!("Kill item {}", active.item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(warn_color.alpha(0.18))
+                            .hover_fill(warn_color.alpha(0.34))
+                            .on_press(move |s: &mut State| {
+                                s.cancel_queue_item(&kill_job_id, &kill_item_id, is_client_remote);
+                            })
+                            .child(
+                                text("Kill Item")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(warn_color),
+                            ),
+                        tips,
+                        "Immediately kill this in-flight item to reclaim RAM/VRAM and continue the remaining items in this batch",
+                    );
+                    col().items_end().gap(3.0).child(kill_btn).child(cancel_btn)
+                } else {
+                    cancel_btn
+                };
 
                 list = list.child(
                     row()
@@ -1974,7 +2027,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                         .fill(t.card)
                         .border(1.0, active.owner_color.alpha(0.60))
                         .child(info_col)
-                        .child(cancel_btn),
+                        .child(action_controls),
                 );
             }
         }
@@ -2111,6 +2164,8 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 }
                 list = list.child(sub_hdr);
 
+                let group_job_id_items = group.job_id.clone();
+                let group_is_remote = group.is_client_remote;
                 for item in group.items {
                     let idx_now = flat_sub_idx;
                     flat_sub_idx += 1;
@@ -2166,6 +2221,27 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                                 .color(t.text_secondary),
                         );
 
+                    let skip_job_id = group_job_id_items.clone();
+                    let skip_item_id = item.item_id.clone();
+                    let skip_btn = tip(
+                        el().key(format!("queue-submitted-item-cancel-{idx_now}"))
+                            .role("button")
+                            .label(format!("Cancel waiting item {}", item.name))
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .fill(danger_color.alpha(0.14))
+                            .hover_fill(danger_color.alpha(0.30))
+                            .on_press(move |s: &mut State| {
+                                s.cancel_queue_item(&skip_job_id, &skip_item_id, group_is_remote);
+                            })
+                            .child(text("x").font(type_::MONO_CAPTION).color(danger_color)),
+                        tips,
+                        "Cancel this waiting item without stopping the rest of the batch",
+                    );
+
                     list = list.child(
                         row()
                             .key(format!("queue-submitted-item-{idx_now}"))
@@ -2179,7 +2255,13 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                             .fill(t.card.alpha(0.85))
                             .border(1.0, t.card_border)
                             .child(tip(info, tips, tip_text))
-                            .child(waiting_pill),
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(4.0)
+                                    .child(waiting_pill)
+                                    .child(skip_btn),
+                            ),
                     );
                 }
             }
