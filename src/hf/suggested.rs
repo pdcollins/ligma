@@ -238,12 +238,6 @@ const HIGH_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
         summary: "Real-ESRGAN Anime 6B · crisp 2D cel animation upscaler",
         size_hint: "~18 MB",
     },
-    SuggestedModel {
-        repo_id: "ByteDance-Seed/SeedVR2-3B",
-        category: ModelCategory::PostProcessing,
-        summary: "SeedVR2-3B · temporal diffusion video super-resolution",
-        size_hint: "~6 GB",
-    },
 ];
 
 const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
@@ -296,22 +290,16 @@ const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
         size_hint: "~2.5 GB",
     },
     SuggestedModel {
-        repo_id: "ByteDance-Seed/SeedVR2-3B",
-        category: ModelCategory::PostProcessing,
-        summary: "SeedVR2-3B · temporal diffusion video super-resolution",
-        size_hint: "~6 GB",
-    },
-    SuggestedModel {
-        repo_id: "JunhaoZhuang/FlashVSR-v1.1",
-        category: ModelCategory::PostProcessing,
-        summary: "FlashVSR v1.1 · streaming 1-step diffusion VSR",
-        size_hint: "~4 GB",
-    },
-    SuggestedModel {
         repo_id: "Kim2091/UltraSharp",
         category: ModelCategory::PostProcessing,
         summary: "4x-UltraSharp · high-detail realistic video upscaler",
         size_hint: "~67 MB",
+    },
+    SuggestedModel {
+        repo_id: "amd/realesrgan-x4plus-anime-6b",
+        category: ModelCategory::PostProcessing,
+        summary: "Real-ESRGAN Anime 6B · crisp 2D cel animation upscaler",
+        size_hint: "~18 MB",
     },
 ];
 

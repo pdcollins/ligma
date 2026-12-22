@@ -1637,6 +1637,15 @@ impl Project {
             project.schema_version = PROJECT_SCHEMA_VERSION;
         }
         project.migrate_legacy_display_names();
+        for item in &mut project.work_items {
+            item.tuning.post_process.sanitize();
+        }
+        for q in &mut project.queued_items {
+            q.item.tuning.post_process.sanitize();
+            for snap in &mut q.upstream_snapshots {
+                snap.tuning.post_process.sanitize();
+            }
+        }
         project.validate()?;
         Ok(ProjectHandle { root, project })
     }

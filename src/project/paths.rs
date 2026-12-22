@@ -275,6 +275,26 @@ pub(super) fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectErr
             validate_relative_path("work_item.audio.inputs.path", path)?;
         }
     }
+    if item.is_video_post_process() {
+        if let Some(lut) = item.tuning.post_process.polish.lut_path.as_deref()
+            && !lut.trim().is_empty()
+        {
+            validate_relative_path("work_item.tuning.post_process.polish.lut_path", lut)?;
+        }
+        if let Some(repo) = item
+            .tuning
+            .post_process
+            .upscale
+            .custom_model_repo
+            .as_deref()
+            && super::is_local_weight_file_path(repo)
+        {
+            validate_relative_path(
+                "work_item.tuning.post_process.upscale.custom_model_repo",
+                repo,
+            )?;
+        }
+    }
     Ok(())
 }
 

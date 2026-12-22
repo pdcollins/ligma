@@ -476,10 +476,20 @@ pub fn pack_job_bundle_to_writer<W: Write>(
         {
             rel_paths.insert(pf.trim().to_owned());
         }
-        if let Some(lut) = &step.item.tuning.post_process.polish.lut_path
-            && !lut.trim().is_empty()
-        {
-            rel_paths.insert(lut.trim().to_owned());
+        if step.item.is_video_post_process() {
+            let pp = &step.item.tuning.post_process;
+            if let Some(lut) = &pp.polish.lut_path
+                && !lut.trim().is_empty()
+            {
+                rel_paths.insert(lut.trim().to_owned());
+            }
+            if pp.upscale.enabled
+                && pp.upscale.engine == crate::project::UpscaleEngine::CustomSpandrel
+                && let Some(repo) = pp.upscale.custom_model_repo.as_deref()
+                && crate::project::is_local_weight_file_path(repo)
+            {
+                rel_paths.insert(repo.trim().to_owned());
+            }
         }
         if let Some(existing) = &step.skip_unchanged_output
             && !existing.trim().is_empty()
@@ -574,7 +584,7 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
 
     // Validate every path inside `job.steps` so untrusted LAN clients cannot read or write
     // files outside `dest_dir` via `Path::join` with absolute or `..` segments.
-    for step in &job.steps {
+    for step in &mut job.steps {
         validate_bundle_rel_path(&step.item.output_path)?;
         if let Some(pf) = &step.item.prompt_file
             && !pf.trim().is_empty()
@@ -602,21 +612,28 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
         {
             validate_bundle_rel_path(gf)?;
         }
-        if let Some(lut) = step.item.tuning.post_process.polish.lut_path.as_deref()
-            && !lut.trim().is_empty()
-        {
-            validate_bundle_rel_path(lut)?;
-        }
-        if let Some(repo) = step
-            .item
-            .tuning
-            .post_process
-            .upscale
-            .custom_model_repo
-            .as_deref()
-            && !repo.trim().is_empty()
-        {
-            validate_untrusted_model_id(repo)?;
+        if step.item.is_video_post_process() {
+            step.item.tuning.post_process.sanitize();
+            if let Some(lut) = step.item.tuning.post_process.polish.lut_path.as_deref()
+                && !lut.trim().is_empty()
+            {
+                validate_bundle_rel_path(lut)?;
+            }
+            if let Some(repo) = step
+                .item
+                .tuning
+                .post_process
+                .upscale
+                .custom_model_repo
+                .as_deref()
+                && !repo.trim().is_empty()
+            {
+                if crate::project::is_local_weight_file_path(repo) {
+                    validate_bundle_rel_path(repo)?;
+                } else {
+                    validate_untrusted_model_id(repo)?;
+                }
+            }
         }
         for inp in step
             .resolved_inputs
@@ -951,6 +968,66 @@ mod tests {
         assert_eq!(
             fs::read(dst.join("outputs/base_r2.png")).unwrap(),
             b"BASE-R2-BYTES"
+        );
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn job_bundle_packs_post_process_lut_and_local_spandrel_weight_and_ignores_stale_lut() {
+        let src = temp_dir("pp-bundle-src");
+        let dst = temp_dir("pp-bundle-dst");
+
+        let mut handle = Project::create(&src.join("proj"), "PP Bundle".to_owned()).unwrap();
+        fs::write(handle.root.join("assets/src.mp4"), b"MP4-BYTES").unwrap();
+        fs::write(handle.root.join("assets/film.cube"), b"LUT_3D_SIZE 2\n").unwrap();
+        fs::write(
+            handle.root.join("assets/custom_sr.safetensors"),
+            b"SR-WEIGHT",
+        )
+        .unwrap();
+
+        let mut pp = crate::project::WorkItem::new_video_post_process("post-1", "Enhance");
+        pp.inputs.push(crate::project::WorkInput::AssetFile {
+            path: "assets/src.mp4".to_owned(),
+            role: crate::project::InputRole::VideoClip,
+        });
+        pp.tuning.post_process.upscale.enabled = true;
+        pp.tuning.post_process.upscale.engine = crate::project::UpscaleEngine::CustomSpandrel;
+        pp.tuning.post_process.upscale.custom_model_repo =
+            Some("assets/custom_sr.safetensors".to_owned());
+        pp.tuning.post_process.polish.lut_path = Some("assets/film.cube".to_owned());
+
+        // Non-VPP item with stale missing lut_path must NOT fail packing!
+        let mut img = crate::project::WorkItem::new_image("img-1", "Shot");
+        img.tuning.post_process.polish.lut_path = Some("assets/deleted_stale.cube".to_owned());
+
+        handle.project.work_items = vec![pp, img];
+        let steps = crate::queue::plan_execution(
+            &handle.project.work_items,
+            &["post-1".to_owned(), "img-1".to_owned()],
+            true,
+        )
+        .unwrap();
+
+        let spec = JobBundleSpec {
+            project_name: handle.project.name.clone(),
+            client_name: "laptop".to_owned(),
+            system: handle.project.system.clone(),
+            steps,
+        };
+        let mut buf = Vec::new();
+        pack_job_bundle_to_writer(&handle.root, &spec, &mut buf).unwrap();
+        let unpacked = unpack_job_bundle_from_reader(buf.as_slice(), &dst).unwrap();
+        assert_eq!(unpacked.steps.len(), 2);
+        assert_eq!(
+            fs::read(dst.join("assets/film.cube")).unwrap(),
+            b"LUT_3D_SIZE 2\n"
+        );
+        assert_eq!(
+            fs::read(dst.join("assets/custom_sr.safetensors")).unwrap(),
+            b"SR-WEIGHT"
         );
 
         let _ = fs::remove_dir_all(&src);

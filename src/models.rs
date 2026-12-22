@@ -36,10 +36,7 @@ pub fn is_post_process_repo(lower: &str) -> bool {
         || lower.contains("face_detection_yunet")
         || lower.contains("rife-models")
         || lower.contains("practical-rife")
-        || lower.contains("frame-interpolation")
-        || lower.contains("upscale_models")
         || lower.contains("safetensored-upscalers")
-        || lower.contains("ai_upscalers")
 }
 
 /// Returns true if `lower` identifies an SDXL checkpoint or community fine-tune.
@@ -279,11 +276,7 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
     if kind == WorkItemKind::VideoConcat {
         return ModelAdapter::VideoConcat;
     }
-    if kind == WorkItemKind::VideoGenerate
-        && (lower == crate::project::VIDEO_POST_PROCESS_MODEL_ID
-            || lower == "video_post_process"
-            || lower == "post-process")
-    {
+    if kind == WorkItemKind::VideoGenerate && crate::project::is_post_process_sentinel(&lower) {
         return ModelAdapter::VideoPostProcess;
     }
     if lower.starts_with("mock/") {
@@ -377,8 +370,8 @@ pub fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
     } else {
         String::new()
     };
-    if lower == crate::project::VIDEO_POST_PROCESS_MODEL_ID || lower == "video_post_process" {
-        return "Video Post-Process: standalone upscaling (Spandrel / SeedVR2 / FlashVSR / Classical), RIFE frame interpolation & slow-mo, CodeFormer/GFPGAN face restoration, deflicker, stabilization, color/LUT grading, film grain, and encoding.".to_owned();
+    if crate::project::is_post_process_sentinel(&lower) {
+        return "Video Post-Process: standalone upscaling (Spandrel / Classical / Experimental Diffusion VSR), RIFE frame interpolation & slow-mo, CodeFormer/GFPGAN face restoration, deflicker, stabilization, color/LUT grading, film grain, and encoding.".to_owned();
     }
     if is_post_process_repo(&lower) {
         return format!(

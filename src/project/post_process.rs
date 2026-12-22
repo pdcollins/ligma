@@ -11,6 +11,82 @@ use serde::{Deserialize, Serialize};
 /// Sentinel `model_id` used by Video work items configured for Video Post-Processing.
 pub const VIDEO_POST_PROCESS_MODEL_ID: &str = "video-post-process";
 
+/// Supported video container extensions recognized across preflight, drag-drop, and extension sync.
+pub const VIDEO_EXTS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "m4v"];
+
+/// Returns true if `path` has a recognized video container extension (case-insensitive).
+pub fn is_video_path(path: &str) -> bool {
+    std::path::Path::new(path.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| VIDEO_EXTS.iter().any(|v| v.eq_ignore_ascii_case(ext)))
+}
+
+/// Returns true if `model_id` is one of the sentinel aliases for Video Post-Processing.
+pub fn is_post_process_sentinel(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "video-post-process" | "video_post_process" | "post-process"
+    )
+}
+
+/// Returns true if `raw` looks like a local model weight file path (`.safetensors`, `.pth`, `.pt`, `.ckpt`, `.bin`)
+/// rather than a Hugging Face `org/repo` identifier.
+pub fn is_local_weight_file_path(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        std::path::Path::new(&lower)
+            .extension()
+            .and_then(|e| e.to_str()),
+        Some("safetensors" | "pth" | "pt" | "ckpt" | "bin")
+    )
+}
+
+// Authoritative parameter bounds shared by `VideoPostProcessConfig::sanitize()` and UI sliders.
+pub const UNIT_STRENGTH_RANGE: (f32, f32) = (0.0, 1.0);
+pub const SCALE_FACTOR_RANGE: (f32, f32) = (1.0, 4.0);
+pub const TARGET_HEIGHT_RANGE: (u32, u32) = (240, 4320);
+pub const DIFFUSION_CHUNK_RANGE: (u32, u32) = (5, 65);
+pub const DIFFUSION_STEPS_RANGE: (u32, u32) = (1, 8);
+pub const MIN_FACE_PX_RANGE: (u32, u32) = (16, 256);
+pub const VFI_MULTIPLIER_RANGE: (u32, u32) = (1, 8);
+pub const VFI_TARGET_FPS_RANGE: (u32, u32) = (8, 240);
+pub const SPEED_FACTOR_RANGE: (f32, f32) = (0.25, 2.0);
+pub const SCENE_CUT_RANGE: (f32, f32) = (0.0, 0.8);
+pub const BRIGHTNESS_RANGE: (f32, f32) = (-0.5, 0.5);
+pub const CONTRAST_RANGE: (f32, f32) = (0.5, 1.5);
+pub const SATURATION_RANGE: (f32, f32) = (0.0, 2.0);
+pub const GAMMA_RANGE: (f32, f32) = (0.5, 2.0);
+pub const TEMPERATURE_RANGE: (f32, f32) = (-1.0, 1.0);
+
+/// Snaps a Diffusion VSR temporal chunk length to the nearest `4n + 1` in `[5, 65]` using
+/// half-up integer arithmetic matching Python's `snap_chunk_4n_plus_1`.
+pub fn snap_diffusion_chunk_frames(frames: u32) -> u32 {
+    let clamped = frames.clamp(DIFFUSION_CHUNK_RANGE.0, DIFFUSION_CHUNK_RANGE.1);
+    let n = ((clamped.saturating_sub(1) + 2) / 4).max(1);
+    (n * 4 + 1).clamp(DIFFUSION_CHUNK_RANGE.0, DIFFUSION_CHUNK_RANGE.1)
+}
+
+fn sanitize_f32(val: f32, range: (f32, f32), fallback: f32) -> f32 {
+    if !val.is_finite() {
+        fallback.clamp(range.0, range.1)
+    } else {
+        val.clamp(range.0, range.1)
+    }
+}
+
+fn normalize_opt_string(opt: &mut Option<String>) {
+    if let Some(s) = opt {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            *opt = None;
+        } else if trimmed.len() != s.len() {
+            *s = trimmed.to_owned();
+        }
+    }
+}
+
 /// One-click starter recipes populating sensible defaults across realistic, animated,
 /// slow-motion, diffusion VSR, and zero-download FFmpeg workflows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,11 +105,14 @@ pub enum PostProcessPreset {
 }
 
 impl PostProcessPreset {
-    pub const ALL_RECIPES: [PostProcessPreset; 8] = [
+    /// Curated quick-start recipes shown in the Post-Process Tuning recipe dropdown.
+    /// Experimental Diffusion VSR (`RealisticDiffusionRestore`) is kept in the enum for
+    /// serde compatibility and remains selectable via Spatial Upscaling -> Engine, but is
+    /// omitted from quick-start recipes until mainline Diffusers pipelines are published.
+    pub const ALL_RECIPES: [PostProcessPreset; 7] = [
         PostProcessPreset::RealisticCinemaUpscale,
         PostProcessPreset::Realistic4kSmooth60,
         PostProcessPreset::RealisticFacePolish,
-        PostProcessPreset::RealisticDiffusionRestore,
         PostProcessPreset::AnimeCrisp1080p,
         PostProcessPreset::AnimeSmooth60,
         PostProcessPreset::SmoothSlowMotion,
@@ -299,8 +378,8 @@ impl UpscaleEngine {
             Self::RealEsrganAnimeVideoV3 => "Anime · Real-ESRGAN AnimeVideo v3 (Fast)",
             Self::RealEsrganAnime6B => "Anime · Real-ESRGAN Anime 6B (Crisp Cel)",
             Self::CustomSpandrel => "Custom · Spandrel Checkpoint (.safetensors/.pth)",
-            Self::SeedVr2 => "Diffusion VSR · SeedVR2-3B (Temporal DiT)",
-            Self::FlashVsr => "Diffusion VSR · FlashVSR v1.1 (Streaming 1-Step)",
+            Self::SeedVr2 => "Experimental · SeedVR2 Diffusion VSR (Diffusers Repo)",
+            Self::FlashVsr => "Experimental · FlashVSR Diffusion VSR (Diffusers Repo)",
         }
     }
 
@@ -317,8 +396,8 @@ impl UpscaleEngine {
             Self::RealEsrganAnimeVideoV3 => "AnimeV3",
             Self::RealEsrganAnime6B => "Anime6B",
             Self::CustomSpandrel => "Custom SR",
-            Self::SeedVr2 => "SeedVR2",
-            Self::FlashVsr => "FlashVSR",
+            Self::SeedVr2 => "SeedVR2 (Exp.)",
+            Self::FlashVsr => "FlashVSR (Exp.)",
         }
     }
 
@@ -358,10 +437,10 @@ impl UpscaleEngine {
                 "Load any Spandrel-compatible cached Hugging Face SR repo or local .safetensors/.pth weight (ESRGAN, HAT, DAT, SwinIR, SPAN, PLKSR, etc.)."
             }
             Self::SeedVr2 => {
-                "Phase 2 Diffusion Video Super-Resolution (ByteDance-Seed/SeedVR2-3B): one-step temporal DiT with adaptive window attention for superior temporal stability & texture fidelity (~6 GB weights, 12+ GB VRAM recommended)."
+                "Experimental: requires a Diffusers-compatible SeedVR2 repository (mainline model_index.json). Upstream ByteDance-Seed/SeedVR2-3B uses custom non-Diffusers scripts; prefer SPAN ClearReality or 4x-UltraSharp for reliable out-of-the-box upscaling."
             }
             Self::FlashVsr => {
-                "Phase 2 Streaming Diffusion VSR (JunhaoZhuang/FlashVSR-v1.1): 1-step locality-constrained sparse diffusion upscaler for longer cinematic clips (~4 GB weights, 8–16 GB VRAM with chunking)."
+                "Experimental: requires a Diffusers-compatible FlashVSR repository (mainline model_index.json). Upstream JunhaoZhuang/FlashVSR-v1.1 requires custom pipeline code; prefer SPAN ClearReality or 4x-UltraSharp for reliable out-of-the-box upscaling."
             }
         }
     }
@@ -929,6 +1008,16 @@ impl VideoCodec {
     pub fn supports_crf(self) -> bool {
         !matches!(self, Self::ProRes422Hq)
     }
+
+    /// Valid `(min, max)` CRF range for this codec.
+    pub fn crf_range(self) -> (u32, u32) {
+        match self {
+            Self::H264 => (10, 30),
+            Self::H265 => (12, 34),
+            Self::Vp9 => (15, 45),
+            Self::ProRes422Hq => (10, 30),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -959,11 +1048,21 @@ impl VideoQualityPreset {
     }
 
     pub fn default_crf(self) -> u32 {
-        match self {
-            Self::WebCompact => 23,
-            Self::HighQuality => 18,
-            Self::NearLossless => 14,
-            Self::Custom => 18,
+        self.default_crf_for(VideoCodec::H264)
+    }
+
+    pub fn default_crf_for(self, codec: VideoCodec) -> u32 {
+        match (codec, self) {
+            (VideoCodec::H264, Self::WebCompact) => 23,
+            (VideoCodec::H264, Self::HighQuality | Self::Custom) => 18,
+            (VideoCodec::H264, Self::NearLossless) => 14,
+            (VideoCodec::H265, Self::WebCompact) => 26,
+            (VideoCodec::H265, Self::HighQuality | Self::Custom) => 20,
+            (VideoCodec::H265, Self::NearLossless) => 16,
+            (VideoCodec::Vp9, Self::WebCompact) => 34,
+            (VideoCodec::Vp9, Self::HighQuality | Self::Custom) => 28,
+            (VideoCodec::Vp9, Self::NearLossless) => 22,
+            (VideoCodec::ProRes422Hq, _) => 18,
         }
     }
 }
@@ -1164,13 +1263,119 @@ impl VideoPostProcessConfig {
     }
 
     pub fn needs_opencv(&self) -> bool {
-        self.temporal_cleanup.stabilize
-            || self.face_restore.engine != FaceRestoreEngine::Off
-            || self.needs_rife()
+        self.temporal_cleanup.stabilize || self.face_restore.engine != FaceRestoreEngine::Off
     }
 
     pub fn needs_gpu(&self) -> bool {
         self.needs_spandrel() || self.needs_diffusion_vsr() || self.needs_rife()
+    }
+
+    /// True when untiled Spandrel upscaling is likely to OOM on `vram_gb` GPUs.
+    /// Branches on `upscale.target_mode` so unused `target_height`/`scale_factor` fields
+    /// never trigger false warnings.
+    pub fn needs_tiling_hint(&self, vram_gb: f32) -> bool {
+        if !self.upscale.enabled
+            || !self.upscale.engine.is_spandrel()
+            || self.upscale.tile_size != TileSizeMode::Off
+            || vram_gb <= 0.0
+            || vram_gb > 12.0
+        {
+            return false;
+        }
+        match self.upscale.target_mode {
+            UpscaleTargetMode::TargetResolution => self.upscale.target_height >= 1440,
+            UpscaleTargetMode::ScaleFactor => self.upscale.scale_factor >= 3.0,
+        }
+    }
+
+    /// Clamps all numeric parameters to safe bounds, snaps Diffusion VSR chunk counts to `4n+1`,
+    /// normalizes empty optional strings to `None`, clears 10-bit when unsupported by the codec,
+    /// and reconciles `encoding.crf` with `encoding.quality` & `encoding.codec`.
+    pub fn sanitize(&mut self) {
+        self.temporal_cleanup.strength =
+            sanitize_f32(self.temporal_cleanup.strength, UNIT_STRENGTH_RANGE, 0.5);
+        self.temporal_cleanup.stabilize_smoothing = sanitize_f32(
+            self.temporal_cleanup.stabilize_smoothing,
+            UNIT_STRENGTH_RANGE,
+            0.5,
+        );
+
+        self.upscale.scale_factor =
+            sanitize_f32(self.upscale.scale_factor, SCALE_FACTOR_RANGE, 2.0);
+        self.upscale.target_height = self
+            .upscale
+            .target_height
+            .clamp(TARGET_HEIGHT_RANGE.0, TARGET_HEIGHT_RANGE.1);
+        self.upscale.detail_blend =
+            sanitize_f32(self.upscale.detail_blend, UNIT_STRENGTH_RANGE, 1.0);
+        normalize_opt_string(&mut self.upscale.custom_model_repo);
+        self.upscale.diffusion_chunk_frames =
+            snap_diffusion_chunk_frames(self.upscale.diffusion_chunk_frames);
+        self.upscale.diffusion_steps = self
+            .upscale
+            .diffusion_steps
+            .clamp(DIFFUSION_STEPS_RANGE.0, DIFFUSION_STEPS_RANGE.1);
+
+        self.face_restore.fidelity =
+            sanitize_f32(self.face_restore.fidelity, UNIT_STRENGTH_RANGE, 0.75);
+        self.face_restore.blend_strength =
+            sanitize_f32(self.face_restore.blend_strength, UNIT_STRENGTH_RANGE, 0.80);
+        self.face_restore.min_face_px = self
+            .face_restore
+            .min_face_px
+            .clamp(MIN_FACE_PX_RANGE.0, MIN_FACE_PX_RANGE.1);
+
+        self.interpolation.multiplier = self
+            .interpolation
+            .multiplier
+            .clamp(VFI_MULTIPLIER_RANGE.0, VFI_MULTIPLIER_RANGE.1);
+        self.interpolation.target_fps = self
+            .interpolation
+            .target_fps
+            .clamp(VFI_TARGET_FPS_RANGE.0, VFI_TARGET_FPS_RANGE.1);
+        self.interpolation.speed_factor =
+            sanitize_f32(self.interpolation.speed_factor, SPEED_FACTOR_RANGE, 1.0);
+        self.interpolation.scene_cut_threshold = sanitize_f32(
+            self.interpolation.scene_cut_threshold,
+            SCENE_CUT_RANGE,
+            0.30,
+        );
+
+        self.polish.sharpen_strength =
+            sanitize_f32(self.polish.sharpen_strength, UNIT_STRENGTH_RANGE, 0.25);
+        self.polish.brightness = sanitize_f32(self.polish.brightness, BRIGHTNESS_RANGE, 0.0);
+        self.polish.contrast = sanitize_f32(self.polish.contrast, CONTRAST_RANGE, 1.0);
+        self.polish.saturation = sanitize_f32(self.polish.saturation, SATURATION_RANGE, 1.0);
+        self.polish.gamma = sanitize_f32(self.polish.gamma, GAMMA_RANGE, 1.0);
+        self.polish.temperature = sanitize_f32(self.polish.temperature, TEMPERATURE_RANGE, 0.0);
+        self.polish.vignette = sanitize_f32(self.polish.vignette, UNIT_STRENGTH_RANGE, 0.0);
+        normalize_opt_string(&mut self.polish.lut_path);
+        self.polish.film_grain_strength =
+            sanitize_f32(self.polish.film_grain_strength, UNIT_STRENGTH_RANGE, 0.35);
+
+        if !self.encoding.codec.supports_10bit() {
+            self.encoding.bit_depth_10bit = false;
+        }
+        let (crf_min, crf_max) = self.encoding.codec.crf_range();
+        if self.encoding.quality == VideoQualityPreset::Custom {
+            self.encoding.crf = self.encoding.crf.clamp(crf_min, crf_max);
+        } else {
+            self.encoding.crf = self.encoding.quality.default_crf_for(self.encoding.codec);
+        }
+    }
+
+    /// Updates `self.preset` to the matching curated recipe (or `PostProcessPreset::Custom`
+    /// if any parameter diverges from every recipe).
+    pub fn sync_preset_match(&mut self) {
+        let mut probe = self.clone();
+        for recipe in PostProcessPreset::ALL_RECIPES {
+            probe.preset = recipe;
+            if probe == Self::from_preset(recipe) {
+                self.preset = recipe;
+                return;
+            }
+        }
+        self.preset = PostProcessPreset::Custom;
     }
 
     /// Compact single-line summary for tree rows and Working Queue badges.
@@ -1229,18 +1434,24 @@ impl VideoPostProcessConfig {
     }
 }
 
-/// Replaces a known video container extension (`.mp4`, `.mov`, `.webm`, `.mkv`, `.avi`) on
-/// `output_path` with `codec.extension()`, or appends it if missing.
+/// Replaces a known video container extension (`.mp4`, `.mov`, `.webm`, `.mkv`, `.avi`, `.m4v`)
+/// on the final filename segment of `output_path` with `codec.extension()`, or appends it if missing.
 pub fn sync_video_output_extension(output_path: &str, codec: VideoCodec) -> String {
     let target_ext = codec.extension();
     let trimmed = output_path.trim();
     if trimmed.is_empty() {
         return format!("outputs/post-process.{target_ext}");
     }
-    if let Some((stem, ext)) = trimmed.rsplit_once('.') {
-        let lower = ext.to_ascii_lowercase();
-        if matches!(lower.as_str(), "mp4" | "mov" | "webm" | "mkv" | "avi") {
-            return format!("{stem}.{target_ext}");
+    let last_sep = trimmed.rfind(['/', '\\']);
+    let file_part = match last_sep {
+        Some(idx) => &trimmed[idx + 1..],
+        None => trimmed,
+    };
+    if let Some(dot_rel) = file_part.rfind('.') {
+        let ext = &file_part[dot_rel + 1..];
+        if VIDEO_EXTS.iter().any(|v| v.eq_ignore_ascii_case(ext)) {
+            let dot_abs = last_sep.map_or(dot_rel, |idx| idx + 1 + dot_rel);
+            return format!("{}.{target_ext}", &trimmed[..dot_abs]);
         }
     }
     format!("{trimmed}.{target_ext}")

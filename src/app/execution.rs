@@ -1394,6 +1394,33 @@ impl State {
                         suggestion: "Re-download or resume the model in the Hugging Face drawer before running to avoid missing-weight errors.".to_owned(),
                     });
                 }
+                if step.item.is_video_post_process() {
+                    let pp = &step.item.tuning.post_process;
+                    if let Some(lut) = pp.polish.lut_path.as_deref()
+                        && !lut.trim().is_empty()
+                        && !handle.root.join(lut).is_file()
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: step.item.name.clone(),
+                            title: format!("3D LUT file not found on disk: `{lut}`"),
+                            suggestion: "Re-select or clear the 3D LUT (.cube) file in Post-Process Tuning -> Look & Color Polish.".to_owned(),
+                        });
+                    }
+                    if pp.upscale.enabled
+                        && pp.upscale.engine == crate::project::UpscaleEngine::CustomSpandrel
+                        && let Some(repo) = pp.upscale.custom_model_repo.as_deref()
+                        && crate::project::is_local_weight_file_path(repo)
+                        && !handle.root.join(repo).is_file()
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: step.item.name.clone(),
+                            title: format!("Custom Spandrel weight file not found: `{repo}`"),
+                            suggestion: "Place the .safetensors/.pth weight inside the project directory or pick a cached Hugging Face model in Spatial Upscaling.".to_owned(),
+                        });
+                    }
+                }
             }
 
             if let Some(hw) = self.effective_hardware() {

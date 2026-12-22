@@ -585,23 +585,37 @@ pub fn evaluate_queue_compatibility(
                 }
             }
             ModelAdapter::VideoPostProcess => {
-                let has_video = step.resolved_inputs.iter().any(|inp| {
-                    inp.role == crate::project::InputRole::VideoClip
-                        || matches!(
-                            std::path::Path::new(&inp.path)
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|e| e.to_ascii_lowercase())
-                                .as_deref(),
-                            Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v")
-                        )
-                });
-                if !has_video {
+                match step.resolved_inputs.first() {
+                    None => {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: "Video Post-Process has no input video attached".to_owned(),
+                            suggestion: "Attach an input video clip (drag any video from Outputs, Assets, or an upstream Video/Concat work item, or click + Browse...).".to_owned(),
+                        });
+                    }
+                    Some(first) if !crate::project::is_video_path(&first.path) => {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Video Post-Process input `{}` is not a video file",
+                                first.path
+                            ),
+                            suggestion: "Attach a video clip (.mp4, .mov, .mkv, .webm, .avi, .m4v) instead of an image or audio file.".to_owned(),
+                        });
+                    }
+                    Some(_) => {}
+                }
+                if step.resolved_inputs.len() > 1 {
                     warnings.push(PreflightWarning {
-                        severity: WarningSeverity::Critical,
+                        severity: WarningSeverity::Warning,
                         scope: scope.clone(),
-                        title: "Video Post-Process has no input video attached".to_owned(),
-                        suggestion: "Attach an input video clip (drag any video from Outputs, Assets, or an upstream Video/Concat work item, or click + Browse...).".to_owned(),
+                        title: format!(
+                            "Video Post-Process has {} inputs attached — only the first clip is processed",
+                            step.resolved_inputs.len()
+                        ),
+                        suggestion: "Remove extra inputs (or combine clips with Video Concat before post-processing).".to_owned(),
                     });
                 }
                 let pp = &item.tuning.post_process;
@@ -648,14 +662,7 @@ pub fn evaluate_queue_compatibility(
             {
                 let has_video = step.resolved_inputs.iter().any(|inp| {
                     inp.role == crate::project::InputRole::VideoClip
-                        || matches!(
-                            std::path::Path::new(&inp.path)
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(|e| e.to_ascii_lowercase())
-                                .as_deref(),
-                            Some("mp4" | "mov" | "mkv" | "webm")
-                        )
+                        || crate::project::is_video_path(&inp.path)
                 });
                 if !has_video {
                     warnings.push(PreflightWarning {
@@ -679,12 +686,35 @@ pub fn evaluate_queue_compatibility(
 
     // Global hardware checks.
     if hw.backend == GpuBackend::CpuOnly {
-        warnings.push(PreflightWarning {
-            severity: WarningSeverity::Critical,
-            scope: "Hardware".to_owned(),
-            title: "No supported GPU detected (CPU-only)".to_owned(),
-            suggestion: "Running diffusion models on CPU is unsupported or takes hours. Install NVIDIA CUDA drivers, AMD ROCm, or run on Apple Silicon.".to_owned(),
+        let requires_heavy_gpu = steps.iter().any(|s| {
+            if s.item.adapter == ModelAdapter::VideoPostProcess {
+                s.item.tuning.post_process.needs_diffusion_vsr()
+                    || (s.item.audio.enabled
+                        && s.item.audio.effective_adapter() != ModelAdapter::Mock)
+            } else {
+                !matches!(
+                    s.item.adapter,
+                    ModelAdapter::VideoConcat | ModelAdapter::Mock
+                ) || (s.item.kind == crate::project::WorkItemKind::VideoGenerate
+                    && s.item.audio.enabled
+                    && s.item.audio.effective_adapter() != ModelAdapter::Mock)
+            }
         });
+        if requires_heavy_gpu {
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Critical,
+                scope: "Hardware".to_owned(),
+                title: "No supported GPU detected (CPU-only)".to_owned(),
+                suggestion: "Running diffusion models on CPU is unsupported or takes hours. Install NVIDIA CUDA drivers, AMD ROCm, or run on Apple Silicon.".to_owned(),
+            });
+        } else {
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Warning,
+                scope: "Hardware".to_owned(),
+                title: "No supported GPU detected — neural post-processing will run on CPU".to_owned(),
+                suggestion: "Spandrel SR, RIFE, and Face Restoration work on CPU but run significantly slower. For instant CPU speed, use Quick Polish (No AI Download) or run on a CUDA/ROCm/MPS machine.".to_owned(),
+            });
+        }
     } else if system.dtype == DTypeMode::Bfloat16 && !hw.supports_bf16 {
         warnings.push(PreflightWarning {
             severity: WarningSeverity::Warning,
@@ -1601,7 +1631,16 @@ pub fn evaluate_queue_compatibility(
             }
             ModelAdapter::VideoPostProcess => {
                 let pp = &item.tuning.post_process;
-                if pp.upscale.enabled && pp.upscale.engine.is_diffusion_vsr() {
+                if pp.needs_diffusion_vsr() {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "{} is experimental and requires a Diffusers-compatible checkpoint repo",
+                            pp.upscale.engine.short_label()
+                        ),
+                        suggestion: "Upstream SeedVR2 / FlashVSR repos use custom non-Diffusers scripts and will fail unless pointed at a mainline Diffusers-format repo (model_index.json). For reliable out-of-the-box upscaling, select SPAN ClearReality, 4x-UltraSharp, or Real-ESRGAN AnimeVideo v3.".to_owned(),
+                    });
                     let min_vram = match pp.upscale.engine {
                         crate::project::UpscaleEngine::SeedVr2 => 12.0,
                         _ => 8.0,
@@ -1631,13 +1670,7 @@ pub fn evaluate_queue_compatibility(
                         });
                     }
                 }
-                if pp.upscale.enabled
-                    && pp.upscale.engine.is_spandrel()
-                    && pp.upscale.tile_size == crate::project::TileSizeMode::Off
-                    && vram_gb > 0.0
-                    && vram_gb <= 12.0
-                    && (pp.upscale.target_height >= 1440 || pp.upscale.scale_factor >= 3.0)
-                {
+                if pp.needs_tiling_hint(vram_gb) {
                     warnings.push(PreflightWarning {
                         severity: WarningSeverity::Warning,
                         scope: scope.clone(),
@@ -2049,20 +2082,14 @@ fn auto_adjust_system_and_items(
             }
             ModelAdapter::VideoPostProcess => {
                 let pp = &mut item.tuning.post_process;
-                if pp.upscale.enabled
-                    && pp.upscale.engine.is_spandrel()
-                    && pp.upscale.tile_size == crate::project::TileSizeMode::Off
-                    && vram_gb > 0.0
-                    && vram_gb <= 12.0
-                    && (pp.upscale.target_height >= 1440 || pp.upscale.scale_factor >= 3.0)
-                {
+                if pp.needs_tiling_hint(vram_gb) {
                     pp.upscale.tile_size = crate::project::TileSizeMode::Auto;
                     changes.push(format!("{}: Tile Size Off -> Auto", item.name));
                 }
-                if pp.upscale.enabled && pp.upscale.engine.is_diffusion_vsr() {
+                if pp.needs_diffusion_vsr() {
                     let chunk = pp.upscale.diffusion_chunk_frames;
-                    if chunk < 5 || (chunk - 1) % 4 != 0 {
-                        let snapped = (((chunk.saturating_sub(1) + 2) / 4) * 4 + 1).max(5);
+                    let snapped = crate::project::snap_diffusion_chunk_frames(chunk);
+                    if snapped != chunk {
                         pp.upscale.diffusion_chunk_frames = snapped;
                         changes.push(format!(
                             "{}: Diffusion VSR chunk {chunk} -> {snapped} (4n+1)",

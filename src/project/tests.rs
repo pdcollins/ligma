@@ -1016,6 +1016,7 @@ fn video_post_process_presets_serde_extension_sync_and_preflight() {
     let mut proj = Project::new("PostTest");
     pp.tuning.post_process.upscale.enabled = true;
     pp.tuning.post_process.upscale.engine = UpscaleEngine::UltraSharp4x;
+    pp.tuning.post_process.upscale.target_mode = UpscaleTargetMode::TargetResolution;
     pp.tuning.post_process.upscale.target_height = 2160;
     pp.tuning.post_process.upscale.tile_size = TileSizeMode::Off;
     proj.work_items.push(pp.clone());
@@ -1033,4 +1034,160 @@ fn video_post_process_presets_serde_extension_sync_and_preflight() {
         proj.work_items[0].tuning.post_process.upscale.tile_size,
         TileSizeMode::Auto
     );
+}
+
+#[test]
+fn video_post_process_sanitize_extension_edge_cases_and_review_guards() {
+    // 1. Extension sync handles empty, dot-in-dir, uppercase, and .m4v cleanly.
+    assert_eq!(
+        sync_video_output_extension("", VideoCodec::ProRes422Hq),
+        "outputs/post-process.mov"
+    );
+    assert_eq!(
+        sync_video_output_extension("v1.2/clip", VideoCodec::Vp9),
+        "v1.2/clip.webm"
+    );
+    assert_eq!(
+        sync_video_output_extension("outputs/CLIP.MP4", VideoCodec::ProRes422Hq),
+        "outputs/CLIP.mov"
+    );
+    assert_eq!(
+        sync_video_output_extension("outputs/shot.m4v", VideoCodec::Vp9),
+        "outputs/shot.webm"
+    );
+
+    // 2. Half-up 4n+1 snapping matches Python across edge cases.
+    assert_eq!(snap_diffusion_chunk_frames(0), 5);
+    assert_eq!(snap_diffusion_chunk_frames(4), 5);
+    assert_eq!(snap_diffusion_chunk_frames(7), 9);
+    assert_eq!(snap_diffusion_chunk_frames(11), 13);
+    assert_eq!(snap_diffusion_chunk_frames(22), 21);
+    assert_eq!(snap_diffusion_chunk_frames(999), 65);
+
+    // 3. Partial legacy JSON deserializes cleanly and sanitize() clamps/normalizes fields.
+    let mut cfg: VideoPostProcessConfig = serde_json::from_str(
+        r#"{
+            "upscale": {"enabled": true, "scale_factor": 99.0, "diffusion_chunk_frames": 11, "custom_model_repo": "   "},
+            "polish": {"brightness": -9.0, "lut_path": ""},
+            "encoding": {"codec": "h264", "quality": "high_quality", "crf": 99, "bit_depth_10bit": true}
+        }"#,
+    )
+    .unwrap();
+    cfg.polish.contrast = f32::NAN;
+    cfg.sanitize();
+    assert_eq!(cfg.upscale.scale_factor, SCALE_FACTOR_RANGE.1);
+    assert_eq!(cfg.upscale.diffusion_chunk_frames, 13);
+    assert_eq!(cfg.upscale.custom_model_repo, None);
+    assert_eq!(cfg.polish.brightness, BRIGHTNESS_RANGE.0);
+    assert_eq!(cfg.polish.contrast, 1.0);
+    assert_eq!(cfg.polish.lut_path, None);
+    assert!(!cfg.encoding.bit_depth_10bit);
+    assert_eq!(cfg.encoding.crf, 18);
+
+    // VP9 custom CRF preserves valid values up to 45 and clamps beyond.
+    cfg.encoding.codec = VideoCodec::Vp9;
+    cfg.encoding.quality = VideoQualityPreset::Custom;
+    cfg.encoding.crf = 38;
+    cfg.sanitize();
+    assert_eq!(cfg.encoding.crf, 38);
+    cfg.encoding.crf = 80;
+    cfg.sanitize();
+    assert_eq!(cfg.encoding.crf, 45);
+
+    // 4. RIFE does not require OpenCV; tiling hint branches on target_mode.
+    let mut rife_only = VideoPostProcessConfig::default();
+    rife_only.interpolation.engine = VfiEngine::Rife425;
+    assert!(!rife_only.needs_opencv());
+    assert!(rife_only.needs_rife());
+
+    let mut scale_2x = VideoPostProcessConfig::default();
+    scale_2x.upscale.enabled = true;
+    scale_2x.upscale.engine = UpscaleEngine::UltraSharp4x;
+    scale_2x.upscale.target_mode = UpscaleTargetMode::ScaleFactor;
+    scale_2x.upscale.scale_factor = 2.0;
+    scale_2x.upscale.target_height = 2160; // inactive field
+    scale_2x.upscale.tile_size = TileSizeMode::Off;
+    assert!(!scale_2x.needs_tiling_hint(8.0));
+
+    // 5. Leaving POST mode resets .mov -> .mp4 and strips VideoClip inputs.
+    let mut wi = WorkItem::new_video_post_process("post-switch", "Clip");
+    wi.output_path = "outputs/clip.mov".to_owned();
+    wi.inputs.push(WorkInput::AssetFile {
+        path: "assets/source.mp4".to_owned(),
+        role: InputRole::VideoClip,
+    });
+    wi.input_descriptions.push("desc".to_owned());
+    wi.select_model(
+        "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned(),
+        Some(ModelAdapter::Wan22),
+    );
+    assert_eq!(wi.adapter, ModelAdapter::Wan22);
+    assert_eq!(wi.output_path, "outputs/clip.mp4");
+    assert!(wi.inputs.is_empty());
+
+    // 6. Preflight rejects non-video input (Critical), warns on >1 inputs, and downgrades
+    //    CPU-only to Warning for non-VSR post-processing vs Critical for Diffusion VSR.
+    let cpu_hw = crate::hardware::HardwareProfile {
+        backend: crate::hardware::GpuBackend::CpuOnly,
+        gpu_name: None,
+        vram_mb: 0,
+        system_ram_mb: 16_384,
+        compute_cap: None,
+        supports_bf16: false,
+        supports_fp8: false,
+        unified_memory: false,
+        tier: crate::hardware::HardwareTier::Unsupported,
+    };
+    let mut bad_img_pp = WorkItem::new_video_post_process("post-bad", "BadInput");
+    bad_img_pp.inputs.push(WorkInput::AssetFile {
+        path: "assets/photo.png".to_owned(),
+        role: InputRole::VideoClip,
+    });
+    bad_img_pp.inputs.push(WorkInput::AssetFile {
+        path: "assets/clip2.mp4".to_owned(),
+        role: InputRole::VideoClip,
+    });
+    let proj_bad = Project {
+        work_items: vec![bad_img_pp],
+        ..Project::new("BadInput")
+    };
+    let steps_bad =
+        crate::queue::plan_execution(&proj_bad.work_items, &["post-bad".to_owned()], true).unwrap();
+    let warns_bad =
+        crate::hardware::evaluate_queue_compatibility(&cpu_hw, &proj_bad.system, &steps_bad);
+    assert!(warns_bad.iter().any(|w| {
+        w.severity == crate::hardware::WarningSeverity::Critical
+            && w.title.contains("not a video file")
+    }));
+    assert!(warns_bad.iter().any(|w| {
+        w.severity == crate::hardware::WarningSeverity::Warning
+            && w.title.contains("only the first clip")
+    }));
+    assert!(warns_bad.iter().any(|w| {
+        w.severity == crate::hardware::WarningSeverity::Warning
+            && w.title.contains("will run on CPU")
+    }));
+
+    // Diffusion VSR on CPU stays Critical and emits the Experimental warning.
+    let mut vsr_pp = WorkItem::new_video_post_process("post-vsr", "Vsr");
+    vsr_pp.inputs.push(WorkInput::AssetFile {
+        path: "assets/clip.mp4".to_owned(),
+        role: InputRole::VideoClip,
+    });
+    vsr_pp.tuning.post_process.upscale.enabled = true;
+    vsr_pp.tuning.post_process.upscale.engine = UpscaleEngine::SeedVr2;
+    let proj_vsr = Project {
+        work_items: vec![vsr_pp],
+        ..Project::new("Vsr")
+    };
+    let steps_vsr =
+        crate::queue::plan_execution(&proj_vsr.work_items, &["post-vsr".to_owned()], true).unwrap();
+    let warns_vsr =
+        crate::hardware::evaluate_queue_compatibility(&cpu_hw, &proj_vsr.system, &steps_vsr);
+    assert!(warns_vsr.iter().any(|w| {
+        w.severity == crate::hardware::WarningSeverity::Critical && w.title.contains("CPU-only")
+    }));
+    assert!(warns_vsr.iter().any(|w| {
+        w.severity == crate::hardware::WarningSeverity::Warning && w.title.contains("experimental")
+    }));
 }

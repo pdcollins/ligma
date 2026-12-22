@@ -815,6 +815,10 @@ pub fn apply_editor_text(
                 .find(|w| w.id == *id)
                 .ok_or_else(|| format!("Work item `{id}` not found"))?;
             patch.apply_to(item);
+            if item.is_video_post_process() {
+                item.tuning.post_process.sanitize();
+                item.tuning.post_process.sync_preset_match();
+            }
             candidate.validate().map_err(|e| e.to_string())?;
             *project = candidate;
             Ok(())

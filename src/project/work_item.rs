@@ -1194,6 +1194,7 @@ impl WorkItem {
         let next_adapter = detected_adapter
             .filter(|a| a.is_valid_for_kind(self.kind))
             .unwrap_or_else(|| ModelAdapter::infer_for_model(self.kind, &model_id));
+        let was_post_process = self.adapter == ModelAdapter::VideoPostProcess;
         let model_changed = self.model_id != model_id || self.adapter != next_adapter;
         let lower = model_id.to_ascii_lowercase();
         self.model_id = model_id;
@@ -1248,6 +1249,32 @@ impl WorkItem {
                         self.tuning.post_process.encoding.codec,
                     );
                 } else {
+                    if was_post_process {
+                        // Leaving Video Post-Process mode: restore `.mp4` container extension and
+                        // drop post-process-only `VideoClip` inputs that generative adapters reject.
+                        self.output_path = super::sync_video_output_extension(
+                            &self.output_path,
+                            super::VideoCodec::H264,
+                        );
+                        let mut kept_inputs = Vec::with_capacity(self.inputs.len());
+                        let mut kept_descs = Vec::with_capacity(self.input_descriptions.len());
+                        let mut kept_hashes =
+                            Vec::with_capacity(self.input_description_hashes.len());
+                        for (idx, inp) in self.inputs.drain(..).enumerate() {
+                            if inp.role() != InputRole::VideoClip {
+                                kept_inputs.push(inp);
+                                if let Some(d) = self.input_descriptions.get(idx) {
+                                    kept_descs.push(d.clone());
+                                }
+                                if let Some(h) = self.input_description_hashes.get(idx) {
+                                    kept_hashes.push(h.clone());
+                                }
+                            }
+                        }
+                        self.inputs = kept_inputs;
+                        self.input_descriptions = kept_descs;
+                        self.input_description_hashes = kept_hashes;
+                    }
                     let timing = crate::workspace::video_timing_spec(next_adapter);
                     let (_, _, default_steps) =
                         crate::workspace::steps_range_for_model(next_adapter, &self.model_id);
@@ -1451,6 +1478,7 @@ impl WorkItem {
         let post_process = super::VideoPostProcessConfig::from_preset(
             super::PostProcessPreset::RealisticCinemaUpscale,
         );
+        let ext = post_process.encoding.codec.extension();
         Self {
             id,
             name,
@@ -1461,23 +1489,14 @@ impl WorkItem {
             model_id: super::VIDEO_POST_PROCESS_MODEL_ID.to_owned(),
             prompt: String::new(),
             negative_prompt: String::new(),
-            expanded_prompt: None,
-            expanded_negative_prompt: None,
-            expanded_source_hash: None,
-            prompt_format: PromptFormat::Plain,
-            prompt_file: None,
-            expand_prompt: false,
             expand_negative_prompt: false,
-            inputs: Vec::new(),
-            input_descriptions: Vec::new(),
-            input_description_hashes: Vec::new(),
             tuning: ModelTuning {
                 steps: 1,
                 post_process,
                 ..ModelTuning::default()
             },
-            audio: VideoAudioConfig::default(),
-            output_path: format!("outputs/{slug}.mp4"),
+            output_path: format!("outputs/{slug}.{ext}"),
+            ..Self::default()
         }
     }
 
