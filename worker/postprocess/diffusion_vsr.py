@@ -6,7 +6,7 @@ chunk boundaries so 1080p/4K diffusion video upscaling fits comfortably on 8–2
 
 from __future__ import annotations
 
-from pathlib import Path
+import inspect
 from typing import Any, Callable
 
 import numpy as np
@@ -16,9 +16,11 @@ from .models import DIFFUSION_VSR_DEFAULT_REPOS
 
 
 def snap_chunk_4n_plus_1(frames: int) -> int:
+    """Rounds `frames` to the nearest `4n + 1` in `[5, 65]` using half-up integer arithmetic
+    matching Rust's `snap_diffusion_chunk_frames`."""
     clamped = max(5, min(65, int(frames)))
-    n = max(1, int(round((clamped - 1) / 4.0)))
-    return n * 4 + 1
+    n = max(1, (clamped - 1 + 2) // 4)
+    return min(65, n * 4 + 1)
 
 
 def plan_temporal_chunks(total_frames: int, chunk_size: int, overlap: int = 4) -> list[tuple[int, int]]:
@@ -104,26 +106,70 @@ class DiffusionVideoUpscaler:
     ) -> list[np.ndarray]:
         from PIL import Image
 
-        pil_inputs = [Image.fromarray(f).convert("RGB") for f in frames_rgb]
+        orig_len = len(frames_rgb)
+        if orig_len == 0:
+            return []
+        # Pad tail chunk to a valid `4n + 1` length (>= 5) by repeating the last frame,
+        # then trim back to `orig_len` so temporal VAEs never fail on short tail windows.
+        padded_len = orig_len
+        if padded_len < 5:
+            padded_len = 5
+        elif (padded_len - 1) % 4 != 0:
+            padded_len = ((padded_len - 1) // 4 + 1) * 4 + 1
+        padded_frames = list(frames_rgb)
+        while len(padded_frames) < padded_len:
+            padded_frames.append(frames_rgb[-1])
+
+        pil_inputs = [Image.fromarray(f).convert("RGB") for f in padded_frames]
         call_kwargs: dict[str, Any] = {
             "num_inference_steps": self.num_steps,
             "height": target_h,
             "width": target_w,
         }
-        # Support pipelines accepting `video=...` or `frames=...` or `image=...`
+
+        # Inspect pipeline `__call__` signature rather than broadly catching `TypeError`
+        # (which could otherwise mask unrelated runtime TypeErrors inside the pipeline).
+        param_names: set[str] = set()
+        has_varkw = False
         try:
+            sig = inspect.signature(self.pipe.__call__)
+            for p in sig.parameters.values():
+                if p.kind == inspect.Parameter.VAR_KEYWORD:
+                    has_varkw = True
+                else:
+                    param_names.add(p.name)
+        except (TypeError, ValueError):
+            has_varkw = True
+
+        if "video" in param_names:
             res = self.pipe(video=pil_inputs, **call_kwargs)
-        except TypeError:
+        elif "frames" in param_names:
+            res = self.pipe(frames=pil_inputs, **call_kwargs)
+        elif "image" in param_names and not has_varkw:
+            out_list: list[np.ndarray] = []
+            for pil_im in pil_inputs[:orig_len]:
+                r = self.pipe(image=pil_im, **call_kwargs)
+                img = r.images[0] if hasattr(r, "images") else r[0]
+                out_list.append(self._finalize_frame(img, pil_im, target_w, target_h))
+            return out_list
+        else:
+            # Unknown **kwargs wrapper: narrow TypeError fallback strictly to unexpected-keyword errors
             try:
-                res = self.pipe(frames=pil_inputs, **call_kwargs)
-            except TypeError:
-                # Frame-wise fallback if the loaded repo is an image-conditioned VSR pipeline
-                out_list: list[np.ndarray] = []
-                for pil_im in pil_inputs:
-                    r = self.pipe(image=pil_im, **call_kwargs)
-                    img = r.images[0] if hasattr(r, "images") else r[0]
-                    out_list.append(self._finalize_frame(img, pil_im, target_w, target_h))
-                return out_list
+                res = self.pipe(video=pil_inputs, **call_kwargs)
+            except TypeError as exc:
+                if "unexpected keyword argument" not in str(exc):
+                    raise
+                try:
+                    res = self.pipe(frames=pil_inputs, **call_kwargs)
+                except TypeError as exc2:
+                    if "unexpected keyword argument" not in str(exc2):
+                        raise
+                    out_list = []
+                    for pil_im in pil_inputs[:orig_len]:
+                        r = self.pipe(image=pil_im, **call_kwargs)
+                        img = r.images[0] if hasattr(r, "images") else r[0]
+                        out_list.append(self._finalize_frame(img, pil_im, target_w, target_h))
+                    return out_list
 
         raw_frames = getattr(res, "frames", None)
         if raw_frames is None:
@@ -134,7 +180,7 @@ class DiffusionVideoUpscaler:
             raise RuntimeError(f"Diffusion VSR `{self.repo_id}` returned no output frames")
 
         out_frames: list[np.ndarray] = []
-        for idx, raw in enumerate(raw_frames[: len(pil_inputs)]):
+        for idx, raw in enumerate(raw_frames[:orig_len]):
             out_frames.append(self._finalize_frame(raw, pil_inputs[idx], target_w, target_h))
         return out_frames
 

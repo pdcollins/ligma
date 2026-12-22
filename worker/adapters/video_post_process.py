@@ -23,6 +23,7 @@ def run_item(
     system: dict[str, Any],
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None],
+    job_id: int = 0,
 ) -> Path:
     clips = inputs_by_role(project_root, resolved_inputs, "video_clip")
     if not clips:
@@ -50,4 +51,5 @@ def run_item(
         system=system,
         is_cancelled=is_cancelled,
         on_progress=on_progress,
+        job_id=job_id,
     )

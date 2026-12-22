@@ -6,6 +6,8 @@ from typing import Callable
 
 import numpy as np
 
+from ..common import CancelledError
+
 
 def compute_stabilization_transforms(
     frames_rgb: list[np.ndarray],
@@ -24,7 +26,7 @@ def compute_stabilization_transforms(
 
     for idx in range(1, n):
         if is_cancelled and is_cancelled():
-            break
+            raise CancelledError("cancelled during camera stabilization")
         curr_gray = cv2.cvtColor(frames_rgb[idx], cv2.COLOR_RGB2GRAY)
         prev_pts = cv2.goodFeaturesToTrack(
             prev_gray, maxCorners=200, qualityLevel=0.01, minDistance=24, blockSize=3
@@ -76,18 +78,20 @@ def apply_stabilization_frame(
     affine_mat: np.ndarray,
     zoom_scale: float = 1.04,
 ) -> np.ndarray:
-    """Applies a stabilization transform and gentle center zoom to eliminate black borders."""
+    """Applies stabilization + gentle center zoom in a single affine warp to avoid double-resampling blur."""
     import cv2
 
     h, w = frame_rgb.shape[:2]
-    warped = cv2.warpAffine(
+    combined = affine_mat.astype(np.float64, copy=False)
+    if zoom_scale > 1.001:
+        z_mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, zoom_scale)
+        z_3 = np.vstack([z_mat, [0.0, 0.0, 1.0]])
+        a_3 = np.vstack([combined, [0.0, 0.0, 1.0]])
+        combined = (z_3 @ a_3)[:2, :]
+    return cv2.warpAffine(
         frame_rgb,
-        affine_mat,
+        combined.astype(np.float32),
         (w, h),
         flags=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_REFLECT_101,
     )
-    if zoom_scale > 1.001:
-        z_mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, zoom_scale)
-        warped = cv2.warpAffine(warped, z_mat, (w, h), flags=cv2.INTER_CUBIC)
-    return warped

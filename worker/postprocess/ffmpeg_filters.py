@@ -9,9 +9,15 @@ from .models import resolve_safe_project_file
 
 
 def _escape_ffmpeg_filter_path(path: Path) -> str:
-    """Escapes a file path for FFmpeg filter options like `lut3d=file='...'`."""
+    """Escapes a file path for FFmpeg filter options like `lut3d=file='...'`.
+    FFmpeg applies two escaping passes (filtergraph parser + option parser):
+    inside outer single quotes, `:` -> `\\:` and `'` -> `'\\\\\\''` survive both passes."""
     posix = path.resolve().as_posix()
-    return posix.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    return (
+        posix.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "'\\\\\\''")
+    )
 
 
 def build_pre_cleanup_filters(cleanup_cfg: dict[str, Any]) -> list[str]:
@@ -204,13 +210,49 @@ def build_atempo_chain(speed_factor: float) -> list[str]:
     return chain
 
 
-def build_encoder_args(encoding_cfg: dict[str, Any]) -> list[str]:
-    """Constructs FFmpeg video codec, pixel format, quality/CRF, and container flags."""
+_MP4_COPY_AUDIO_CODECS = {"aac", "mp3", "ac3", "eac3", "alac"}
+
+_CODEC_ALLOWED_EXTS: dict[str, set[str]] = {
+    "h264": {".mp4", ".mov", ".mkv", ".m4v"},
+    "h265": {".mp4", ".mov", ".mkv", ".m4v"},
+    "prores_422_hq": {".mov", ".mkv"},
+    "vp9": {".webm", ".mkv"},
+}
+
+
+def validate_codec_output_extension(encoding_cfg: dict[str, Any], out_path: Path) -> None:
+    """Raises a clear `ValueError` if `out_path`'s container extension cannot hold `codec`."""
     codec = str(encoding_cfg.get("codec", "h264")).lower()
-    crf = max(10, min(30, int(encoding_cfg.get("crf", 18))))
+    allowed = _CODEC_ALLOWED_EXTS.get(codec)
+    ext = out_path.suffix.lower()
+    if allowed and ext and ext not in allowed:
+        expected = ", ".join(sorted(allowed))
+        raise ValueError(
+            f"Output file `{out_path.name}` has extension `{ext}` which is incompatible with codec `{codec}` (expected one of: {expected})"
+        )
+
+
+def build_bt709_format_filter() -> str:
+    """Ensures RGB -> YUV conversion uses BT.709 limited-range matrix so QuickTime/macOS
+    and web browsers render colors without BT.601 gamma/tint shifts."""
+    return "scale=out_color_matrix=bt709:out_range=tv"
+
+
+def build_encoder_args(encoding_cfg: dict[str, Any]) -> list[str]:
+    """Constructs FFmpeg video codec, pixel format, BT.709 color tags, quality/CRF, and container flags."""
+    codec = str(encoding_cfg.get("codec", "h264")).lower()
     use_10bit = bool(encoding_cfg.get("bit_depth_10bit", False))
+    bt709_tags = [
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+    ]
 
     if codec == "h265":
+        crf = max(12, min(34, int(encoding_cfg.get("crf", 20))))
         pix_fmt = "yuv420p10le" if use_10bit else "yuv420p"
         return [
             "-c:v",
@@ -219,8 +261,11 @@ def build_encoder_args(encoding_cfg: dict[str, Any]) -> list[str]:
             "medium",
             "-crf",
             str(crf),
+            "-x265-params",
+            "log-level=error",
             "-pix_fmt",
             pix_fmt,
+            *bt709_tags,
             "-tag:v",
             "hvc1",
             "-movflags",
@@ -236,8 +281,10 @@ def build_encoder_args(encoding_cfg: dict[str, Any]) -> list[str]:
             "apl0",
             "-pix_fmt",
             "yuv422p10le",
+            *bt709_tags,
         ]
     if codec == "vp9":
+        crf = max(15, min(45, int(encoding_cfg.get("crf", 28))))
         pix_fmt = "yuv420p10le" if use_10bit else "yuv420p"
         return [
             "-c:v",
@@ -246,12 +293,18 @@ def build_encoder_args(encoding_cfg: dict[str, Any]) -> list[str]:
             "0",
             "-crf",
             str(crf),
+            "-deadline",
+            "good",
+            "-cpu-used",
+            "2",
             "-row-mt",
             "1",
             "-pix_fmt",
             pix_fmt,
+            *bt709_tags,
         ]
     # Default: H.264 MP4 universal playback
+    crf = max(10, min(30, int(encoding_cfg.get("crf", 18))))
     return [
         "-c:v",
         "libx264",
@@ -261,6 +314,7 @@ def build_encoder_args(encoding_cfg: dict[str, Any]) -> list[str]:
         str(crf),
         "-pix_fmt",
         "yuv420p",
+        *bt709_tags,
         "-movflags",
         "+faststart",
     ]
@@ -272,6 +326,7 @@ def build_audio_mux_args(
     has_source_audio: bool,
     speed_factor: float = 1.0,
     audio_input_idx: int = 1,
+    source_audio_codec: str | None = None,
 ) -> list[str]:
     """Constructs FFmpeg audio mapping + codec/atempo args matching the container format."""
     audio_mode = str(encoding_cfg.get("audio_mode", "keep_original")).lower()
@@ -281,8 +336,10 @@ def build_audio_mux_args(
     codec = str(encoding_cfg.get("codec", "h264")).lower()
     atempo = build_atempo_chain(speed_factor)
     args = ["-map", f"{audio_input_idx}:a:0?"]
-    if not atempo and codec in ("h264", "h265"):
-        # Fast lossless audio copy when speed == 1.0 and MP4 container
+    src_ac = source_audio_codec.lower() if isinstance(source_audio_codec, str) else None
+    can_copy_mp4 = src_ac is None or src_ac in _MP4_COPY_AUDIO_CODECS
+    if not atempo and codec in ("h264", "h265") and can_copy_mp4:
+        # Fast lossless audio copy when speed == 1.0 and source codec is MP4-compatible
         args += ["-c:a", "copy"]
         return args
 

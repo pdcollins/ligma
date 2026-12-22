@@ -312,15 +312,20 @@ def execute_run_item(
                     video_has_audio=bool(video_meta.get("has_audio", False)),
                 )
         else:
-            run_result = adapter.run_item(
-                pipe=pipe,
-                project_root=project_root,
-                item=item,
-                resolved_inputs=resolved_inputs,
-                system=system,
-                is_cancelled=cancel_flag.is_set,
-                on_progress=on_progress,
-            )
+            import inspect
+
+            run_kwargs: dict[str, Any] = {
+                "pipe": pipe,
+                "project_root": project_root,
+                "item": item,
+                "resolved_inputs": resolved_inputs,
+                "system": system,
+                "is_cancelled": cancel_flag.is_set,
+                "on_progress": on_progress,
+            }
+            if "job_id" in inspect.signature(adapter.run_item).parameters:
+                run_kwargs["job_id"] = job_id
+            run_result = adapter.run_item(**run_kwargs)
             if isinstance(run_result, list) and len(run_result) > 1:
                 for extra_p in run_result[1:]:
                     try:

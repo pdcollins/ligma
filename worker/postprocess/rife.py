@@ -120,12 +120,12 @@ def _build_rife_modules() -> Any:
         )
 
     class Head(nn.Module):
-        def __init__(self) -> None:
+        def __init__(self, head_ch: int = 16, out_ch: int = 4) -> None:
             super().__init__()
-            self.cnn0 = nn.Conv2d(3, 16, 3, 2, 1)
-            self.cnn1 = nn.Conv2d(16, 16, 3, 1, 1)
-            self.cnn2 = nn.Conv2d(16, 16, 3, 1, 1)
-            self.cnn3 = nn.ConvTranspose2d(16, 4, 4, 2, 1)
+            self.cnn0 = nn.Conv2d(3, head_ch, 3, 2, 1)
+            self.cnn1 = nn.Conv2d(head_ch, head_ch, 3, 1, 1)
+            self.cnn2 = nn.Conv2d(head_ch, head_ch, 3, 1, 1)
+            self.cnn3 = nn.ConvTranspose2d(head_ch, out_ch, 4, 2, 1)
             self.relu = nn.LeakyReLU(0.2, True)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -183,11 +183,14 @@ def _build_rife_modules() -> Any:
     class IFNetV4(nn.Module):
         """Practical-RIFE v4.22 / v4.25 / v4.26 compatible IFNet (auto-sizes Head & IFBlock channels from state dict)."""
 
-        def __init__(self, c_list: tuple[int, ...] = (192, 128, 96, 64, 32), encode_ch: int = 4) -> None:
+        def __init__(
+            self,
+            c_list: tuple[int, ...] = (192, 128, 96, 64, 32),
+            encode_ch: int = 4,
+            head_ch: int = 16,
+        ) -> None:
             super().__init__()
-            self.encode = Head()
-            if encode_ch != 4:
-                self.encode.cnn3 = nn.ConvTranspose2d(16, encode_ch, 4, 2, 1)
+            self.encode = Head(head_ch=head_ch, out_ch=encode_ch)
             in0 = 6 + 2 * encode_ch + 1
             in_rest = 6 + 2 * encode_ch + 1 + 5 + 8
             self.block0 = IFBlock(in0, c=c_list[0])
@@ -243,8 +246,11 @@ def _build_rife_modules() -> Any:
     return IFNetV4
 
 
-def _infer_ifnet_shape(state_dict: dict[str, Any]) -> tuple[tuple[int, ...], int]:
+def _infer_ifnet_shape(state_dict: dict[str, Any]) -> tuple[tuple[int, ...], int, int]:
     """Reads channel counts directly from a RIFE v4.x state dict so v4.22-lite, v4.25, and v4.26 all load cleanly."""
+    head_ch = 16
+    if "encode.cnn0.weight" in state_dict:
+        head_ch = int(state_dict["encode.cnn0.weight"].shape[0])
     encode_ch = 4
     if "encode.cnn3.weight" in state_dict:
         encode_ch = int(state_dict["encode.cnn3.weight"].shape[1])
@@ -255,7 +261,10 @@ def _infer_ifnet_shape(state_dict: dict[str, Any]) -> tuple[tuple[int, ...], int
             channels.append(int(state_dict[key].shape[0]))
     if not channels:
         channels = [192, 128, 96, 64, 32]
-    return tuple(channels), encode_ch
+    return tuple(channels), encode_ch, head_ch
+
+
+_RIFE_TRAINING_ONLY_PREFIXES = ("teacher.", "caltime")
 
 
 class RifeInterpolator:
@@ -269,16 +278,20 @@ class RifeInterpolator:
         raw_sd = torch.load(str(weight_path), map_location="cpu", weights_only=True)
         if isinstance(raw_sd, dict) and "state_dict" in raw_sd:
             raw_sd = raw_sd["state_dict"]
-        cleaned_sd = {
-            (k[7:] if k.startswith("module.") else k): v for k, v in raw_sd.items()
-        }
-        c_list, encode_ch = _infer_ifnet_shape(cleaned_sd)
+        cleaned_sd: dict[str, Any] = {}
+        for k, v in raw_sd.items():
+            key = k[7:] if k.startswith("module.") else k
+            if any(key.startswith(pref) for pref in _RIFE_TRAINING_ONLY_PREFIXES):
+                continue
+            cleaned_sd[key] = v
+        c_list, encode_ch, head_ch = _infer_ifnet_shape(cleaned_sd)
         IFNetV4 = _build_rife_modules()
-        model = IFNetV4(c_list=c_list, encode_ch=encode_ch)
+        model = IFNetV4(c_list=c_list, encode_ch=encode_ch, head_ch=head_ch)
         missing, unexpected = model.load_state_dict(cleaned_sd, strict=False)
-        if len(missing) > len(cleaned_sd) // 2:
+        if missing:
             raise RuntimeError(
-                f"RIFE weight `{weight_path}` architecture mismatch (missing {len(missing)} keys, unexpected {len(unexpected)} keys)"
+                f"RIFE weight `{weight_path}` architecture mismatch: {len(missing)} missing inference keys "
+                f"(first: {missing[:3]}; unexpected: {len(unexpected)})"
             )
         # Keep FP32 on MPS/CPU; FP16 on CUDA for speed
         self.dtype = torch.float16 if device.startswith("cuda") else torch.float32

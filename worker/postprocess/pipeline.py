@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -31,11 +32,13 @@ from ..common import (
 )
 from .ffmpeg_filters import (
     build_audio_mux_args,
+    build_bt709_format_filter,
     build_classical_upscale_filters,
     build_encoder_args,
     build_ffmpeg_vfi_filters,
     build_polish_filters,
     build_pre_cleanup_filters,
+    validate_codec_output_extension,
 )
 from .models import load_spandrel_model, resolve_weight_file
 from .rife import (
@@ -46,31 +49,32 @@ from .rife import (
 )
 from .upscaler import SpandrelUpscaler, compute_target_dimensions
 
-_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+_CLASSICAL_UPSCALE_ENGINES = frozenset({"lanczos", "spline36", "fsr_style_cas"})
+_DIFFUSION_VSR_ENGINES = frozenset({"seed_vr2", "flash_vsr"})
+_RIFE_ENGINES = frozenset({"rife_425", "rife_426", "rife_422_lite"})
+
+
+def _format_fps_arg(fps: float, fps_rational: str | None = None) -> str:
+    """Returns an exact rational FPS string (`30000/1001`, `60/1`, etc.) for FFmpeg `-r`."""
+    if isinstance(fps_rational, str) and "/" in fps_rational:
+        parts = fps_rational.split("/", 1)
+        try:
+            num, den = int(parts[0]), int(parts[1])
+            if num > 0 and den > 0:
+                return f"{num}/{den}"
+        except ValueError:
+            pass
+    frac = Fraction(float(fps)).limit_denominator(10000)
+    if abs(float(frac) - float(fps)) < 1e-4:
+        return f"{frac.numerator}/{frac.denominator}"
+    return f"{float(fps):.6f}"
 
 
 def _probe_dimensions_and_meta(video_path: Path) -> dict[str, Any]:
-    """Probes video width, height, fps, frame_count, duration_s, and has_audio reliably."""
+    """Probes display width, height, fps, fps_rational, frame_count, rotation, has_audio, and audio_codec."""
     meta = dict(probe_video_metadata(video_path))
     width = meta.get("width")
     height = meta.get("height")
-
-    if not width or not height:
-        try:
-            import av
-
-            with av.open(str(video_path)) as container:
-                if container.streams.video:
-                    vs = container.streams.video[0]
-                    width = int(vs.width)
-                    height = int(vs.height)
-                    if vs.average_rate:
-                        meta["fps"] = float(vs.average_rate)
-                    if vs.frames and vs.frames > 0:
-                        meta["frame_count"] = int(vs.frames)
-                meta["has_audio"] = len(container.streams.audio) > 0
-        except Exception:
-            pass
 
     if not width or not height:
         try:
@@ -93,30 +97,17 @@ def _probe_dimensions_and_meta(video_path: Path) -> dict[str, Any]:
             pass
 
     if not width or not height:
-        # Fallback: parse `ffmpeg -i` stderr stream resolution (`1280x720`)
-        import re
-
-        ffmpeg_bin = resolve_ffmpeg_bin()
-        proc = subprocess.run(
-            [ffmpeg_bin, "-nostdin", "-hide_banner", "-i", str(video_path)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        m = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})\b", proc.stderr or "")
-        if m:
-            width, height = int(m.group(1)), int(m.group(2))
-
-    if not width or not height:
         raise RuntimeError(f"Could not determine video resolution for `{video_path}`")
 
+    fps = float(meta.get("fps") or 24.0)
     meta["width"] = int(width)
     meta["height"] = int(height)
-    meta["fps"] = float(meta.get("fps") or 24.0)
-    meta["frame_count"] = max(1, int(meta.get("frame_count") or round(float(meta.get("duration_s") or 1.0) * meta["fps"])))
+    meta["fps"] = fps
+    meta["fps_rational"] = _format_fps_arg(fps, meta.get("fps_rational"))
+    meta["frame_count"] = max(1, int(meta.get("frame_count") or round(float(meta.get("duration_s") or 1.0) * fps)))
     meta["has_audio"] = bool(meta.get("has_audio", False))
+    meta["audio_codec"] = meta.get("audio_codec")
+    meta["rotation"] = int(meta.get("rotation") or 0)
     return meta
 
 
@@ -207,8 +198,9 @@ def _iter_decoded_rgb_frames(
     src_h: int,
     pre_filters: list[str],
     is_cancelled: Callable[[], bool],
+    fps_rational: str | None = None,
 ) -> Iterator[np.ndarray]:
-    """Streams decoded RGB24 frames `[src_h, src_w, 3]` from FFmpeg (applying optional Stage 0 filters)."""
+    """Streams CFR-normalized decoded RGB24 frames `[src_h, src_w, 3]` from FFmpeg."""
     cmd = [
         ffmpeg_bin,
         "-nostdin",
@@ -221,6 +213,8 @@ def _iter_decoded_rgb_frames(
     ]
     if pre_filters:
         cmd += ["-vf", ",".join(pre_filters)]
+    if fps_rational:
+        cmd += ["-fps_mode", "cfr", "-r", fps_rational]
     cmd += [
         "-f",
         "rawvideo",
@@ -272,15 +266,16 @@ def _open_ffmpeg_encoder_pipe(
     tmp_out_path: Path,
     out_w: int,
     out_h: int,
-    out_fps: float,
+    out_fps_arg: str,
     polish_filters: list[str],
     ffmpeg_vfi_filters: list[str],
     encoding_cfg: dict[str, Any],
     has_source_audio: bool,
+    source_audio_codec: str | None,
     speed_factor: float,
 ) -> subprocess.Popen[bytes]:
     """Opens an FFmpeg stdin rawvideo (`rgb24`) encoder pipe that applies Stage 4 polish filters,
-    Stage 5 codec encoding, and original/atempo audio muxing in a single zero-generation pass."""
+    BT.709 color conversion, Stage 5 codec encoding, and audio muxing in a single zero-generation pass."""
     cmd: list[str] = [
         ffmpeg_bin,
         "-y",
@@ -295,7 +290,7 @@ def _open_ffmpeg_encoder_pipe(
         "-s",
         f"{out_w}x{out_h}",
         "-r",
-        f"{out_fps:.4f}",
+        out_fps_arg,
         "-i",
         "pipe:0",
     ]
@@ -305,9 +300,8 @@ def _open_ffmpeg_encoder_pipe(
         cmd += ["-i", str(input_video_path)]
 
     cmd += ["-map", "0:v:0"]
-    vf_all = list(ffmpeg_vfi_filters) + list(polish_filters)
-    if vf_all:
-        cmd += ["-vf", ",".join(vf_all)]
+    vf_all = list(ffmpeg_vfi_filters) + list(polish_filters) + [build_bt709_format_filter()]
+    cmd += ["-vf", ",".join(vf_all)]
 
     cmd += build_encoder_args(encoding_cfg)
     cmd += build_audio_mux_args(
@@ -315,6 +309,7 @@ def _open_ffmpeg_encoder_pipe(
         has_source_audio=use_audio,
         speed_factor=speed_factor,
         audio_input_idx=1,
+        source_audio_codec=source_audio_codec,
     )
     if use_audio:
         cmd += ["-shortest"]
@@ -338,11 +333,11 @@ def _needs_python_frame_pass(pp_cfg: dict[str, Any]) -> bool:
         return True
     if bool(upscale.get("enabled", False)):
         eng = str(upscale.get("engine", "")).lower()
-        if eng not in ("lanczos", "spline36", "fsr_style_cas"):
+        if eng not in _CLASSICAL_UPSCALE_ENGINES:
             return True
     if str(face.get("engine", "off")).lower() != "off":
         return True
-    if str(interp.get("engine", "off")).lower() in ("rife_425", "rife_426", "rife_422_lite"):
+    if str(interp.get("engine", "off")).lower() in _RIFE_ENGINES:
         return True
     return False
 
@@ -458,8 +453,10 @@ def run_post_process_pipeline(
     src_w = meta["width"]
     src_h = meta["height"]
     src_fps = meta["fps"]
+    src_fps_rational = meta["fps_rational"]
     src_frames = meta["frame_count"]
     has_audio = meta["has_audio"]
+    source_audio_codec = meta.get("audio_codec")
 
     cleanup_cfg = pp_cfg.get("temporal_cleanup") or {}
     upscale_cfg = pp_cfg.get("upscale") or {}
@@ -467,6 +464,8 @@ def run_post_process_pipeline(
     interp_cfg = pp_cfg.get("interpolation") or {}
     polish_cfg = pp_cfg.get("polish") or {}
     encoding_cfg = pp_cfg.get("encoding") or {}
+
+    validate_codec_output_extension(encoding_cfg, out_path)
 
     target_w, target_h = compute_target_dimensions(src_w, src_h, upscale_cfg)
     pre_filters = build_pre_cleanup_filters(cleanup_cfg)
@@ -486,8 +485,16 @@ def run_post_process_pipeline(
         if not _needs_python_frame_pass(pp_cfg):
             on_progress(1, 2, f"Post-processing {src_w}x{src_h} -> {target_w}x{target_h} with FFmpeg...")
             classical_filters = build_classical_upscale_filters(upscale_cfg, target_w, target_h)
+            if not classical_filters and (src_w % 2 != 0 or src_h % 2 != 0):
+                classical_filters = ["scale=trunc(iw/2)*2:trunc(ih/2)*2"]
             vfi_filters, _ = build_ffmpeg_vfi_filters(interp_cfg, src_fps)
-            vf_chain = pre_filters + classical_filters + vfi_filters + polish_filters
+            vf_chain = (
+                pre_filters
+                + classical_filters
+                + vfi_filters
+                + polish_filters
+                + [build_bt709_format_filter()]
+            )
 
             cmd: list[str] = [
                 ffmpeg_bin,
@@ -501,15 +508,16 @@ def run_post_process_pipeline(
                 str(input_video_path),
                 "-map",
                 "0:v:0",
+                "-vf",
+                ",".join(vf_chain),
             ]
-            if vf_chain:
-                cmd += ["-vf", ",".join(vf_chain)]
             cmd += build_encoder_args(encoding_cfg)
             cmd += build_audio_mux_args(
                 encoding_cfg,
                 has_source_audio=has_audio,
                 speed_factor=speed_factor,
                 audio_input_idx=0,
+                source_audio_codec=source_audio_codec,
             )
             cmd.append(str(tmp_out))
             _run_cancellable_ffmpeg(cmd, is_cancelled, on_progress, "FFmpeg post-processing")
@@ -528,28 +536,27 @@ def run_post_process_pipeline(
         upscale_engine = str(upscale_cfg.get("engine", "span_clear_reality")).lower()
         face_engine = str(face_cfg.get("engine", "off")).lower()
         vfi_engine = str(interp_cfg.get("engine", "off")).lower()
-        use_rife = vfi_engine in ("rife_425", "rife_426", "rife_422_lite")
+        use_rife = vfi_engine in _RIFE_ENGINES
         use_stabilize = bool(cleanup_cfg.get("stabilize", False))
-        use_diffusion_vsr = upscale_enabled and upscale_engine in ("seed_vr2", "flash_vsr")
-        use_spandrel_sr = upscale_enabled and upscale_engine not in (
-            "lanczos",
-            "spline36",
-            "fsr_style_cas",
-            "seed_vr2",
-            "flash_vsr",
+        use_diffusion_vsr = upscale_enabled and upscale_engine in _DIFFUSION_VSR_ENGINES
+        use_spandrel_sr = (
+            upscale_enabled
+            and upscale_engine not in _CLASSICAL_UPSCALE_ENGINES
+            and upscale_engine not in _DIFFUSION_VSR_ENGINES
         )
 
         # Output FPS & FFmpeg-side VFI filters (if VFI is FFmpeg MCI/Blend or speed-only)
         if use_rife:
             out_fps, density_ratio = compute_interpolation_output_fps(src_fps, interp_cfg)
+            out_fps_arg = _format_fps_arg(out_fps)
             ffmpeg_vfi_filters: list[str] = []
         else:
-            ffmpeg_vfi_filters, out_fps = build_ffmpeg_vfi_filters(interp_cfg, src_fps)
+            ffmpeg_vfi_filters, _ = build_ffmpeg_vfi_filters(interp_cfg, src_fps)
+            out_fps_arg = src_fps_rational
             density_ratio = 1.0
-            # When speed_factor != 1.0 without RIFE, FFmpeg setpts handles speed cleanly on raw stream
-            out_fps = src_fps if not ffmpeg_vfi_filters else src_fps
 
         spandrel_upscaler: SpandrelUpscaler | None = None
+        vsr_model: Any = None
         face_restorer: Any = None
         rife_model: RifeInterpolator | None = None
         enhanced_iter: Any = None
@@ -559,13 +566,34 @@ def run_post_process_pipeline(
         frames_written = 0
 
         try:
+            # Load Diffusion VSR BEFORE decoding frames so checkpoint/repo failures abort immediately
+            if use_diffusion_vsr:
+                from .diffusion_vsr import DiffusionVideoUpscaler
+
+                vsr_model = DiffusionVideoUpscaler(
+                    upscale_engine,
+                    system,
+                    device,
+                    custom_repo=upscale_cfg.get("custom_model_repo"),
+                    chunk_frames=int(upscale_cfg.get("diffusion_chunk_frames", 21)),
+                    num_steps=int(upscale_cfg.get("diffusion_steps", 1)),
+                    detail_blend=float(upscale_cfg.get("detail_blend", 1.0)),
+                    on_status=_emit_status,
+                )
+
             # Stage 0 / Optional multi-frame pre-passes (Stabilization or Diffusion VSR chunking)
             buffered_frames: list[np.ndarray] | None = None
             if use_stabilize or use_diffusion_vsr:
                 on_progress(0, src_frames, f"Decoding {src_frames} frames for temporal processing...")
                 buffered_frames = list(
                     _iter_decoded_rgb_frames(
-                        ffmpeg_bin, input_video_path, src_w, src_h, pre_filters, is_cancelled
+                        ffmpeg_bin,
+                        input_video_path,
+                        src_w,
+                        src_h,
+                        pre_filters,
+                        is_cancelled,
+                        fps_rational=src_fps_rational,
                     )
                 )
                 if not buffered_frames:
@@ -581,25 +609,15 @@ def run_post_process_pipeline(
                         smoothing=float(cleanup_cfg.get("stabilize_smoothing", 0.5)),
                         is_cancelled=is_cancelled,
                     )
-                    buffered_frames = [
-                        apply_stabilization_frame(f, m) for f, m in zip(buffered_frames, mats)
-                    ]
+                    # Stabilize in-place to avoid holding two full frame buffers in RAM
+                    for i, mat in enumerate(mats):
+                        if is_cancelled():
+                            raise CancelledError("cancelled during camera stabilization")
+                        buffered_frames[i] = apply_stabilization_frame(buffered_frames[i], mat)
 
-                if use_diffusion_vsr:
-                    from .diffusion_vsr import DiffusionVideoUpscaler
-
-                    vsr = DiffusionVideoUpscaler(
-                        upscale_engine,
-                        system,
-                        device,
-                        custom_repo=upscale_cfg.get("custom_model_repo"),
-                        chunk_frames=int(upscale_cfg.get("diffusion_chunk_frames", 21)),
-                        num_steps=int(upscale_cfg.get("diffusion_steps", 1)),
-                        detail_blend=float(upscale_cfg.get("detail_blend", 1.0)),
-                        on_status=_emit_status,
-                    )
+                if vsr_model is not None:
                     try:
-                        buffered_frames = vsr.process_video_frames(
+                        buffered_frames = vsr_model.process_video_frames(
                             buffered_frames,
                             target_w,
                             target_h,
@@ -607,7 +625,8 @@ def run_post_process_pipeline(
                             on_progress=on_progress,
                         )
                     finally:
-                        vsr.unload()
+                        vsr_model.unload()
+                        vsr_model = None
 
             # Prepare streaming Stage 1 (Spandrel SR or Classical PIL resize)
             if use_spandrel_sr:
@@ -674,7 +693,13 @@ def run_post_process_pipeline(
                     iter(buffered_frames)
                     if buffered_frames is not None
                     else _iter_decoded_rgb_frames(
-                        ffmpeg_bin, input_video_path, src_w, src_h, pre_filters, is_cancelled
+                        ffmpeg_bin,
+                        input_video_path,
+                        src_w,
+                        src_h,
+                        pre_filters,
+                        is_cancelled,
+                        fps_rational=src_fps_rational,
                     )
                 )
                 classical_need_resize = (
@@ -742,11 +767,12 @@ def run_post_process_pipeline(
                 tmp_out_path=tmp_out,
                 out_w=target_w,
                 out_h=target_h,
-                out_fps=out_fps,
+                out_fps_arg=out_fps_arg,
                 polish_filters=extra_polish,
                 ffmpeg_vfi_filters=ffmpeg_vfi_filters,
                 encoding_cfg=encoding_cfg,
                 has_source_audio=has_audio,
+                source_audio_codec=source_audio_codec,
                 speed_factor=speed_factor,
             )
             enc_drain = _StderrDrain(enc_proc.stderr)
@@ -802,6 +828,12 @@ def run_post_process_pipeline(
                 _terminate_proc(enc_proc)
             if enc_drain is not None:
                 enc_drain.finish()
+            if vsr_model is not None:
+                try:
+                    vsr_model.unload()
+                except Exception:
+                    pass
+                vsr_model = None
             spandrel_upscaler = None
             face_restorer = None
             rife_model = None

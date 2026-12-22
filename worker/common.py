@@ -1005,6 +1005,7 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                     "-show_streams",
                     str(video_path),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1014,16 +1015,27 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                 info = json.loads(proc.stdout)
                 streams = info.get("streams") or []
                 v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-                has_audio = any(s.get("codec_type") == "audio" for s in streams)
+                a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+                has_audio = a_stream is not None
+                audio_codec = (
+                    str(a_stream.get("codec_name")).lower()
+                    if a_stream and a_stream.get("codec_name")
+                    else None
+                )
                 fps = fallback_fps
+                fps_rational: str | None = None
                 frame_count = fallback_frames
                 duration_s = None
+                width: int | None = None
+                height: int | None = None
+                rotation = 0
                 if v_stream:
                     rfr = str(v_stream.get("avg_frame_rate") or v_stream.get("r_frame_rate") or "")
                     if "/" in rfr:
                         num, den = rfr.split("/", 1)
                         if float(den) > 0 and float(num) > 0:
                             fps = float(num) / float(den)
+                            fps_rational = f"{int(round(float(num)))}/{int(round(float(den)))}"
                     if v_stream.get("nb_frames") and str(v_stream["nb_frames"]).isdigit():
                         frame_count = int(v_stream["nb_frames"])
                     if v_stream.get("duration"):
@@ -1031,6 +1043,25 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                             duration_s = float(v_stream["duration"])
                         except ValueError:
                             pass
+                    if v_stream.get("width") and v_stream.get("height"):
+                        width = int(v_stream["width"])
+                        height = int(v_stream["height"])
+                    # Rotation from tags or displaymatrix side data
+                    tags = v_stream.get("tags") or {}
+                    if "rotate" in tags:
+                        try:
+                            rotation = int(round(float(tags["rotate"])))
+                        except (ValueError, TypeError):
+                            pass
+                    for sd in v_stream.get("side_data_list") or []:
+                        if isinstance(sd, dict) and "rotation" in sd:
+                            try:
+                                rotation = int(round(float(sd["rotation"])))
+                                break
+                            except (ValueError, TypeError):
+                                pass
+                    if width and height and abs(rotation) % 180 == 90:
+                        width, height = height, width
                 fmt_dur = (info.get("format") or {}).get("duration")
                 if duration_s is None and fmt_dur is not None:
                     try:
@@ -1038,12 +1069,19 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                     except ValueError:
                         pass
                 if duration_s is not None and duration_s > 0.05:
-                    return {
+                    out: dict[str, Any] = {
                         "duration_s": float(duration_s),
                         "fps": float(fps),
+                        "fps_rational": fps_rational or f"{int(round(fps * 1000))}/1000",
                         "frame_count": int(frame_count),
                         "has_audio": bool(has_audio),
+                        "audio_codec": audio_codec,
+                        "rotation": int(rotation),
                     }
+                    if width and height:
+                        out["width"] = width
+                        out["height"] = height
+                    return out
         except Exception:
             pass
 
@@ -1055,26 +1093,61 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
 
             with av.open(str(video_path)) as container:
                 has_audio = len(container.streams.audio) > 0
+                audio_codec = None
+                if has_audio:
+                    try:
+                        ac = container.streams.audio[0].codec_context.name
+                        if ac:
+                            audio_codec = str(ac).lower()
+                    except Exception:
+                        pass
                 fps = fallback_fps
+                fps_rational = None
                 frame_count = fallback_frames
                 duration_s = None
+                width = None
+                height = None
+                rotation = 0
                 if container.streams.video:
                     vs = container.streams.video[0]
+                    cctx = getattr(vs, "codec_context", None)
+                    if cctx is not None and getattr(cctx, "width", 0) and getattr(cctx, "height", 0):
+                        width = int(cctx.width)
+                        height = int(cctx.height)
+                    elif getattr(vs, "width", 0) and getattr(vs, "height", 0):
+                        width = int(vs.width)
+                        height = int(vs.height)
                     if vs.average_rate:
                         fps = float(vs.average_rate)
+                        fps_rational = f"{vs.average_rate.numerator}/{vs.average_rate.denominator}"
                     if vs.frames and vs.frames > 0:
                         frame_count = int(vs.frames)
                     if vs.duration is not None and vs.time_base is not None:
                         duration_s = float(vs.duration * vs.time_base)
+                    try:
+                        rot_meta = (vs.metadata or {}).get("rotate")
+                        if rot_meta is not None:
+                            rotation = int(round(float(rot_meta)))
+                    except (ValueError, TypeError):
+                        pass
+                    if width and height and abs(rotation) % 180 == 90:
+                        width, height = height, width
                 if duration_s is None and container.duration is not None:
                     duration_s = float(container.duration) / 1_000_000.0
                 if duration_s is not None and duration_s > 0.05:
-                    return {
+                    out = {
                         "duration_s": float(duration_s),
                         "fps": float(fps),
+                        "fps_rational": fps_rational or f"{int(round(fps * 1000))}/1000",
                         "frame_count": int(frame_count),
                         "has_audio": bool(has_audio),
+                        "audio_codec": audio_codec,
+                        "rotation": int(rotation),
                     }
+                    if width and height:
+                        out["width"] = width
+                        out["height"] = height
+                    return out
         except Exception:
             pass
 
@@ -1082,16 +1155,32 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
         try:
             ffmpeg_bin = resolve_ffmpeg_bin()
             proc = subprocess.run(
-                [ffmpeg_bin, "-hide_banner", "-i", str(video_path)],
+                [ffmpeg_bin, "-nostdin", "-hide_banner", "-i", str(video_path)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=15,
             )
             stderr = proc.stderr or ""
-            has_audio = "Audio:" in stderr
+            audio_match = re.search(r"Audio:\s*([a-zA-Z0-9_]+)", stderr)
+            has_audio = audio_match is not None
+            audio_codec = audio_match.group(1).lower() if audio_match else None
             dur_match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
             fps_match = re.search(r"(\d+(?:\.\d+)?)\s*fps", stderr)
+            dim_match = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})\b", stderr)
+            rot_match = re.search(r"rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees|rotate\s*:\s*(-?\d+)", stderr)
+            rotation = 0
+            if rot_match:
+                raw_rot = rot_match.group(1) or rot_match.group(2)
+                try:
+                    rotation = int(round(float(raw_rot)))
+                except (ValueError, TypeError):
+                    pass
+            width = int(dim_match.group(1)) if dim_match else None
+            height = int(dim_match.group(2)) if dim_match else None
+            if width and height and abs(rotation) % 180 == 90:
+                width, height = height, width
             if dur_match:
                 h, m, s = (
                     int(dur_match.group(1)),
@@ -1101,20 +1190,30 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                 duration_s = h * 3600.0 + m * 60.0 + s
                 fps = float(fps_match.group(1)) if fps_match else fallback_fps
                 if duration_s > 0.05:
-                    return {
+                    out = {
                         "duration_s": float(duration_s),
                         "fps": float(fps),
+                        "fps_rational": f"{int(round(fps * 1000))}/1000",
                         "frame_count": max(1, int(round(duration_s * fps))),
                         "has_audio": bool(has_audio),
+                        "audio_codec": audio_codec,
+                        "rotation": int(rotation),
                     }
+                    if width and height:
+                        out["width"] = width
+                        out["height"] = height
+                    return out
         except Exception:
             pass
 
     return {
         "duration_s": float(fallback_dur),
         "fps": float(fallback_fps),
+        "fps_rational": f"{int(round(fallback_fps * 1000))}/1000",
         "frame_count": int(fallback_frames),
         "has_audio": False,
+        "audio_codec": None,
+        "rotation": 0,
     }
 
 

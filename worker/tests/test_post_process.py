@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -554,6 +555,237 @@ class PostProcessUnitTests(unittest.TestCase):
                         on_progress=lambda *_a: None,
                     )
                 self.assertIn("no_such_ffmpeg_filter_xyz", str(ctx.exception))
+
+    def test_encoder_args_bt709_vp9_x265_audio_pcm_and_ext_validation(self) -> None:
+        from worker.postprocess.ffmpeg_filters import (
+            build_audio_mux_args,
+            build_encoder_args,
+            validate_codec_output_extension,
+        )
+
+        h265 = build_encoder_args({"codec": "h265", "crf": 22, "bit_depth_10bit": True})
+        self.assertIn("-x265-params", h265)
+        self.assertIn("log-level=error", h265)
+        self.assertIn("-colorspace", h265)
+        self.assertIn("bt709", h265)
+
+        vp9 = build_encoder_args({"codec": "vp9", "crf": 36, "bit_depth_10bit": False})
+        self.assertIn("-deadline", vp9)
+        self.assertIn("good", vp9)
+        self.assertIn("-cpu-used", vp9)
+        self.assertIn("2", vp9)
+        self.assertIn("36", vp9)  # not clamped down to 30!
+
+        # PCM audio into MP4 must transcode to AAC, never `-c:a copy`
+        pcm_mp4 = build_audio_mux_args(
+            {"codec": "h264", "audio_mode": "keep_original"},
+            has_source_audio=True,
+            speed_factor=1.0,
+            source_audio_codec="pcm_s16le",
+        )
+        self.assertIn("aac", pcm_mp4)
+        self.assertNotIn("copy", pcm_mp4)
+
+        aac_mp4 = build_audio_mux_args(
+            {"codec": "h264", "audio_mode": "keep_original"},
+            has_source_audio=True,
+            speed_factor=1.0,
+            source_audio_codec="aac",
+        )
+        self.assertIn("copy", aac_mp4)
+
+        # Extension/codec validation
+        validate_codec_output_extension({"codec": "h264"}, Path("clip.mp4"))
+        validate_codec_output_extension({"codec": "prores_422_hq"}, Path("clip.mov"))
+        validate_codec_output_extension({"codec": "vp9"}, Path("clip.webm"))
+        with self.assertRaises(ValueError):
+            validate_codec_output_extension({"codec": "prores_422_hq"}, Path("clip.mp4"))
+        with self.assertRaises(ValueError):
+            validate_codec_output_extension({"codec": "vp9"}, Path("clip.mp4"))
+
+    def test_lut_escaping_with_spaces_and_apostrophe_live_ffmpeg(self) -> None:
+        from worker.common import resolve_ffmpeg_bin
+        from worker.postprocess.pipeline import run_post_process_pipeline
+
+        try:
+            ffmpeg_bin = resolve_ffmpeg_bin()
+        except Exception:
+            self.skipTest("ffmpeg not available")
+        if not shutil.which(ffmpeg_bin) and not Path(ffmpeg_bin).is_file():
+            self.skipTest("ffmpeg binary not found")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_mp4 = root / "assets" / "src.mp4"
+            lut_file = root / "assets" / "o'brien luts" / "film's look.cube"
+            out_mp4 = root / "outputs" / "graded.mp4"
+            src_mp4.parent.mkdir(parents=True, exist_ok=True)
+            lut_file.parent.mkdir(parents=True, exist_ok=True)
+            # Minimal valid 2x2x2 identity 3D LUT
+            lut_file.write_text(
+                "LUT_3D_SIZE 2\n"
+                "0.0 0.0 0.0\n"
+                "1.0 0.0 0.0\n"
+                "0.0 1.0 0.0\n"
+                "1.0 1.0 0.0\n"
+                "0.0 0.0 1.0\n"
+                "1.0 0.0 1.0\n"
+                "0.0 1.0 1.0\n"
+                "1.0 1.0 1.0\n",
+                encoding="utf-8",
+            )
+            p = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=0.3:size=64x48:rate=12",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(src_mp4),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if p.returncode != 0:
+                self.skipTest("synthetic ffmpeg generation unsupported")
+
+            pp_cfg = {
+                "preset": "custom",
+                "temporal_cleanup": {"mode": "off", "strength": 0.0, "stabilize": False},
+                "upscale": {"enabled": False},
+                "face_restore": {"engine": "off"},
+                "interpolation": {"engine": "off", "speed_factor": 1.0},
+                "polish": {
+                    "deband": "off",
+                    "sharpen_mode": "off",
+                    "color_preset": "none",
+                    "lut_path": "assets/o'brien luts/film's look.cube",
+                    "film_grain": "off",
+                },
+                "encoding": {"codec": "h264", "crf": 18, "audio_mode": "strip_audio"},
+            }
+            res = run_post_process_pipeline(
+                project_root=root,
+                input_video_path=src_mp4,
+                out_path=out_mp4,
+                pp_cfg=pp_cfg,
+                system={},
+                is_cancelled=lambda: False,
+                on_progress=lambda *_a: None,
+            )
+            self.assertEqual(res, out_mp4)
+            self.assertTrue(out_mp4.is_file())
+            self.assertGreater(out_mp4.stat().st_size, 400)
+
+    def test_rife_head_width_inference_and_missing_key_check(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed in this Python interpreter")
+
+        from worker.postprocess.rife import RifeInterpolator, _build_rife_modules, _infer_ifnet_shape
+
+        IFNetV4 = _build_rife_modules()
+        ref = IFNetV4(c_list=(32, 32, 32, 32), encode_ch=8, head_ch=32)
+        sd = ref.state_dict()
+        c_list, encode_ch, head_ch = _infer_ifnet_shape(sd)
+        self.assertEqual(c_list, (32, 32, 32, 32))
+        self.assertEqual(encode_ch, 8)
+        self.assertEqual(head_ch, 32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Extra training-only `teacher.*` keys should be cleanly ignored
+            good_sd = dict(sd)
+            good_sd["teacher.dummy"] = torch.zeros(1)
+            good_path = Path(tmp) / "rife_good.pkl"
+            torch.save(good_sd, good_path)
+            rife = RifeInterpolator(good_path, "cpu")
+            self.assertEqual(rife.num_blocks, 4)
+
+            # Missing inference keys must raise RuntimeError
+            bad_sd = dict(sd)
+            bad_sd.pop("block0.conv0.0.0.weight")
+            bad_path = Path(tmp) / "rife_bad.pkl"
+            torch.save(bad_sd, bad_path)
+            with self.assertRaises(RuntimeError):
+                RifeInterpolator(bad_path, "cpu")
+
+    def test_diffusion_vsr_4n_plus_1_half_up_and_tail_padding(self) -> None:
+        from worker.postprocess.diffusion_vsr import DiffusionVideoUpscaler, snap_chunk_4n_plus_1
+
+        # Half-up rounding matching Rust: 7 -> 9, 11 -> 13, 19 -> 21
+        self.assertEqual(snap_chunk_4n_plus_1(7), 9)
+        self.assertEqual(snap_chunk_4n_plus_1(11), 13)
+        self.assertEqual(snap_chunk_4n_plus_1(19), 21)
+
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed in this Python interpreter")
+
+        seen_lengths: list[int] = []
+
+        class _FakeResult:
+            def __init__(self, frames: list[Any]) -> None:
+                self.frames = [frames]
+
+        class _FakePipe:
+            def __call__(self, video: list[Any], num_inference_steps: int, height: int, width: int) -> Any:
+                seen_lengths.append(len(video))
+                return _FakeResult([im.resize((width, height)) for im in video])
+
+        vsr = object.__new__(DiffusionVideoUpscaler)
+        vsr.engine = "seed_vr2"
+        vsr.repo_id = "test/fake"
+        vsr.chunk_frames = 9
+        vsr.num_steps = 1
+        vsr.detail_blend = 1.0
+        vsr.pipe = _FakePipe()
+
+        # 6 frames is not 4n+1 -> padded to 9 for pipeline call, trimmed back to 6!
+        frames = [np.full((16, 16, 3), i * 30, dtype=np.uint8) for i in range(6)]
+        out = vsr.upscale_chunk(frames, 32, 32)
+        self.assertEqual(seen_lengths, [9])
+        self.assertEqual(len(out), 6)
+        self.assertEqual(out[0].shape, (32, 32, 3))
+
+        # Internal TypeError inside pipeline must NOT be swallowed
+        class _BrokenPipe:
+            def __call__(self, video: list[Any], num_inference_steps: int, height: int, width: int) -> Any:
+                raise TypeError("internal tensor dtype mismatch")
+
+        vsr.pipe = _BrokenPipe()
+        with self.assertRaises(TypeError) as ctx:
+            vsr.upscale_chunk(frames, 32, 32)
+        self.assertIn("internal tensor dtype mismatch", str(ctx.exception))
+
+    def test_stabilize_cancel_raises_and_single_warp(self) -> None:
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("opencv not installed in this Python interpreter")
+
+        from worker.common import CancelledError
+        from worker.postprocess.stabilize import (
+            apply_stabilization_frame,
+            compute_stabilization_transforms,
+        )
+
+        frames = [np.zeros((32, 32, 3), dtype=np.uint8) for _ in range(5)]
+        with self.assertRaises(CancelledError):
+            compute_stabilization_transforms(frames, smoothing=0.5, is_cancelled=lambda: True)
+
+        identity = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        warped = apply_stabilization_frame(frames[0], identity, zoom_scale=1.04)
+        self.assertEqual(warped.shape, (32, 32, 3))
 
 
 if __name__ == "__main__":
