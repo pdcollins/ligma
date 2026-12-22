@@ -23,6 +23,7 @@ from ..common import (
     pick_device,
     pick_dtype,
     resolve_prompt_text,
+    switch_pipeline_class,
     to_uint8_pil,
 )
 
@@ -450,7 +451,7 @@ def run_item(
     active_pipe = pipe
     if first_paths or last_paths:
         if not isinstance(pipe, WanImageToVideoPipeline):
-            active_pipe = WanImageToVideoPipeline.from_pipe(pipe)
+            active_pipe = switch_pipeline_class(WanImageToVideoPipeline, pipe)
         if first_paths:
             call_kwargs["image"] = load_image_or_video_frame(
                 first_paths[0], size=(width, height), which="last"
@@ -471,7 +472,7 @@ def run_item(
                 raise ValueError(
                     "This Wan I2V checkpoint requires a First Frame or Reference image input."
                 )
-            active_pipe = WanPipeline.from_pipe(pipe)
+            active_pipe = switch_pipeline_class(WanPipeline, pipe)
 
     def step_cb(_pipe: Any, step_idx: int, _timestep: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
         if is_cancelled():

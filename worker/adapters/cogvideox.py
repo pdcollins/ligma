@@ -19,6 +19,7 @@ from ..common import (
     pick_device,
     pick_dtype,
     resolve_prompt_text,
+    switch_pipeline_class,
     to_uint8_pil,
 )
 
@@ -104,7 +105,7 @@ def run_item(
             first_paths[0], size=(width, height), which="last"
         )
         if not isinstance(pipe, CogVideoXImageToVideoPipeline):
-            active_pipe = CogVideoXImageToVideoPipeline.from_pipe(pipe)
+            active_pipe = switch_pipeline_class(CogVideoXImageToVideoPipeline, pipe)
 
     with torch.inference_mode():
         raw_frames = active_pipe(**call_kwargs).frames[0]

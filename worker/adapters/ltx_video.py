@@ -25,6 +25,7 @@ from ..common import (
     resolve_audio_prompt_text,
     resolve_prompt_text,
     save_wav,
+    switch_pipeline_class,
     target_audio_duration,
     to_uint8_pil,
     trim_audio_leading_frame,
@@ -128,12 +129,12 @@ def run_item(
             from diffusers import LTX2ImageToVideoPipeline
 
             if not isinstance(pipe, LTX2ImageToVideoPipeline):
-                active_pipe = LTX2ImageToVideoPipeline.from_pipe(pipe)
+                active_pipe = switch_pipeline_class(LTX2ImageToVideoPipeline, pipe)
         else:
             from diffusers import LTXImageToVideoPipeline
 
             if not isinstance(pipe, LTXImageToVideoPipeline):
-                active_pipe = LTXImageToVideoPipeline.from_pipe(pipe)
+                active_pipe = switch_pipeline_class(LTXImageToVideoPipeline, pipe)
 
     out_path = project_root / str(item["output_path"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -303,7 +304,7 @@ def run_audio(
 
         call_kwargs["image"] = first_frame
         if not isinstance(pipe, LTX2ImageToVideoPipeline):
-            active_pipe = LTX2ImageToVideoPipeline.from_pipe(pipe)
+            active_pipe = switch_pipeline_class(LTX2ImageToVideoPipeline, pipe)
 
     with torch.inference_mode():
         out = active_pipe(**call_kwargs)

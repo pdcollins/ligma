@@ -20,6 +20,7 @@ from ..common import (
     pick_dtype,
     resolve_prompt_text,
     save_generated_images,
+    switch_pipeline_class,
 )
 
 
@@ -101,7 +102,7 @@ def run_item(
     if ref_paths:
         from diffusers import StableDiffusionXLImg2ImgPipeline
 
-        active_pipe = StableDiffusionXLImg2ImgPipeline.from_pipe(pipe)
+        active_pipe = switch_pipeline_class(StableDiffusionXLImg2ImgPipeline, pipe)
         call_kwargs["image"] = load_reference_image(ref_paths[0], max_dim=max_dim, align=16)
         call_kwargs["strength"] = float(
             0.75 if tuning.get("strength") is None else tuning["strength"]

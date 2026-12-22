@@ -1190,6 +1190,101 @@ class WorkerProtocolTests(unittest.TestCase):
         # cleanup_gpu runs after item 1, after item 2, and during shutdown unload.
         self.assertGreaterEqual(cleanup_calls, 3)
 
+    def test_switch_pipeline_class_preserves_dtypes_and_offload_hooks_without_calling_to(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import switch_pipeline_class
+
+        class FakeComp:
+            def __init__(self, dtype: str) -> None:
+                self.dtype = dtype
+
+        class BasePipe:
+            _optional_components = ["image_encoder"]
+
+            def __init__(self, text_encoder, transformer, vae, boundary_ratio=None):
+                self.components = {
+                    "text_encoder": text_encoder,
+                    "transformer": transformer,
+                    "vae": vae,
+                }
+                self.config = {
+                    "_name_or_path": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                    "boundary_ratio": boundary_ratio,
+                }
+                self._all_hooks = ["model_cpu_hook"]
+                self._offload_device = "cuda:0"
+                self._offload_gpu_id = 0
+
+        class TargetI2VPipe:
+            _optional_components = ["image_encoder"]
+
+            def __init__(
+                self,
+                text_encoder,
+                transformer,
+                vae,
+                image_encoder=None,
+                boundary_ratio=None,
+                expand_timesteps=False,
+            ):
+                self.text_encoder = text_encoder
+                self.transformer = transformer
+                self.vae = vae
+                self.image_encoder = image_encoder
+                self.config = {
+                    "boundary_ratio": boundary_ratio,
+                    "expand_timesteps": expand_timesteps,
+                }
+                self.components = {
+                    "text_encoder": text_encoder,
+                    "transformer": transformer,
+                    "vae": vae,
+                    "image_encoder": image_encoder,
+                }
+                self.to_called = False
+
+            @classmethod
+            def _get_signature_keys(cls, _obj):
+                return (
+                    ["text_encoder", "transformer", "vae", "image_encoder"],
+                    ["boundary_ratio", "expand_timesteps"],
+                )
+
+            def register_to_config(self, **kwargs):
+                self.config.update(kwargs)
+
+            def to(self, *_args, **_kwargs):
+                self.to_called = True
+                raise AssertionError("switch_pipeline_class must never call .to(dtype=float32)")
+
+        base = BasePipe(
+            text_encoder=FakeComp("bfloat16"),
+            transformer=FakeComp("uint8-gguf"),
+            vae=FakeComp("float32"),
+            boundary_ratio=0.9,
+        )
+        wrapped = switch_pipeline_class(TargetI2VPipe, base)
+        self.assertIsInstance(wrapped, TargetI2VPipe)
+        self.assertFalse(wrapped.to_called)
+        self.assertEqual(wrapped.text_encoder.dtype, "bfloat16")
+        self.assertEqual(wrapped.transformer.dtype, "uint8-gguf")
+        self.assertEqual(wrapped.vae.dtype, "float32")
+        self.assertEqual(wrapped.config.get("boundary_ratio"), 0.9)
+        self.assertEqual(wrapped.config.get("_name_or_path"), "Wan-AI/Wan2.2-T2V-A14B-Diffusers")
+        self.assertEqual(wrapped._all_hooks, ["model_cpu_hook"])
+        self.assertEqual(wrapped._offload_device, "cuda:0")
+        self.assertEqual(wrapped._offload_gpu_id, 0)
+
+        # Ensure zero raw `.from_pipe(` calls remain in any adapter.
+        adapters_dir = REPO_ROOT / "worker" / "adapters"
+        for py_file in sorted(adapters_dir.glob("*.py")):
+            self.assertNotIn(
+                ".from_pipe(",
+                py_file.read_text(encoding="utf-8"),
+                f"{py_file.name} should use switch_pipeline_class instead of raw .from_pipe()",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

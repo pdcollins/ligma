@@ -253,6 +253,66 @@ def cleanup_gpu() -> None:
     _trim_process_heap()
 
 
+def switch_pipeline_class(target_cls: Any, pipe: Any) -> Any:
+    """Re-wraps an already-loaded Diffusers pipeline as `target_cls` (e.g. T2V <-> I2V or
+    T2I <-> Img2Img) WITHOUT calling `new_pipeline.to(dtype=torch.float32)`.
+
+    In Diffusers, `target_cls.from_pipe(pipe)` defaults `dtype` to `torch.float32` and invokes
+    `new_pipeline.to(dtype=dtype)` in place — silently doubling RAM/VRAM on BF16/FP16 models
+    (or downcasting Wan's FP32 VAE if `dtype=bfloat16` is forced) and dropping `_all_hooks`
+    needed by `maybe_free_model_hooks()` under `model_cpu` offload.
+    """
+    if isinstance(pipe, target_cls):
+        return pipe
+    if not hasattr(pipe, "components") or not hasattr(target_cls, "_get_signature_keys"):
+        return target_cls.from_pipe(pipe)
+
+    import inspect
+
+    original_config = dict(getattr(pipe, "config", {}) or {})
+    expected_modules, optional_kwargs = target_cls._get_signature_keys(target_cls)
+    params = inspect.signature(target_cls.__init__).parameters
+    true_optional = {
+        k for k, v in params.items() if v.default != inspect._empty and k in expected_modules
+    }
+    optional_components = set(getattr(pipe, "_optional_components", None) or ())
+    optional_components |= set(getattr(target_cls, "_optional_components", None) or ())
+    pretrained_name = original_config.pop("_name_or_path", None)
+
+    init_kwargs: dict[str, Any] = {}
+    for name, comp in pipe.components.items():
+        if name in expected_modules:
+            init_kwargs[name] = comp
+    for k in optional_kwargs:
+        if k in original_config and k not in init_kwargs:
+            init_kwargs[k] = original_config[k]
+        elif f"_{k}" in original_config and k not in init_kwargs:
+            init_kwargs[k] = original_config.pop(f"_{k}")
+
+    missing = set(expected_modules) - optional_components - set(init_kwargs.keys()) - true_optional
+    if missing:
+        raise ValueError(
+            f"Pipeline {target_cls.__name__} missing required components from "
+            f"{type(pipe).__name__}: {sorted(missing)}"
+        )
+
+    new_pipe = target_cls(**init_kwargs)
+    if pretrained_name is not None and hasattr(new_pipe, "register_to_config"):
+        new_pipe.register_to_config(_name_or_path=pretrained_name)
+    unused = {
+        f"{'' if k.startswith('_') else '_'}{k}": v
+        for k, v in original_config.items()
+        if k not in init_kwargs
+    }
+    if unused and hasattr(new_pipe, "register_to_config"):
+        new_pipe.register_to_config(**unused)
+
+    for attr in ("_all_hooks", "_offload_device", "_offload_gpu_id"):
+        if hasattr(pipe, attr):
+            setattr(new_pipe, attr, getattr(pipe, attr))
+    return new_pipe
+
+
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
 
