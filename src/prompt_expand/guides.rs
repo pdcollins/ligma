@@ -241,6 +241,7 @@ fn resolve_base_user_prompt(item: &WorkItem, project_root: Option<&Path>) -> Str
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+        && crate::project::validate_relative_path("prompt_file", pf).is_ok()
         && let Ok(text) = std::fs::read_to_string(root.join(pf))
         && !text.trim().is_empty()
     {
@@ -1317,9 +1318,9 @@ pub fn ensure_lora_triggers_in_prompt(
                     return ok_json;
                 }
             }
-            if let Ok(pretty) = serde_json::to_string_pretty(&val) {
-                return pretty;
-            }
+            // If prepending triggers exceeded the Ideogram JSON character limit, preserve the
+            // validated original prompt rather than emitting unvalidated/reordered JSON.
+            return prompt.to_owned();
         }
         return prompt.to_owned();
     }

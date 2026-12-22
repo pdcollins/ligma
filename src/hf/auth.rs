@@ -279,8 +279,9 @@ pub fn save_oauth_session(store: &Credentials, session: &OAuthSession) -> Result
 }
 
 pub fn clear_token(store: &Credentials) -> Result<(), HfAuthError> {
-    let _ = store.delete(HF_CREDENTIAL_SERVICE)?;
+    let first_res = store.delete(HF_CREDENTIAL_SERVICE);
     let _ = store.delete(HF_OAUTH_META_SERVICE);
+    first_res?;
     Ok(())
 }
 
@@ -313,7 +314,7 @@ pub fn verify_token(token: &str) -> Result<String, HfAuthError> {
     let mut response = agent
         .get(WHOAMI_URL)
         .header("Authorization", &format!("Bearer {trimmed}"))
-        .header("User-Agent", "ligma/0.1")
+        .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| HfAuthError::Network(e.to_string()))?;
 
@@ -694,7 +695,7 @@ fn post_oauth_token_form(
         .post(token_url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Accept", "application/json")
-        .header("User-Agent", "ligma/0.1")
+        .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")))
         .send(form_body)
         .map_err(|e| HfAuthError::Network(e.to_string()))?;
 
@@ -815,11 +816,9 @@ pub fn run_oauth_pkce_flow(
                         &mut stream,
                         "400 Bad Request",
                         "Invalid OAuth State",
-                        "The sign-in state did not match. Please try signing in again from ligma.",
+                        "Ignoring an unexpected or stale sign-in callback. Complete authorization in the active browser tab.",
                     );
-                    return Err(HfAuthError::OAuthDenied(
-                        "OAuth state mismatch (possible CSRF or stale tab)".to_owned(),
-                    ));
+                    continue;
                 }
 
                 let Some(code) = get_param("code").filter(|c| !c.trim().is_empty()) else {
@@ -874,14 +873,16 @@ pub fn run_oauth_pkce_flow(
 
 /// Opens `url` in the user's default browser (macOS, Linux, Windows).
 pub fn open_url_in_system_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("refusing to open non-HTTP(S) URL".to_owned());
+    }
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open").arg(url).status();
     #[cfg(target_os = "linux")]
     let status = std::process::Command::new("xdg-open").arg(url).status();
     #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(url)
+    let status = std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
         .status();
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let status: std::io::Result<std::process::ExitStatus> = Err(std::io::Error::new(

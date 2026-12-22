@@ -697,4 +697,40 @@ mod tests {
         server.stop();
         let _ = fs::remove_dir_all(&client_dir);
     }
+
+    #[test]
+    fn bounded_line_and_llm_model_sanitization_reject_unsafe_inputs() {
+        use std::io::Cursor;
+        let mut line = String::new();
+        let mut ok_reader = Cursor::new(b"GET /api/v1/info HTTP/1.1\r\n");
+        assert!(server::read_bounded_line(&mut ok_reader, &mut line, 128).is_ok());
+        assert!(line.starts_with("GET /api/v1/info"));
+
+        let huge = vec![b'A'; 200];
+        let mut bad_reader = Cursor::new(huge);
+        assert!(server::read_bounded_line(&mut bad_reader, &mut line, 64).is_err());
+
+        assert!(
+            server::sanitize_untrusted_llm_model_fields(
+                "unsloth/Qwen3-8B-GGUF",
+                Some("Qwen3-8B-Q4_K_M.gguf"),
+                Some("mmproj-F16.gguf"),
+            )
+            .is_ok()
+        );
+        assert!(server::sanitize_untrusted_llm_model_fields("/etc/passwd", None, None).is_err());
+        assert!(server::sanitize_untrusted_llm_model_fields("--exec-flag", None, None).is_err());
+        assert!(
+            server::sanitize_untrusted_llm_model_fields("org/repo", Some("../secret.gguf"), None)
+                .is_err()
+        );
+        assert!(
+            server::sanitize_untrusted_llm_model_fields(
+                "org/repo",
+                None,
+                Some("/abs/mmproj.gguf"),
+            )
+            .is_err()
+        );
+    }
 }

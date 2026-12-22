@@ -81,16 +81,20 @@ pub struct LoraMetaSidecar {
     pub trigger_words: Vec<String>,
 }
 
-pub fn save_lora_meta_sidecar(hf_home: &Path, repo_id: &str, sidecar: &LoraMetaSidecar) {
+/// Converts a validated Hugging Face `org/repo` identifier into its `models--org--repo`
+/// hub cache directory name, rejecting traversal, backslashes, NUL bytes, and flag-like IDs.
+pub fn repo_cache_dir_name(repo_id: &str) -> Result<String, String> {
     let trimmed = repo_id.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
         || trimmed.contains("..")
         || trimmed.contains('\\')
         || trimmed.contains('\0')
-        || trimmed.starts_with('/')
-        || trimmed.ends_with('/')
+        || !trimmed.contains('/')
     {
-        return;
+        return Err(format!("invalid Hugging Face repo id: {repo_id}"));
     }
     let cache_dir_name = format!("models--{}", trimmed.replace('/', "--"));
     let mut comps = Path::new(&cache_dir_name).components();
@@ -98,8 +102,62 @@ pub fn save_lora_meta_sidecar(hf_home: &Path, repo_id: &str, sidecar: &LoraMetaS
         (comps.next(), comps.next()),
         (Some(std::path::Component::Normal(_)), None)
     ) {
-        return;
+        return Err(format!("invalid Hugging Face cache dir: {cache_dir_name}"));
     }
+    Ok(cache_dir_name)
+}
+
+fn validate_hub_model_dir(
+    hub_dir: &Path,
+    model_path: &Path,
+    action: &str,
+) -> Result<(PathBuf, PathBuf), CacheError> {
+    let hub_canon = fs::canonicalize(hub_dir)?;
+    let model_canon = fs::canonicalize(model_path)?;
+    let is_direct_child = model_canon.parent() == Some(hub_canon.as_path());
+    let has_models_prefix = model_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("models--"));
+    if !is_direct_child || !has_models_prefix {
+        return Err(CacheError(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to {action} path outside Hugging Face hub cache"),
+        )));
+    }
+    Ok((hub_canon, model_canon))
+}
+
+fn ordered_snapshot_dirs(snapshots_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(snapshots_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    let preferred_sha = snapshots_dir
+        .parent()
+        .and_then(|repo_root| fs::read_to_string(repo_root.join("refs").join("main")).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    dirs.sort_by(|a, b| {
+        let a_pref = preferred_sha
+            .as_deref()
+            .is_some_and(|sha| a.file_name().and_then(|n| n.to_str()) == Some(sha));
+        let b_pref = preferred_sha
+            .as_deref()
+            .is_some_and(|sha| b.file_name().and_then(|n| n.to_str()) == Some(sha));
+        b_pref.cmp(&a_pref).then_with(|| a.cmp(b))
+    });
+    dirs
+}
+
+pub fn save_lora_meta_sidecar(hf_home: &Path, repo_id: &str, sidecar: &LoraMetaSidecar) {
+    let Ok(cache_dir_name) = repo_cache_dir_name(repo_id) else {
+        return;
+    };
     let model_dir = hf_home.join("hub").join(cache_dir_name);
     if fs::create_dir_all(&model_dir).is_err() {
         return;
@@ -446,8 +504,7 @@ fn parse_readme_frontmatter(raw: &str) -> Option<ReadmeFrontmatter> {
         if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
             continue;
         }
-        let is_indented = line.starts_with(' ') || line.starts_with('\t');
-        if is_indented && trimmed_line.starts_with("- ") {
+        if trimmed_line.starts_with("- ") && active_list.is_some() {
             let val = unquote_yaml_scalar(trimmed_line.trim_start_matches("- ").trim());
             if val.is_empty() {
                 continue;
@@ -888,19 +945,7 @@ pub fn scan_hf_cache(
 /// Also prunes any shared blobs under `<hub_dir>/blobs/` that were referenced by the deleted
 /// model and are no longer referenced by any remaining cached repo.
 pub fn delete_cached_model(hub_dir: &Path, model_path: &Path) -> Result<(), CacheError> {
-    let hub_canon = fs::canonicalize(hub_dir)?;
-    let model_canon = fs::canonicalize(model_path)?;
-    let is_direct_child = model_canon.parent() == Some(hub_canon.as_path());
-    let has_models_prefix = model_canon
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("models--"));
-    if !is_direct_child || !has_models_prefix {
-        return Err(CacheError(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to delete path outside Hugging Face hub cache",
-        )));
-    }
+    let (hub_canon, model_canon) = validate_hub_model_dir(hub_dir, model_path, "delete")?;
 
     let shared_blobs_canon = fs::canonicalize(hub_canon.join("blobs")).ok();
     let candidate_shared: Vec<PathBuf> = match &shared_blobs_canon {
@@ -933,19 +978,7 @@ pub fn delete_cached_gguf_variant(
     model_path: &Path,
     variant_files: &[String],
 ) -> Result<bool, CacheError> {
-    let hub_canon = fs::canonicalize(hub_dir)?;
-    let model_canon = fs::canonicalize(model_path)?;
-    let is_direct_child = model_canon.parent() == Some(hub_canon.as_path());
-    let has_models_prefix = model_canon
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("models--"));
-    if !is_direct_child || !has_models_prefix {
-        return Err(CacheError(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to modify path outside Hugging Face hub cache",
-        )));
-    }
+    let (hub_canon, model_canon) = validate_hub_model_dir(hub_dir, model_path, "modify")?;
 
     let safe_rels: Vec<PathBuf> = variant_files
         .iter()
@@ -1072,19 +1105,7 @@ pub fn clean_incomplete_blobs(
     hub_dir: &Path,
     model_path: &Path,
 ) -> Result<(usize, u64), CacheError> {
-    let hub_canon = fs::canonicalize(hub_dir)?;
-    let model_canon = fs::canonicalize(model_path)?;
-    let is_direct_child = model_canon.parent() == Some(hub_canon.as_path());
-    let has_models_prefix = model_canon
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("models--"));
-    if !is_direct_child || !has_models_prefix {
-        return Err(CacheError(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to modify path outside Hugging Face hub cache",
-        )));
-    }
+    let (_hub_canon, model_canon) = validate_hub_model_dir(hub_dir, model_path, "modify")?;
 
     let blobs_dir = model_canon.join("blobs");
     let mut removed = 0usize;
@@ -1175,10 +1196,14 @@ pub fn prune_superseded_incomplete_blobs(blobs_dir: &Path) {
 fn snapshot_has_missing_weights(snap_root: &Path) -> bool {
     let weight_subdirs = [
         "transformer",
+        "transformer_2",
         "unet",
         "text_encoder",
         "text_encoder_2",
+        "text_encoder_3",
         "vae",
+        "audio_vae",
+        "vocoder",
     ];
     for sub in weight_subdirs {
         let dir = snap_root.join(sub);
@@ -1230,7 +1255,7 @@ fn snapshot_has_missing_weights(snap_root: &Path) -> bool {
 
 fn read_json_small(path: &Path) -> Option<serde_json::Value> {
     let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 256 * 1024 {
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
         return None;
     }
     let raw = fs::read_to_string(path).ok()?;
@@ -1248,9 +1273,10 @@ fn is_weight_file_path(rel_path: &str) -> bool {
 }
 
 fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, SnapshotMeta) {
-    let Ok(entries) = fs::read_dir(snapshots_dir) else {
+    let snap_dirs = ordered_snapshot_dirs(snapshots_dir);
+    if snap_dirs.is_empty() {
         return (0, Vec::new(), Vec::new(), SnapshotMeta::default());
-    };
+    }
     let mut count = 0usize;
     let mut files = Vec::new();
     let mut gguf_files = Vec::new();
@@ -1271,10 +1297,9 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
     }
     let mut gguf_groups: BTreeMap<(String, String), GgufGroup> = BTreeMap::new();
 
-    for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            count += 1;
-            let snap_root = entry.path();
+    for snap_root in snap_dirs {
+        count += 1;
+        {
             if files.is_empty()
                 && let Ok(inner) = fs::read_dir(&snap_root)
             {
@@ -1493,20 +1518,12 @@ fn is_selectable_gguf_entry(rel_path: &str) -> bool {
     if file_name.contains("mmproj") {
         return false;
     }
-    // For multi-shard GGUF files (`*-00001-of-00002.gguf`), only expose shard 00001
+    // For multi-shard GGUF files (`*-00001-of-00002.gguf`), only expose shard 1
     // because llama-server automatically loads subsequent shards from the same folder.
-    // Slice raw UTF-8 bytes so multi-byte filenames before `-of-` can never panic.
-    let bytes = file_name.as_bytes();
-    if let Some(idx) = file_name.find("-of-")
-        && idx >= 6
+    if let Some((_stem, shard_idx, _total)) = crate::hf::variants::parse_gguf_shard(file_name)
+        && shard_idx != 1
     {
-        let shard_prefix = &bytes[idx - 6..idx];
-        if shard_prefix[0] == b'-'
-            && shard_prefix[1..].iter().all(u8::is_ascii_digit)
-            && shard_prefix != b"-00001"
-        {
-            return false;
-        }
+        return false;
     }
     true
 }
@@ -1527,7 +1544,9 @@ fn collect_gguf_entries(
         };
         if meta.file_type().is_dir() {
             collect_gguf_entries(snap_root, &p, seen, out);
-        } else if let Ok(rel) = p.strip_prefix(snap_root) {
+        } else if p.is_file()
+            && let Ok(rel) = p.strip_prefix(snap_root)
+        {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if is_selectable_gguf_entry(&rel_str) && seen.insert(rel_str.clone()) {
                 out.push(rel_str);
@@ -1551,20 +1570,22 @@ pub fn resolve_cached_gguf_path(
     if direct.is_file() {
         return Some(direct.to_path_buf());
     }
-    let cache_dir_name = format!("models--{}", trimmed.replace('/', "--"));
+    let cache_dir_name = repo_cache_dir_name(trimmed).ok()?;
     let snapshots_dir = hub_dir.join(cache_dir_name).join("snapshots");
-    let entries = fs::read_dir(&snapshots_dir).ok()?;
 
-    let preferred = preferred_file.map(str::trim).filter(|s| !s.is_empty());
+    let preferred = preferred_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| crate::bundle::validate_bundle_rel_path(s).ok());
+    let preferred_str = preferred_file.map(str::trim).filter(|s| !s.is_empty());
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            continue;
-        }
-        let snap_root = entry.path();
-        if let Some(pref) = preferred {
-            let exact = snap_root.join(pref);
-            if exact.exists() {
+    for snap_root in ordered_snapshot_dirs(&snapshots_dir) {
+        if let Some(ref pref_rel) = preferred {
+            let exact = snap_root.join(pref_rel);
+            if exact.is_file()
+                && let (Ok(sc), Ok(ec)) = (fs::canonicalize(&snap_root), fs::canonicalize(&exact))
+                && ec.starts_with(&sc)
+            {
                 return Some(exact);
             }
         }
@@ -1573,7 +1594,7 @@ pub fn resolve_cached_gguf_path(
         collect_gguf_entries(&snap_root, &snap_root, &mut seen, &mut found);
         for rel in found {
             let full = snap_root.join(&rel);
-            if let Some(pref) = preferred
+            if let Some(pref) = preferred_str
                 && (rel == pref || rel.ends_with(pref))
             {
                 return Some(full);
@@ -2307,5 +2328,44 @@ mod tests {
         assert_eq!(af.lora.as_ref().unwrap().target_label, "AuraFlow-v0.3");
 
         let _ = fs::remove_dir_all(&hub);
+    }
+
+    #[test]
+    fn repo_cache_dir_name_validates_repo_ids() {
+        assert_eq!(
+            repo_cache_dir_name("org/my-model").unwrap(),
+            "models--org--my-model"
+        );
+        assert!(repo_cache_dir_name("../escape/repo").is_err());
+        assert!(repo_cache_dir_name("org\\repo").is_err());
+        assert!(repo_cache_dir_name("-flag/repo").is_err());
+        assert!(repo_cache_dir_name("no-slash").is_err());
+        assert!(repo_cache_dir_name("org/repo\0bad").is_err());
+    }
+
+    #[test]
+    fn parse_readme_frontmatter_handles_zero_indented_yaml_lists() {
+        let md = "---\ntags:\n- lora\n- diffusers\nbase_model:\n- black-forest-labs/FLUX.1-dev\n---\n# Card\n";
+        let fm = parse_readme_frontmatter(md).expect("frontmatter");
+        assert!(fm.has_lora_tag);
+        assert!(fm.tags.contains(&"lora".to_owned()));
+        assert_eq!(
+            fm.base_models,
+            vec!["black-forest-labs/FLUX.1-dev".to_owned()]
+        );
+    }
+
+    #[test]
+    fn selectable_gguf_entry_filters_secondary_shards_safely() {
+        assert!(is_selectable_gguf_entry("model-Q4_K_M.gguf"));
+        assert!(is_selectable_gguf_entry(
+            "best-of-n-Q4_K_M-00001-of-00002.gguf"
+        ));
+        assert!(!is_selectable_gguf_entry(
+            "best-of-n-Q4_K_M-00002-of-00002.gguf"
+        ));
+        assert!(is_selectable_gguf_entry("model-1-of-3.gguf"));
+        assert!(!is_selectable_gguf_entry("model-2-of-3.gguf"));
+        assert!(!is_selectable_gguf_entry("mmproj-BF16.gguf"));
     }
 }

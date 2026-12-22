@@ -41,13 +41,14 @@ pub fn resolve_cached_mmproj_path(
     model_id: &str,
     explicit: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+    let trimmed = model_id.trim();
+    let explicit_trimmed = explicit.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = explicit_trimmed {
         let p = PathBuf::from(raw);
-        if p.is_file() {
+        if p.is_absolute() && p.is_file() {
             return Some(p);
         }
     }
-    let trimmed = model_id.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -60,13 +61,31 @@ pub fn resolve_cached_mmproj_path(
     } else if direct.is_dir() {
         search_dirs.push(direct.to_path_buf());
     } else {
-        let folder = format!("models--{}", trimmed.replace('/', "--"));
+        let folder = crate::hf::cache::repo_cache_dir_name(trimmed).ok()?;
         let snapshots = hf_hub_dir.join(folder).join("snapshots");
         if let Ok(entries) = std::fs::read_dir(&snapshots) {
             for entry in entries.flatten() {
                 if entry.path().is_dir() {
                     search_dirs.push(entry.path());
                 }
+            }
+        }
+    }
+
+    // Check snapshot-relative explicit `mmproj_file` safely inside each search directory.
+    if let Some(raw) = explicit_trimmed
+        && let Ok(rel) = crate::bundle::validate_bundle_rel_path(raw)
+    {
+        for dir in &search_dirs {
+            let candidate = dir.join(&rel);
+            if candidate.is_file()
+                && let (Ok(dc), Ok(cc)) = (
+                    std::fs::canonicalize(dir),
+                    std::fs::canonicalize(&candidate),
+                )
+                && cc.starts_with(&dc)
+            {
+                return Some(candidate);
             }
         }
     }

@@ -69,7 +69,9 @@ pub fn save_pending_download_selection(
     repo_id: &str,
     selection: &DownloadSelection,
 ) {
-    let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
+    let Ok(cache_dir_name) = cache::repo_cache_dir_name(repo_id) else {
+        return;
+    };
     let model_dir = hf_home.join("hub").join(cache_dir_name);
     if fs::create_dir_all(&model_dir).is_err() {
         return;
@@ -93,7 +95,9 @@ pub fn load_pending_download_selection(model_dir: &Path) -> Option<DownloadSelec
 }
 
 pub fn clear_pending_download_selection(hf_home: &Path, repo_id: &str) {
-    let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
+    let Ok(cache_dir_name) = cache::repo_cache_dir_name(repo_id) else {
+        return;
+    };
     let path = hf_home
         .join("hub")
         .join(cache_dir_name)
@@ -637,7 +641,9 @@ pub fn search_loras(
         .build()
         .new_agent();
 
-    let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+    let mut req = agent
+        .get(&url)
+        .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")));
     if let Some(tok) = token {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
@@ -729,7 +735,9 @@ pub fn search_models(
         .build()
         .new_agent();
 
-    let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+    let mut req = agent
+        .get(&url)
+        .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")));
     if let Some(tok) = token {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
@@ -768,7 +776,9 @@ fn fetch_model_summary(
     token: Option<&str>,
 ) -> Option<HubModelResult> {
     let url = format!("{HF_API_MODELS}/{}", encode_repo_path(repo_id));
-    let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+    let mut req = agent
+        .get(&url)
+        .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")));
     if let Some(tok) = token {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
@@ -816,7 +826,9 @@ pub fn fetch_repo_manifest(repo_id: &str, token: Option<&str>) -> Result<RepoMan
 
     while let Some(url) = next_url.take() {
         page += 1;
-        let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+        let mut req = agent
+            .get(&url)
+            .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")));
         if let Some(tok) = token {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }
@@ -860,7 +872,9 @@ fn fetch_manifest_via_blobs(
     token: Option<&str>,
 ) -> Result<RepoManifest, HubError> {
     let url = format!("{HF_API_MODELS}/{}?blobs=true", encode_repo_path(repo_id));
-    let mut req = agent.get(&url).header("User-Agent", "ligma/0.1");
+    let mut req = agent
+        .get(&url)
+        .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")));
     if let Some(tok) = token {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
@@ -1153,9 +1167,10 @@ where
     };
     if res.is_ok() {
         clear_pending_download_selection(&hf_home, repo_id);
-        let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
-        let blobs_dir = hf_home.join("hub").join(cache_dir_name).join("blobs");
-        cache::prune_superseded_incomplete_blobs(&blobs_dir);
+        if let Ok(cache_dir_name) = cache::repo_cache_dir_name(repo_id) {
+            let blobs_dir = hf_home.join("hub").join(cache_dir_name).join("blobs");
+            cache::prune_superseded_incomplete_blobs(&blobs_dir);
+        }
     }
     res
 }
@@ -1194,6 +1209,9 @@ fn download_via_hf_cli<F>(
 where
     F: FnMut(String, Option<f32>) + Send + 'static,
 {
+    if repo_id.trim().starts_with('-') {
+        return Err(HubError::Network(format!("unsafe repo_id: {repo_id}")));
+    }
     let mut cmd = Command::new(hf_bin);
     cmd.arg("download").arg(repo_id);
     match selection {
@@ -1205,10 +1223,16 @@ where
         } => {
             if !exclude_globs.is_empty() && files.len() > 16 {
                 for pat in exclude_globs {
+                    if pat.starts_with('-') {
+                        return Err(HubError::Network(format!("unsafe exclude glob: {pat}")));
+                    }
                     cmd.arg("--exclude").arg(pat);
                 }
             } else {
                 for f in files {
+                    if f.starts_with('-') {
+                        return Err(HubError::Network(format!("unsafe filename: {f}")));
+                    }
                     cmd.arg(f);
                 }
             }
@@ -1342,7 +1366,7 @@ where
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_recv_body(Some(Duration::from_secs(120)))
+        .timeout_recv_body(None)
         .http_status_as_error(false)
         .build()
         .new_agent();
@@ -1350,7 +1374,9 @@ where
     let display = selection.display_title(repo_id);
     on_progress(format!("Fetching manifest for {display}..."), Some(0.0));
     let meta_url = format!("{HF_API_MODELS}/{}?blobs=true", encode_repo_path(repo_id));
-    let mut req = agent.get(&meta_url).header("User-Agent", "ligma/0.1");
+    let mut req = agent
+        .get(&meta_url)
+        .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")));
     if let Some(tok) = token {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
@@ -1416,7 +1442,17 @@ where
         }
     };
 
-    let cache_dir_name = format!("models--{}", repo_id.replace('/', "--"));
+    let cache_dir_name = cache::repo_cache_dir_name(repo_id).map_err(HubError::Network)?;
+    if sha.is_empty()
+        || sha.contains('/')
+        || sha.contains('\\')
+        || sha.contains("..")
+        || sha.contains('\0')
+    {
+        return Err(HubError::Network(format!(
+            "invalid repository revision SHA: {sha}"
+        )));
+    }
     let repo_cache = hf_home.join("hub").join(cache_dir_name);
     let snap_dir = repo_cache.join("snapshots").join(sha);
     let refs_dir = repo_cache.join("refs");
@@ -1467,8 +1503,15 @@ where
             .map(encode_query_component)
             .collect::<Vec<_>>()
             .join("/");
-        let file_url = format!("https://huggingface.co/{repo_id}/resolve/{sha}/{encoded_file}");
-        let mut freq = agent.get(&file_url).header("User-Agent", "ligma/0.1");
+        let file_url = format!(
+            "https://huggingface.co/{}/resolve/{}/{}",
+            encode_repo_path(repo_id),
+            encode_query_component(sha),
+            encoded_file
+        );
+        let mut freq = agent
+            .get(&file_url)
+            .header("User-Agent", concat!("ligma/", env!("CARGO_PKG_VERSION")));
         if let Some(tok) = token {
             freq = freq.header("Authorization", &format!("Bearer {tok}"));
         }
@@ -1502,48 +1545,54 @@ where
         let mut written = 0u64;
         let mut last_report = Instant::now();
 
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                drop(out);
-                let _ = fs::remove_file(&tmp);
-                return Err(HubError::Cancelled);
-            }
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-            written = written.saturating_add(n as u64);
+        let transfer_res: Result<(), HubError> = (|| {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(HubError::Cancelled);
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n])?;
+                written = written.saturating_add(n as u64);
 
-            if last_report.elapsed() >= Duration::from_millis(120) {
-                last_report = Instant::now();
-                let overall = if total_expected_bytes > 0 {
-                    (completed_bytes.saturating_add(written) as f32 / total_expected_bytes as f32)
-                        .clamp(0.0, 1.0)
-                } else {
-                    let file_frac = content_len
-                        .map(|len| (written as f32 / len as f32).clamp(0.0, 1.0))
-                        .unwrap_or(0.5);
-                    ((idx as f32 + file_frac) / total as f32).clamp(0.0, 1.0)
-                };
-                let pct = (overall * 100.0).round() as u32;
-                let msg = if total_expected_bytes > 0 {
-                    format!(
-                        "Downloading {display} ({} / {}, {pct}%)",
-                        cache::format_bytes(completed_bytes.saturating_add(written)),
-                        cache::format_bytes(total_expected_bytes)
-                    )
-                } else {
-                    format!(
-                        "Downloading {display} ({}/{total}, {pct}%): {filename}",
-                        idx + 1
-                    )
-                };
-                on_progress(msg, Some(overall));
+                if last_report.elapsed() >= Duration::from_millis(120) {
+                    last_report = Instant::now();
+                    let overall = if total_expected_bytes > 0 {
+                        (completed_bytes.saturating_add(written) as f32
+                            / total_expected_bytes as f32)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        let file_frac = content_len
+                            .map(|len| (written as f32 / len as f32).clamp(0.0, 1.0))
+                            .unwrap_or(0.5);
+                        ((idx as f32 + file_frac) / total as f32).clamp(0.0, 1.0)
+                    };
+                    let pct = (overall * 100.0).round() as u32;
+                    let msg = if total_expected_bytes > 0 {
+                        format!(
+                            "Downloading {display} ({} / {}, {pct}%)",
+                            cache::format_bytes(completed_bytes.saturating_add(written)),
+                            cache::format_bytes(total_expected_bytes)
+                        )
+                    } else {
+                        format!(
+                            "Downloading {display} ({}/{total}, {pct}%): {filename}",
+                            idx + 1
+                        )
+                    };
+                    on_progress(msg, Some(overall));
+                }
             }
-        }
-        out.flush()?;
+            out.flush()?;
+            Ok(())
+        })();
         drop(out);
+        if let Err(err) = transfer_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         if let Some(expected_len) = content_len
             && written != expected_len
         {

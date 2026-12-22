@@ -33,9 +33,21 @@ use crate::workspace::ExecutionReport;
 fn short_http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .http_status_as_error(false)
         .max_idle_connections(0)
         .build()
         .into()
+}
+
+fn apply_bearer_auth<B>(
+    req: ureq::RequestBuilder<B>,
+    auth_token: Option<&str>,
+) -> ureq::RequestBuilder<B> {
+    if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req.header("Authorization", format!("Bearer {tok}"))
+    } else {
+        req
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -86,12 +98,13 @@ pub fn remote_describe_reference(
         .timeout_global(Some(Duration::from_secs(
             vision_llm.request_timeout_secs.max(180) + 60,
         )))
+        .http_status_as_error(false)
         .build()
         .new_agent();
-    let mut http_req = agent.post(&url).header("Content-Type", "application/json");
-    if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
-        http_req = http_req.header("Authorization", format!("Bearer {tok}"));
-    }
+    let http_req = apply_bearer_auth(
+        agent.post(&url).header("Content-Type", "application/json"),
+        auth_token,
+    );
     let mut resp = http_req
         .send(req_json)
         .map_err(|e| crate::prompt_expand::ExpansionFailure {
@@ -99,6 +112,7 @@ pub fn remote_describe_reference(
             details: format!("Target server: {url}"),
             exit_code: None,
         })?;
+    let status = resp.status().as_u16();
     let text =
         resp.body_mut()
             .read_to_string()
@@ -107,6 +121,27 @@ pub fn remote_describe_reference(
                 details: String::new(),
                 exit_code: None,
             })?;
+    if !(200..300).contains(&status) {
+        if let Ok(parsed) = serde_json::from_str::<RemoteVisionDescribeResponse>(&text)
+            && let Some(summary) = parsed.summary
+        {
+            return Err(crate::prompt_expand::ExpansionFailure {
+                summary,
+                details: parsed.details.unwrap_or_default(),
+                exit_code: None,
+            });
+        }
+        let body = text.trim();
+        return Err(crate::prompt_expand::ExpansionFailure {
+            summary: if body.is_empty() {
+                format!("Remote Vision LLM returned HTTP {status}")
+            } else {
+                format!("Remote Vision LLM error (HTTP {status}): {body}")
+            },
+            details: format!("Target server: {url}"),
+            exit_code: None,
+        });
+    }
     let parsed: RemoteVisionDescribeResponse =
         serde_json::from_str(&text).map_err(|e| crate::prompt_expand::ExpansionFailure {
             summary: format!("Invalid JSON from remote Vision LLM: {e}"),
@@ -184,12 +219,13 @@ fn remote_expand_prompt_inner(
         .timeout_global(Some(Duration::from_secs(
             local_llm.request_timeout_secs.max(180) + 60,
         )))
+        .http_status_as_error(false)
         .build()
         .new_agent();
-    let mut http_req = agent.post(&url).header("Content-Type", "application/json");
-    if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
-        http_req = http_req.header("Authorization", format!("Bearer {tok}"));
-    }
+    let http_req = apply_bearer_auth(
+        agent.post(&url).header("Content-Type", "application/json"),
+        auth_token,
+    );
     let mut resp = http_req
         .send(req_json)
         .map_err(|e| crate::prompt_expand::ExpansionFailure {
@@ -197,6 +233,7 @@ fn remote_expand_prompt_inner(
             details: format!("Target server: {url}"),
             exit_code: None,
         })?;
+    let status = resp.status().as_u16();
     let text =
         resp.body_mut()
             .read_to_string()
@@ -205,6 +242,27 @@ fn remote_expand_prompt_inner(
                 details: String::new(),
                 exit_code: None,
             })?;
+    if !(200..300).contains(&status) {
+        if let Ok(parsed) = serde_json::from_str::<RemoteExpandPromptResponse>(&text)
+            && let Some(summary) = parsed.summary
+        {
+            return Err(crate::prompt_expand::ExpansionFailure {
+                summary,
+                details: parsed.details.unwrap_or_default(),
+                exit_code: None,
+            });
+        }
+        let body = text.trim();
+        return Err(crate::prompt_expand::ExpansionFailure {
+            summary: if body.is_empty() {
+                format!("Remote Prompt Expansion returned HTTP {status}")
+            } else {
+                format!("Remote Prompt Expansion error (HTTP {status}): {body}")
+            },
+            details: format!("Target server: {url}"),
+            exit_code: None,
+        });
+    }
     let parsed: RemoteExpandPromptResponse =
         serde_json::from_str(&text).map_err(|e| crate::prompt_expand::ExpansionFailure {
             summary: format!("Invalid JSON from remote Prompt Expansion: {e}"),
@@ -243,20 +301,27 @@ pub fn fetch_server_info_with_timeout(
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(connect_timeout))
         .timeout_global(Some(total_timeout))
+        .http_status_as_error(false)
         .max_idle_connections(0)
         .build()
         .into();
-    let mut req = agent.get(&url);
-    if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header("Authorization", format!("Bearer {tok}"));
-    }
+    let req = apply_bearer_auth(agent.get(&url), auth_token);
     let mut resp = req
         .call()
         .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+    let status = resp.status().as_u16();
     let body = resp
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("Failed reading server response: {e}"))?;
+    if !(200..300).contains(&status) {
+        let msg = body.trim();
+        return Err(if msg.is_empty() {
+            format!("Server {host}:{port} returned HTTP {status}")
+        } else {
+            format!("Server {host}:{port} returned HTTP {status}: {msg}")
+        });
+    }
     serde_json::from_str::<ServerInfo>(&body)
         .map_err(|e| format!("Invalid server info JSON from {host}:{port}: {e}"))
 }
@@ -451,10 +516,7 @@ pub(super) fn download_remote_output(
         };
 
         let agent = short_http_agent(600);
-        let mut req = agent.get(&url);
-        if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
+        let req = apply_bearer_auth(agent.get(&url), auth_token);
         let req = if resume_from > 0 {
             req.header("Range", format!("bytes={resume_from}-"))
         } else {
@@ -464,6 +526,34 @@ pub(super) fn download_remote_output(
         match req.call() {
             Ok(mut resp) => {
                 let status_code = resp.status().as_u16();
+                if status_code == 404 {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!(
+                        "Output `{remote_rel_path}` was not found on server (404)"
+                    ));
+                }
+                if status_code == 401 || status_code == 403 {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!(
+                        "Unauthorized downloading `{remote_rel_path}` (HTTP {status_code})"
+                    ));
+                }
+                if status_code == 416 {
+                    let _ = fs::remove_file(&part_path);
+                    last_err = format!(
+                        "Range not satisfiable for `{remote_rel_path}` (HTTP 416); restarting from byte 0"
+                    );
+                    continue;
+                }
+                if !(200..300).contains(&status_code) {
+                    last_err =
+                        format!("Failed downloading `{remote_rel_path}`: HTTP {status_code}");
+                    if attempt < MAX_ATTEMPTS {
+                        let backoff_secs = (1u64 << (attempt.min(4))).min(15);
+                        sleep_cancelable(Duration::from_secs(backoff_secs), cancel);
+                    }
+                    continue;
+                }
                 let (file_res, base_offset) = if status_code == 206 && resume_from > 0 {
                     (
                         fs::OpenOptions::new()
@@ -483,9 +573,28 @@ pub(super) fn download_remote_output(
                 };
                 let mut out = BufWriter::new(file);
                 let mut body_reader = resp.body_mut().as_reader();
-                match io::copy(&mut body_reader, &mut out)
-                    .and_then(|written| out.flush().map(|()| written))
-                {
+                let copy_res = (|| -> io::Result<u64> {
+                    use io::Read;
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut written = 0u64;
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "Download cancelled",
+                            ));
+                        }
+                        let n = body_reader.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        out.write_all(&buf[..n])?;
+                        written = written.saturating_add(n as u64);
+                    }
+                    out.flush()?;
+                    Ok(written)
+                })();
+                match copy_res {
                     Ok(written) => {
                         drop(out);
                         let total_len = base_offset.saturating_add(written);
@@ -500,6 +609,10 @@ pub(super) fn download_remote_output(
                             return Ok(total_len);
                         }
                     }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        let _ = fs::remove_file(&part_path);
+                        return Err("Download cancelled".to_owned());
+                    }
                     Err(e) => {
                         let partial_now = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
                         last_err = format!(
@@ -507,12 +620,6 @@ pub(super) fn download_remote_output(
                         );
                     }
                 }
-            }
-            Err(ureq::Error::StatusCode(404)) => {
-                let _ = fs::remove_file(&part_path);
-                return Err(format!(
-                    "Output `{remote_rel_path}` was not found on server (404)"
-                ));
             }
             Err(e) => {
                 last_err = format!("Failed downloading `{remote_rel_path}` from server: {e}");
@@ -646,32 +753,39 @@ pub fn run_remote_queue_blocking<F>(
         format_host_port_for_url(host, port)
     );
     let submit_agent = short_http_agent(300);
-    let mut submit_req = submit_agent
-        .post(&submit_url)
-        .header("Content-Type", "application/octet-stream");
-    if let Some(tok) = req.auth_token.map(str::trim).filter(|s| !s.is_empty()) {
-        submit_req = submit_req.header("Authorization", format!("Bearer {tok}"));
-    }
+    let submit_req = apply_bearer_auth(
+        submit_agent
+            .post(&submit_url)
+            .header("Content-Type", "application/octet-stream"),
+        req.auth_token,
+    );
     let submit_res = submit_req.send(upload_file);
     let _ = fs::remove_file(&tmp_bundle);
 
     let job_id = match submit_res {
-        Ok(mut resp) => match resp
-            .body_mut()
-            .read_to_string()
-            .ok()
-            .and_then(|s| serde_json::from_str::<SubmitJobResponse>(&s).ok())
-        {
-            Some(parsed) => parsed.job_id,
-            None => {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            if !(200..300).contains(&status) {
                 fail_all(
-                    format!("Invalid response submitting job to {server_display_name}"),
-                    "Server returned unexpected response for POST /api/v1/jobs".to_owned(),
+                    format!("Server {server_display_name} rejected job (HTTP {status})"),
+                    body.trim().to_owned(),
                     &mut on_event,
                 );
                 return;
             }
-        },
+            match serde_json::from_str::<SubmitJobResponse>(&body) {
+                Ok(parsed) => parsed.job_id,
+                Err(_) => {
+                    fail_all(
+                        format!("Invalid response submitting job to {server_display_name}"),
+                        "Server returned unexpected response for POST /api/v1/jobs".to_owned(),
+                        &mut on_event,
+                    );
+                    return;
+                }
+            }
+        }
         Err(err) => {
             fail_all(
                 format!("Could not connect to server {server_display_name} ({host}:{port})"),
@@ -794,38 +908,43 @@ pub fn attach_remote_job_blocking<F>(
 
     loop {
         if cancel.load(Ordering::Relaxed) && !cancel_sent {
-            let mut req = poll_agent.post(&cancel_url);
-            if let Some(tok) = auth_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                req = req.header("Authorization", format!("Bearer {tok}"));
-            }
+            let req = apply_bearer_auth(poll_agent.post(&cancel_url), auth_token.as_deref());
             let _ = req.send_empty();
             cancel_sent = true;
         }
 
-        let mut get_req = poll_agent.get(&status_url);
-        if let Some(tok) = auth_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            get_req = get_req.header("Authorization", format!("Bearer {tok}"));
-        }
+        let get_req = apply_bearer_auth(poll_agent.get(&status_url), auth_token.as_deref());
         let poll_res: Result<RemoteJobStatus, (bool, String)> = match get_req.call() {
-            Ok(mut r) => match r.body_mut().read_to_string() {
-                Ok(s) => serde_json::from_str::<RemoteJobStatus>(&s)
-                    .map_err(|e| (false, format!("Invalid status JSON: {e}"))),
-                Err(e) => Err((false, format!("Failed reading status body: {e}"))),
-            },
-            Err(ureq::Error::StatusCode(404)) => Err((
-                true,
-                format!(
-                    "Job `{job_id}` no longer exists on {server_display_name} (server may have restarted or cleared finished jobs)."
-                ),
-            )),
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                if status == 404 {
+                    Err((
+                        true,
+                        format!(
+                            "Job `{job_id}` no longer exists on {server_display_name} (server may have restarted or cleared finished jobs)."
+                        ),
+                    ))
+                } else if status == 401 || status == 403 {
+                    Err((
+                        true,
+                        format!(
+                            "Authentication rejected by {server_display_name} (HTTP {status}). Check the server bearer token in Settings -> Client / Server Networking."
+                        ),
+                    ))
+                } else if !(200..300).contains(&status) {
+                    let body = r.body_mut().read_to_string().unwrap_or_default();
+                    Err((
+                        false,
+                        format!("Server returned HTTP {status}: {}", body.trim()),
+                    ))
+                } else {
+                    match r.body_mut().read_to_string() {
+                        Ok(s) => serde_json::from_str::<RemoteJobStatus>(&s)
+                            .map_err(|e| (false, format!("Invalid status JSON: {e}"))),
+                        Err(e) => Err((false, format!("Failed reading status body: {e}"))),
+                    }
+                }
+            }
             Err(e) => Err((false, e.to_string())),
         };
 

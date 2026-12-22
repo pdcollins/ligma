@@ -467,6 +467,7 @@ pub fn run_queue_blocking<F>(
         &system.local_llm,
         &hub_dir,
         hf_token,
+        Some(project_root),
         &mut working_steps,
         cancel,
         |ev| match ev {

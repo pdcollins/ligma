@@ -134,7 +134,11 @@ impl From<serde_json::Error> for BundleError {
 
 /// Validates that a bundle entry path is strictly relative, normalized, and cannot escape `dest_dir`.
 pub fn validate_bundle_rel_path(rel: &str) -> Result<PathBuf, BundleError> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || (rel.len() >= 2 && rel.as_bytes()[1] == b':')
+    {
         return Err(BundleError::UnsafePath(rel.to_owned()));
     }
     let path = Path::new(rel);
@@ -155,6 +159,26 @@ pub fn validate_bundle_rel_path(rel: &str) -> Result<PathBuf, BundleError> {
         return Err(BundleError::UnsafePath(rel.to_owned()));
     }
     Ok(clean)
+}
+
+/// Validates an untrusted model ID or Hugging Face repo identifier received over LAN or from
+/// a bundle archive. Rejects absolute paths, traversal, backslashes, NUL bytes, and flag-like
+/// leading dashes.
+pub fn validate_untrusted_model_id(raw: &str) -> Result<(), BundleError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+        || Path::new(trimmed).is_absolute()
+    {
+        return Err(BundleError::UnsafePath(raw.to_owned()));
+    }
+    Ok(())
 }
 
 fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -389,7 +413,10 @@ pub fn pack_project_bundle(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("export.ligma-bundle");
-    let tmp_path = output_path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    static BUNDLE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BUNDLE_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path =
+        output_path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let summary = {
         let file = File::create(&tmp_path)?;
         match write_bundle(BufWriter::new(file), &manifest, &sources) {
@@ -565,6 +592,22 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
         {
             validate_bundle_rel_path(existing)?;
         }
+        if let Some(backup) = &step.skip_unchanged_backup
+            && !backup.trim().is_empty()
+        {
+            validate_bundle_rel_path(backup)?;
+        }
+        if !step.item.model_id.trim().is_empty() {
+            validate_untrusted_model_id(&step.item.model_id)?;
+        }
+        if !step.item.audio.model_id.trim().is_empty() {
+            validate_untrusted_model_id(&step.item.audio.model_id)?;
+        }
+        if let Some(gf) = step.item.tuning.gguf_file.as_deref()
+            && !gf.trim().is_empty()
+        {
+            validate_bundle_rel_path(gf)?;
+        }
         for inp in step
             .resolved_inputs
             .iter()
@@ -573,21 +616,34 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
             validate_bundle_rel_path(&inp.path)?;
         }
         for lora in step.item.tuning.effective_loras() {
-            let repo = lora.repo_id.trim();
-            if Path::new(repo).is_absolute()
-                || repo.starts_with('~')
-                || repo.contains("..")
-                || repo.contains('\\')
-                || repo.contains('\0')
-            {
-                return Err(BundleError::UnsafePath(lora.repo_id));
-            }
+            validate_untrusted_model_id(&lora.repo_id)?;
             if let Some(wn) = lora.weight_name.as_deref()
                 && !wn.trim().is_empty()
             {
                 validate_bundle_rel_path(wn)?;
             }
         }
+    }
+    if !job.system.local_llm.model_id.trim().is_empty() {
+        validate_untrusted_model_id(&job.system.local_llm.model_id)?;
+    }
+    if let Some(gf) = job.system.local_llm.gguf_file.as_deref()
+        && !gf.trim().is_empty()
+    {
+        validate_bundle_rel_path(gf)?;
+    }
+    if !job.system.vision_llm.model_id.trim().is_empty() {
+        validate_untrusted_model_id(&job.system.vision_llm.model_id)?;
+    }
+    if let Some(gf) = job.system.vision_llm.gguf_file.as_deref()
+        && !gf.trim().is_empty()
+    {
+        validate_bundle_rel_path(gf)?;
+    }
+    if let Some(mf) = job.system.vision_llm.mmproj_file.as_deref()
+        && !mf.trim().is_empty()
+    {
+        validate_bundle_rel_path(mf)?;
     }
     job.system.sanitize_untrusted_binaries();
 

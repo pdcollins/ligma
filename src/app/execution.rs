@@ -350,6 +350,7 @@ impl State {
                     &llm_cfg,
                     &hub_dir,
                     hf_token.as_deref(),
+                    Some(&project_root),
                     &wi,
                     &cancel,
                 )

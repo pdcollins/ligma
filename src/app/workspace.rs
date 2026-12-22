@@ -2321,18 +2321,7 @@ impl State {
         let url_owned = url.to_owned();
         self.status_text = status.to_owned();
         let _ = rune::task::spawn("open-browser-url", move || {
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&url_owned).spawn();
-            #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open")
-                .arg(&url_owned)
-                .spawn();
-            #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &url_owned])
-                .spawn();
-            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-            let _ = &url_owned;
+            let _ = crate::hf::auth::open_url_in_system_browser(&url_owned);
         });
     }
 

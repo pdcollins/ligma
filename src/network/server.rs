@@ -167,6 +167,7 @@ fn http_accept_loop(
                 if prev >= MAX_CONCURRENT_HTTP_CONNS {
                     active_conns.fetch_sub(1, Ordering::Relaxed);
                     let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let _ = write_http_response(
                         &mut stream,
                         "503 Service Unavailable",
@@ -218,10 +219,97 @@ pub(super) fn parse_range_start(val: &str) -> Option<u64> {
     start_s.trim().parse::<u64>().ok()
 }
 
+pub(super) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    buf.clear();
+    let mut raw = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let consume = if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            pos + 1
+        } else {
+            available.len()
+        };
+        if total.saturating_add(consume) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP line exceeded maximum length",
+            ));
+        }
+        raw.extend_from_slice(&available[..consume]);
+        let found_nl = available[consume - 1] == b'\n';
+        reader.consume(consume);
+        total += consume;
+        if found_nl {
+            break;
+        }
+    }
+    let s = String::from_utf8(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP line"))?;
+    *buf = s;
+    Ok(total)
+}
+
+fn read_http_body_limited<R: BufRead>(
+    reader: &mut R,
+    head: &ParsedHttpHead,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let mut body_bytes = Vec::new();
+    if head.chunked {
+        let mut chunked = ChunkedBodyReader::new(reader, max_bytes);
+        chunked
+            .read_to_end(&mut body_bytes)
+            .map_err(|e| format!("invalid chunked request body: {e}"))?;
+        if body_bytes.is_empty() {
+            return Err("empty chunked request body".to_owned());
+        }
+        Ok(body_bytes)
+    } else if let Some(len) = head.content_length
+        && len > 0
+        && len <= max_bytes
+    {
+        reader
+            .take(len)
+            .read_to_end(&mut body_bytes)
+            .map_err(|e| format!("failed reading request body: {e}"))?;
+        if body_bytes.len() as u64 != len {
+            return Err("truncated request body".to_owned());
+        }
+        Ok(body_bytes)
+    } else {
+        Err("invalid or oversized request body".to_owned())
+    }
+}
+
+pub(super) fn sanitize_untrusted_llm_model_fields(
+    model_id: &str,
+    gguf_file: Option<&str>,
+    mmproj_file: Option<&str>,
+) -> Result<(), String> {
+    let mid = model_id.trim();
+    if !mid.is_empty() {
+        bundle::validate_untrusted_model_id(mid).map_err(|e| format!("unsafe model_id: {e}"))?;
+    }
+    if let Some(gf) = gguf_file.map(str::trim).filter(|s| !s.is_empty()) {
+        bundle::validate_bundle_rel_path(gf).map_err(|e| format!("unsafe gguf_file: {e}"))?;
+    }
+    if let Some(mf) = mmproj_file.map(str::trim).filter(|s| !s.is_empty()) {
+        bundle::validate_bundle_rel_path(mf).map_err(|e| format!("unsafe mmproj_file: {e}"))?;
+    }
+    Ok(())
+}
+
 fn read_http_head<R: BufRead>(reader: &mut R) -> Result<ParsedHttpHead, String> {
     let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
+    let n = read_bounded_line(reader, &mut request_line, MAX_HTTP_HEADER_BYTES)
         .map_err(|e| format!("failed reading request line: {e}"))?;
     if n == 0 {
         return Err("empty connection".to_owned());
@@ -234,31 +322,38 @@ fn read_http_head<R: BufRead>(reader: &mut R) -> Result<ParsedHttpHead, String> 
     let target = parts[1].to_owned();
 
     let mut total_bytes = n;
-    let mut content_length = None;
+    let mut content_length: Option<u64> = None;
     let mut chunked = false;
     let mut range_start = None;
     let mut bearer_token = None;
     loop {
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            return Err("HTTP headers too large".to_owned());
+        }
         let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
+        let read = read_bounded_line(reader, &mut line, remaining)
             .map_err(|e| format!("failed reading header: {e}"))?;
         if read == 0 {
             break;
         }
         total_bytes += read;
-        if total_bytes > MAX_HTTP_HEADER_BYTES {
-            return Err("HTTP headers too large".to_owned());
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
         if let Some((name, val)) = trimmed.split_once(':') {
             let key = name.trim();
-            if key.eq_ignore_ascii_case("content-length")
-                && let Ok(len) = val.trim().parse::<u64>()
-            {
+            if key.eq_ignore_ascii_case("content-length") {
+                let len = val
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| "invalid Content-Length header".to_owned())?;
+                if let Some(prev) = content_length
+                    && prev != len
+                {
+                    return Err("conflicting Content-Length headers".to_owned());
+                }
                 content_length = Some(len);
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
@@ -310,7 +405,7 @@ impl<R: BufRead> ChunkedBodyReader<R> {
 
     fn read_next_chunk_size(&mut self) -> io::Result<usize> {
         let mut line = String::new();
-        let n = self.inner.read_line(&mut line)?;
+        let n = read_bounded_line(&mut self.inner, &mut line, MAX_HTTP_HEADER_BYTES)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -332,9 +427,9 @@ impl<R: BufRead> Read for ChunkedBodyReader<R> {
             let sz = self.read_next_chunk_size()?;
             if sz == 0 {
                 self.finished = true;
-                // Drain trailing CRLF/trailers.
+                // Drain trailing CRLF/trailers with a bounded read.
                 let mut trailer = String::new();
-                let _ = self.inner.read_line(&mut trailer);
+                let _ = read_bounded_line(&mut self.inner, &mut trailer, MAX_HTTP_HEADER_BYTES);
                 return Ok(0);
             }
             self.remaining_in_chunk = sz;
@@ -513,24 +608,18 @@ fn handle_http_connection(
         ("POST", "/api/v1/vision-describe") => {
             let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(300)));
             let max_bytes: u64 = 32 * 1024 * 1024;
-            let mut body_bytes = Vec::new();
-            let read_ok = if let Some(len) = head.content_length
-                && len > 0
-                && len <= max_bytes
-            {
-                reader.take(len).read_to_end(&mut body_bytes).is_ok()
-            } else {
-                false
+            let body_bytes = match read_http_body_limited(&mut reader, &head, max_bytes) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = write_http_response(
+                        &mut writer_stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"invalid or oversized vision-describe request body",
+                    );
+                    return;
+                }
             };
-            if !read_ok {
-                let _ = write_http_response(
-                    &mut writer_stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    b"invalid or oversized vision-describe request body",
-                );
-                return;
-            }
             let Ok(mut req) = serde_json::from_slice::<RemoteVisionDescribeRequest>(&body_bytes)
             else {
                 let _ = write_http_response(
@@ -541,9 +630,23 @@ fn handle_http_connection(
                 );
                 return;
             };
-            // Prevent LAN RCE: never honor client-supplied executable paths or extra CLI flags.
+            // Prevent LAN RCE & arbitrary file probing: never honor client-supplied executable
+            // paths, extra CLI flags, traversal paths, or flag-like model IDs.
             req.vision_llm.server_bin = "llama-server".to_owned();
             req.vision_llm.extra_args.clear();
+            if let Err(msg) = sanitize_untrusted_llm_model_fields(
+                &req.vision_llm.model_id,
+                req.vision_llm.gguf_file.as_deref(),
+                req.vision_llm.mmproj_file.as_deref(),
+            ) {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    msg.as_bytes(),
+                );
+                return;
+            }
             let Ok(img_bytes) = crate::prompt_expand::decode_base64(&req.image_b64) else {
                 let _ = write_http_response(
                     &mut writer_stream,
@@ -648,24 +751,18 @@ fn handle_http_connection(
         ("POST", "/api/v1/expand-prompt") => {
             let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(300)));
             let max_bytes: u64 = 4 * 1024 * 1024;
-            let mut body_bytes = Vec::new();
-            let read_ok = if let Some(len) = head.content_length
-                && len > 0
-                && len <= max_bytes
-            {
-                reader.take(len).read_to_end(&mut body_bytes).is_ok()
-            } else {
-                false
+            let body_bytes = match read_http_body_limited(&mut reader, &head, max_bytes) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = write_http_response(
+                        &mut writer_stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"invalid or oversized expand-prompt request body",
+                    );
+                    return;
+                }
             };
-            if !read_ok {
-                let _ = write_http_response(
-                    &mut writer_stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    b"invalid or oversized expand-prompt request body",
-                );
-                return;
-            }
             let Ok(mut req) = serde_json::from_slice::<RemoteExpandPromptRequest>(&body_bytes)
             else {
                 let _ = write_http_response(
@@ -676,9 +773,23 @@ fn handle_http_connection(
                 );
                 return;
             };
-            // Prevent LAN RCE: never honor client-supplied executable paths or extra CLI flags.
+            // Prevent LAN RCE & arbitrary file probing: never honor client-supplied executable
+            // paths, extra CLI flags, traversal paths, or flag-like model IDs.
             req.local_llm.server_bin = "llama-server".to_owned();
             req.local_llm.extra_args.clear();
+            if let Err(msg) = sanitize_untrusted_llm_model_fields(
+                &req.local_llm.model_id,
+                req.local_llm.gguf_file.as_deref(),
+                None,
+            ) {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    msg.as_bytes(),
+                );
+                return;
+            }
             let item_label = if req.item.name.trim().is_empty() {
                 "Work Item".to_owned()
             } else {
@@ -733,6 +844,7 @@ fn handle_http_connection(
                     &req.local_llm,
                     &hub_dir,
                     snap.hf_token.as_deref(),
+                    None,
                     &req.item,
                     &cancel,
                 )
@@ -843,9 +955,25 @@ fn handle_http_connection(
                     return;
                 };
                 let file_path = staging.join(&safe_rel);
+                let canon_ok = match (fs::canonicalize(&staging), fs::canonicalize(&file_path)) {
+                    (Ok(staging_canon), Ok(file_canon)) => file_canon.starts_with(&staging_canon),
+                    _ => false,
+                };
+                if !canon_ok {
+                    let _ = write_http_response(
+                        &mut writer_stream,
+                        "404 Not Found",
+                        "text/plain",
+                        b"output file not found",
+                    );
+                    return;
+                }
                 match File::open(&file_path).and_then(|f| {
-                    let len = f.metadata()?.len();
-                    Ok((f, len))
+                    let meta = f.metadata()?;
+                    if !meta.is_file() {
+                        return Err(io::Error::new(io::ErrorKind::NotFound, "not a file"));
+                    }
+                    Ok((f, meta.len()))
                 }) {
                     Ok((mut file, len)) => {
                         let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(600)));

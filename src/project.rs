@@ -3362,6 +3362,7 @@ impl From<serde_json::Error> for ProjectError {
 pub fn validate_relative_path(field: &'static str, rel: &str) -> Result<(), ProjectError> {
     let trimmed = rel.trim();
     if trimmed.is_empty()
+        || trimmed.contains('\0')
         || trimmed.starts_with('/')
         || trimmed.starts_with('\\')
         || trimmed.contains('\\')
@@ -3397,6 +3398,24 @@ pub fn validate_relative_path(field: &'static str, rel: &str) -> Result<(), Proj
             field,
             value: rel.to_owned(),
         });
+    }
+    Ok(())
+}
+
+fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectError> {
+    validate_relative_path("work_item.output_path", &item.output_path)?;
+    if let Some(pf) = &item.prompt_file {
+        validate_relative_path("work_item.prompt_file", pf)?;
+    }
+    for input in &item.inputs {
+        if let WorkInput::AssetFile { path, .. } = input {
+            validate_relative_path("work_item.inputs.path", path)?;
+        }
+    }
+    for input in &item.audio.inputs {
+        if let WorkInput::AssetFile { path, .. } = input {
+            validate_relative_path("work_item.audio.inputs.path", path)?;
+        }
     }
     Ok(())
 }
@@ -4775,6 +4794,10 @@ impl Project {
                     &blob.blob_path,
                 )?;
             }
+            validate_work_item_paths(&rec.work_item_snapshot)?;
+            for snap in &rec.upstream_snapshots {
+                validate_work_item_paths(snap)?;
+            }
         }
         let mut seen_ids = HashSet::new();
         for item in &self.work_items {
@@ -4784,19 +4807,12 @@ impl Project {
             if !seen_ids.insert(item.id.as_str()) {
                 return Err(ProjectError::DuplicateWorkItemId(item.id.clone()));
             }
-            validate_relative_path("work_item.output_path", &item.output_path)?;
-            if let Some(pf) = &item.prompt_file {
-                validate_relative_path("work_item.prompt_file", pf)?;
-            }
-            for input in &item.inputs {
-                if let WorkInput::AssetFile { path, .. } = input {
-                    validate_relative_path("work_item.inputs.path", path)?;
-                }
-            }
-            for input in &item.audio.inputs {
-                if let WorkInput::AssetFile { path, .. } = input {
-                    validate_relative_path("work_item.audio.inputs.path", path)?;
-                }
+            validate_work_item_paths(item)?;
+        }
+        for q in &self.queued_items {
+            validate_work_item_paths(&q.item)?;
+            for snap in &q.upstream_snapshots {
+                validate_work_item_paths(snap)?;
             }
         }
         self.assets_tree.validate("assets_tree")?;

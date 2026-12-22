@@ -269,32 +269,18 @@ pub fn parse_gguf_shard(file_name: &str) -> Option<(&str, usize, usize)> {
 /// the parent folder, zero-padding width, and exact extension casing.
 pub fn reconstruct_gguf_shard_paths(sample_rel_path: &str) -> Option<Vec<String>> {
     let (parent_dir, file_name) = split_rel_path(sample_rel_path);
-    let len = file_name.len();
-    if len < 5 || !file_name[len - 5..].eq_ignore_ascii_case(".gguf") {
-        return None;
-    }
-    let ext = &file_name[len - 5..];
-    let stem = &file_name[..len - 5];
-    let lower = stem.to_ascii_lowercase();
-    let of_pos = lower.rfind("-of-")?;
-    let of_sep = &stem[of_pos..of_pos + 4];
-    let total_str = &stem[of_pos + 4..];
-    if total_str.is_empty() || total_str.len() > 6 || !total_str.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let before_of = &stem[..of_pos];
-    let dash_pos = before_of.rfind('-')?;
-    let idx_str = &before_of[dash_pos + 1..];
-    if idx_str.is_empty() || idx_str.len() > 6 || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let total: usize = total_str.parse().ok()?;
+    let (base_stem, _shard_idx, total) = parse_gguf_shard(file_name)?;
     if total <= 1 || total > 256 {
         return None;
     }
+    let ext = &file_name[file_name.len() - 5..];
+    let stem = &file_name[..file_name.len() - 5];
+    let rest = &stem[base_stem.len() + 1..];
+    let of_pos = rest.to_ascii_lowercase().rfind("-of-")?;
+    let of_sep = &rest[of_pos..of_pos + 4];
+    let idx_str = &rest[..of_pos];
+    let total_str = &rest[of_pos + 4..];
     let width = idx_str.len().max(total_str.len());
-    let base_stem = &stem[..dash_pos];
     let mut out = Vec::with_capacity(total);
     for idx in 1..=total {
         let name = format!("{base_stem}-{idx:0width$}{of_sep}{total:0width$}{ext}");

@@ -388,11 +388,12 @@ fn request_chat_expansion(
     port: u16,
     cfg: &LocalLlmConfig,
     item: &WorkItem,
+    project_root: Option<&Path>,
     upstream_prompt: Option<&str>,
     server: &ManagedServer,
 ) -> Result<ExpandedPromptResult, ExpansionFailure> {
     let (system_prompt, user_prompt) =
-        build_expansion_messages_with_context(item, None, upstream_prompt);
+        build_expansion_messages_with_context(item, project_root, upstream_prompt);
     let rf = expansion_response_format(item);
     let has_rf = rf.is_some();
     let resp_text = post_chat_completion(
@@ -492,6 +493,7 @@ pub fn expand_batch_prompts<F>(
     cfg: &LocalLlmConfig,
     hf_hub_dir: &Path,
     hf_token: Option<&str>,
+    project_root: Option<&Path>,
     steps: &mut [PlannedStep],
     cancel: &Arc<AtomicBool>,
     mut on_event: F,
@@ -512,7 +514,11 @@ where
             s.skip_unchanged_output.is_none()
                 && s.item.needs_prompt_expansion(&cfg.model_id)
                 && s.item.adapter.capabilities(&s.item.model_id).uses_prompt
-                && !s.item.composite_prompt().is_empty()
+                && (!s.item.composite_prompt().is_empty()
+                    || s.item
+                        .prompt_file
+                        .as_deref()
+                        .is_some_and(|pf| !pf.trim().is_empty()))
         })
         .map(|(i, _)| i)
         .collect();
@@ -665,6 +671,7 @@ where
             port,
             cfg,
             &steps[idx].item,
+            project_root,
             upstream_prompt.as_deref(),
             &server,
         ) {
@@ -821,6 +828,7 @@ pub fn expand_single_work_item_prompt(
     cfg: &LocalLlmConfig,
     hf_hub_dir: &Path,
     hf_token: Option<&str>,
+    project_root: Option<&Path>,
     item: &WorkItem,
     cancel: &Arc<AtomicBool>,
 ) -> Result<ExpandedPromptResult, ExpansionFailure> {
@@ -833,7 +841,11 @@ pub fn expand_single_work_item_prompt(
             exit_code: None,
         });
     }
-    if item.composite_prompt().trim().is_empty() {
+    let has_prompt_file = item
+        .prompt_file
+        .as_deref()
+        .is_some_and(|pf| !pf.trim().is_empty());
+    if item.composite_prompt().trim().is_empty() && !has_prompt_file {
         return Err(ExpansionFailure {
             summary: "Prompt is empty".to_owned(),
             details: "Enter a base prompt or reference description before expanding.".to_owned(),
@@ -855,7 +867,7 @@ pub fn expand_single_work_item_prompt(
             exit_code: None,
         });
     }
-    let res = request_chat_expansion(port, cfg, item, None, &server);
+    let res = request_chat_expansion(port, cfg, item, project_root, None, &server);
     server.shutdown();
     res
 }
