@@ -3,6 +3,7 @@
 
 mod audio_form;
 mod editor;
+mod post_process_form;
 mod system_form;
 mod tree;
 mod tuning_form;

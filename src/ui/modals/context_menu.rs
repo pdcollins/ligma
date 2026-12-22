@@ -46,7 +46,8 @@ pub(crate) fn context_menu_overlay(
             };
             let report_key = s.report_key_for_work_item(&item.id);
             let has_report = report_key.is_some();
-            let supports_variations = item.kind != project::WorkItemKind::VideoConcat;
+            let supports_variations =
+                item.kind != project::WorkItemKind::VideoConcat && !item.is_video_post_process();
             let id_rename = item.id.clone();
             let id_run = item.id.clone();
             let id_vars = item.id.clone();
@@ -211,16 +212,40 @@ pub(crate) fn context_menu_overlay(
             let rel_del = rel_path.clone();
             let rec_del = output_record_id.clone();
             let rename_src = source.clone();
-            c = c
-                .child(context_menu_item_tx(
-                    "ctx-output-rename",
-                    "Rename...",
-                    t.text,
-                    t.hover,
-                    move |s, tx| {
-                        s.begin_rename_output_from_tx(rel_rename.clone(), rename_src.clone(), tx)
+            let is_video_file = matches!(
+                std::path::Path::new(rel_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref(),
+                Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v")
+            );
+            c = c.child(context_menu_item_tx(
+                "ctx-output-rename",
+                "Rename...",
+                t.text,
+                t.hover,
+                move |s, tx| {
+                    s.begin_rename_output_from_tx(rel_rename.clone(), rename_src.clone(), tx)
+                },
+            ));
+            if is_video_file {
+                let pp_rel = rel_path.clone();
+                let pp_rec_id = output_record_id.clone();
+                c = c.child(context_menu_item(
+                    "ctx-output-post-process",
+                    "Post-Process Video...",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s| {
+                        s.create_post_process_work_item_for_output(
+                            pp_rel.clone(),
+                            pp_rec_id.clone(),
+                        )
                     },
-                ))
+                ));
+            }
+            c = c
                 .child(context_menu_item(
                     "ctx-output-reveal",
                     "Show in File Browser",
@@ -452,6 +477,14 @@ pub(crate) fn context_menu_overlay(
                     },
                 ));
             }
+            let is_video_asset = matches!(
+                std::path::Path::new(rel_path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref(),
+                Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v")
+            );
             c = c
                 .child(context_menu_item_tx(
                     "ctx-asset-rename",
@@ -469,7 +502,18 @@ pub(crate) fn context_menu_overlay(
                         s.context_menu = None;
                         s.add_asset_to_selected_work_item(rel_add.clone());
                     },
-                ))
+                ));
+            if is_video_asset {
+                let pp_rel = rel_path.clone();
+                c = c.child(context_menu_item(
+                    "ctx-asset-post-process",
+                    "Post-Process Video...",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s| s.create_post_process_work_item_for_asset(pp_rel.clone()),
+                ));
+            }
+            c = c
                 .child(context_menu_item(
                     "ctx-asset-reveal",
                     "Show in File Browser",

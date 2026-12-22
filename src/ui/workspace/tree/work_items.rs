@@ -465,11 +465,7 @@ pub(super) fn render_work_items_section(
                             .py(1.0)
                             .radius(4.0)
                             .fill(t.control_track)
-                            .child(
-                                text(item.kind.badge())
-                                    .font(type_::MONO_CAPTION)
-                                    .color(accent),
-                            ),
+                            .child(text(item.badge()).font(type_::MONO_CAPTION).color(accent)),
                     )
                     .child(name_widget);
 
@@ -630,7 +626,9 @@ pub(super) fn render_work_items_section(
                         .filter(|&b| b > 0)
                         .map(cache::format_bytes);
                     let model_selected = item.has_model_selected();
-                    let inputs_meta = if model_selected {
+                    let inputs_meta = if item.is_video_post_process() {
+                        item.tuning.post_process.compact_summary()
+                    } else if model_selected {
                         format!("{} in · {}", item.inputs.len(), item.adapter.label())
                     } else {
                         "select model".to_owned()
@@ -653,35 +651,47 @@ pub(super) fn render_work_items_section(
                             ),
                             WorkItemKind::VideoConcat => unreachable!(),
                         };
-                        let cached_opts: Vec<(String, String, String, Option<ModelAdapter>)> = s
-                            .effective_cached_models()
-                            .iter()
-                            .filter(|m| {
-                                m.supports_category(target_cat)
-                                    && m.supported
-                                    && (item.kind != WorkItemKind::AudioGenerate
-                                        || m.detected_adapter
-                                            .map(|a| {
-                                                a.is_valid_for_kind(WorkItemKind::AudioGenerate)
-                                            })
-                                            .unwrap_or_else(|| {
-                                                ModelAdapter::infer_for_audio_model(&m.repo_id)
-                                                    .is_valid_for_kind(WorkItemKind::AudioGenerate)
-                                            }))
-                            })
-                            .map(|m| {
-                                (
-                                    m.repo_id.clone(),
-                                    format!(
-                                        "{} ({})",
-                                        m.repo_id,
-                                        cache::format_bytes(m.size_bytes)
-                                    ),
-                                    model_option_tooltip(&m.repo_id, m.size_bytes),
-                                    m.detected_adapter,
-                                )
-                            })
-                            .collect();
+                        let mut cached_opts: Vec<(String, String, String, Option<ModelAdapter>)> =
+                            Vec::new();
+                        if item.kind == WorkItemKind::VideoGenerate {
+                            cached_opts.push((
+                                project::VIDEO_POST_PROCESS_MODEL_ID.to_owned(),
+                                "Video Post-Process (Upscale / VFI / Enhance)".to_owned(),
+                                model_option_tooltip(project::VIDEO_POST_PROCESS_MODEL_ID, 0),
+                                Some(ModelAdapter::VideoPostProcess),
+                            ));
+                        }
+                        cached_opts.extend(
+                            s.effective_cached_models()
+                                .iter()
+                                .filter(|m| {
+                                    m.supports_category(target_cat)
+                                        && m.supported
+                                        && (item.kind != WorkItemKind::AudioGenerate
+                                            || m.detected_adapter
+                                                .map(|a| {
+                                                    a.is_valid_for_kind(WorkItemKind::AudioGenerate)
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    ModelAdapter::infer_for_audio_model(&m.repo_id)
+                                                        .is_valid_for_kind(
+                                                            WorkItemKind::AudioGenerate,
+                                                        )
+                                                }))
+                                })
+                                .map(|m| {
+                                    (
+                                        m.repo_id.clone(),
+                                        format!(
+                                            "{} ({})",
+                                            m.repo_id,
+                                            cache::format_bytes(m.size_bytes)
+                                        ),
+                                        model_option_tooltip(&m.repo_id, m.size_bytes),
+                                        m.detected_adapter,
+                                    )
+                                }),
+                        );
                         let dd_id = format!("wi-model-{}", item.id);
                         wi_section = wi_section.child(tree_model_dropdown(
                             dd_id.clone(),
@@ -1083,7 +1093,11 @@ pub(super) fn render_work_items_section(
                             }
                         })
                         .child(
-                            text(format!("References ({})", item.inputs.len()))
+                            text(if item.is_video_post_process() {
+                                format!("Input Video ({})", item.inputs.len())
+                            } else {
+                                format!("References ({})", item.inputs.len())
+                            })
                                 .font(type_::MONO_CAPTION)
                                 .color(t.text_secondary),
                         )
@@ -2275,7 +2289,9 @@ fn tree_model_dropdown(
     is_audio: bool,
 ) -> El {
     let has_selection = !current_model_id.trim().is_empty();
-    let current_display = if has_selection {
+    let current_display = if current_model_id == project::VIDEO_POST_PROCESS_MODEL_ID {
+        "Video Post-Process".to_owned()
+    } else if has_selection {
         current_model_id.clone()
     } else {
         placeholder.to_owned()

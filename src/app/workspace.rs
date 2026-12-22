@@ -486,18 +486,25 @@ impl State {
         let Some(handle) = &self.active_project else {
             return;
         };
-        let wi_kind = handle
+        let wi_meta = handle
             .project
             .work_items
             .iter()
             .find(|w| w.id == work_item_id)
-            .map(|w| w.kind);
-        let filters = match wi_kind {
-            Some(WorkItemKind::VideoConcat) => vec![(
+            .map(|w| (w.kind, w.is_video_post_process()));
+        let filters = match wi_meta {
+            Some((WorkItemKind::VideoConcat, _)) | Some((_, true)) => vec![(
                 "Videos".to_owned(),
-                vec!["mp4".to_owned(), "mov".to_owned(), "mkv".to_owned()],
+                vec![
+                    "mp4".to_owned(),
+                    "mov".to_owned(),
+                    "mkv".to_owned(),
+                    "webm".to_owned(),
+                    "avi".to_owned(),
+                    "m4v".to_owned(),
+                ],
             )],
-            Some(WorkItemKind::AudioGenerate) => vec![(
+            Some((WorkItemKind::AudioGenerate, _)) => vec![(
                 "Audio & Video".to_owned(),
                 vec![
                     "wav".to_owned(),
@@ -571,6 +578,120 @@ impl State {
                 s.status_text = format!("File picker unavailable: {err}");
             }
         });
+    }
+
+    pub(crate) fn open_lut_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let opts = FileDialogOptions {
+            title: "Select 3D LUT (.cube) file".to_owned(),
+            directory: Some(handle.root.join(&handle.project.assets_dir)),
+            filters: vec![("3D LUT".to_owned(), vec!["cube".to_owned()])],
+            ..FileDialogOptions::default()
+        };
+        tx.open_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(src_path)) => {
+                let Some(handle) = s.active_project.as_ref() else {
+                    return;
+                };
+                match project::import_asset_file(
+                    &handle.root,
+                    &handle.project.assets_dir,
+                    &src_path,
+                ) {
+                    Ok(rel_path) => {
+                        s.mutate_work_item_autosave(&work_item_id, |wi| {
+                            wi.tuning.post_process.polish.lut_path = Some(rel_path.clone());
+                            wi.tuning.post_process.preset = project::PostProcessPreset::Custom;
+                        });
+                        s.sync_simple_edits_from_selection();
+                        s.spawn_scan_project_files();
+                        s.status_text = format!("Attached 3D LUT: {rel_path}");
+                    }
+                    Err(err) => {
+                        s.status_text = format!("Failed to import LUT: {err}");
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                s.status_text = format!("LUT picker unavailable: {err}");
+            }
+        });
+    }
+
+    /// 1-click right-click shortcut: creates a new standalone Video Post-Process work item
+    /// wired to an existing video output (`OutputRef` if tracked, otherwise `AssetFile`).
+    pub(crate) fn create_post_process_work_item_for_output(
+        &mut self,
+        rel_path: String,
+        output_record_id: Option<String>,
+    ) {
+        self.context_menu = None;
+        let input = if let Some(oid) = output_record_id.clone() {
+            WorkInput::OutputRef {
+                output_id: oid,
+                role: InputRole::VideoClip,
+            }
+        } else {
+            WorkInput::AssetFile {
+                path: rel_path.clone(),
+                role: InputRole::VideoClip,
+            }
+        };
+        self.create_post_process_work_item_with_input(input, rel_path, output_record_id);
+    }
+
+    /// 1-click right-click shortcut: creates a new standalone Video Post-Process work item
+    /// wired to an existing project video asset.
+    pub(crate) fn create_post_process_work_item_for_asset(&mut self, rel_path: String) {
+        self.context_menu = None;
+        let input = WorkInput::AssetFile {
+            path: rel_path.clone(),
+            role: InputRole::VideoClip,
+        };
+        self.create_post_process_work_item_with_input(input, rel_path, None);
+    }
+
+    fn create_post_process_work_item_with_input(
+        &mut self,
+        input: WorkInput,
+        src_rel: String,
+        match_output_id: Option<String>,
+    ) {
+        let id = self
+            .active_project
+            .as_ref()
+            .map(|h| h.project.next_work_item_id("post"))
+            .unwrap_or_else(project::new_uuid_v4);
+        let (label, out_path) = self
+            .active_project
+            .as_ref()
+            .map(|h| {
+                h.project
+                    .next_unique_work_item_name_and_path(Some(&h.root), "Post-Process", "mp4")
+            })
+            .unwrap_or_else(|| {
+                (
+                    "Post-Process 1".to_owned(),
+                    "outputs/post-process-1.mp4".to_owned(),
+                )
+            });
+        let mut item = WorkItem::new_video_post_process(id.clone(), label.clone());
+        item.output_path = out_path;
+        item.inputs.push(input);
+        self.work_items_collapsed = false;
+        self.add_work_item(item);
+        self.expanded_items.insert(id.clone());
+        self.select_tree_node(TreeSelection::WorkItemConfig(id.clone()));
+        let match_path = if match_output_id.is_none() {
+            Some(src_rel.clone())
+        } else {
+            None
+        };
+        self.spawn_archive_work_item_input(id, false, src_rel, match_path, match_output_id);
+        self.status_text = format!("Created '{label}' for video post-processing");
     }
 
     pub(crate) fn spawn_import_reference_files(
@@ -1289,7 +1410,19 @@ impl State {
                 );
             } else {
                 wi.select_model(new_model_id.clone(), detected_adapter);
-                if !wi.adapter.capabilities(&wi.model_id).uses_negative_prompt
+                let next_caps = wi.adapter.capabilities(&wi.model_id);
+                if !next_caps.uses_prompt
+                    && matches!(
+                        &self.tree_selection,
+                        TreeSelection::WorkItemPrompt(id)
+                            | TreeSelection::WorkItemExpandedPrompt(id)
+                            | TreeSelection::WorkItemNegative(id)
+                            | TreeSelection::WorkItemExpandedNegativePrompt(id)
+                            if id == &work_item_id
+                    )
+                {
+                    redirect_sel = Some(TreeSelection::WorkItemConfig(work_item_id.clone()));
+                } else if !next_caps.uses_negative_prompt
                     && matches!(
                         &self.tree_selection,
                         TreeSelection::WorkItemNegative(id)
@@ -1299,10 +1432,14 @@ impl State {
                 {
                     redirect_sel = Some(TreeSelection::WorkItemPrompt(work_item_id.clone()));
                 }
-                status_label = format!(
-                    "Set {} model to {} (tuning reset to defaults)",
-                    wi.name, new_model_id
-                );
+                status_label = if wi.is_video_post_process() {
+                    format!("Switched {} to Video Post-Process mode", wi.name)
+                } else {
+                    format!(
+                        "Set {} model to {} (tuning reset to defaults)",
+                        wi.name, new_model_id
+                    )
+                };
             }
         } else {
             return;

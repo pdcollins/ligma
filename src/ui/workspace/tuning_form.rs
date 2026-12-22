@@ -43,6 +43,9 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             );
     }
     let caps = item.adapter.capabilities(&item.model_id);
+    if caps.uses_post_process {
+        return super::post_process_form::simple_post_process_view(s, item_id, t, accent);
+    }
     let llm_enabled = handle.project.system.local_llm.enabled
         && !handle.project.system.local_llm.model_id.trim().is_empty();
     let id_for_cb = item.id.clone();

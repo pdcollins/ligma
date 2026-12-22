@@ -300,6 +300,8 @@ pub(crate) struct SimpleTuningEdits {
     pub(crate) num_images: TextEdit,
     pub(crate) output_path: TextEdit,
     pub(crate) lora_triggers: Vec<TextEdit>,
+    pub(crate) pp_custom_model_repo: TextEdit,
+    pub(crate) pp_lut_path: TextEdit,
 }
 
 impl SimpleTuningEdits {
@@ -316,6 +318,22 @@ impl SimpleTuningEdits {
                 .iter()
                 .map(|l| TextEdit::new(l.trigger_word.as_deref().unwrap_or("")))
                 .collect(),
+            pp_custom_model_repo: TextEdit::new(
+                item.tuning
+                    .post_process
+                    .upscale
+                    .custom_model_repo
+                    .as_deref()
+                    .unwrap_or(""),
+            ),
+            pp_lut_path: TextEdit::new(
+                item.tuning
+                    .post_process
+                    .polish
+                    .lut_path
+                    .as_deref()
+                    .unwrap_or(""),
+            ),
         }
     }
 
@@ -374,6 +392,25 @@ impl SimpleTuningEdits {
                         return false;
                     }
                 }
+            }
+        }
+        if caps.uses_post_process {
+            let repo_trimmed = self.pp_custom_model_repo.text.trim();
+            let repo_next = (!repo_trimmed.is_empty()).then_some(repo_trimmed);
+            if item
+                .tuning
+                .post_process
+                .upscale
+                .custom_model_repo
+                .as_deref()
+                != repo_next
+            {
+                return false;
+            }
+            let lut_trimmed = self.pp_lut_path.text.trim();
+            let lut_next = (!lut_trimmed.is_empty()).then_some(lut_trimmed);
+            if item.tuning.post_process.polish.lut_path.as_deref() != lut_next {
+                return false;
             }
         }
         true
@@ -447,6 +484,14 @@ impl SimpleTuningEdits {
                 item.tuning.loras = list;
                 item.tuning.lora_weights = None;
             }
+        }
+        if caps.uses_post_process {
+            let repo_trimmed = self.pp_custom_model_repo.text.trim();
+            item.tuning.post_process.upscale.custom_model_repo =
+                (!repo_trimmed.is_empty()).then(|| repo_trimmed.to_owned());
+            let lut_trimmed = self.pp_lut_path.text.trim();
+            item.tuning.post_process.polish.lut_path =
+                (!lut_trimmed.is_empty()).then(|| lut_trimmed.to_owned());
         }
         Ok(())
     }
@@ -776,6 +821,7 @@ pub(crate) struct State {
     pub(crate) expanded_prompt_sections: BTreeSet<String>,
     pub(crate) expanded_audio_sections: BTreeSet<String>,
     pub(crate) expanded_audio_prompt_sections: BTreeSet<String>,
+    pub(crate) expanded_post_process_sections: BTreeSet<String>,
     pub(crate) editor_config_mode: ConfigEditMode,
     pub(crate) open_dropdown: Option<String>,
     pub(crate) editor_text: TextEdit,
@@ -970,6 +1016,11 @@ impl Default for State {
             expanded_prompt_sections: BTreeSet::new(),
             expanded_audio_sections: BTreeSet::new(),
             expanded_audio_prompt_sections: BTreeSet::new(),
+            expanded_post_process_sections: BTreeSet::from([
+                "upscale".to_owned(),
+                "vfi".to_owned(),
+                "encoding".to_owned(),
+            ]),
             editor_config_mode: ConfigEditMode::Simple,
             open_dropdown: None,
             editor_text: TextEdit::default(),

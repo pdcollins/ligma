@@ -2091,9 +2091,9 @@ fn multi_capability_minimax_h3_is_selectable_in_both_video_and_audio_dropdowns()
     assert_eq!(wi.audio.model_id, "MiniMaxAI/MiniMax-H3");
     assert_eq!(wi.audio.adapter, crate::project::ModelAdapter::MiniMaxH3);
 
-    // And MiniMax-H3 ALSO appears first (cached) in the Video Model dropdown!
+    // And MiniMax-H3 ALSO appears right after the built-in Video Post-Process entry in the Video Model dropdown!
     rt.click("dd-wi-model-0");
-    rt.click("dd-opt-wi-model-0-0");
+    rt.click("dd-opt-wi-model-0-1");
     assert!(rt.find("model-change-confirm-modal").is_some());
     rt.click("model-change-confirm");
     let wi2 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
@@ -2542,8 +2542,9 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
     );
 
     // First-time model selection applies immediately with no warning modal and unlocks Tuning.
+    // Index 0 is the built-in Video Post-Process entry; index 1 is the first cached video model.
     rt.click("dd-wi-model-0");
-    rt.click("dd-opt-wi-model-0-0");
+    rt.click("dd-opt-wi-model-0-1");
     assert!(rt.find("model-change-confirm-modal").is_none());
     assert_eq!(
         rt.state.active_project.as_ref().unwrap().project.work_items[0].model_id,
@@ -2561,7 +2562,7 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
 
     // Switching to another cached video model pops the warning modal; Cancel preserves settings.
     rt.click("dd-wi-model-0");
-    rt.click("dd-opt-wi-model-0-1");
+    rt.click("dd-opt-wi-model-0-2");
     assert!(rt.find("model-change-confirm-modal").is_some());
     rt.click("model-change-cancel");
     assert!(rt.find("model-change-confirm-modal").is_none());
@@ -2575,7 +2576,7 @@ fn model_selection_first_in_tree_disables_tuning_and_warns_on_change() {
 
     // Confirming the model change switches models and resets all tuning fields to LTX defaults.
     rt.click("dd-wi-model-0");
-    rt.click("dd-opt-wi-model-0-1");
+    rt.click("dd-opt-wi-model-0-2");
     rt.click("model-change-confirm");
     assert!(rt.find("model-change-confirm-modal").is_none());
     {
@@ -7190,4 +7191,77 @@ fn wrapped_notes_and_empty_hints_stay_within_container_bounds() {
         outputs_hint_r[2] <= outputs_sec_r[2] + 1.0 && outputs_hint_r[3] >= 28.0,
         "outputs-empty-hint must wrap inside section-outputs: hint={outputs_hint_r:?}, sec={outputs_sec_r:?}"
     );
+}
+
+#[test]
+fn video_post_process_dropdown_tuning_presets_codec_sync_and_context_menu_work() {
+    let dir = std::env::temp_dir().join(format!("ligma-pp-ui-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "PostProcess UI").unwrap();
+    let mut vid = WorkItem::new_video("vid-1", "Video 1");
+    vid.model_id.clear();
+    vid.output_path = "outputs/video-1.mp4".to_owned();
+    handle.project.work_items.push(vid);
+
+    let mut init_state = State {
+        active_project: Some(handle),
+        ..State::default()
+    };
+    init_state.expanded_items.insert("vid-1".to_owned());
+    init_state.select_tree_node(TreeSelection::WorkItemPrompt("vid-1".to_owned()));
+
+    let mut rt = Runtime::new(
+        init_state,
+        view,
+        (1280.0, 1080.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+
+    // Selecting Video Post-Process (index 0) works with zero cached models, hides Prompt,
+    // and redirects selection straight to Post-Process Tuning.
+    rt.click("dd-wi-model-0");
+    rt.click("dd-opt-wi-model-0-0");
+    let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert!(wi.is_video_post_process());
+    assert_eq!(wi.badge(), "POST");
+    assert_eq!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemConfig("vid-1".to_owned())
+    );
+    assert!(rt.find("tree-wi-0-prompt").is_none());
+    assert!(rt.find("simple-post-process-config").is_some());
+    assert!(rt.find("pp-summary-banner").is_some());
+
+    // Collapse Upscaling & VFI sections so Encoding & Audio comes into view, then switch
+    // codec to ProRes and verify output path extension auto-syncs to `.mov`.
+    rt.state.expanded_post_process_sections.clear();
+    rt.state
+        .expanded_post_process_sections
+        .insert("encoding".to_owned());
+    rt.state.workspace_editor_split_frac = 0.25;
+    rt.frame(0.0);
+    rt.click("dd-pp-codec");
+    rt.click("dd-opt-pp-codec-2");
+    let wi_after_codec = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!(
+        wi_after_codec.tuning.post_process.encoding.codec,
+        crate::project::VideoCodec::ProRes422Hq
+    );
+    assert_eq!(wi_after_codec.output_path, "outputs/video-1.mov");
+
+    // 1-click Post-Process creation helper creates a pre-wired POST work item.
+    rt.state
+        .create_post_process_work_item_for_asset("assets/clip.mp4".to_owned());
+    rt.frame(0.0);
+    let items = &rt.state.active_project.as_ref().unwrap().project.work_items;
+    assert_eq!(items.len(), 2);
+    assert!(items[1].is_video_post_process());
+    assert_eq!(items[1].inputs.len(), 1);
+    assert_eq!(items[1].inputs[0].role(), InputRole::VideoClip);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

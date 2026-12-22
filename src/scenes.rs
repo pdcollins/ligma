@@ -1259,4 +1259,34 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.system_usage = demo_usage(14.0, 11_264, 32_768, Some((0.0, 1_024, 12_288)));
         s.open_variations_modal("img-001".to_owned());
     }),
+    ("post-process", |s| {
+        let mut proj = demo_orange_cat_project();
+        let mut post = WorkItem::new_video_post_process("post-001", "4K 60fps Master");
+        post.tuning.post_process = crate::project::VideoPostProcessConfig::from_preset(
+            crate::project::PostProcessPreset::Realistic4kSmooth60,
+        );
+        post.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "vid-001".to_owned(),
+            role: InputRole::VideoClip,
+        });
+        post.output_path = "outputs/warm-firelight-4k60.mp4".to_owned();
+        proj.work_items.push(post);
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("post-001".to_owned());
+        s.expanded_post_process_sections = [
+            "upscale".to_owned(),
+            "vfi".to_owned(),
+            "face".to_owned(),
+            "encoding".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        s.select_tree_node(TreeSelection::WorkItemConfig("post-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(22.0, 13_400, 32_768, Some((64.0, 4_200, 12_288)));
+        s.workspace_editor_split_frac = 0.34;
+    }),
 ];

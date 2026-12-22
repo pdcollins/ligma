@@ -1022,6 +1022,15 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                 accent,
             ))
             .child(hf_filter_pill(
+                "hf-filter-postprocess",
+                "Post-FX",
+                Some(ModelCategory::PostProcessing),
+                s.hf_search_filter == Some(ModelCategory::PostProcessing),
+                tips,
+                t,
+                accent,
+            ))
+            .child(hf_filter_pill(
                 "hf-filter-lora",
                 "LoRA",
                 Some(ModelCategory::Lora),
@@ -1086,6 +1095,7 @@ fn hf_search_section(s: &State, t: Theme, accent: Color) -> El {
                     .map(|c| match c {
                         ModelCategory::VideoGeneration => "Video",
                         ModelCategory::AudioGeneration => "Audio",
+                        ModelCategory::PostProcessing => "Post-FX",
                         ModelCategory::ImageGeneration => "Image",
                         ModelCategory::LocalInference => "Local",
                         ModelCategory::Lora => "LoRA",
@@ -2025,6 +2035,7 @@ fn hf_category_group(
         ModelCategory::ImageGeneration => "hf-cat-image",
         ModelCategory::VideoGeneration => "hf-cat-video",
         ModelCategory::AudioGeneration => "hf-cat-audio",
+        ModelCategory::PostProcessing => "hf-cat-postprocess",
         ModelCategory::Lora => "hf-cat-lora",
         ModelCategory::Other => "hf-cat-other",
     };
@@ -2197,6 +2208,7 @@ fn hf_category_group(
                         .map(|c| match c {
                             ModelCategory::VideoGeneration => "Vid",
                             ModelCategory::AudioGeneration => "Aud",
+                            ModelCategory::PostProcessing => "Post",
                             ModelCategory::ImageGeneration => "Img",
                             ModelCategory::LocalInference => "LLM",
                             ModelCategory::Lora => "LoRA",

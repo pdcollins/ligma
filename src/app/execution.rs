@@ -1071,10 +1071,14 @@ impl State {
             }
         }
         let has_real_gpu_work = steps.iter().any(|s| {
-            !matches!(
-                s.item.adapter,
-                ModelAdapter::Mock | ModelAdapter::VideoConcat
-            )
+            if s.item.adapter == ModelAdapter::VideoPostProcess {
+                s.item.tuning.post_process.needs_gpu()
+            } else {
+                !matches!(
+                    s.item.adapter,
+                    ModelAdapter::Mock | ModelAdapter::VideoConcat
+                )
+            }
         });
         let has_video_work = steps.iter().any(|s| {
             matches!(
@@ -1085,7 +1089,22 @@ impl State {
                     | ModelAdapter::HunyuanVideo
                     | ModelAdapter::CogVideoX
                     | ModelAdapter::VideoConcat
+                    | ModelAdapter::VideoPostProcess
             )
+        });
+        let needs_spandrel = steps.iter().any(|s| {
+            s.item.adapter == ModelAdapter::VideoPostProcess
+                && s.item.tuning.post_process.needs_spandrel()
+        });
+        let needs_diffusion_pkg = steps.iter().any(|s| {
+            if s.item.adapter == ModelAdapter::VideoPostProcess {
+                s.item.tuning.post_process.needs_diffusion_vsr()
+            } else {
+                !matches!(
+                    s.item.adapter,
+                    ModelAdapter::Mock | ModelAdapter::VideoConcat
+                )
+            }
         });
         let has_real_audio_work = steps.iter().any(|s| {
             (s.item.kind == crate::project::WorkItemKind::AudioGenerate
@@ -1115,16 +1134,18 @@ impl State {
                     && s.item.audio.enabled
                     && s.item.audio.effective_adapter() == ModelAdapter::TangoFlux)
         });
-        let needs_opencv = steps
-            .iter()
-            .any(|s| s.item.adapter == ModelAdapter::Ideogram46);
+        let needs_opencv = steps.iter().any(|s| {
+            s.item.adapter == ModelAdapter::Ideogram46
+                || (s.item.adapter == ModelAdapter::VideoPostProcess
+                    && s.item.tuning.post_process.needs_opencv())
+        });
         let needs_wan_ftfy = steps.iter().any(|s| s.item.adapter == ModelAdapter::Wan22);
         let needs_bnb = has_real_gpu_work
             && handle.project.system.quantization == crate::project::QuantizationMode::BnbNf4;
         let needs_gguf_pkg = steps.iter().any(|s| {
             !matches!(
                 s.item.adapter,
-                ModelAdapter::Mock | ModelAdapter::VideoConcat
+                ModelAdapter::Mock | ModelAdapter::VideoConcat | ModelAdapter::VideoPostProcess
             ) && (s.item.model_id.to_ascii_lowercase().contains("gguf")
                 || handle.project.system.quantization == crate::project::QuantizationMode::Gguf)
         });
@@ -1138,6 +1159,7 @@ impl State {
             || (handle.project.system.vision_llm.enabled
                 && steps.iter().any(|s| {
                     !s.resolved_inputs.is_empty()
+                        && !s.item.is_video_post_process()
                         && !matches!(
                             s.item.kind,
                             crate::project::WorkItemKind::VideoConcat
@@ -1179,7 +1201,8 @@ impl State {
                         "Click 'Install Deps' below (or Settings -> Dependencies -> Install Required Dependencies) to create .venv with PyTorch and diffusers.".to_owned()
                     },
                 });
-            } else if eff_deps.checked && has_real_gpu_work && !eff_deps.is_installed("diffusers") {
+            } else if eff_deps.checked && needs_diffusion_pkg && !eff_deps.is_installed("diffusers")
+            {
                 missing_deps = !targeting_remote;
                 warnings.push(PreflightWarning {
                     severity: WarningSeverity::Critical,
@@ -1189,6 +1212,21 @@ impl State {
                         "Install diffusers on the remote server machine (Settings -> Dependencies on the server).".to_owned()
                     } else {
                         "Click 'Install Deps' below to install diffusers, transformers, and accelerate.".to_owned()
+                    },
+                });
+            }
+            if eff_deps.checked && needs_spandrel && !eff_deps.is_installed("spandrel") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: "Dependencies".to_owned(),
+                    title: format!(
+                        "Spandrel (`spandrel`, required for neural video upscaling & face restoration) is not installed on {target_noun}"
+                    ),
+                    suggestion: if targeting_remote {
+                        "Install `spandrel` and `spandrel-extra-arches` on the remote server (Settings -> Runtime Dependencies).".to_owned()
+                    } else {
+                        "Click 'Install Missing Deps' below (or Settings -> Runtime Dependencies) to install `spandrel` and `spandrel-extra-arches`.".to_owned()
                     },
                 });
             }
@@ -1265,8 +1303,8 @@ impl State {
                 warnings.push(PreflightWarning {
                     severity: WarningSeverity::Warning,
                     scope: "Dependencies".to_owned(),
-                    title: format!("OpenCV (`opencv-python`, required by Ideogram 4.6) is not installed on {target_noun}"),
-                    suggestion: "Install `opencv-python` via Settings -> Runtime Dependencies before running Ideogram 4.6.".to_owned(),
+                    title: format!("OpenCV (`opencv-python`, required by Ideogram 4.6 and Video Post-Processing) is not installed on {target_noun}"),
+                    suggestion: "Install `opencv-python` via Settings -> Runtime Dependencies.".to_owned(),
                 });
             }
             if eff_deps.checked && needs_bnb && !eff_deps.is_installed("bitsandbytes") {
@@ -1310,6 +1348,7 @@ impl State {
                 && !handle.project.system.vision_llm.model_id.trim().is_empty()
                 && steps.iter().any(|s| {
                     !s.resolved_inputs.is_empty()
+                        && !s.item.is_video_post_process()
                         && !matches!(
                             s.item.kind,
                             crate::project::WorkItemKind::VideoConcat
