@@ -181,29 +181,18 @@ pub fn validate_untrusted_model_id(raw: &str) -> Result<(), BundleError> {
     Ok(())
 }
 
-fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-
 fn hash_and_size_file(path: &Path) -> io::Result<(u64, u64)> {
     let mut file = File::open(path)?;
     let mut buf = [0u8; 64 * 1024];
     let mut size = 0u64;
-    let mut hash = FNV_OFFSET_BASIS;
+    let mut hash = crate::project::FNV1A_64_OFFSET_BASIS;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
         size = size.saturating_add(n as u64);
-        hash = fnv1a_update(hash, &buf[..n]);
+        hash = crate::project::fnv1a_64_update(hash, &buf[..n]);
     }
     Ok((size, hash))
 }
@@ -314,12 +303,12 @@ fn read_bundle_manifest_and_extract<R: Read>(
 
         let mut out_file = BufWriter::new(File::create(&out_path)?);
         let mut remaining = entry.size_bytes;
-        let mut hash = FNV_OFFSET_BASIS;
+        let mut hash = crate::project::FNV1A_64_OFFSET_BASIS;
 
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
             reader.read_exact(&mut buf[..to_read])?;
-            hash = fnv1a_update(hash, &buf[..to_read]);
+            hash = crate::project::fnv1a_64_update(hash, &buf[..to_read]);
             out_file.write_all(&buf[..to_read])?;
             remaining -= to_read as u64;
         }

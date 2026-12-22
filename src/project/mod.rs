@@ -1,0 +1,1698 @@
+//! Portable, self-contained `Project` schema (`project.json`) and atomic disk I/O.
+//! Separates project-level hardware/offload `SystemConfig` from per-`WorkItem` creative
+//! prompts, inputs (including output-to-input chaining), models, and tuning parameters.
+
+mod config;
+mod paths;
+mod provenance;
+mod section_tree;
+mod work_item;
+
+#[cfg(test)]
+mod tests;
+
+pub use config::*;
+pub(crate) use paths::{FNV1A_64_OFFSET_BASIS, fnv1a_64_mix_field, fnv1a_64_update};
+pub use paths::{
+    allocate_retained_output_path, clear_outputs_on_disk, directory_size_bytes, import_asset_file,
+    is_uuid_v4_str, list_relative_files_with_sizes, sanitize_export_filename,
+    strip_auto_name_suffixes, validate_relative_path, variation_output_path,
+};
+pub use provenance::*;
+pub use section_tree::*;
+pub use work_item::*;
+
+use paths::{sanitize_name_for_output, validate_work_item_paths};
+use provenance::recover_input_path_from_provenance;
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const PROJECT_FILE: &str = "project.json";
+pub const PROJECT_SCHEMA_VERSION: u32 = 6;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static PROVENANCE_LOCK: Mutex<()> = Mutex::new(());
+static PROVENANCE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PROJECT_DISK_LOCK: Mutex<()> = Mutex::new(());
+
+/// Returns the monotonic `.provenance/` mutation epoch used to abort stale background GC passes.
+pub fn current_provenance_epoch() -> u64 {
+    PROVENANCE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Advances the `.provenance/` epoch so any older in-flight background GC pass aborts cleanly.
+pub fn bump_provenance_epoch() {
+    PROVENANCE_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Generates an opaque, immutable RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`)
+/// without external crates or `unsafe` code.
+pub fn new_uuid_v4() -> String {
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let seq = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(nanos);
+    h1.write_u64(seq);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u32(std::process::id());
+    h2.write_u64(seq.wrapping_mul(0x517c_c1b7_2722_0a95));
+
+    let hi = splitmix64(h1.finish() ^ nanos);
+    let lo = splitmix64(h2.finish() ^ seq);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    // Set RFC 4122 version 4 and variant 10xx bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Project {
+    pub schema_version: u32,
+    pub name: String,
+    pub output_dir: String,
+    pub assets_dir: String,
+    pub prompts_dir: String,
+    pub reference_images: Vec<String>,
+    pub prompts: ProjectPrompts,
+    pub models: ProjectModels,
+    pub workflows: Vec<WorkflowRef>,
+    pub system: SystemConfig,
+    pub work_items: Vec<WorkItem>,
+    #[serde(default)]
+    pub queued_items: Vec<QueuedWorkItem>,
+    pub output_history: Vec<OutputRecord>,
+    #[serde(default, skip_serializing_if = "SectionTree::is_empty")]
+    pub assets_tree: SectionTree,
+    #[serde(default, skip_serializing_if = "SectionTree::is_empty")]
+    pub outputs_tree: SectionTree,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            name: "Untitled".to_owned(),
+            output_dir: "outputs".to_owned(),
+            assets_dir: "assets".to_owned(),
+            prompts_dir: "prompts".to_owned(),
+            reference_images: Vec::new(),
+            prompts: ProjectPrompts::default(),
+            models: ProjectModels::default(),
+            workflows: Vec::new(),
+            system: SystemConfig::default(),
+            work_items: Vec::new(),
+            queued_items: Vec::new(),
+            output_history: Vec::new(),
+            assets_tree: SectionTree::default(),
+            outputs_tree: SectionTree::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectHandle {
+    pub root: PathBuf,
+    pub project: Project,
+}
+
+#[derive(Debug)]
+pub enum ProjectError {
+    InvalidName,
+    InvalidPath { field: &'static str, value: String },
+    DuplicateWorkItemId(String),
+    EmptyWorkItemId,
+    MissingManifest(PathBuf),
+    Io(io::Error),
+    Parse(serde_json::Error),
+}
+
+impl fmt::Display for ProjectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProjectError::InvalidName => write!(f, "project name cannot be empty"),
+            ProjectError::InvalidPath { field, value } => {
+                write!(
+                    f,
+                    "project field `{field}` must be a safe relative path, got `{value}`"
+                )
+            }
+            ProjectError::DuplicateWorkItemId(id) => {
+                write!(f, "duplicate work item id `{id}`")
+            }
+            ProjectError::EmptyWorkItemId => write!(f, "work item id cannot be empty"),
+            ProjectError::MissingManifest(path) => {
+                write!(f, "no {PROJECT_FILE} found at {}", path.display())
+            }
+            ProjectError::Io(e) => write!(f, "project I/O error: {e}"),
+            ProjectError::Parse(e) => write!(f, "project JSON error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProjectError {}
+
+impl From<io::Error> for ProjectError {
+    fn from(err: io::Error) -> Self {
+        ProjectError::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for ProjectError {
+    fn from(err: serde_json::Error) -> Self {
+        ProjectError::Parse(err)
+    }
+}
+
+impl Project {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into().trim().to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns a fresh immutable UUID v4 for a new work item.
+    pub fn next_work_item_id(&self, _prefix: &str) -> String {
+        loop {
+            let candidate = new_uuid_v4();
+            if !self.work_items.iter().any(|w| w.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Allocates a guaranteed-unused UUID-based project-relative output path
+    /// (`<output_dir>/<uuid>.<ext>`), avoiding collisions with live work items,
+    /// `output_history`, and existing files on disk.
+    pub fn next_uuid_output_path(&self, project_root: Option<&Path>, ext: &str) -> String {
+        let out_dir = self.output_dir.trim_end_matches('/');
+        let mut existing_paths: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.output_path.to_ascii_lowercase())
+            .collect();
+        for rec in &self.output_history {
+            existing_paths.insert(rec.path.to_ascii_lowercase());
+        }
+        loop {
+            let out_uuid = new_uuid_v4();
+            let rel_path = if ext.is_empty() {
+                format!("{out_dir}/{out_uuid}")
+            } else {
+                format!("{out_dir}/{out_uuid}.{ext}")
+            };
+            if existing_paths.contains(&rel_path.to_ascii_lowercase()) {
+                continue;
+            }
+            if let Some(root) = project_root
+                && root.join(&rel_path).exists()
+            {
+                continue;
+            }
+            return rel_path;
+        }
+    }
+
+    /// Computes a consistent, case-insensitive unique copy name (`Base (copy)`, `Base (copy 2)`, …)
+    /// after stripping any trailing `(copy)`, `(restored)`, or `(seed N)` suffixes.
+    pub fn next_unique_copy_name(&self, source_name: &str) -> String {
+        let base = strip_auto_name_suffixes(source_name);
+        let base = if base.is_empty() { "Item" } else { base };
+        let existing: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.name.to_ascii_lowercase())
+            .collect();
+        let first = format!("{base} (copy)");
+        if !existing.contains(&first.to_ascii_lowercase()) {
+            return first;
+        }
+        for n in 2..100_000 {
+            let cand = format!("{base} (copy {n})");
+            if !existing.contains(&cand.to_ascii_lowercase()) {
+                return cand;
+            }
+        }
+        format!("{base} (copy {})", &new_uuid_v4()[..6])
+    }
+
+    /// Computes a consistent, case-insensitive unique restored work item name:
+    /// reuses the clean base name if available, else `Base (restored)`, `Base (restored 2)`, …
+    pub fn next_unique_restore_name(&self, source_name: &str) -> String {
+        let base = strip_auto_name_suffixes(source_name);
+        let base = if base.is_empty() { "Item" } else { base };
+        let existing: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.name.to_ascii_lowercase())
+            .collect();
+        if !existing.contains(&base.to_ascii_lowercase()) {
+            return base.to_owned();
+        }
+        let first = format!("{base} (restored)");
+        if !existing.contains(&first.to_ascii_lowercase()) {
+            return first;
+        }
+        for n in 2..100_000 {
+            let cand = format!("{base} (restored {n})");
+            if !existing.contains(&cand.to_ascii_lowercase()) {
+                return cand;
+            }
+        }
+        format!("{base} (restored {})", &new_uuid_v4()[..6])
+    }
+
+    /// Computes a unique output display name across `output_history` (`Hero`, `Hero (2)`, `Hero (3)`).
+    pub fn next_unique_output_display_name(&self, desired: &str) -> String {
+        let trimmed = desired.trim();
+        let base = if trimmed.is_empty() {
+            "Output"
+        } else {
+            trimmed
+        };
+        let existing: HashSet<String> = self
+            .output_history
+            .iter()
+            .map(|r| r.effective_display_name().to_ascii_lowercase())
+            .collect();
+        if !existing.contains(&base.to_ascii_lowercase()) {
+            return base.to_owned();
+        }
+        for n in 2..100_000 {
+            let cand = format!("{base} ({n})");
+            if !existing.contains(&cand.to_ascii_lowercase()) {
+                return cand;
+            }
+        }
+        format!("{base} ({})", &new_uuid_v4()[..6])
+    }
+
+    pub fn section_tree(&self, section: TreeSectionKind) -> &SectionTree {
+        match section {
+            TreeSectionKind::Assets => &self.assets_tree,
+            TreeSectionKind::Outputs => &self.outputs_tree,
+        }
+    }
+
+    pub fn section_tree_mut(&mut self, section: TreeSectionKind) -> &mut SectionTree {
+        match section {
+            TreeSectionKind::Assets => &mut self.assets_tree,
+            TreeSectionKind::Outputs => &mut self.outputs_tree,
+        }
+    }
+
+    /// Returns the user-facing display name for a tracked `OutputRecord`.
+    pub fn output_display_name(&self, rec: &OutputRecord) -> String {
+        rec.effective_display_name()
+    }
+
+    /// Returns the user-facing display name for any output path (tracked or untracked).
+    pub fn output_display_name_for_path(&self, rel_path: &str) -> String {
+        if let Some(rec) = self.output_record_by_path(rel_path) {
+            return rec.effective_display_name();
+        }
+        if let Some(custom) = self.outputs_tree.display_names.get(rel_path)
+            && !custom.trim().is_empty()
+        {
+            return custom.trim().to_owned();
+        }
+        Path::new(rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel_path)
+            .to_owned()
+    }
+
+    /// Returns the user-facing display name for an asset relative path.
+    pub fn asset_display_name(&self, rel_path: &str) -> String {
+        if let Some(custom) = self.assets_tree.display_names.get(rel_path)
+            && !custom.trim().is_empty()
+        {
+            return custom.trim().to_owned();
+        }
+        Path::new(rel_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel_path)
+            .to_owned()
+    }
+
+    /// Updates the editable display name for an output (by `OutputRecord::id` or `rel_path`)
+    /// without touching the file on disk or breaking references.
+    pub fn rename_output_display_name(
+        &mut self,
+        output_record_id: Option<&str>,
+        rel_path: &str,
+        new_name: &str,
+    ) -> Result<String, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Output name cannot be empty.".to_owned());
+        }
+        if trimmed.contains('\0') {
+            return Err("Output name contains an invalid character.".to_owned());
+        }
+        if let Some(oid) = output_record_id
+            && let Some(rec) = self.output_history.iter_mut().find(|r| r.id == oid)
+        {
+            rec.display_name = trimmed.to_owned();
+            return Ok(trimmed.to_owned());
+        }
+        if let Some(rec) = self.output_history.iter_mut().find(|r| r.path == rel_path) {
+            rec.display_name = trimmed.to_owned();
+            return Ok(trimmed.to_owned());
+        }
+        self.outputs_tree
+            .display_names
+            .insert(rel_path.to_owned(), trimmed.to_owned());
+        Ok(trimmed.to_owned())
+    }
+
+    /// Updates the editable display name for an asset without mutating its file on disk.
+    pub fn rename_asset_display_name(
+        &mut self,
+        rel_path: &str,
+        new_name: &str,
+    ) -> Result<String, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Asset name cannot be empty.".to_owned());
+        }
+        if trimmed.contains('\0') {
+            return Err("Asset name contains an invalid character.".to_owned());
+        }
+        self.assets_tree
+            .display_names
+            .insert(rel_path.to_owned(), trimmed.to_owned());
+        Ok(trimmed.to_owned())
+    }
+
+    /// Populates `display_name` on legacy v5 `OutputRecord`s that were saved before display
+    /// names existed, keeping behavior transparent and backwards-compatible.
+    pub fn migrate_legacy_display_names(&mut self) {
+        for rec in &mut self.output_history {
+            if rec.display_name.trim().is_empty() {
+                rec.display_name = rec.effective_display_name();
+            }
+        }
+    }
+
+    /// Returns a guaranteed-unused `(display_name, output_path)` pair that does not collide
+    /// with any active work item name/output, any historical `OutputRecord` path, or any file
+    /// currently on disk under `project_root` (preventing new work items from previewing stale
+    /// outputs after clearing the workspace).
+    pub fn next_unique_work_item_name_and_path(
+        &self,
+        project_root: Option<&Path>,
+        base: &str,
+        ext: &str,
+    ) -> (String, String) {
+        let existing_names: HashSet<String> = self
+            .work_items
+            .iter()
+            .map(|w| w.name.to_ascii_lowercase())
+            .collect();
+        for n in 1..100_000 {
+            let candidate = format!("{base} {n}");
+            if existing_names.contains(&candidate.to_ascii_lowercase()) {
+                continue;
+            }
+            let rel_path = self.next_uuid_output_path(project_root, ext);
+            return (candidate, rel_path);
+        }
+        let fallback_id = new_uuid_v4();
+        let short = &fallback_id[..8];
+        (
+            format!("{base} {short}"),
+            self.next_uuid_output_path(project_root, ext),
+        )
+    }
+
+    /// Checks whether renaming `work_item_id` to `proposed_name` would conflict with any
+    /// other work item's display name (case-insensitive). Returns `Some(reason)` on conflict.
+    pub fn check_work_item_name_conflict(
+        &self,
+        work_item_id: &str,
+        proposed_name: &str,
+    ) -> Option<String> {
+        let trimmed = proposed_name.trim();
+        if trimmed.is_empty() {
+            return Some("Work item name cannot be empty.".to_owned());
+        }
+        if let Some(other) = self
+            .work_items
+            .iter()
+            .find(|w| w.id != work_item_id && w.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(format!(
+                "A work item named \"{}\" already exists. Please choose a unique name.",
+                other.name
+            ));
+        }
+        None
+    }
+
+    /// Returns the on-disk relative output path of `work_item_id` if it has already been
+    /// generated (checking its latest `OutputRecord` first, then `wi.output_path`).
+    pub fn generated_output_path_for_work_item(
+        &self,
+        project_root: &Path,
+        work_item_id: &str,
+    ) -> Option<String> {
+        if let Some(rec) = self.latest_output_for_work_item(work_item_id)
+            && project_root.join(&rec.path).is_file()
+        {
+            return Some(rec.path.clone());
+        }
+        let wi = self.work_items.iter().find(|w| w.id == work_item_id)?;
+        if !wi.output_path.trim().is_empty() && project_root.join(&wi.output_path).is_file() {
+            return Some(wi.output_path.clone());
+        }
+        None
+    }
+
+    /// Returns the transitive list of dependent work item IDs (in project order) that would break
+    /// if `parent_id` were deleted and therefore require user cascade-delete confirmation.
+    ///
+    /// If `parent_id` has **already been generated** on disk, returns an empty list because
+    /// downstream dependents can preserve its generated output snapshot cleanly instead of being
+    /// deleted. If `parent_id` has **not yet been generated**, returns all downstream dependents
+    /// chained through ungenerated work items (stopping any transitive branch whose intermediate
+    /// work item already has a generated output on disk).
+    pub fn dependent_work_items_requiring_cascade(
+        &self,
+        project_root: &Path,
+        parent_id: &str,
+    ) -> Vec<String> {
+        if self
+            .generated_output_path_for_work_item(project_root, parent_id)
+            .is_some()
+        {
+            return Vec::new();
+        }
+        let mut ungenerated_deleted: HashSet<String> = HashSet::new();
+        ungenerated_deleted.insert(parent_id.to_owned());
+        let mut cascade_ids: HashSet<String> = HashSet::new();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for item in &self.work_items {
+                if item.id == parent_id || cascade_ids.contains(&item.id) {
+                    continue;
+                }
+                let depends_on_ungenerated = item
+                    .inputs
+                    .iter()
+                    .chain(item.audio.inputs.iter())
+                    .any(|inp| match inp {
+                        WorkInput::WorkItemOutput { work_item_id, .. } => {
+                            ungenerated_deleted.contains(work_item_id)
+                        }
+                        _ => false,
+                    });
+                if depends_on_ungenerated {
+                    cascade_ids.insert(item.id.clone());
+                    if self
+                        .generated_output_path_for_work_item(project_root, &item.id)
+                        .is_none()
+                    {
+                        ungenerated_deleted.insert(item.id.clone());
+                    }
+                    changed = true;
+                }
+            }
+        }
+        self.work_items
+            .iter()
+            .filter(|w| cascade_ids.contains(&w.id))
+            .map(|w| w.id.clone())
+            .collect()
+    }
+
+    /// Archives `upstream_output_rel` into `.provenance/` and rewrites any downstream
+    /// `WorkInput::WorkItemOutput` referencing `upstream_id` (across live work items) to that
+    /// immutable preserved `AssetFile`, keeping `input_descriptions` and hashes intact.
+    /// Returns the number of downstream work items whose reference was preserved.
+    pub fn preserve_upstream_output_for_dependents(
+        &mut self,
+        project_root: &Path,
+        upstream_id: &str,
+        upstream_output_rel: &str,
+    ) -> usize {
+        let Ok(Some(blob_rel)) =
+            archive_work_item_input_to_provenance(project_root, upstream_output_rel)
+        else {
+            return 0;
+        };
+        let mut preserved_items = 0usize;
+        for item in &mut self.work_items {
+            if item.id == upstream_id {
+                continue;
+            }
+            let mut item_updated = false;
+            for inp in item.inputs.iter_mut().chain(item.audio.inputs.iter_mut()) {
+                if let WorkInput::WorkItemOutput { work_item_id, role } = inp
+                    && work_item_id == upstream_id
+                {
+                    *inp = WorkInput::AssetFile {
+                        path: blob_rel.clone(),
+                        role: *role,
+                    };
+                    item_updated = true;
+                }
+            }
+            if item_updated {
+                preserved_items += 1;
+            }
+        }
+        preserved_items
+    }
+
+    /// Safety-net helper run before unlinking a project asset or output file: if any live work
+    /// item or queued snapshot still directly references `match_rel_path` or `match_output_id`,
+    /// archives that file into `.provenance/` and rewrites those inputs to the preserved blob so
+    /// no reference is ever lost or broken.
+    pub fn preserve_reference_on_work_items(
+        &mut self,
+        project_root: &Path,
+        match_rel_path: Option<&str>,
+        match_output_id: Option<&str>,
+    ) -> bool {
+        let resolve_path = |inp: &WorkInput| -> Option<String> {
+            match inp {
+                WorkInput::AssetFile { path, .. }
+                    if match_rel_path.is_some_and(|p| p == path.as_str()) =>
+                {
+                    Some(path.clone())
+                }
+                WorkInput::OutputRef { output_id, .. }
+                    if match_output_id.is_some_and(|oid| oid == output_id.as_str())
+                        || match_rel_path.is_some_and(|p| {
+                            self.output_record_by_id(output_id)
+                                .is_some_and(|r| r.path == p)
+                        }) =>
+                {
+                    self.output_record_by_id(output_id)
+                        .map(|r| r.path.clone())
+                        .or_else(|| match_rel_path.map(str::to_owned))
+                }
+                _ => None,
+            }
+        };
+
+        let mut source_path: Option<String> = None;
+        for wi in &self.work_items {
+            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                if let Some(p) = resolve_path(inp) {
+                    source_path = Some(p);
+                    break;
+                }
+            }
+            if source_path.is_some() {
+                break;
+            }
+        }
+        if source_path.is_none() {
+            for q in &self.queued_items {
+                for wi in std::iter::once(&q.item).chain(q.upstream_snapshots.iter()) {
+                    for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                        if let Some(p) = resolve_path(inp) {
+                            source_path = Some(p);
+                            break;
+                        }
+                    }
+                    if source_path.is_some() {
+                        break;
+                    }
+                }
+                if source_path.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(src_rel) = source_path else {
+            return false;
+        };
+        let Ok(Some(blob_rel)) = archive_work_item_input_to_provenance(project_root, &src_rel)
+        else {
+            return false;
+        };
+
+        let matching_output_ids: HashSet<String> = self
+            .output_history
+            .iter()
+            .filter(|r| {
+                match_output_id.is_some_and(|oid| r.id == oid)
+                    || match_rel_path.is_some_and(|p| r.path == p)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+
+        let rewrite_inputs = |inputs: &mut [WorkInput]| -> bool {
+            let mut changed = false;
+            for inp in inputs.iter_mut() {
+                let role = match inp {
+                    WorkInput::AssetFile { path, role }
+                        if match_rel_path.is_some_and(|p| p == path.as_str()) =>
+                    {
+                        Some(*role)
+                    }
+                    WorkInput::OutputRef { output_id, role }
+                        if match_output_id.is_some_and(|oid| oid == output_id.as_str())
+                            || matching_output_ids.contains(output_id) =>
+                    {
+                        Some(*role)
+                    }
+                    _ => None,
+                };
+                if let Some(role) = role {
+                    *inp = WorkInput::AssetFile {
+                        path: blob_rel.clone(),
+                        role,
+                    };
+                    changed = true;
+                }
+            }
+            changed
+        };
+
+        let mut any_changed = false;
+        for wi in &mut self.work_items {
+            any_changed |= rewrite_inputs(&mut wi.inputs);
+            any_changed |= rewrite_inputs(&mut wi.audio.inputs);
+        }
+        for q in &mut self.queued_items {
+            any_changed |= rewrite_inputs(&mut q.item.inputs);
+            any_changed |= rewrite_inputs(&mut q.item.audio.inputs);
+            for up in &mut q.upstream_snapshots {
+                any_changed |= rewrite_inputs(&mut up.inputs);
+                any_changed |= rewrite_inputs(&mut up.audio.inputs);
+            }
+        }
+        any_changed
+    }
+
+    /// Collects every `.provenance/...` relative blob path currently kept alive by
+    /// `output_history`, live `work_items`, or immutable `queued_items`.
+    pub fn collect_live_provenance_blobs(&self) -> HashSet<String> {
+        let mut live = self.collect_active_item_provenance_blobs();
+        for rec in &self.output_history {
+            for blob in &rec.provenance_blobs {
+                if is_preserved_input_path(&blob.blob_path) {
+                    live.insert(blob.blob_path.clone());
+                }
+            }
+        }
+        live
+    }
+
+    /// Collects `.provenance/...` blob paths referenced by live `work_items` and `queued_items`
+    /// (excluding historical `output_history` blobs).
+    pub fn collect_active_item_provenance_blobs(&self) -> HashSet<String> {
+        let mut live = HashSet::new();
+        let mut collect_item = |wi: &WorkItem| {
+            if let Some(pf) = &wi.prompt_file
+                && is_preserved_input_path(pf)
+            {
+                live.insert(pf.clone());
+            }
+            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                if let WorkInput::AssetFile { path, .. } = inp
+                    && is_preserved_input_path(path)
+                {
+                    live.insert(path.clone());
+                }
+            }
+        };
+        for wi in &self.work_items {
+            collect_item(wi);
+        }
+        for q in &self.queued_items {
+            collect_item(&q.item);
+            for up in &q.upstream_snapshots {
+                collect_item(up);
+            }
+        }
+        live
+    }
+
+    /// Returns the transitive list of work item IDs (in project order) that depend on
+    /// `parent_id` via `WorkInput::WorkItemOutput`.
+    #[cfg(test)]
+    pub fn dependent_work_items(&self, parent_id: &str) -> Vec<String> {
+        let mut affected: HashSet<String> = HashSet::new();
+        affected.insert(parent_id.to_owned());
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for item in &self.work_items {
+                if affected.contains(&item.id) {
+                    continue;
+                }
+                let depends =
+                    item.inputs
+                        .iter()
+                        .chain(item.audio.inputs.iter())
+                        .any(|inp| match inp {
+                            WorkInput::WorkItemOutput { work_item_id, .. } => {
+                                affected.contains(work_item_id)
+                            }
+                            _ => false,
+                        });
+                if depends {
+                    affected.insert(item.id.clone());
+                    changed = true;
+                }
+            }
+        }
+        affected.remove(parent_id);
+        self.work_items
+            .iter()
+            .filter(|w| affected.contains(&w.id))
+            .map(|w| w.id.clone())
+            .collect()
+    }
+
+    /// Restores ONLY the target work item from `record_id` (without recreating upstream work
+    /// items). Any `WorkInput::WorkItemOutput` or `WorkInput::OutputRef` references whose files
+    /// are still retained stay linked as `OutputRef`; any deleted/replaced assets, upstream
+    /// outputs, or prompt files are recovered from `record.provenance_blobs` into the project.
+    pub fn restore_single_work_item_from_record(
+        &mut self,
+        record_id: &str,
+        project_root: Option<&Path>,
+    ) -> Result<RestoreOutcome, String> {
+        let record = self
+            .output_history
+            .iter()
+            .find(|r| r.id == record_id)
+            .cloned()
+            .ok_or_else(|| format!("Output record `{record_id}` not found"))?;
+
+        let mut item = record.work_item_snapshot.clone();
+        let final_id = self.next_work_item_id("wi");
+        let ext = Path::new(&item.output_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_else(|| item.kind.default_output_ext())
+            .to_owned();
+        let unique_name = self.next_unique_restore_name(&item.name);
+        let unique_path = self.next_uuid_output_path(project_root, &ext);
+
+        item.id = final_id.clone();
+        item.name = unique_name;
+        item.output_path = unique_path;
+
+        let mut outcome = RestoreOutcome {
+            restored_work_item_ids: vec![final_id],
+            restored_files: Vec::new(),
+            missing_files: Vec::new(),
+        };
+
+        let resolve_inputs_for_single = |inputs: Vec<WorkInput>,
+                                         output_history: &[OutputRecord],
+                                         work_items: &[WorkItem],
+                                         assets_dir: &str,
+                                         outcome: &mut RestoreOutcome|
+         -> Vec<WorkInput> {
+            let mut out = Vec::with_capacity(inputs.len());
+            for inp in inputs {
+                match inp {
+                    WorkInput::WorkItemOutput { work_item_id, role } => {
+                        let existing_rec = output_history
+                            .iter()
+                            .find(|r| {
+                                r.work_item_id == work_item_id
+                                    && project_root.is_none_or(|root| root.join(&r.path).is_file())
+                            })
+                            .or_else(|| {
+                                record
+                                    .upstream_snapshots
+                                    .iter()
+                                    .find(|u| u.id == work_item_id)
+                                    .and_then(|up_snap| {
+                                        output_history.iter().find(|r| {
+                                            r.path == up_snap.output_path
+                                                && project_root
+                                                    .is_none_or(|root| root.join(&r.path).is_file())
+                                        })
+                                    })
+                            });
+                        if let Some(up_rec) = existing_rec {
+                            out.push(WorkInput::OutputRef {
+                                output_id: up_rec.id.clone(),
+                                role,
+                            });
+                        } else if let Some(up_snap) = record
+                            .upstream_snapshots
+                            .iter()
+                            .find(|u| u.id == work_item_id)
+                        {
+                            let restored_path = recover_input_path_from_provenance(
+                                project_root,
+                                assets_dir,
+                                &record.provenance_blobs,
+                                &up_snap.output_path,
+                                None,
+                                true,
+                                outcome,
+                            );
+                            out.push(WorkInput::AssetFile {
+                                path: restored_path,
+                                role,
+                            });
+                        } else if work_items.iter().any(|w| w.id == work_item_id) {
+                            out.push(WorkInput::WorkItemOutput { work_item_id, role });
+                        } else {
+                            outcome
+                                .missing_files
+                                .push(format!("upstream work item ({work_item_id})"));
+                            out.push(WorkInput::WorkItemOutput { work_item_id, role });
+                        }
+                    }
+                    WorkInput::OutputRef { output_id, role } => {
+                        let still_present = output_history
+                            .iter()
+                            .find(|r| r.id == output_id)
+                            .is_some_and(|r| {
+                                project_root.is_none_or(|root| root.join(&r.path).is_file())
+                            });
+                        if still_present {
+                            out.push(WorkInput::OutputRef { output_id, role });
+                        } else if let Some(blob) = record
+                            .provenance_blobs
+                            .iter()
+                            .find(|b| b.output_record_id.as_deref() == Some(output_id.as_str()))
+                        {
+                            let restored_path = recover_input_path_from_provenance(
+                                project_root,
+                                assets_dir,
+                                &record.provenance_blobs,
+                                &blob.original_path,
+                                Some(output_id.as_str()),
+                                true,
+                                outcome,
+                            );
+                            out.push(WorkInput::AssetFile {
+                                path: restored_path,
+                                role,
+                            });
+                        } else {
+                            outcome.missing_files.push(format!("output ({output_id})"));
+                            out.push(WorkInput::OutputRef { output_id, role });
+                        }
+                    }
+                    WorkInput::AssetFile { path, role } => {
+                        let restored_path = recover_input_path_from_provenance(
+                            project_root,
+                            assets_dir,
+                            &record.provenance_blobs,
+                            &path,
+                            None,
+                            false,
+                            outcome,
+                        );
+                        out.push(WorkInput::AssetFile {
+                            path: restored_path,
+                            role,
+                        });
+                    }
+                }
+            }
+            out
+        };
+
+        item.inputs = resolve_inputs_for_single(
+            item.inputs,
+            &self.output_history,
+            &self.work_items,
+            &self.assets_dir,
+            &mut outcome,
+        );
+        item.audio.inputs = resolve_inputs_for_single(
+            item.audio.inputs,
+            &self.output_history,
+            &self.work_items,
+            &self.assets_dir,
+            &mut outcome,
+        );
+        if let Some(pf) = item.prompt_file.clone() {
+            let restored_pf = recover_input_path_from_provenance(
+                project_root,
+                &self.assets_dir,
+                &record.provenance_blobs,
+                &pf,
+                None,
+                false,
+                &mut outcome,
+            );
+            item.prompt_file = Some(restored_pf);
+        }
+
+        self.work_items.push(item);
+        Ok(outcome)
+    }
+
+    pub fn next_output_record_id(&self) -> String {
+        loop {
+            let candidate = new_uuid_v4();
+            if !self.output_history.iter().any(|o| o.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Appends an immutable `OutputRecord` provenance bundle capturing the full work item
+    /// snapshot, transitive upstream snapshots, and current `SystemConfig`.
+    #[cfg(test)]
+    pub fn record_output(
+        &mut self,
+        output_path: String,
+        size_bytes: u64,
+        produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+    ) -> OutputRecord {
+        self.record_output_with_provenance(
+            output_path,
+            size_bytes,
+            produced_item,
+            upstream_items,
+            Vec::new(),
+        )
+    }
+
+    /// Appends an immutable `OutputRecord` provenance bundle alongside content-addressed
+    /// `ProvenanceBlob` backups of every input file used to generate the output.
+    #[cfg(test)]
+    pub fn record_output_with_provenance(
+        &mut self,
+        output_path: String,
+        size_bytes: u64,
+        produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+        provenance_blobs: Vec<ProvenanceBlob>,
+    ) -> OutputRecord {
+        self.record_output_with_display_name(
+            output_path,
+            size_bytes,
+            produced_item,
+            upstream_items,
+            provenance_blobs,
+            None,
+        )
+    }
+
+    /// Appends an immutable `OutputRecord` with an optional explicit `display_name_override`
+    /// (for variations or multi-image batches) and registers the new output at the top of
+    /// `outputs_tree` when custom folder/order state exists.
+    pub fn record_output_with_display_name(
+        &mut self,
+        output_path: String,
+        size_bytes: u64,
+        mut produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+        provenance_blobs: Vec<ProvenanceBlob>,
+        display_name_override: Option<String>,
+    ) -> OutputRecord {
+        let created_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let clean_wi_name = strip_auto_name_suffixes(&produced_item.name).to_owned();
+        if !clean_wi_name.is_empty() && clean_wi_name != produced_item.name {
+            // Preserve clean base work item name in snapshot provenance so restoring never stacks suffixes.
+            produced_item.name = clean_wi_name;
+        }
+        let desired_display = display_name_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !produced_item.name.trim().is_empty() {
+                    produced_item.name.clone()
+                } else {
+                    Path::new(&output_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Output")
+                        .to_owned()
+                }
+            });
+        let display_name = self.next_unique_output_display_name(&desired_display);
+        let record = OutputRecord {
+            id: self.next_output_record_id(),
+            work_item_id: produced_item.id.clone(),
+            work_item_name: produced_item.name.clone(),
+            display_name,
+            path: output_path,
+            created_unix_secs,
+            size_bytes,
+            work_item_snapshot: produced_item,
+            upstream_snapshots: upstream_items,
+            system_snapshot: Some(self.system.clone()),
+            provenance_blobs,
+        };
+        // Keep newest first in `output_history` so the Outputs list shows latest creations at top.
+        self.output_history.insert(0, record.clone());
+        if !self.outputs_tree.children.is_empty() || !self.outputs_tree.folders.is_empty() {
+            self.outputs_tree
+                .insert_item_in_folder(record.id.clone(), None, true);
+        }
+        record
+    }
+
+    pub fn latest_output_for_work_item(&self, work_item_id: &str) -> Option<&OutputRecord> {
+        self.output_history
+            .iter()
+            .find(|r| r.work_item_id == work_item_id)
+    }
+
+    pub fn output_record_by_id(&self, record_id: &str) -> Option<&OutputRecord> {
+        self.output_history.iter().find(|r| r.id == record_id)
+    }
+
+    pub fn output_record_by_path(&self, rel_path: &str) -> Option<&OutputRecord> {
+        self.output_history.iter().find(|r| r.path == rel_path)
+    }
+
+    /// Captures a deep-cloned, immutable `QueuedWorkItem` snapshot of `work_item_id` (plus
+    /// frozen snapshots of any transitive upstream `WorkItemOutput` dependencies) and appends
+    /// it to `self.queued_items`. Editing or deleting the live work item afterwards never
+    /// alters this queued entry.
+    pub fn enqueue_work_item(&mut self, work_item_id: &str) -> Option<QueuedWorkItem> {
+        self.enqueue_work_item_with_active(work_item_id, &BTreeMap::new())
+    }
+
+    /// Same as `enqueue_work_item`, but also checks `active_snapshots` (items currently
+    /// executing in an active local or LAN run) so a downstream work item added mid-run links
+    /// directly to the in-flight upstream snapshot instead of regenerating it redundantly.
+    fn collect_upstream_snapshots_for_enqueue(
+        &self,
+        source: &WorkItem,
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+    ) -> (Vec<WorkItem>, BTreeMap<String, String>) {
+        let mut upstream_snapshots: Vec<WorkItem> = Vec::new();
+        let mut linked_queue_deps: BTreeMap<String, String> = BTreeMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(source.id.clone());
+
+        let mut stack: Vec<String> = Vec::new();
+        let collect_refs = |w: &WorkItem, out: &mut Vec<String>| {
+            let audio_slice: &[WorkInput] = if w.audio.enabled {
+                &w.audio.inputs
+            } else {
+                &[]
+            };
+            for inp in w.inputs.iter().chain(audio_slice.iter()) {
+                if let WorkInput::WorkItemOutput { work_item_id, .. } = inp {
+                    out.push(work_item_id.clone());
+                }
+            }
+        };
+        collect_refs(source, &mut stack);
+
+        while let Some(up_id) = stack.pop() {
+            if !seen.insert(up_id.clone()) {
+                continue;
+            }
+            if let Some(latest_queued) = self
+                .queued_items
+                .iter()
+                .rev()
+                .find(|q| q.source_work_item_id == up_id)
+            {
+                linked_queue_deps.insert(up_id.clone(), latest_queued.id.clone());
+                let mut frozen = latest_queued.item.clone();
+                frozen.id = up_id.clone();
+                collect_refs(&frozen, &mut stack);
+                upstream_snapshots.push(frozen);
+                for gp in &latest_queued.upstream_snapshots {
+                    if seen.insert(gp.id.clone()) {
+                        upstream_snapshots.push(gp.clone());
+                    }
+                }
+            } else if let Some(active_q) = active_snapshots
+                .values()
+                .rev()
+                .find(|q| q.source_work_item_id == up_id)
+            {
+                linked_queue_deps.insert(up_id.clone(), active_q.id.clone());
+                let mut frozen = active_q.item.clone();
+                frozen.id = up_id.clone();
+                collect_refs(&frozen, &mut stack);
+                upstream_snapshots.push(frozen);
+                for gp in &active_q.upstream_snapshots {
+                    if seen.insert(gp.id.clone()) {
+                        upstream_snapshots.push(gp.clone());
+                    }
+                }
+            } else if let Some(live_up) = self.work_items.iter().find(|w| w.id == up_id) {
+                collect_refs(live_up, &mut stack);
+                upstream_snapshots.push(live_up.clone());
+            }
+        }
+        (upstream_snapshots, linked_queue_deps)
+    }
+
+    pub fn enqueue_work_item_with_active(
+        &mut self,
+        work_item_id: &str,
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+    ) -> Option<QueuedWorkItem> {
+        let source = self
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)?
+            .clone();
+        let (upstream_snapshots, linked_queue_deps) =
+            self.collect_upstream_snapshots_for_enqueue(&source, active_snapshots);
+
+        let entry = QueuedWorkItem {
+            id: new_uuid_v4(),
+            source_work_item_id: source.id.clone(),
+            item: source,
+            upstream_snapshots,
+            linked_queue_deps,
+            variation_of: None,
+            variation_batch_id: None,
+            variation_index: None,
+        };
+        self.queued_items.push(entry.clone());
+        Some(entry)
+    }
+
+    /// Appends `seeds.len()` immutable seed-variation `QueuedWorkItem` snapshots of
+    /// `base_work_item_id` into `self.queued_items` without modifying `self.work_items`.
+    /// All variations share a `variation_batch_id` so upstream dependencies are planned once
+    /// when run together, while each entry remains self-contained if others are removed with `-`.
+    pub fn enqueue_variations_with_active(
+        &mut self,
+        base_work_item_id: &str,
+        seeds: &[u64],
+        audio_seeds: Option<&[u64]>,
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+    ) -> Option<Vec<QueuedWorkItem>> {
+        if seeds.is_empty() {
+            return None;
+        }
+        let source = self
+            .work_items
+            .iter()
+            .find(|w| w.id == base_work_item_id)?
+            .clone();
+        if source.kind == WorkItemKind::VideoConcat {
+            return None;
+        }
+        let (upstream_snapshots, linked_queue_deps) =
+            self.collect_upstream_snapshots_for_enqueue(&source, active_snapshots);
+
+        let batch_id = new_uuid_v4();
+        let clean_base_name = strip_auto_name_suffixes(&source.name).to_owned();
+        let mut used_paths: HashSet<String> = HashSet::with_capacity(seeds.len());
+        let mut added = Vec::with_capacity(seeds.len());
+        let total = seeds.len();
+
+        for (idx, &seed) in seeds.iter().enumerate() {
+            let mut item = source.clone();
+            // Keep `item.name` clean (never append `(seed XXXX)` to work item name so restoring
+            // or re-running variations never stacks `(seed XXXX) (seed YYYY)`).
+            item.name = clean_base_name.clone();
+            item.tuning.seed = seed;
+            if item.kind == WorkItemKind::VideoGenerate
+                && item.audio.enabled
+                && let Some(a_seed) = audio_seeds.and_then(|s| s.get(idx).copied())
+            {
+                item.audio.tuning.seed = a_seed;
+            }
+            let base_out = variation_output_path(&source.output_path, seed);
+            let mut out_path = base_out.clone();
+            let mut collision_n = 2usize;
+            while !used_paths.insert(out_path.to_ascii_lowercase()) {
+                out_path = match base_out.rsplit_once('.') {
+                    Some((stem, ext)) => format!("{stem}-v{collision_n}.{ext}"),
+                    None => format!("{base_out}-v{collision_n}"),
+                };
+                collision_n += 1;
+            }
+            item.output_path = out_path;
+
+            let entry = QueuedWorkItem {
+                id: new_uuid_v4(),
+                source_work_item_id: source.id.clone(),
+                item,
+                upstream_snapshots: upstream_snapshots.clone(),
+                linked_queue_deps: linked_queue_deps.clone(),
+                variation_of: Some(source.id.clone()),
+                variation_batch_id: Some(batch_id.clone()),
+                variation_index: Some((idx + 1, total)),
+            };
+            self.queued_items.push(entry.clone());
+            added.push(entry);
+        }
+        Some(added)
+    }
+
+    /// Removes a specific queued entry by its unique `QueuedWorkItem::id`.
+    pub fn remove_queued_item(&mut self, queue_entry_id: &str) -> Option<QueuedWorkItem> {
+        let pos = self
+            .queued_items
+            .iter()
+            .position(|q| q.id == queue_entry_id)?;
+        Some(self.queued_items.remove(pos))
+    }
+
+    /// Counts how many pending immutable snapshots in `self.queued_items` originated from
+    /// `work_item_id`.
+    pub fn queued_count_for_work_item(&self, work_item_id: &str) -> usize {
+        self.queued_items
+            .iter()
+            .filter(|q| q.source_work_item_id == work_item_id)
+            .count()
+    }
+
+    /// Restores the work item (and any upstream work items in its immutable provenance bundle)
+    /// as brand-new work items with fresh UUIDs, remapping internal `WorkItemOutput` links and
+    /// recovering any deleted/replaced assets, external `OutputRef` inputs, or prompt files
+    /// from `record.provenance_blobs`.
+    pub fn restore_from_output_record(
+        &mut self,
+        record_id: &str,
+        project_root: Option<&Path>,
+    ) -> Result<RestoreOutcome, String> {
+        let record = self
+            .output_history
+            .iter()
+            .find(|r| r.id == record_id)
+            .cloned()
+            .ok_or_else(|| format!("Output record `{record_id}` not found"))?;
+
+        let mut snapshots = record.upstream_snapshots.clone();
+        snapshots.push(record.work_item_snapshot.clone());
+
+        let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
+        let mut outcome = RestoreOutcome {
+            restored_work_item_ids: Vec::with_capacity(snapshots.len()),
+            restored_files: Vec::new(),
+            missing_files: Vec::new(),
+        };
+
+        for mut item in snapshots {
+            let old_id = item.id.clone();
+            let final_id = self.next_work_item_id("wi");
+            let ext = Path::new(&item.output_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_else(|| item.kind.default_output_ext())
+                .to_owned();
+            let unique_name = self.next_unique_restore_name(&item.name);
+            let unique_path = self.next_uuid_output_path(project_root, &ext);
+
+            id_remap.insert(old_id, final_id.clone());
+            item.id = final_id.clone();
+            item.name = unique_name;
+            item.output_path = unique_path;
+
+            // Remap upstream WorkItemOutput links and restore any deleted assets / OutputRef files.
+            let remap_inputs = |inputs: Vec<WorkInput>,
+                                id_remap: &BTreeMap<String, String>,
+                                output_history: &[OutputRecord],
+                                assets_dir: &str,
+                                outcome: &mut RestoreOutcome|
+             -> Vec<WorkInput> {
+                let mut out = Vec::with_capacity(inputs.len());
+                for inp in inputs {
+                    match inp {
+                        WorkInput::WorkItemOutput { work_item_id, role } => {
+                            let mapped = id_remap
+                                .get(work_item_id.as_str())
+                                .cloned()
+                                .unwrap_or(work_item_id);
+                            out.push(WorkInput::WorkItemOutput {
+                                work_item_id: mapped,
+                                role,
+                            });
+                        }
+                        WorkInput::AssetFile { path, role } => {
+                            let restored_path = recover_input_path_from_provenance(
+                                project_root,
+                                assets_dir,
+                                &record.provenance_blobs,
+                                &path,
+                                None,
+                                false,
+                                outcome,
+                            );
+                            out.push(WorkInput::AssetFile {
+                                path: restored_path,
+                                role,
+                            });
+                        }
+                        WorkInput::OutputRef { output_id, role } => {
+                            let still_present = output_history
+                                .iter()
+                                .find(|r| r.id == output_id)
+                                .is_some_and(|r| {
+                                    project_root.is_none_or(|root| root.join(&r.path).is_file())
+                                });
+                            if still_present {
+                                out.push(WorkInput::OutputRef { output_id, role });
+                            } else if let Some(blob) = record
+                                .provenance_blobs
+                                .iter()
+                                .find(|b| b.output_record_id.as_deref() == Some(output_id.as_str()))
+                            {
+                                let restored_path = recover_input_path_from_provenance(
+                                    project_root,
+                                    assets_dir,
+                                    &record.provenance_blobs,
+                                    &blob.original_path,
+                                    Some(output_id.as_str()),
+                                    true,
+                                    outcome,
+                                );
+                                out.push(WorkInput::AssetFile {
+                                    path: restored_path,
+                                    role,
+                                });
+                            } else {
+                                outcome.missing_files.push(format!("output ({output_id})"));
+                                out.push(WorkInput::OutputRef { output_id, role });
+                            }
+                        }
+                    }
+                }
+                out
+            };
+
+            item.inputs = remap_inputs(
+                item.inputs,
+                &id_remap,
+                &self.output_history,
+                &self.assets_dir,
+                &mut outcome,
+            );
+            item.audio.inputs = remap_inputs(
+                item.audio.inputs,
+                &id_remap,
+                &self.output_history,
+                &self.assets_dir,
+                &mut outcome,
+            );
+            if let Some(pf) = item.prompt_file.clone() {
+                let restored_pf = recover_input_path_from_provenance(
+                    project_root,
+                    &self.assets_dir,
+                    &record.provenance_blobs,
+                    &pf,
+                    None,
+                    false,
+                    &mut outcome,
+                );
+                item.prompt_file = Some(restored_pf);
+            }
+
+            self.work_items.push(item);
+            outcome.restored_work_item_ids.push(final_id);
+        }
+
+        Ok(outcome)
+    }
+
+    /// Renames an output file on disk (keeping it in the same directory and preserving its
+    /// extension if omitted) and updates `output_history` + any path-based references while
+    /// keeping all UUID anchors (`OutputRecord.id`, `WorkInput::OutputRef`) intact.
+    /// Returns `(old_rel_path, new_rel_path)`.
+    #[cfg(test)]
+    pub fn rename_output_file(
+        &mut self,
+        project_root: &Path,
+        old_rel_path: &str,
+        requested_name: &str,
+    ) -> Result<(String, String), String> {
+        let trimmed = requested_name.trim();
+        if trimmed.is_empty() {
+            return Err("Output filename cannot be empty".to_owned());
+        }
+        if trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.contains('\0')
+        {
+            return Err("Output filename cannot contain path separators or '..'".to_owned());
+        }
+
+        let old_path = Path::new(old_rel_path);
+        let old_ext = old_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let new_file_name = if !old_ext.is_empty() && Path::new(trimmed).extension().is_none() {
+            format!("{trimmed}.{old_ext}")
+        } else {
+            trimmed.to_owned()
+        };
+
+        let parent = old_path
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let new_rel = if parent.is_empty() {
+            new_file_name
+        } else {
+            format!("{parent}/{new_file_name}")
+        };
+        validate_relative_path("output_path", &new_rel).map_err(|e| e.to_string())?;
+
+        if new_rel == old_rel_path {
+            return Ok((old_rel_path.to_owned(), new_rel));
+        }
+
+        let old_abs = project_root.join(old_rel_path);
+        let new_abs = project_root.join(&new_rel);
+        if new_abs.exists()
+            || self
+                .output_history
+                .iter()
+                .any(|r| r.path.eq_ignore_ascii_case(&new_rel) && r.path != old_rel_path)
+            || self.work_items.iter().any(|w| {
+                w.output_path.eq_ignore_ascii_case(&new_rel) && w.output_path != old_rel_path
+            })
+        {
+            return Err(format!(
+                "An output named `{new_rel}` already exists. Please choose a unique name."
+            ));
+        }
+        if old_abs.is_file() {
+            fs::rename(&old_abs, &new_abs)
+                .map_err(|e| format!("Failed renaming output file on disk: {e}"))?;
+        }
+
+        for rec in &mut self.output_history {
+            if rec.path == old_rel_path {
+                rec.path = new_rel.clone();
+            }
+        }
+        for wi in &mut self.work_items {
+            if wi.output_path == old_rel_path {
+                wi.output_path = new_rel.clone();
+            }
+            for inp in wi.inputs.iter_mut().chain(wi.audio.inputs.iter_mut()) {
+                if let WorkInput::AssetFile { path, .. } = inp
+                    && path == old_rel_path
+                {
+                    *path = new_rel.clone();
+                }
+            }
+        }
+
+        Ok((old_rel_path.to_owned(), new_rel))
+    }
+
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        if self.name.trim().is_empty() {
+            return Err(ProjectError::InvalidName);
+        }
+        validate_relative_path("output_dir", &self.output_dir)?;
+        validate_relative_path("assets_dir", &self.assets_dir)?;
+        validate_relative_path("prompts_dir", &self.prompts_dir)?;
+        for img in &self.reference_images {
+            validate_relative_path("reference_images", img)?;
+        }
+        for rec in &self.output_history {
+            validate_relative_path("output_history.path", &rec.path)?;
+            for blob in &rec.provenance_blobs {
+                validate_relative_path(
+                    "output_history.provenance_blobs.original_path",
+                    &blob.original_path,
+                )?;
+                validate_relative_path(
+                    "output_history.provenance_blobs.blob_path",
+                    &blob.blob_path,
+                )?;
+            }
+            validate_work_item_paths(&rec.work_item_snapshot)?;
+            for snap in &rec.upstream_snapshots {
+                validate_work_item_paths(snap)?;
+            }
+        }
+        let mut seen_ids = HashSet::new();
+        for item in &self.work_items {
+            if item.id.trim().is_empty() {
+                return Err(ProjectError::EmptyWorkItemId);
+            }
+            if !seen_ids.insert(item.id.as_str()) {
+                return Err(ProjectError::DuplicateWorkItemId(item.id.clone()));
+            }
+            validate_work_item_paths(item)?;
+        }
+        for q in &self.queued_items {
+            validate_work_item_paths(&q.item)?;
+            for snap in &q.upstream_snapshots {
+                validate_work_item_paths(snap)?;
+            }
+        }
+        self.assets_tree.validate("assets_tree")?;
+        self.outputs_tree.validate("outputs_tree")?;
+        Ok(())
+    }
+
+    /// Scaffolds a new portable project at `root` (`project.json`, `assets/`, `prompts/`, `outputs/`).
+    pub fn create(root: &Path, name: impl Into<String>) -> Result<ProjectHandle, ProjectError> {
+        let project = Project::new(name);
+        project.validate()?;
+        fs::create_dir_all(root)?;
+        fs::create_dir_all(root.join(&project.output_dir))?;
+        fs::create_dir_all(root.join(&project.assets_dir))?;
+        fs::create_dir_all(root.join(&project.prompts_dir))?;
+        project.save(root)?;
+        Ok(ProjectHandle {
+            root: root.to_path_buf(),
+            project,
+        })
+    }
+
+    /// Loads a project from either a project directory containing `project.json`
+    /// or a direct path to `project.json`.
+    fn load_unlocked(path: &Path) -> Result<ProjectHandle, ProjectError> {
+        let (root, manifest_path) = if path.is_dir() {
+            (path.to_path_buf(), path.join(PROJECT_FILE))
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(PROJECT_FILE) {
+            let root = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            (root, path.to_path_buf())
+        } else {
+            return Err(ProjectError::MissingManifest(path.to_path_buf()));
+        };
+
+        let raw = match fs::read_to_string(&manifest_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(ProjectError::MissingManifest(manifest_path));
+            }
+            Err(e) => return Err(ProjectError::Io(e)),
+        };
+
+        let mut project: Project = serde_json::from_str(&raw)?;
+        if project.schema_version == 0 {
+            project.schema_version = PROJECT_SCHEMA_VERSION;
+        }
+        project.migrate_legacy_display_names();
+        project.validate()?;
+        Ok(ProjectHandle { root, project })
+    }
+
+    pub fn load(path: &Path) -> Result<ProjectHandle, ProjectError> {
+        let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_unlocked(path)
+    }
+
+    fn save_unlocked(&self, root: &Path) -> Result<(), ProjectError> {
+        fs::create_dir_all(root)?;
+        let json = self.to_export_json()?;
+        let manifest_path = root.join(PROJECT_FILE);
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = root.join(format!(".{PROJECT_FILE}.tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp_path, json)?;
+        if let Err(err) = fs::rename(&tmp_path, &manifest_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ProjectError::Io(err));
+        }
+        Ok(())
+    }
+
+    /// Validates and atomically writes `project.json` inside `root`.
+    pub fn save(&self, root: &Path) -> Result<(), ProjectError> {
+        let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_unlocked(root)
+    }
+
+    /// Atomically loads `project.json` for a non-active background project, records a completed
+    /// `OutputRecord` (with full provenance & display name), and writes the updated manifest back
+    /// under `PROJECT_DISK_LOCK` so concurrent completions or project switches never race.
+    pub fn record_background_output_on_disk(
+        root: &Path,
+        output_path: String,
+        size_bytes: u64,
+        produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+        provenance_blobs: Vec<ProvenanceBlob>,
+        display_name_override: Option<String>,
+    ) -> Result<OutputRecord, ProjectError> {
+        let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handle = Self::load_unlocked(root)?;
+        let rec = handle.project.record_output_with_display_name(
+            output_path,
+            size_bytes,
+            produced_item,
+            upstream_items,
+            provenance_blobs,
+            display_name_override,
+        );
+        handle.project.save_unlocked(root)?;
+        Ok(rec)
+    }
+
+    /// Serializes a validated portable JSON manifest suitable for export.
+    pub fn to_export_json(&self) -> Result<String, ProjectError> {
+        self.validate()?;
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+}

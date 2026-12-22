@@ -1,0 +1,954 @@
+
+use super::*;
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "ligma-project-test-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn create_scaffolds_layout_and_loads_by_dir_or_manifest() {
+    let dir = unique_temp_dir("create");
+    let root = dir.join("winter-poster");
+    let handle = Project::create(&root, "Winter Poster").unwrap();
+
+    assert!(root.join(PROJECT_FILE).is_file());
+    assert!(root.join("assets").is_dir());
+    assert!(root.join("prompts").is_dir());
+    assert!(root.join("outputs").is_dir());
+    assert_eq!(handle.project.name, "Winter Poster");
+
+    let from_dir = Project::load(&root).unwrap();
+    assert_eq!(from_dir, handle);
+
+    let from_file = Project::load(&root.join(PROJECT_FILE)).unwrap();
+    assert_eq!(from_file, handle);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_updates_manifest_with_work_items_and_system_config() {
+    let dir = unique_temp_dir("save");
+    let mut handle = Project::create(&dir, "Portrait Study").unwrap();
+    handle.project.system.offload_mode = OffloadMode::GroupLeaf;
+    handle.project.system.max_reference_dim = 1024;
+
+    let mut headshot = WorkItem::new_image("headshot-1", "Headshot 1");
+    headshot.inputs.push(WorkInput::AssetFile {
+        path: "assets/ref1.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    let mut composite = WorkItem::new_image("composite-1", "Composite 1");
+    composite.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "headshot-1".to_owned(),
+        role: InputRole::Reference,
+    });
+    handle.project.work_items.push(headshot);
+    handle.project.work_items.push(composite);
+
+    handle.project.save(&handle.root).unwrap();
+    let reloaded = Project::load(&handle.root).unwrap();
+    assert_eq!(reloaded.project, handle.project);
+
+    let exported = reloaded.project.to_export_json().unwrap();
+    let parsed: Project = serde_json::from_str(&exported).unwrap();
+    assert_eq!(parsed, handle.project);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loads_legacy_v1_project_json_cleanly() {
+    let dir = unique_temp_dir("legacy");
+    let legacy =
+        r#"{"schema_version":1,"name":"Legacy","output_dir":"outputs","assets_dir":"assets"}"#;
+    fs::write(dir.join(PROJECT_FILE), legacy).unwrap();
+    let loaded = Project::load(&dir).unwrap();
+    assert_eq!(loaded.project.name, "Legacy");
+    assert_eq!(loaded.project.prompts_dir, "prompts");
+    assert_eq!(loaded.project.system, SystemConfig::default());
+    assert!(loaded.project.work_items.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validation_rejects_empty_name_duplicate_ids_and_unsafe_paths() {
+    let bad_name = Project::new("   ");
+    assert!(matches!(
+        bad_name.validate(),
+        Err(ProjectError::InvalidName)
+    ));
+
+    for bad_path in [
+        "",
+        ".",
+        "/etc/passwd",
+        "../outside.png",
+        "assets/../../secret.png",
+        "C:\\Windows\\system32",
+        "assets\\ref.png",
+    ] {
+        let mut p = Project::new("Valid");
+        p.reference_images.push(bad_path.to_owned());
+        assert!(
+            matches!(p.validate(), Err(ProjectError::InvalidPath { .. })),
+            "expected invalid path error for {bad_path:?}"
+        );
+    }
+
+    let mut dup = Project::new("Dup");
+    dup.work_items.push(WorkItem::new_image("wi-001", "A"));
+    dup.work_items.push(WorkItem::new_image("wi-001", "B"));
+    assert!(matches!(
+        dup.validate(),
+        Err(ProjectError::DuplicateWorkItemId(_))
+    ));
+}
+
+#[test]
+fn save_does_not_overwrite_valid_manifest_on_validation_error() {
+    let dir = unique_temp_dir("preserve");
+    let mut handle = Project::create(&dir, "Safe").unwrap();
+    handle.project.name = String::new();
+    assert!(handle.project.save(&dir).is_err());
+
+    let still_valid = Project::load(&dir).unwrap();
+    assert_eq!(still_valid.project.name, "Safe");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn retained_output_versioning_asset_import_restore_and_clear_work() {
+    let dir = unique_temp_dir("retain-restore");
+    let mut handle = Project::create(&dir, "Retain Demo").unwrap();
+
+    // Versioned output path preserves prior files.
+    let p1 = allocate_retained_output_path(&dir, "outputs/shot.png");
+    assert_eq!(p1, "outputs/shot.png");
+    fs::write(dir.join(&p1), vec![1u8; 256]).unwrap();
+    let p2 = allocate_retained_output_path(&dir, "outputs/shot.png");
+    assert_eq!(p2, "outputs/shot_r2.png");
+    fs::write(dir.join(&p2), vec![2u8; 512]).unwrap();
+
+    // Import external asset copies into assets/ cleanly and deduplicates collisions.
+    let ext_src = dir.join("external_ref.png");
+    fs::write(&ext_src, vec![9u8; 128]).unwrap();
+    let rel1 = import_asset_file(&dir, "assets", &ext_src).unwrap();
+    assert_eq!(rel1, "assets/external_ref.png");
+    assert!(dir.join(&rel1).is_file());
+    // Importing the already-imported project asset reuses it without duplicating.
+    let rel_same = import_asset_file(&dir, "assets", &dir.join(&rel1)).unwrap();
+    assert_eq!(rel_same, "assets/external_ref.png");
+
+    // Record output with an upstream dependency, then restore when original IDs still exist.
+    let mut img = WorkItem::new_image("img-001", "Hero");
+    img.prompt = "Original hero prompt".to_owned();
+    let mut vid = WorkItem::new_video("vid-001", "Clip");
+    vid.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-001".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+    handle.project.work_items = vec![img.clone(), vid.clone()];
+    let rec = handle.project.record_output(
+        "outputs/vid-001.mp4".to_owned(),
+        1024,
+        vid.clone(),
+        vec![img.clone()],
+    );
+
+    // Mutate original work item, then restore from OutputRecord -> gets fresh IDs & remapped chain.
+    handle.project.work_items[0].prompt = "Modified prompt".to_owned();
+    let restored = handle
+        .project
+        .restore_from_output_record(&rec.id, Some(&dir))
+        .unwrap();
+    assert_eq!(restored.restored_work_item_ids.len(), 2);
+    let restored_img = handle
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == restored.restored_work_item_ids[0])
+        .unwrap();
+    let restored_vid = handle
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == restored.restored_work_item_ids[1])
+        .unwrap();
+    assert_eq!(restored_img.prompt, "Original hero prompt");
+    assert_eq!(
+        restored_vid.inputs[0],
+        WorkInput::WorkItemOutput {
+            work_item_id: restored_img.id.clone(),
+            role: InputRole::FirstFrame,
+        }
+    );
+
+    // Clearing outputs removes files inside outputs/ while keeping assets/ untouched.
+    let deleted = clear_outputs_on_disk(&dir, "outputs").unwrap();
+    assert_eq!(deleted, 2);
+    assert!(dir.join("outputs").is_dir());
+    assert!(dir.join("assets/external_ref.png").is_file());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unique_naming_conflicts_dependents_and_single_restore_work() {
+    let dir = unique_temp_dir("unique-naming-restore");
+    let mut handle = Project::create(&dir, "Naming Demo").unwrap();
+
+    // Simulate a stale output file on disk even when work_items is empty.
+    // Consistent UUID output paths never collide with stale slugged outputs (#13).
+    fs::write(dir.join("outputs/image-1.png"), b"old-png").unwrap();
+    let (name, path) =
+        handle
+            .project
+            .next_unique_work_item_name_and_path(Some(&dir), "Image", "png");
+    assert_eq!(name, "Image 1");
+    assert!(path.starts_with("outputs/"));
+    assert!(path.ends_with(".png"));
+    assert_ne!(path, "outputs/image-1.png");
+    assert_eq!(path.len(), "outputs/".len() + 36 + ".png".len());
+
+    // Build a 3-item chain: img -> vid -> cat.
+    let mut img = WorkItem::new_image("img-1", "Hero");
+    img.output_path = "outputs/hero.png".to_owned();
+    let mut vid = WorkItem::new_video("vid-1", "Motion");
+    vid.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-1".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+    vid.output_path = "outputs/motion.mp4".to_owned();
+    let mut cat = WorkItem::new_concat("cat-1", "Final");
+    cat.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "vid-1".to_owned(),
+        role: InputRole::VideoClip,
+    });
+    cat.output_path = "outputs/final.mp4".to_owned();
+    handle.project.work_items = vec![img.clone(), vid.clone(), cat.clone()];
+
+    // Name conflict detection.
+    assert!(
+        handle
+            .project
+            .check_work_item_name_conflict("vid-1", "hero")
+            .is_some()
+    );
+    assert!(
+        handle
+            .project
+            .check_work_item_name_conflict("vid-1", "Motion")
+            .is_none()
+    );
+
+    // Transitive dependent detection.
+    assert_eq!(
+        handle.project.dependent_work_items("img-1"),
+        vec!["vid-1".to_owned(), "cat-1".to_owned()]
+    );
+    assert_eq!(
+        handle.project.dependent_work_items("vid-1"),
+        vec!["cat-1".to_owned()]
+    );
+    assert!(handle.project.dependent_work_items("cat-1").is_empty());
+
+    // Record outputs and test single-item restore (resolves upstream to OutputRef).
+    fs::write(dir.join("outputs/hero.png"), b"hero-bytes").unwrap();
+    let img_rec =
+        handle
+            .project
+            .record_output("outputs/hero.png".to_owned(), 100, img.clone(), Vec::new());
+    let vid_rec = handle.project.record_output(
+        "outputs/motion.mp4".to_owned(),
+        200,
+        vid.clone(),
+        vec![img.clone()],
+    );
+    handle.project.work_items.clear();
+
+    let outcome = handle
+        .project
+        .restore_single_work_item_from_record(&vid_rec.id, Some(&dir))
+        .unwrap();
+    assert_eq!(handle.project.work_items.len(), 1);
+    let restored = &handle.project.work_items[0];
+    assert_eq!(restored.id, outcome.restored_work_item_ids[0]);
+    assert_eq!(
+        restored.inputs,
+        vec![WorkInput::OutputRef {
+            output_id: img_rec.id,
+            role: InputRole::FirstFrame,
+        }]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn provenance_vault_restores_deleted_assets_replaced_assets_deleted_upstream_outputs_and_prunes() {
+    let dir = unique_temp_dir("provenance-vault");
+    let mut handle = Project::create(&dir, "Provenance Demo").unwrap();
+
+    fs::write(dir.join("assets/portrait.png"), b"ORIGINAL-PORTRAIT").unwrap();
+    fs::write(dir.join("prompts/scene.txt"), b"original prompt file").unwrap();
+    fs::write(dir.join("outputs/hero.png"), b"HERO-IMAGE-BYTES").unwrap();
+    fs::write(dir.join("outputs/clip.mp4"), b"CLIP-VIDEO-BYTES").unwrap();
+
+    let mut img = WorkItem::new_image("img-1", "Portrait Base");
+    img.output_path = "outputs/hero.png".to_owned();
+    img.prompt_file = Some("prompts/scene.txt".to_owned());
+    img.inputs.push(WorkInput::AssetFile {
+        path: "assets/portrait.png".to_owned(),
+        role: InputRole::Reference,
+    });
+
+    let mut vid = WorkItem::new_video("vid-1", "Portrait Motion");
+    vid.output_path = "outputs/clip.mp4".to_owned();
+    vid.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-1".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+
+    let img_blobs = archive_provenance_inputs(
+        &dir,
+        &[
+            ("assets/portrait.png".to_owned(), None),
+            ("prompts/scene.txt".to_owned(), None),
+        ],
+    );
+    let vid_blobs = archive_provenance_inputs(
+        &dir,
+        &[
+            ("outputs/hero.png".to_owned(), None),
+            ("assets/portrait.png".to_owned(), None),
+            ("prompts/scene.txt".to_owned(), None),
+        ],
+    );
+    assert_eq!(img_blobs.len(), 2);
+    assert_eq!(vid_blobs.len(), 3);
+    // Content-addressed deduplication: identical portrait bytes share the exact same blob path.
+    assert_eq!(img_blobs[0].blob_path, vid_blobs[1].blob_path);
+
+    let img_rec = handle.project.record_output_with_provenance(
+        "outputs/hero.png".to_owned(),
+        16,
+        img.clone(),
+        Vec::new(),
+        img_blobs,
+    );
+    let vid_rec = handle.project.record_output_with_provenance(
+        "outputs/clip.mp4".to_owned(),
+        16,
+        vid.clone(),
+        vec![img.clone()],
+        vid_blobs,
+    );
+    handle
+        .project
+        .validate()
+        .expect("provenance blobs must pass validation");
+
+    // User deletes all work items, deletes the reference asset, deletes the prompt file,
+    // and deletes the upstream output + OutputRecord.
+    handle.project.work_items.clear();
+    fs::remove_file(dir.join("assets/portrait.png")).unwrap();
+    fs::remove_file(dir.join("prompts/scene.txt")).unwrap();
+    fs::remove_file(dir.join("outputs/hero.png")).unwrap();
+    handle.project.output_history.retain(|r| r.id != img_rec.id);
+
+    // 1. Single-item restore of vid_rec recovers deleted upstream output into assets/.
+    let single = handle
+        .project
+        .restore_single_work_item_from_record(&vid_rec.id, Some(&dir))
+        .unwrap();
+    assert_eq!(single.restored_work_item_ids.len(), 1);
+    assert!(single.missing_files.is_empty());
+    assert_eq!(single.restored_files, vec!["assets/hero.png".to_owned()]);
+    assert_eq!(
+        fs::read(dir.join("assets/hero.png")).unwrap(),
+        b"HERO-IMAGE-BYTES"
+    );
+    assert_eq!(
+        handle.project.work_items[0].inputs,
+        vec![WorkInput::AssetFile {
+            path: "assets/hero.png".to_owned(),
+            role: InputRole::FirstFrame,
+        }]
+    );
+
+    // 2. Full-chain restore of vid_rec recovers deleted portrait asset and prompt file.
+    let chain = handle
+        .project
+        .restore_from_output_record(&vid_rec.id, Some(&dir))
+        .unwrap();
+    assert_eq!(chain.restored_work_item_ids.len(), 2);
+    assert!(chain.missing_files.is_empty());
+    assert_eq!(
+        fs::read(dir.join("assets/portrait.png")).unwrap(),
+        b"ORIGINAL-PORTRAIT"
+    );
+    assert_eq!(
+        fs::read(dir.join("prompts/scene.txt")).unwrap(),
+        b"original prompt file"
+    );
+
+    // 3. Restoring again when identical files already exist reuses them without duplicating.
+    let chain_again = handle
+        .project
+        .restore_from_output_record(&vid_rec.id, Some(&dir))
+        .unwrap();
+    assert!(chain_again.restored_files.is_empty());
+
+    // 4. If the user replaces assets/portrait.png with different bytes, restore preserves the
+    // newer file and recovers the original bytes under a non-colliding `*_restored` filename.
+    fs::write(dir.join("assets/portrait.png"), b"DIFFERENT-NEW-PORTRAIT").unwrap();
+    let chain_conflict = handle
+        .project
+        .restore_from_output_record(&vid_rec.id, Some(&dir))
+        .unwrap();
+    assert_eq!(
+        fs::read(dir.join("assets/portrait.png")).unwrap(),
+        b"DIFFERENT-NEW-PORTRAIT"
+    );
+    assert_eq!(
+        fs::read(dir.join("assets/portrait_restored.png")).unwrap(),
+        b"ORIGINAL-PORTRAIT"
+    );
+    let restored_img = handle
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == chain_conflict.restored_work_item_ids[0])
+        .unwrap();
+    assert_eq!(
+        restored_img.inputs,
+        vec![WorkInput::AssetFile {
+            path: "assets/portrait_restored.png".to_owned(),
+            role: InputRole::Reference,
+        }]
+    );
+
+    // 5. Deleting the final OutputRecord and pruning reclaims all .provenance/ blobs.
+    handle.project.output_history.clear();
+    let pruned = prune_unreferenced_provenance_blobs(&dir, &handle.project.output_history);
+    assert_eq!(pruned, 3);
+    assert!(!dir.join(PROVENANCE_DIR).exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn composite_prompt_prepends_reference_descriptions_and_clears_expanded() {
+    let mut wi = WorkItem::new_image("wi-ref", "Dog Shot");
+    wi.prompt = "The dog sits beside the cozy fireplace.".to_owned();
+    wi.expanded_prompt = Some("Old expanded".to_owned());
+    wi.expanded_negative_prompt = Some("Old neg".to_owned());
+    wi.inputs.push(WorkInput::AssetFile {
+        path: "assets/dog.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    wi.inputs.push(WorkInput::AssetFile {
+        path: "assets/room.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    wi.set_input_description(
+        0,
+        "Reference 1: golden retriever wearing a red scarf".to_owned(),
+    );
+    wi.set_input_description(1, "Reference 2: stone cabin living room".to_owned());
+
+    assert_eq!(wi.expanded_prompt, None);
+    assert_eq!(wi.expanded_negative_prompt, None);
+    assert_eq!(
+        wi.composite_prompt(),
+        "Reference 1: golden retriever wearing a red scarf\n\nReference 2: stone cabin living room\n\nThe dog sits beside the cozy fireplace."
+    );
+
+    wi.remove_input(0);
+    assert_eq!(wi.inputs.len(), 1);
+    assert_eq!(
+        wi.composite_prompt(),
+        "Reference 2: stone cabin living room\n\nThe dog sits beside the cozy fireplace."
+    );
+}
+
+#[test]
+fn infer_for_model_routes_all_supported_families_cleanly() {
+    let image_cases = [
+        (
+            "black-forest-labs/FLUX.2-klein-9b-kv",
+            ModelAdapter::Flux2KleinKv,
+        ),
+        (
+            "black-forest-labs/FLUX.2-klein-4B",
+            ModelAdapter::Flux2KleinKv,
+        ),
+        ("black-forest-labs/FLUX.2-dev", ModelAdapter::Flux2Dev),
+        ("diffusers/FLUX.2-dev-bnb-4bit", ModelAdapter::Flux2Dev),
+        ("black-forest-labs/FLUX.1-dev", ModelAdapter::Flux1),
+        ("black-forest-labs/FLUX.1-schnell", ModelAdapter::Flux1),
+        ("black-forest-labs/FLUX.1-Kontext-dev", ModelAdapter::Flux1),
+        ("ideogram-ai/Ideogram-4.6-dev", ModelAdapter::Ideogram46),
+        ("Qwen/Qwen-Image-Edit-2511", ModelAdapter::QwenImageEdit),
+        (
+            "unsloth/Qwen-Image-Edit-2511-GGUF",
+            ModelAdapter::QwenImageEdit,
+        ),
+        ("Qwen/Qwen-Image-2.1", ModelAdapter::QwenImage),
+        ("Qwen/Qwen-Image-2512", ModelAdapter::QwenImage),
+        ("Tongyi-MAI/Z-Image-Turbo", ModelAdapter::ZImage),
+        ("Tongyi-MAI/Z-Image", ModelAdapter::ZImage),
+        (
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            ModelAdapter::Sdxl,
+        ),
+        ("SG161222/RealVisXL_V5.0", ModelAdapter::Sdxl),
+        ("stabilityai/stable-diffusion-3.5-large", ModelAdapter::Sd35),
+        (
+            "stabilityai/stable-diffusion-3.5-medium",
+            ModelAdapter::Sd35,
+        ),
+        (
+            "stable-diffusion-v1-5/stable-diffusion-v1-5",
+            ModelAdapter::Sd15,
+        ),
+        ("HiDream-ai/HiDream-I1-Full", ModelAdapter::HiDreamI1),
+        ("mock/test", ModelAdapter::Mock),
+    ];
+    for (repo, expected) in image_cases {
+        assert_eq!(
+            ModelAdapter::infer_for_model(WorkItemKind::ImageGenerate, repo),
+            expected,
+            "image routing mismatch for {repo}"
+        );
+    }
+
+    let video_cases = [
+        ("Wan-AI/Wan2.2-TI2V-5B-Diffusers", ModelAdapter::Wan22),
+        ("MiniMaxAI/MiniMax-H3", ModelAdapter::MiniMaxH3),
+        ("Lightricks/LTX-2.5-Diffusers", ModelAdapter::LtxVideo),
+        ("diffusers/LTX-2.3-Diffusers", ModelAdapter::LtxVideo),
+        ("Lightricks/LTX-Video", ModelAdapter::LtxVideo),
+        (
+            "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+            ModelAdapter::HunyuanVideo,
+        ),
+        ("tencent/HunyuanVideo", ModelAdapter::HunyuanVideo),
+        ("zai-org/CogVideoX-5b", ModelAdapter::CogVideoX),
+        ("zai-org/CogVideoX1.5-5B-I2V", ModelAdapter::CogVideoX),
+        ("mock/video", ModelAdapter::Mock),
+    ];
+    for (repo, expected) in video_cases {
+        assert_eq!(
+            ModelAdapter::infer_for_model(WorkItemKind::VideoGenerate, repo),
+            expected,
+            "video routing mismatch for {repo}"
+        );
+    }
+
+    // Multi-function models route cleanly in audio mode too.
+    assert_eq!(
+        ModelAdapter::infer_for_audio_model("MiniMaxAI/MiniMax-H3"),
+        ModelAdapter::MiniMaxH3
+    );
+    assert_eq!(
+        ModelAdapter::infer_for_audio_model("Lightricks/LTX-2.5-Diffusers"),
+        ModelAdapter::LtxVideo
+    );
+    assert_eq!(
+        ModelAdapter::MiniMaxH3.supported_categories("MiniMaxAI/MiniMax-H3"),
+        vec![
+            crate::hf::cache::ModelCategory::VideoGeneration,
+            crate::hf::cache::ModelCategory::AudioGeneration,
+        ]
+    );
+
+    // Every single ModelAdapter variant MUST serialize to its exact Python worker `id()`.
+    let all_adapters = [
+        ModelAdapter::Flux2KleinKv,
+        ModelAdapter::Flux2Dev,
+        ModelAdapter::Flux1,
+        ModelAdapter::Ideogram46,
+        ModelAdapter::QwenImageEdit,
+        ModelAdapter::QwenImage,
+        ModelAdapter::ZImage,
+        ModelAdapter::Sdxl,
+        ModelAdapter::Sd35,
+        ModelAdapter::Sd15,
+        ModelAdapter::HiDreamI1,
+        ModelAdapter::Wan22,
+        ModelAdapter::MiniMaxH3,
+        ModelAdapter::LtxVideo,
+        ModelAdapter::HunyuanVideo,
+        ModelAdapter::CogVideoX,
+        ModelAdapter::StableAudio,
+        ModelAdapter::AudioLdm2,
+        ModelAdapter::MusicGen,
+        ModelAdapter::MmAudio,
+        ModelAdapter::HunyuanFoley,
+        ModelAdapter::TangoFlux,
+        ModelAdapter::Bark,
+        ModelAdapter::VideoConcat,
+        ModelAdapter::Mock,
+    ];
+    for adapter in all_adapters {
+        let serialized = serde_json::to_string(&adapter).unwrap();
+        assert_eq!(
+            serialized,
+            format!("\"{}\"", adapter.id()),
+            "serde wire ID mismatch for {adapter:?}"
+        );
+        let roundtrip: ModelAdapter = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, adapter);
+    }
+    // Legacy camel-split aliases remain deserializable for existing saved projects.
+    for (legacy, expected) in [
+        ("\"mm_audio\"", ModelAdapter::MmAudio),
+        ("\"audio_ldm2\"", ModelAdapter::AudioLdm2),
+        ("\"music_gen\"", ModelAdapter::MusicGen),
+        ("\"tango_flux\"", ModelAdapter::TangoFlux),
+        ("\"cog_video_x\"", ModelAdapter::CogVideoX),
+        ("\"hi_dream_i1\"", ModelAdapter::HiDreamI1),
+        ("\"mini_max_h3\"", ModelAdapter::MiniMaxH3),
+    ] {
+        let parsed: ModelAdapter = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed, expected);
+    }
+}
+
+#[test]
+fn variation_output_path_appends_seed_only_for_non_uuid_names() {
+    assert!(is_uuid_v4_str("550e8400-e29b-41d4-a716-446655440000"));
+    assert!(!is_uuid_v4_str("orange-cat"));
+    assert!(!is_uuid_v4_str("550e8400-e29b-41d4-a716-44665544000"));
+
+    assert_eq!(
+        variation_output_path("outputs/hero.png", 847291),
+        "outputs/hero-847291.png"
+    );
+    assert_eq!(
+        variation_output_path("outputs/shots/cat_shot.mp4", 99),
+        "outputs/shots/cat_shot-99.mp4"
+    );
+
+    let uuid_base = "outputs/550e8400-e29b-41d4-a716-446655440000.png";
+    let uuid_var = variation_output_path(uuid_base, 847291);
+    assert_ne!(uuid_var, uuid_base);
+    assert!(uuid_var.starts_with("outputs/"));
+    assert!(uuid_var.ends_with(".png"));
+    let stem = Path::new(&uuid_var).file_stem().unwrap().to_str().unwrap();
+    assert!(
+        is_uuid_v4_str(stem),
+        "UUID base output should produce a fresh UUID stem without appending seed, got {uuid_var}"
+    );
+}
+
+#[test]
+fn queued_work_items_are_immutable_and_support_multiple_snapshots() {
+    let mut proj = Project::new("Queue Immutability");
+    let mut img = WorkItem::new_image("img-1", "Hero Portrait");
+    img.prompt = "red coat in snow".to_owned();
+    img.tuning.seed = 101;
+    proj.work_items.push(img);
+
+    let q1 = proj.enqueue_work_item("img-1").unwrap();
+
+    // Edit the live work item and queue a second distinct snapshot.
+    proj.work_items[0].prompt = "blue jacket on beach".to_owned();
+    proj.work_items[0].tuning.seed = 202;
+    let q2 = proj.enqueue_work_item("img-1").unwrap();
+
+    // Further edit and then delete the live work item.
+    proj.work_items[0].prompt = "deleted prompt".to_owned();
+    proj.work_items.clear();
+
+    assert_eq!(proj.queued_items.len(), 2);
+    assert_ne!(q1.id, q2.id);
+    assert_eq!(proj.queued_items[0].item.prompt, "red coat in snow");
+    assert_eq!(proj.queued_items[0].item.tuning.seed, 101);
+    assert_eq!(proj.queued_items[1].item.prompt, "blue jacket on beach");
+    assert_eq!(proj.queued_items[1].item.tuning.seed, 202);
+    assert_eq!(proj.queued_count_for_work_item("img-1"), 2);
+
+    // Removing the first queued entry leaves only the second intact.
+    let removed = proj.remove_queued_item(&q1.id).unwrap();
+    assert_eq!(removed.id, q1.id);
+    assert_eq!(proj.queued_items.len(), 1);
+    assert_eq!(proj.queued_items[0].id, q2.id);
+}
+
+#[test]
+fn legacy_project_json_with_work_item_queued_flag_loads_cleanly() {
+    let legacy = r#"{
+            "schema_version": 5,
+            "name": "Legacy Queue",
+            "work_items": [{
+                "id": "img-1",
+                "name": "Shot 1",
+                "queued": true
+            }]
+        }"#;
+    let proj: Project = serde_json::from_str(legacy).unwrap();
+    assert_eq!(proj.work_items.len(), 1);
+    assert!(proj.queued_items.is_empty());
+}
+
+#[test]
+fn naming_normalization_prevents_stacked_suffixes_and_uses_consistent_uuid_paths() {
+    assert_eq!(strip_auto_name_suffixes("Hero"), "Hero");
+    assert_eq!(strip_auto_name_suffixes("Hero (copy)"), "Hero");
+    assert_eq!(strip_auto_name_suffixes("Hero (copy 2)"), "Hero");
+    assert_eq!(strip_auto_name_suffixes("Hero (restored)"), "Hero");
+    assert_eq!(strip_auto_name_suffixes("Hero (restored 3)"), "Hero");
+    assert_eq!(strip_auto_name_suffixes("Hero (seed 1234)"), "Hero");
+    assert_eq!(
+        strip_auto_name_suffixes("Hero (seed 1234) (seed 5678) (copy)"),
+        "Hero"
+    );
+    assert_eq!(strip_auto_name_suffixes("Hero · seed 99123"), "Hero");
+
+    assert_eq!(
+        sanitize_export_filename(
+            "Sunset Cat (Final)",
+            "outputs/550e8400-e29b-41d4-a716-446655440000.png"
+        ),
+        "Sunset Cat (Final).png"
+    );
+    assert_eq!(
+        sanitize_export_filename("already.png", "outputs/abc.png"),
+        "already.png"
+    );
+    assert_eq!(
+        sanitize_export_filename("bad/name:here*", "outputs/abc.mp4"),
+        "bad-name-here.mp4"
+    );
+
+    let mut proj = Project::new("Naming Consistency");
+    proj.work_items.push(WorkItem::new_image("w1", "Hero"));
+    assert_eq!(proj.next_unique_copy_name("Hero"), "Hero (copy)");
+    proj.work_items
+        .push(WorkItem::new_image("w2", "hero (copy)"));
+    // Case-insensitive & strips `(copy)` before incrementing -> `Hero (copy 2)`, NOT `Hero (copy) (copy)`.
+    assert_eq!(proj.next_unique_copy_name("Hero (copy)"), "Hero (copy 2)");
+    assert_eq!(
+        proj.next_unique_copy_name("Hero (seed 42)"),
+        "Hero (copy 2)"
+    );
+
+    assert_eq!(proj.next_unique_restore_name("Hero"), "Hero (restored)");
+    proj.work_items
+        .push(WorkItem::new_image("w3", "Hero (restored)"));
+    // Restoring again -> `Hero (restored 2)`, NOT `Hero (restored) 1`.
+    assert_eq!(
+        proj.next_unique_restore_name("Hero (seed 99)"),
+        "Hero (restored 2)"
+    );
+    assert_eq!(proj.next_unique_restore_name("Unused"), "Unused");
+
+    // UUID retained allocation produces a fresh UUID instead of `<uuid>_r2.png`.
+    let dir = unique_temp_dir("retained-uuid");
+    let uuid_path = "outputs/550e8400-e29b-41d4-a716-446655440000.png";
+    fs::create_dir_all(dir.join("outputs")).unwrap();
+    fs::write(dir.join(uuid_path), b"OLD").unwrap();
+    let next = allocate_retained_output_path(&dir, uuid_path);
+    assert_ne!(next, uuid_path);
+    assert!(!next.contains("_r2"));
+    let stem = Path::new(&next).file_stem().unwrap().to_str().unwrap();
+    assert!(is_uuid_v4_str(stem));
+
+    // Legacy v5 OutputRecord migration populates clean `display_name`.
+    let mut legacy = Project::new("Legacy Display");
+    legacy.output_history.push(OutputRecord {
+        id: "rec-custom".to_owned(),
+        work_item_id: "w1".to_owned(),
+        work_item_name: "Hero (seed 42)".to_owned(),
+        display_name: String::new(),
+        path: "outputs/golden_sunset.png".to_owned(),
+        ..OutputRecord::default()
+    });
+    legacy.output_history.push(OutputRecord {
+        id: "rec-uuid".to_owned(),
+        work_item_id: "w1".to_owned(),
+        work_item_name: "Hero".to_owned(),
+        display_name: String::new(),
+        path: uuid_path.to_owned(),
+        ..OutputRecord::default()
+    });
+    legacy.migrate_legacy_display_names();
+    assert_eq!(legacy.output_history[0].display_name, "golden_sunset");
+    assert_eq!(legacy.output_history[1].display_name, "Hero");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn section_tree_recursive_folders_reordering_cycle_guard_and_bundle_roundtrip() {
+    let mut tree = SectionTree::default();
+    let f_root = tree.create_folder(None, "Characters");
+    let f_dup = tree.create_folder(None, "Characters");
+    assert_eq!(tree.folder(&f_root).unwrap().name, "Characters");
+    assert_eq!(tree.folder(&f_dup).unwrap().name, "Characters 2");
+
+    // Nested recursive subfolder
+    let f_sub = tree.create_folder(Some(&f_root), "Hero");
+    assert_eq!(
+        tree.parent_of_entry(&OrganizedEntry::Folder { id: f_sub.clone() }),
+        Some(f_root.clone())
+    );
+
+    // Cycle prevention: cannot move a folder into itself or its own child!
+    assert!(
+        tree.move_entry(
+            OrganizedEntry::Folder { id: f_root.clone() },
+            Some(&f_sub),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        tree.move_entry(
+            OrganizedEntry::Folder { id: f_root.clone() },
+            Some(&f_root),
+            None,
+        )
+        .is_err()
+    );
+
+    // Place items and reorder them
+    tree.insert_item_in_folder("a".to_owned(), Some(&f_sub), false);
+    tree.insert_item_in_folder("b".to_owned(), Some(&f_sub), false);
+    tree.insert_item_in_folder("c".to_owned(), Some(&f_sub), false);
+    assert!(tree.reorder_sibling(
+        &OrganizedEntry::Item {
+            key: "c".to_owned()
+        },
+        -1
+    ));
+    assert_eq!(
+        tree.children.get(&f_sub).unwrap(),
+        &vec![
+            OrganizedEntry::Item {
+                key: "a".to_owned()
+            },
+            OrganizedEntry::Item {
+                key: "c".to_owned()
+            },
+            OrganizedEntry::Item {
+                key: "b".to_owned()
+            },
+        ]
+    );
+
+    // Move relative (before/after)
+    tree.move_entry_relative(
+        OrganizedEntry::Item {
+            key: "b".to_owned(),
+        },
+        &OrganizedEntry::Item {
+            key: "a".to_owned(),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        tree.children.get(&f_sub).unwrap()[0],
+        OrganizedEntry::Item {
+            key: "b".to_owned()
+        }
+    );
+
+    // Delete folder keeping contents lifts children into parent folder
+    assert!(tree.delete_folder_keep_contents(&f_sub));
+    assert!(tree.folder(&f_sub).is_none());
+    assert_eq!(tree.collect_descendant_items(&f_root), vec!["b", "a", "c"]);
+
+    // Bundle round-trip preserves empty folders, nested folders, and display names!
+    let src = unique_temp_dir("folders-bundle-src");
+    let dst = unique_temp_dir("folders-bundle-dst");
+    let mut handle = Project::create(&src.join("proj"), "Folder Bundle").unwrap();
+    fs::write(handle.root.join("assets/ref.png"), b"PNG").unwrap();
+    let af = handle.project.assets_tree.create_folder(None, "Refs");
+    let af_empty = handle
+        .project
+        .assets_tree
+        .create_folder(Some(&af), "Empty Sub");
+    handle
+        .project
+        .assets_tree
+        .insert_item_in_folder("assets/ref.png".to_owned(), Some(&af), false);
+    handle
+        .project
+        .rename_asset_display_name("assets/ref.png", "Hero Reference")
+        .unwrap();
+    handle.project.save(&handle.root).unwrap();
+
+    let bundle_file = src.join("folders.ligma-bundle");
+    crate::bundle::pack_project_bundle(&handle.root, &handle.project, &bundle_file, true).unwrap();
+    let imported =
+        crate::bundle::unpack_project_bundle(&bundle_file, &dst.join("imported")).unwrap();
+    assert_eq!(imported.project.assets_tree.folders.len(), 2);
+    assert!(imported.project.assets_tree.folder(&af_empty).is_some());
+    assert_eq!(
+        imported.project.asset_display_name("assets/ref.png"),
+        "Hero Reference"
+    );
+
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn duplicate_variation_seeds_on_static_output_path_do_not_loop() {
+    let mut p = Project::new("Dup Seeds");
+    let mut wi = WorkItem::new_image("wi-1", "Hero");
+    wi.output_path = "outputs/hero.png".to_owned();
+    p.work_items.push(wi);
+
+    let added = p
+        .enqueue_variations_with_active("wi-1", &[42, 42, 42], None, &BTreeMap::new())
+        .expect("enqueue variations");
+    assert_eq!(added.len(), 3);
+    let paths: HashSet<String> = added.iter().map(|q| q.item.output_path.clone()).collect();
+    assert_eq!(paths.len(), 3);
+}
+
+#[test]
+fn section_tree_rejects_missing_anchor_and_disambiguates_moved_folders() {
+    let mut tree = SectionTree::default();
+    let a = tree.create_folder(None, "Shots");
+    let b = tree.create_folder(None, "Archive");
+    let sub = tree.create_folder(Some(&b), "Shots");
+
+    // Moving folder into sibling with identical name renames it instead of duplicating.
+    tree.move_entry(OrganizedEntry::Folder { id: sub.clone() }, None, None)
+        .unwrap();
+    let names: HashSet<String> = tree
+        .folders
+        .iter()
+        .filter(|f| f.id == a || f.id == sub)
+        .map(|f| f.name.to_ascii_lowercase())
+        .collect();
+    assert_eq!(names.len(), 2);
+
+    // Relative move against a nonexistent anchor returns an error.
+    let res = tree.move_entry_relative(
+        OrganizedEntry::Folder { id: a },
+        &OrganizedEntry::Folder {
+            id: "missing-anchor".to_owned(),
+        },
+        true,
+    );
+    assert!(res.is_err());
+
+    // Validate rejects slashes in folder names.
+    tree.folders[0].name = "bad/name".to_owned();
+    assert!(tree.validate("assets_tree").is_err());
+}
