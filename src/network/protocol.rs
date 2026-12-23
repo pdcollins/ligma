@@ -118,7 +118,7 @@ impl QueuedJobItemSummary {
                 Self {
                     item_id: step.item.id.clone(),
                     name,
-                    kind_badge: step.item.kind.badge().to_owned(),
+                    kind_badge: step.item.badge().to_owned(),
                     subtitle: step.item.queue_summary_subtitle(),
                     state: WorkItemRunState::Queued,
                     output_path: None,

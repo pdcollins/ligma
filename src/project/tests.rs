@@ -1325,3 +1325,47 @@ fn video_post_process_enum_serde_matches_canonical_ids_and_legacy_aliases() {
         VideoCodec::ProRes422Hq
     );
 }
+
+#[test]
+fn video_post_process_queue_summary_omits_unused_prompt_and_uses_post_badge() {
+    let mut wi = WorkItem::new_video("vid-1", "Video 1");
+    assert!(!wi.prompt.trim().is_empty());
+    wi.select_model(
+        VIDEO_POST_PROCESS_MODEL_ID.to_owned(),
+        Some(ModelAdapter::VideoPostProcess),
+    );
+    assert!(wi.is_video_post_process());
+
+    // Even though the underlying Video work item still retains its prior prompt text,
+    // queue subtitles and hover tooltips must omit it and show only post-processing metadata.
+    let subtitle = wi.queue_summary_subtitle();
+    assert!(!subtitle.contains(&wi.prompt));
+    assert!(!subtitle.contains('"'));
+    assert!(subtitle.contains("SPAN"));
+
+    let queued = QueuedWorkItem {
+        id: "q-1".to_owned(),
+        source_work_item_id: wi.id.clone(),
+        item: wi.clone(),
+        ..QueuedWorkItem::default()
+    };
+    let tip = queued.detail_tooltip();
+    assert!(!tip.contains("Prompt:"));
+    assert!(!tip.contains(&wi.prompt));
+    assert!(tip.contains("[POST]"));
+
+    let step = crate::queue::PlannedStep {
+        item: wi.clone(),
+        resolved_inputs: Vec::new(),
+        audio_resolved_inputs: Vec::new(),
+        skip_unchanged_output: None,
+        skip_unchanged_backup: None,
+        variation_of: None,
+        source_work_item_id: None,
+    };
+    let summaries = crate::network::QueuedJobItemSummary::from_planned_steps(&[step]);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].kind_badge, "POST");
+    assert!(!summaries[0].subtitle.contains(&wi.prompt));
+    assert!(!summaries[0].subtitle.contains('"'));
+}

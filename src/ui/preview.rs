@@ -2324,7 +2324,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                                 .radius(3.0)
                                 .fill(t.control_track)
                                 .child(
-                                    text(q_item.item.kind.badge())
+                                    text(q_item.item.badge())
                                         .font(type_::MONO_CAPTION)
                                         .color(accent),
                                 ),

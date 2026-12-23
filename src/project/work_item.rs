@@ -1898,15 +1898,17 @@ impl WorkItem {
                 WorkItemKind::VideoConcat => {}
             }
         }
-        let prompt_clean: String = self.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !prompt_clean.is_empty() {
-            let snippet = if prompt_clean.chars().count() > 42 {
-                let s: String = prompt_clean.chars().take(41).collect();
-                format!("\"{s}…\"")
-            } else {
-                format!("\"{prompt_clean}\"")
-            };
-            parts.push(snippet);
+        if self.kind != WorkItemKind::VideoConcat && !self.is_video_post_process() {
+            let prompt_clean: String = self.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !prompt_clean.is_empty() {
+                let snippet = if prompt_clean.chars().count() > 42 {
+                    let s: String = prompt_clean.chars().take(41).collect();
+                    format!("\"{s}…\"")
+                } else {
+                    format!("\"{prompt_clean}\"")
+                };
+                parts.push(snippet);
+            }
         }
         parts.join(" · ")
     }
@@ -2002,20 +2004,22 @@ impl QueuedWorkItem {
         } else {
             lines.push(format!("Clips: {}", self.item.inputs.len()));
         }
-        let prompt_clean: String = self
-            .item
-            .prompt
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !prompt_clean.is_empty() {
-            let excerpt = if prompt_clean.chars().count() > 140 {
-                let s: String = prompt_clean.chars().take(139).collect();
-                format!("{s}…")
-            } else {
-                prompt_clean
-            };
-            lines.push(format!("Prompt: {excerpt}"));
+        if self.item.kind != WorkItemKind::VideoConcat && !self.item.is_video_post_process() {
+            let prompt_clean: String = self
+                .item
+                .prompt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !prompt_clean.is_empty() {
+                let excerpt = if prompt_clean.chars().count() > 140 {
+                    let s: String = prompt_clean.chars().take(139).collect();
+                    format!("{s}…")
+                } else {
+                    prompt_clean
+                };
+                lines.push(format!("Prompt: {excerpt}"));
+            }
         }
         lines.join("\n")
     }
