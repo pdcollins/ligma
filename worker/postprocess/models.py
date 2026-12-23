@@ -67,6 +67,31 @@ DIFFUSION_VSR_DEFAULT_REPOS: dict[str, str] = {
     "flash_vsr": "JunhaoZhuang/FlashVSR-v1.1",
 }
 
+# Legacy serde `snake_case` variants emitted by older clients before explicit `#[serde(rename)]`.
+LEGACY_KEY_ALIASES: dict[str, str] = {
+    "real_esrgan_x2_plus": "real_esrgan_x2plus",
+    "real_esrgan_x4_plus": "real_esrgan_x4plus",
+    "ultra_sharp4x": "ultra_sharp_4x",
+    "nomos8k_sc4x": "nomos_8k_sc_4x",
+    "real_esrgan_anime6_b": "real_esrgan_anime_6b",
+    "code_former": "codeformer",
+    "rife425": "rife_425",
+    "rife426": "rife_426",
+    "rife422_lite": "rife_422_lite",
+    "strong_denoise_nl_means": "strong_denoise_nlmeans",
+    "fine35mm": "fine_35mm",
+    "heavy16mm": "heavy_16mm",
+    "pro_res422_hq": "prores_422_hq",
+}
+
+
+def normalize_post_process_key(raw: Any, default: str = "") -> str:
+    """Normalizes a post-processing enum/model key to its canonical lowercase identifier."""
+    val = str(raw if raw is not None else default).strip().lower()
+    if not val:
+        val = default
+    return LEGACY_KEY_ALIASES.get(val, val)
+
 _WEIGHT_EXTS = (".safetensors", ".pth", ".pt", ".ckpt", ".bin", ".pkl", ".onnx")
 
 
@@ -191,7 +216,8 @@ def resolve_weight_file(
         downloaded = Path(hf_hub_download(repo_id=repo_id.strip(), filename=target_file))
         return _extract_rife_zip_if_needed(downloaded)
 
-    mirrors = CURATED_WEIGHT_MIRRORS.get(key)
+    canonical_key = normalize_post_process_key(key)
+    mirrors = CURATED_WEIGHT_MIRRORS.get(canonical_key)
     if not mirrors:
         raise ValueError(f"Unknown curated post-processing model key: `{key}`")
 
@@ -208,14 +234,14 @@ def resolve_weight_file(
     for repo_id, filename in mirrors:
         try:
             if on_status:
-                on_status(f"Downloading {key} weights ({repo_id}/{Path(filename).name})...")
+                on_status(f"Downloading {canonical_key} weights ({repo_id}/{Path(filename).name})...")
             downloaded = Path(hf_hub_download(repo_id=repo_id, filename=filename))
             return _extract_rife_zip_if_needed(downloaded)
         except Exception as exc:
             last_err = exc
             continue
     raise RuntimeError(
-        f"Failed to download post-processing weights for `{key}`: {last_err}"
+        f"Failed to download post-processing weights for `{canonical_key}`: {last_err}"
     ) from last_err
 
 

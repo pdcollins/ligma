@@ -787,6 +787,40 @@ class PostProcessUnitTests(unittest.TestCase):
         warped = apply_stabilization_frame(frames[0], identity, zoom_scale=1.04)
         self.assertEqual(warped.shape, (32, 32, 3))
 
+    def test_legacy_serde_keys_normalize_to_canonical_curated_keys(self) -> None:
+        from worker.postprocess.ffmpeg_filters import (
+            build_encoder_args,
+            build_polish_filters,
+            build_pre_cleanup_filters,
+            validate_codec_output_extension,
+        )
+        from worker.postprocess.models import CURATED_WEIGHT_MIRRORS, normalize_post_process_key
+        from worker.postprocess.pipeline import _needs_python_frame_pass
+
+        for legacy, canonical in (
+            ("ultra_sharp4x", "ultra_sharp_4x"),
+            ("real_esrgan_x2_plus", "real_esrgan_x2plus"),
+            ("real_esrgan_x4_plus", "real_esrgan_x4plus"),
+            ("nomos8k_sc4x", "nomos_8k_sc_4x"),
+            ("real_esrgan_anime6_b", "real_esrgan_anime_6b"),
+            ("code_former", "codeformer"),
+            ("rife425", "rife_425"),
+            ("rife426", "rife_426"),
+            ("rife422_lite", "rife_422_lite"),
+        ):
+            self.assertEqual(normalize_post_process_key(legacy), canonical)
+            self.assertIn(canonical, CURATED_WEIGHT_MIRRORS)
+
+        self.assertTrue(_needs_python_frame_pass({"interpolation": {"engine": "rife425"}}))
+        self.assertTrue(_needs_python_frame_pass({"face_restore": {"engine": "code_former"}}))
+        self.assertTrue(
+            any("nlmeans=" in f for f in build_pre_cleanup_filters({"mode": "strong_denoise_nl_means", "strength": 0.5}))
+        )
+        heavy = build_polish_filters({"film_grain": "heavy16mm", "film_grain_strength": 0.5})
+        self.assertTrue(any("allf=t" in f and "t+u" not in f for f in heavy))
+        self.assertIn("prores_ks", build_encoder_args({"codec": "pro_res422_hq"}))
+        validate_codec_output_extension({"codec": "pro_res422_hq"}, Path("clip.mov"))
+
 
 if __name__ == "__main__":
     unittest.main()

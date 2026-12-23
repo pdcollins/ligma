@@ -95,10 +95,13 @@ pub enum PostProcessPreset {
     #[default]
     Custom,
     RealisticCinemaUpscale,
+    #[serde(rename = "realistic_4k_smooth_60", alias = "realistic4k_smooth60")]
     Realistic4kSmooth60,
     RealisticFacePolish,
     RealisticDiffusionRestore,
+    #[serde(rename = "anime_crisp_1080p", alias = "anime_crisp1080p")]
     AnimeCrisp1080p,
+    #[serde(rename = "anime_smooth_60", alias = "anime_smooth60")]
     AnimeSmooth60,
     SmoothSlowMotion,
     QuickFfmpegPolish,
@@ -200,6 +203,7 @@ pub enum TemporalCleanupMode {
     Off,
     SubtleDeflicker,
     TemporalDenoiseHq,
+    #[serde(rename = "strong_denoise_nlmeans", alias = "strong_denoise_nl_means")]
     StrongDenoiseNlMeans,
     AnimeClean,
 }
@@ -297,12 +301,17 @@ pub enum UpscaleEngine {
     // Neural Spandrel — Realistic
     #[default]
     SpanClearReality,
+    #[serde(rename = "real_esrgan_x2plus", alias = "real_esrgan_x2_plus")]
     RealEsrganX2Plus,
+    #[serde(rename = "real_esrgan_x4plus", alias = "real_esrgan_x4_plus")]
     RealEsrganX4Plus,
+    #[serde(rename = "ultra_sharp_4x", alias = "ultra_sharp4x")]
     UltraSharp4x,
+    #[serde(rename = "nomos_8k_sc_4x", alias = "nomos8k_sc4x")]
     Nomos8kSc4x,
     // Neural Spandrel — Animated / 2D
     RealEsrganAnimeVideoV3,
+    #[serde(rename = "real_esrgan_anime_6b", alias = "real_esrgan_anime6_b")]
     RealEsrganAnime6B,
     // Custom Spandrel weight (cached HF repo or local .safetensors/.pth)
     CustomSpandrel,
@@ -573,6 +582,7 @@ impl Default for UpscaleConfig {
 pub enum FaceRestoreEngine {
     #[default]
     Off,
+    #[serde(rename = "codeformer", alias = "code_former")]
     CodeFormer,
     GfpganV14,
 }
@@ -648,8 +658,11 @@ impl Default for FaceRestoreConfig {
 pub enum VfiEngine {
     #[default]
     Off,
+    #[serde(rename = "rife_425", alias = "rife425")]
     Rife425,
+    #[serde(rename = "rife_426", alias = "rife426")]
     Rife426,
+    #[serde(rename = "rife_422_lite", alias = "rife422_lite")]
     Rife422Lite,
     FfmpegMci,
     FfmpegBlend,
@@ -904,8 +917,10 @@ impl ColorLookPreset {
 pub enum FilmGrainPreset {
     #[default]
     Off,
+    #[serde(rename = "fine_35mm", alias = "fine35mm")]
     Fine35mm,
     MediumFilm,
+    #[serde(rename = "heavy_16mm", alias = "heavy16mm")]
     Heavy16mm,
 }
 
@@ -986,6 +1001,7 @@ pub enum VideoCodec {
     #[default]
     H264,
     H265,
+    #[serde(rename = "prores_422_hq", alias = "pro_res422_hq")]
     ProRes422Hq,
     Vp9,
 }

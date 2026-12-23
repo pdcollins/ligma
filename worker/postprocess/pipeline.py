@@ -40,7 +40,7 @@ from .ffmpeg_filters import (
     build_pre_cleanup_filters,
     validate_codec_output_extension,
 )
-from .models import load_spandrel_model, resolve_weight_file
+from .models import load_spandrel_model, normalize_post_process_key, resolve_weight_file
 from .rife import (
     RifeInterpolator,
     compute_frame_diff,
@@ -332,12 +332,12 @@ def _needs_python_frame_pass(pp_cfg: dict[str, Any]) -> bool:
     if bool(cleanup.get("stabilize", False)):
         return True
     if bool(upscale.get("enabled", False)):
-        eng = str(upscale.get("engine", "")).lower()
+        eng = normalize_post_process_key(upscale.get("engine"), "")
         if eng not in _CLASSICAL_UPSCALE_ENGINES:
             return True
-    if str(face.get("engine", "off")).lower() != "off":
+    if normalize_post_process_key(face.get("engine"), "off") != "off":
         return True
-    if str(interp.get("engine", "off")).lower() in _RIFE_ENGINES:
+    if normalize_post_process_key(interp.get("engine"), "off") in _RIFE_ENGINES:
         return True
     return False
 
@@ -533,9 +533,9 @@ def run_post_process_pipeline(
         configure_torch_runtime(torch, system, device)
 
         upscale_enabled = bool(upscale_cfg.get("enabled", False))
-        upscale_engine = str(upscale_cfg.get("engine", "span_clear_reality")).lower()
-        face_engine = str(face_cfg.get("engine", "off")).lower()
-        vfi_engine = str(interp_cfg.get("engine", "off")).lower()
+        upscale_engine = normalize_post_process_key(upscale_cfg.get("engine"), "span_clear_reality")
+        face_engine = normalize_post_process_key(face_cfg.get("engine"), "off")
+        vfi_engine = normalize_post_process_key(interp_cfg.get("engine"), "off")
         use_rife = vfi_engine in _RIFE_ENGINES
         use_stabilize = bool(cleanup_cfg.get("stabilize", False))
         use_diffusion_vsr = upscale_enabled and upscale_engine in _DIFFUSION_VSR_ENGINES

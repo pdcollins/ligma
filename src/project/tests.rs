@@ -1191,3 +1191,137 @@ fn video_post_process_sanitize_extension_edge_cases_and_review_guards() {
         w.severity == crate::hardware::WarningSeverity::Warning && w.title.contains("experimental")
     }));
 }
+
+#[test]
+fn video_post_process_enum_serde_matches_canonical_ids_and_legacy_aliases() {
+    fn assert_serde_eq<T>(val: T, expected: &str)
+    where
+        T: serde::Serialize + for<'de> serde::Deserialize<'de> + PartialEq + std::fmt::Debug,
+    {
+        let serialized = serde_json::to_value(&val).unwrap();
+        assert_eq!(serialized.as_str(), Some(expected), "variant {val:?}");
+        let back: T = serde_json::from_value(serialized).unwrap();
+        assert_eq!(back, val);
+    }
+
+    // 1. Every single enum variant must serialize identically to its canonical `.id()`.
+    for preset in [
+        PostProcessPreset::Custom,
+        PostProcessPreset::RealisticCinemaUpscale,
+        PostProcessPreset::Realistic4kSmooth60,
+        PostProcessPreset::RealisticFacePolish,
+        PostProcessPreset::RealisticDiffusionRestore,
+        PostProcessPreset::AnimeCrisp1080p,
+        PostProcessPreset::AnimeSmooth60,
+        PostProcessPreset::SmoothSlowMotion,
+        PostProcessPreset::QuickFfmpegPolish,
+    ] {
+        assert_serde_eq(preset, preset.id());
+    }
+    for mode in TemporalCleanupMode::ALL {
+        assert_serde_eq(mode, mode.id());
+    }
+    for engine in UpscaleEngine::ALL {
+        assert_serde_eq(engine, engine.id());
+    }
+    for tile in TileSizeMode::ALL {
+        assert_serde_eq(tile, tile.id());
+    }
+    for face in FaceRestoreEngine::ALL {
+        assert_serde_eq(face, face.id());
+    }
+    for vfi in VfiEngine::ALL {
+        assert_serde_eq(vfi, vfi.id());
+    }
+    for deband in DebandMode::ALL {
+        assert_serde_eq(deband, deband.id());
+    }
+    for sharpen in SharpenMode::ALL {
+        assert_serde_eq(sharpen, sharpen.id());
+    }
+    for look in ColorLookPreset::ALL {
+        assert_serde_eq(look, look.id());
+    }
+    for grain in FilmGrainPreset::ALL {
+        assert_serde_eq(grain, grain.id());
+    }
+    for codec in VideoCodec::ALL {
+        assert_serde_eq(codec, codec.id());
+    }
+    for quality in VideoQualityPreset::ALL {
+        assert_serde_eq(quality, quality.id());
+    }
+    for audio in PostProcessAudioMode::ALL {
+        assert_serde_eq(audio, audio.id());
+    }
+    assert_serde_eq(UpscaleTargetMode::ScaleFactor, "scale_factor");
+    assert_serde_eq(UpscaleTargetMode::TargetResolution, "target_resolution");
+    assert_serde_eq(VfiRateMode::Multiplier, "multiplier");
+    assert_serde_eq(VfiRateMode::TargetFps, "target_fps");
+
+    // 2. Legacy serde `snake_case` keys saved in older `project.json` files must still deserialize.
+    assert_eq!(
+        serde_json::from_str::<PostProcessPreset>("\"realistic4k_smooth60\"").unwrap(),
+        PostProcessPreset::Realistic4kSmooth60
+    );
+    assert_eq!(
+        serde_json::from_str::<PostProcessPreset>("\"anime_crisp1080p\"").unwrap(),
+        PostProcessPreset::AnimeCrisp1080p
+    );
+    assert_eq!(
+        serde_json::from_str::<PostProcessPreset>("\"anime_smooth60\"").unwrap(),
+        PostProcessPreset::AnimeSmooth60
+    );
+    assert_eq!(
+        serde_json::from_str::<TemporalCleanupMode>("\"strong_denoise_nl_means\"").unwrap(),
+        TemporalCleanupMode::StrongDenoiseNlMeans
+    );
+    assert_eq!(
+        serde_json::from_str::<UpscaleEngine>("\"real_esrgan_x2_plus\"").unwrap(),
+        UpscaleEngine::RealEsrganX2Plus
+    );
+    assert_eq!(
+        serde_json::from_str::<UpscaleEngine>("\"real_esrgan_x4_plus\"").unwrap(),
+        UpscaleEngine::RealEsrganX4Plus
+    );
+    assert_eq!(
+        serde_json::from_str::<UpscaleEngine>("\"ultra_sharp4x\"").unwrap(),
+        UpscaleEngine::UltraSharp4x
+    );
+    assert_eq!(
+        serde_json::from_str::<UpscaleEngine>("\"nomos8k_sc4x\"").unwrap(),
+        UpscaleEngine::Nomos8kSc4x
+    );
+    assert_eq!(
+        serde_json::from_str::<UpscaleEngine>("\"real_esrgan_anime6_b\"").unwrap(),
+        UpscaleEngine::RealEsrganAnime6B
+    );
+    assert_eq!(
+        serde_json::from_str::<FaceRestoreEngine>("\"code_former\"").unwrap(),
+        FaceRestoreEngine::CodeFormer
+    );
+    assert_eq!(
+        serde_json::from_str::<VfiEngine>("\"rife425\"").unwrap(),
+        VfiEngine::Rife425
+    );
+    assert_eq!(
+        serde_json::from_str::<VfiEngine>("\"rife426\"").unwrap(),
+        VfiEngine::Rife426
+    );
+    assert_eq!(
+        serde_json::from_str::<VfiEngine>("\"rife422_lite\"").unwrap(),
+        VfiEngine::Rife422Lite
+    );
+    assert_eq!(
+        serde_json::from_str::<FilmGrainPreset>("\"fine35mm\"").unwrap(),
+        FilmGrainPreset::Fine35mm
+    );
+    assert_eq!(
+        serde_json::from_str::<FilmGrainPreset>("\"heavy16mm\"").unwrap(),
+        FilmGrainPreset::Heavy16mm
+    );
+    assert_eq!(
+        serde_json::from_str::<VideoCodec>("\"pro_res422_hq\"").unwrap(),
+        VideoCodec::ProRes422Hq
+    );
+}

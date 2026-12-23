@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .models import resolve_safe_project_file
+from .models import normalize_post_process_key, resolve_safe_project_file
 
 
 def _escape_ffmpeg_filter_path(path: Path) -> str:
@@ -22,7 +22,7 @@ def _escape_ffmpeg_filter_path(path: Path) -> str:
 
 def build_pre_cleanup_filters(cleanup_cfg: dict[str, Any]) -> list[str]:
     """Builds Stage 0 pre-upscale temporal deflicker / denoising FFmpeg filters."""
-    mode = str(cleanup_cfg.get("mode", "off")).lower()
+    mode = normalize_post_process_key(cleanup_cfg.get("mode"), "off")
     strength = max(0.0, min(1.0, float(cleanup_cfg.get("strength", 0.5))))
     if mode == "off" or strength <= 0.001:
         return []
@@ -181,7 +181,7 @@ def build_polish_filters(polish_cfg: dict[str, Any], project_root: Path | None =
         filters.append(f"vignette=angle={angle:.3f}")
 
     # 7. Photographic Film Grain (always LAST so grain is never blurred/interpolated!)
-    grain = str(polish_cfg.get("film_grain", "off")).lower()
+    grain = normalize_post_process_key(polish_cfg.get("film_grain"), "off")
     g_str = max(0.0, min(1.0, float(polish_cfg.get("film_grain_strength", 0.35))))
     if grain != "off" and g_str > 0.005:
         base_amp = {"fine_35mm": 6.0, "medium_film": 11.0, "heavy_16mm": 18.0}.get(grain, 6.0)
@@ -222,7 +222,7 @@ _CODEC_ALLOWED_EXTS: dict[str, set[str]] = {
 
 def validate_codec_output_extension(encoding_cfg: dict[str, Any], out_path: Path) -> None:
     """Raises a clear `ValueError` if `out_path`'s container extension cannot hold `codec`."""
-    codec = str(encoding_cfg.get("codec", "h264")).lower()
+    codec = normalize_post_process_key(encoding_cfg.get("codec"), "h264")
     allowed = _CODEC_ALLOWED_EXTS.get(codec)
     ext = out_path.suffix.lower()
     if allowed and ext and ext not in allowed:
@@ -240,7 +240,7 @@ def build_bt709_format_filter() -> str:
 
 def build_encoder_args(encoding_cfg: dict[str, Any]) -> list[str]:
     """Constructs FFmpeg video codec, pixel format, BT.709 color tags, quality/CRF, and container flags."""
-    codec = str(encoding_cfg.get("codec", "h264")).lower()
+    codec = normalize_post_process_key(encoding_cfg.get("codec"), "h264")
     use_10bit = bool(encoding_cfg.get("bit_depth_10bit", False))
     bt709_tags = [
         "-colorspace",
@@ -333,7 +333,7 @@ def build_audio_mux_args(
     if audio_mode == "strip_audio" or not has_source_audio:
         return ["-an"]
 
-    codec = str(encoding_cfg.get("codec", "h264")).lower()
+    codec = normalize_post_process_key(encoding_cfg.get("codec"), "h264")
     atempo = build_atempo_chain(speed_factor)
     args = ["-map", f"{audio_input_idx}:a:0?"]
     src_ac = source_audio_codec.lower() if isinstance(source_audio_codec, str) else None
