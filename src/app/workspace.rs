@@ -175,7 +175,7 @@ impl State {
         // switching A -> B -> A retains step->source ID normalization, variation tracking,
         // provenance GC protection, and live work-item badges.
         if self.active_local_job_id.is_none() {
-            self.active_variation_run = None;
+            self.active_variation_runs.clear();
             self.active_local_project_root = None;
             self.active_local_steps.clear();
         }
@@ -3598,6 +3598,7 @@ impl State {
                 }
             }
         }
+        self.work_item_states.retain(|_, st| !st.is_terminal());
         self.work_item_reports.clear();
         self.failed_queue_snapshots.clear();
         if matches!(self.preview, PreviewContent::Report(_)) {

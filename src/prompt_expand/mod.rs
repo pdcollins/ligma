@@ -31,6 +31,9 @@ pub enum ExpansionEvent {
         work_item_id: String,
         message: String,
     },
+    /// Signals that an item finished its Phase 1 prompt expansion work and is returning to
+    /// `Queued` while waiting for Phase 2 diffusion execution.
+    Queued { work_item_id: String },
     Expanded {
         work_item_id: String,
         result: ExpandedPromptResult,
@@ -51,6 +54,9 @@ pub enum VisionDescribeEvent {
         work_item_id: String,
         message: String,
     },
+    /// Signals that an item finished its Phase 0 Vision I2T pass and is returning to
+    /// `Queued` while waiting for Phase 1 / Phase 2 execution.
+    Queued { work_item_id: String },
     Described {
         work_item_id: String,
         input_idx: usize,

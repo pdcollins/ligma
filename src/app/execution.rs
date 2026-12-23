@@ -11,7 +11,7 @@ use crate::queue::{self, PlannedStep, WorkItemRunState};
 use crate::workspace::TreeSelection;
 use crate::{
     ActiveRemoteJob, ActiveVariationRun, AppEvent, GenerateVariationsModalState,
-    PreflightPromptState, PreflightRunTarget, State,
+    PreflightPromptState, PreflightRunTarget, State, WorkItemBadgeTone, WorkItemLiveBadge,
 };
 
 impl State {
@@ -735,65 +735,78 @@ impl State {
         };
     }
 
-    pub(crate) fn build_active_variation_run_from_steps(
+    pub(crate) fn build_active_variation_runs_from_steps(
         steps: &[PlannedStep],
         fallback_base_name: Option<&str>,
-    ) -> Option<ActiveVariationRun> {
-        let mut base_id: Option<String> = None;
-        let mut base_name: Option<String> = fallback_base_name.map(str::to_owned);
-        let mut step_indices = BTreeMap::new();
-        let mut counter = 0usize;
+    ) -> BTreeMap<String, ActiveVariationRun> {
+        let mut runs: BTreeMap<String, ActiveVariationRun> = BTreeMap::new();
         for step in steps {
-            if let Some(var_of) = &step.variation_of {
-                if base_id.is_none() {
-                    base_id = Some(var_of.clone());
+            let Some(var_of) = step.variation_of.as_ref() else {
+                continue;
+            };
+            let entry = runs.entry(var_of.clone()).or_insert_with(|| {
+                let stripped = project::strip_auto_name_suffixes(&step.item.name);
+                let base_name = fallback_base_name
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!stripped.is_empty()).then(|| stripped.to_owned()))
+                    .unwrap_or_else(|| var_of.clone());
+                ActiveVariationRun {
+                    base_work_item_id: var_of.clone(),
+                    base_work_item_name: base_name,
+                    total: 0,
+                    completed: 0,
+                    failed: 0,
+                    step_indices: BTreeMap::new(),
+                    completed_step_ids: BTreeSet::new(),
+                    current_variation: None,
                 }
-                if base_name.is_none() {
-                    let stripped = project::strip_auto_name_suffixes(&step.item.name);
-                    base_name = Some(stripped.to_owned());
-                }
-                counter += 1;
-                step_indices.insert(step.item.id.clone(), counter);
-            }
+            });
+            entry.total += 1;
+            entry.step_indices.insert(step.item.id.clone(), entry.total);
         }
-        let base_work_item_id = base_id?;
-        Some(ActiveVariationRun {
-            base_work_item_id: base_work_item_id.clone(),
-            base_work_item_name: base_name.unwrap_or(base_work_item_id),
-            total: counter,
-            completed: 0,
-            failed: 0,
-            step_indices,
-            completed_step_ids: BTreeSet::new(),
-            current_variation: None,
-        })
+        runs
     }
 
-    pub(crate) fn variation_run_for_runner(
+    pub(crate) fn variation_run_for_step(
         &self,
         runner_id: Option<&str>,
+        step_id: &str,
     ) -> Option<&ActiveVariationRun> {
         if let Some(rid) = runner_id {
             self.active_remote_jobs
                 .iter()
                 .find(|j| j.runner_id == rid)
-                .and_then(|j| j.variation_run.as_ref())
+                .and_then(|j| {
+                    j.variation_runs
+                        .values()
+                        .find(|r| r.step_indices.contains_key(step_id))
+                })
         } else {
-            self.active_variation_run.as_ref()
+            self.active_variation_runs
+                .values()
+                .find(|r| r.step_indices.contains_key(step_id))
         }
     }
 
-    pub(crate) fn variation_run_for_runner_mut(
+    pub(crate) fn variation_run_for_step_mut(
         &mut self,
         runner_id: Option<&str>,
+        step_id: &str,
     ) -> Option<&mut ActiveVariationRun> {
         if let Some(rid) = runner_id {
             self.active_remote_jobs
                 .iter_mut()
                 .find(|j| j.runner_id == rid)
-                .and_then(|j| j.variation_run.as_mut())
+                .and_then(|j| {
+                    j.variation_runs
+                        .values_mut()
+                        .find(|r| r.step_indices.contains_key(step_id))
+                })
         } else {
-            self.active_variation_run.as_mut()
+            self.active_variation_runs
+                .values_mut()
+                .find(|r| r.step_indices.contains_key(step_id))
         }
     }
 
@@ -804,10 +817,7 @@ impl State {
         let active_root = self.active_project.as_ref().map(|h| h.root.as_path());
         if active_root.is_some()
             && self.active_local_project_root.as_deref() == active_root
-            && let Some(run) = self
-                .active_variation_run
-                .as_ref()
-                .filter(|r| r.base_work_item_id == base_work_item_id)
+            && let Some(run) = self.active_variation_runs.get(base_work_item_id)
         {
             return Some(run);
         }
@@ -815,8 +825,390 @@ impl State {
             .iter()
             .rev()
             .filter(|j| active_root.is_none_or(|r| j.project_root.as_path() == r))
-            .filter_map(|j| j.variation_run.as_ref())
-            .find(|r| r.base_work_item_id == base_work_item_id)
+            .filter_map(|j| j.variation_runs.get(base_work_item_id))
+            .next()
+    }
+
+    /// Resolves the canonical source project `WorkItem::id` for a `QueuedJobItemSummary`.
+    pub(crate) fn source_work_item_id_for_queue_item<'a>(
+        &'a self,
+        item: &'a network::QueuedJobItemSummary,
+    ) -> Option<&'a str> {
+        if let Some(src) = item.source_work_item_id.as_deref() {
+            return Some(src);
+        }
+        if let Some(src) = self.active_queue_source_map.get(&item.item_id) {
+            return Some(src.as_str());
+        }
+        if !item.item_id.contains("::dep::") {
+            return Some(item.item_id.as_str());
+        }
+        None
+    }
+
+    /// Collects all active-job `QueuedJobItemSummary` rows belonging to the active project.
+    pub(crate) fn active_project_queue_items(&self) -> Vec<&network::QueuedJobItemSummary> {
+        let Some(handle) = self.active_project.as_ref() else {
+            return Vec::new();
+        };
+        let active_root = handle.root.as_path();
+        let active_name = handle.project.name.as_str();
+        let mut out = Vec::new();
+
+        for job in &self.remote_queue {
+            if !job.phase.is_active() {
+                continue;
+            }
+            let belongs = if let Some(rj) = self
+                .active_remote_jobs
+                .iter()
+                .find(|r| r.runner_id == job.job_id)
+            {
+                rj.project_root.as_path() == active_root
+            } else {
+                job.project_name == active_name
+            };
+            if belongs {
+                out.extend(job.items.iter());
+            }
+        }
+
+        for job in &self.coordinator_queue {
+            if !job.phase.is_active() || job.owner.is_remote() {
+                continue;
+            }
+            let belongs = if self.active_local_job_id.as_deref() == Some(job.job_id.as_str()) {
+                self.active_local_project_root.as_deref() == Some(active_root)
+            } else {
+                job.project_name == active_name
+            };
+            if belongs {
+                out.extend(job.items.iter());
+            }
+        }
+
+        out
+    }
+
+    /// Computes an accurate, per-work-item status badge for the `WORK ITEMS` tree by
+    /// aggregating every snapshot/variation of `work_item_id` across active jobs for the
+    /// active project (with graceful fallback to `work_item_states` once finished).
+    pub(crate) fn work_item_live_badge(&self, work_item_id: &str) -> Option<WorkItemLiveBadge> {
+        let matching: Vec<&network::QueuedJobItemSummary> = self
+            .active_project_queue_items()
+            .into_iter()
+            .filter(|it| self.source_work_item_id_for_queue_item(it) == Some(work_item_id))
+            .collect();
+
+        if !matching.is_empty() {
+            let total = matching.len();
+            let all_variations = matching.iter().all(|it| it.is_variation);
+            let mut running: Option<(u32, u32, &str)> = None;
+            let mut queued = 0usize;
+            let mut completed = 0usize;
+            let mut skipped = 0usize;
+            let mut failed = 0usize;
+            let mut cancelled = 0usize;
+
+            for it in &matching {
+                match &it.state {
+                    WorkItemRunState::Running {
+                        step,
+                        total: st_total,
+                        message,
+                    } => {
+                        if running.is_none() {
+                            running = Some((*step, *st_total, message.as_str()));
+                        } else {
+                            queued += 1;
+                        }
+                    }
+                    WorkItemRunState::Queued | WorkItemRunState::Idle => queued += 1,
+                    WorkItemRunState::Completed => completed += 1,
+                    WorkItemRunState::Skipped => skipped += 1,
+                    WorkItemRunState::Failed { .. } => failed += 1,
+                    WorkItemRunState::Cancelled => cancelled += 1,
+                }
+            }
+            let done = completed + skipped;
+            let finished = done + failed + cancelled;
+
+            if let Some((step, st_total, msg)) = running {
+                let cur = (finished + 1).min(total);
+                let label = if total == 1 {
+                    if st_total > 0 {
+                        format!("{step}/{st_total}")
+                    } else {
+                        "running".to_owned()
+                    }
+                } else if all_variations {
+                    if st_total > 0 {
+                        format!("var {cur}/{total} · {step}/{st_total}")
+                    } else {
+                        format!("var {cur}/{total}")
+                    }
+                } else if st_total > 0 {
+                    format!("run {cur}/{total} · {step}/{st_total}")
+                } else {
+                    format!("run {cur}/{total}")
+                };
+                let step_info = if st_total > 0 {
+                    format!(" ({step}/{st_total})")
+                } else {
+                    String::new()
+                };
+                let tooltip = if total == 1 {
+                    format!("Running: {msg}{step_info}")
+                } else {
+                    let mut parts = vec![format!("Running {cur}/{total}: {msg}{step_info}")];
+                    if done > 0 {
+                        parts.push(format!("{done} done"));
+                    }
+                    if queued > 0 {
+                        parts.push(format!("{queued} queued"));
+                    }
+                    if failed > 0 {
+                        parts.push(format!("{failed} failed"));
+                    }
+                    if cancelled > 0 {
+                        parts.push(format!("{cancelled} cancelled"));
+                    }
+                    parts.join(" · ")
+                };
+                return Some(WorkItemLiveBadge {
+                    label,
+                    tooltip,
+                    tone: WorkItemBadgeTone::Active,
+                    report_key: None,
+                });
+            }
+
+            if queued > 0 {
+                let mut parts = Vec::new();
+                if done > 0 {
+                    parts.push(format!("{done} done"));
+                }
+                parts.push(format!("{queued} queued"));
+                if failed > 0 {
+                    parts.push(format!("{failed} failed"));
+                }
+                if cancelled > 0 {
+                    parts.push(format!("{cancelled} cancelled"));
+                }
+                let tooltip = format!("{total} in active queue: {}", parts.join(" · "));
+                if total == 1 {
+                    return Some(WorkItemLiveBadge {
+                        label: "queued".to_owned(),
+                        tooltip: "Waiting in active queue".to_owned(),
+                        tone: WorkItemBadgeTone::Muted,
+                        report_key: None,
+                    });
+                }
+                if finished == 0 {
+                    let label = if all_variations {
+                        format!("var 0/{total}")
+                    } else {
+                        format!("queued ({total})")
+                    };
+                    return Some(WorkItemLiveBadge {
+                        label,
+                        tooltip,
+                        tone: WorkItemBadgeTone::Muted,
+                        report_key: None,
+                    });
+                }
+                if failed > 0 {
+                    return Some(WorkItemLiveBadge {
+                        label: format!("{done}/{total} · {failed} err"),
+                        tooltip: format!("{tooltip} — click to view failure report"),
+                        tone: WorkItemBadgeTone::Warning,
+                        report_key: self.report_key_for_work_item(work_item_id),
+                    });
+                }
+                return Some(WorkItemLiveBadge {
+                    label: format!("{done}/{total} queued"),
+                    tooltip,
+                    tone: WorkItemBadgeTone::Muted,
+                    report_key: None,
+                });
+            }
+
+            // All items of this work item in active job(s) are terminal.
+            if failed > 0 {
+                let label = if total == 1 {
+                    "failed".to_owned()
+                } else {
+                    format!("{failed}/{total} failed")
+                };
+                let tooltip = if total == 1 {
+                    "Failed — click to open the full error report & logs in the Preview panel"
+                        .to_owned()
+                } else {
+                    format!(
+                        "{failed} of {total} failed ({done} done) — click to open the error report"
+                    )
+                };
+                return Some(WorkItemLiveBadge {
+                    label,
+                    tooltip,
+                    tone: WorkItemBadgeTone::Danger,
+                    report_key: self.report_key_for_work_item(work_item_id),
+                });
+            }
+            if done > 0 {
+                if cancelled > 0 {
+                    return Some(WorkItemLiveBadge {
+                        label: format!("{done}/{total} done"),
+                        tooltip: format!("{done} of {total} completed ({cancelled} cancelled)"),
+                        tone: WorkItemBadgeTone::Warning,
+                        report_key: None,
+                    });
+                }
+                if completed == 0 && skipped == total {
+                    return Some(WorkItemLiveBadge {
+                        label: if total == 1 {
+                            "skipped".to_owned()
+                        } else {
+                            format!("{skipped}/{total} skipped")
+                        },
+                        tooltip: "Skipped (unchanged output already on disk)".to_owned(),
+                        tone: WorkItemBadgeTone::Muted,
+                        report_key: None,
+                    });
+                }
+                return Some(WorkItemLiveBadge {
+                    label: if total == 1 {
+                        "done".to_owned()
+                    } else {
+                        format!("{done}/{total} done")
+                    },
+                    tooltip: if total == 1 {
+                        "Completed".to_owned()
+                    } else {
+                        format!("All {done}/{total} completed")
+                    },
+                    tone: WorkItemBadgeTone::Success,
+                    report_key: None,
+                });
+            }
+            if cancelled > 0 {
+                return Some(WorkItemLiveBadge {
+                    label: "cancelled".to_owned(),
+                    tooltip: "Cancelled".to_owned(),
+                    tone: WorkItemBadgeTone::Warning,
+                    report_key: None,
+                });
+            }
+        }
+
+        // Fallback when no active job items match (completed run, or unit test / scene state).
+        let run_state = self.work_item_states.get(work_item_id)?;
+        let label = if let Some(var_run) = self.active_variation_run_for_base(work_item_id) {
+            match run_state {
+                WorkItemRunState::Running { step, total, .. } => {
+                    let v = var_run
+                        .current_variation
+                        .unwrap_or((var_run.completed + 1).min(var_run.total));
+                    if *total > 0 {
+                        format!("var {v}/{} · {step}/{total}", var_run.total)
+                    } else {
+                        format!("var {v}/{}", var_run.total)
+                    }
+                }
+                WorkItemRunState::Queued => format!("var 0/{}", var_run.total),
+                _ => run_state.short_label(),
+            }
+        } else {
+            run_state.short_label()
+        };
+        if label.is_empty() {
+            return None;
+        }
+        let (tone, tooltip, report_key) = match run_state {
+            WorkItemRunState::Completed => {
+                (WorkItemBadgeTone::Success, "Completed".to_owned(), None)
+            }
+            WorkItemRunState::Skipped => (
+                WorkItemBadgeTone::Muted,
+                "Skipped (unchanged output already on disk)".to_owned(),
+                None,
+            ),
+            WorkItemRunState::Failed { message } => (
+                WorkItemBadgeTone::Danger,
+                if message.is_empty() {
+                    "Failed — click to open the full error report & logs in the Preview panel"
+                        .to_owned()
+                } else {
+                    format!("Failed: {message} — click to open the full error report")
+                },
+                self.report_key_for_work_item(work_item_id),
+            ),
+            WorkItemRunState::Running {
+                step,
+                total,
+                message,
+            } => (
+                WorkItemBadgeTone::Active,
+                if *total > 0 {
+                    format!("Running: {message} ({step}/{total})")
+                } else {
+                    format!("Running: {message}")
+                },
+                None,
+            ),
+            WorkItemRunState::Queued => (
+                WorkItemBadgeTone::Muted,
+                "Waiting in queue".to_owned(),
+                None,
+            ),
+            WorkItemRunState::Cancelled => {
+                (WorkItemBadgeTone::Warning, "Cancelled".to_owned(), None)
+            }
+            WorkItemRunState::Idle => return None,
+        };
+        Some(WorkItemLiveBadge {
+            label,
+            tooltip,
+            tone,
+            report_key,
+        })
+    }
+
+    /// Recomputes `work_item_states[source_id]` from all currently active jobs for the active
+    /// project using strict priority: `Running` > `Queued` > `Failed` > `Completed`/`Skipped` > `Cancelled`.
+    /// Returns `true` if `source_id` still has at least one item in an active job.
+    pub(crate) fn sync_work_item_state_from_active_jobs(&mut self, source_id: &str) -> bool {
+        let mut best: Option<WorkItemRunState> = None;
+        let rank = |st: &WorkItemRunState| -> u8 {
+            match st {
+                WorkItemRunState::Running { .. } => 6,
+                WorkItemRunState::Queued => 5,
+                WorkItemRunState::Failed { .. } => 4,
+                WorkItemRunState::Completed => 3,
+                WorkItemRunState::Skipped => 2,
+                WorkItemRunState::Cancelled => 1,
+                WorkItemRunState::Idle => 0,
+            }
+        };
+        let mut found_any = false;
+        for it in self.active_project_queue_items() {
+            if self.source_work_item_id_for_queue_item(it) == Some(source_id) {
+                found_any = true;
+                let replace = best.as_ref().is_none_or(|cur| rank(&it.state) > rank(cur));
+                if replace {
+                    best = Some(it.state.clone());
+                }
+            }
+        }
+        if let Some(st) = best
+            && self
+                .active_project
+                .as_ref()
+                .is_some_and(|h| h.project.work_items.iter().any(|w| w.id == source_id))
+        {
+            self.work_item_states.insert(source_id.to_owned(), st);
+        }
+        found_any
     }
 
     pub(crate) fn collect_inflight_provenance_blobs_for(
@@ -944,13 +1336,22 @@ impl State {
                             WorkItemRunState::Queued
                         }
                     });
-                // Prefer an active Running state over Queued/Completed when multiple snapshots share a source work item.
-                let overwrite = match self.work_item_states.get(&source_id) {
-                    None => true,
-                    Some(WorkItemRunState::Running { .. }) => false,
-                    Some(_) => !matches!(restored_state, WorkItemRunState::Idle),
+                let rank = |st: &WorkItemRunState| -> u8 {
+                    match st {
+                        WorkItemRunState::Running { .. } => 6,
+                        WorkItemRunState::Queued => 5,
+                        WorkItemRunState::Failed { .. } => 4,
+                        WorkItemRunState::Completed => 3,
+                        WorkItemRunState::Skipped => 2,
+                        WorkItemRunState::Cancelled => 1,
+                        WorkItemRunState::Idle => 0,
+                    }
                 };
-                if overwrite {
+                let overwrite = self
+                    .work_item_states
+                    .get(&source_id)
+                    .is_none_or(|cur| rank(&restored_state) > rank(cur));
+                if overwrite && !matches!(restored_state, WorkItemRunState::Idle) {
                     self.work_item_states.insert(source_id, restored_state);
                 }
             }
@@ -982,12 +1383,22 @@ impl State {
                     .and_then(|q| q.items.iter().find(|it| it.item_id == step.item.id))
                     .map(|it| it.state.clone())
                     .unwrap_or(WorkItemRunState::Queued);
-                let overwrite = match self.work_item_states.get(&source_id) {
-                    None => true,
-                    Some(WorkItemRunState::Running { .. }) => false,
-                    Some(_) => !matches!(restored_state, WorkItemRunState::Idle),
+                let rank = |st: &WorkItemRunState| -> u8 {
+                    match st {
+                        WorkItemRunState::Running { .. } => 6,
+                        WorkItemRunState::Queued => 5,
+                        WorkItemRunState::Failed { .. } => 4,
+                        WorkItemRunState::Completed => 3,
+                        WorkItemRunState::Skipped => 2,
+                        WorkItemRunState::Cancelled => 1,
+                        WorkItemRunState::Idle => 0,
+                    }
                 };
-                if overwrite {
+                let overwrite = self
+                    .work_item_states
+                    .get(&source_id)
+                    .is_none_or(|cur| rank(&restored_state) > rank(cur));
+                if overwrite && !matches!(restored_state, WorkItemRunState::Idle) {
                     self.work_item_states.insert(source_id, restored_state);
                 }
             }
@@ -1735,14 +2146,19 @@ impl State {
                 .unwrap_or_else(|| step.item.id.clone());
             self.active_queue_source_map
                 .insert(step.item.id.clone(), source_id.clone());
-            self.work_item_states
-                .insert(source_id.clone(), WorkItemRunState::Queued);
+            if !matches!(
+                self.work_item_states.get(&source_id),
+                Some(WorkItemRunState::Running { .. })
+            ) {
+                self.work_item_states
+                    .insert(source_id.clone(), WorkItemRunState::Queued);
+            }
             self.work_item_reports.remove(&source_id);
         }
 
         let updated_handle = self.active_project.clone().unwrap_or(handle);
-        let active_variation = Self::build_active_variation_run_from_steps(&steps, None);
-        self.execute_planned_steps(updated_handle, steps, active_variation);
+        let active_variations = Self::build_active_variation_runs_from_steps(&steps, None);
+        self.execute_planned_steps(updated_handle, steps, active_variations);
     }
 
     pub(crate) fn execute_planned_queue(&mut self, target_ids: Vec<String>) {
@@ -1785,19 +2201,25 @@ impl State {
                 .insert(step.item.id.clone(), WorkItemRunState::Queued);
             self.work_item_reports.remove(&step.item.id);
         }
-        self.execute_planned_steps(handle, steps, None);
+        self.execute_planned_steps(handle, steps, BTreeMap::new());
     }
 
     fn execute_planned_steps(
         &mut self,
         handle: ProjectHandle,
         mut steps: Vec<PlannedStep>,
-        active_variation: Option<ActiveVariationRun>,
+        active_variations: BTreeMap<String, ActiveVariationRun>,
     ) {
         project::freeze_step_static_inputs_to_provenance(&handle.root, &mut steps);
-        let variation_summary = active_variation
-            .as_ref()
-            .map(|v| (v.total, v.base_work_item_name.clone()));
+        let variation_summary =
+            if active_variations.len() == 1 && steps.iter().all(|s| s.variation_of.is_some()) {
+                active_variations
+                    .values()
+                    .next()
+                    .map(|v| (v.total, v.base_work_item_name.clone()))
+            } else {
+                None
+            };
 
         let remote_target = self.selected_remote_server().map(|(srv, _)| srv.clone());
 
@@ -1814,7 +2236,7 @@ impl State {
                 step_ids,
                 completed_step_ids: BTreeSet::new(),
                 steps: steps.clone(),
-                variation_run: active_variation,
+                variation_runs: active_variations,
             });
             self.queue_running = true;
             self.queue_cancel = Some(cancel.clone());
@@ -1890,7 +2312,7 @@ impl State {
 
         // Local execution goes through the shared `JobCoordinator` so local and incoming
         // remote LAN client jobs never contend on the GPU and both appear in the Visual Queue.
-        self.active_variation_run = active_variation;
+        self.active_variation_runs = active_variations;
         self.active_local_project_root = Some(handle.root.clone());
         self.active_local_steps = steps.clone();
         self.sync_node_snapshot();
@@ -2012,9 +2434,9 @@ impl State {
                 }
             }
 
-            let mut variation_run =
-                Self::build_active_variation_run_from_steps(&pending.steps, None);
-            if let Some(run) = variation_run.as_mut() {
+            let mut variation_runs =
+                Self::build_active_variation_runs_from_steps(&pending.steps, None);
+            for run in variation_runs.values_mut() {
                 for done_id in &completed_step_ids {
                     if run.step_indices.contains_key(done_id)
                         && run.completed_step_ids.insert(done_id.clone())
@@ -2034,7 +2456,7 @@ impl State {
                 step_ids,
                 completed_step_ids: completed_step_ids.clone(),
                 steps: pending.steps.clone(),
-                variation_run,
+                variation_runs,
             });
             self.queue_running = true;
             self.queue_cancel = Some(cancel.clone());
@@ -2297,7 +2719,7 @@ impl State {
                 self.active_local_job_id = None;
                 self.active_local_project_root = None;
                 self.active_local_steps.clear();
-                self.active_variation_run = None;
+                self.active_variation_runs.clear();
                 self.active_remote_jobs.clear();
                 self.active_queue_source_map.clear();
                 self.active_queue_snapshots.clear();
@@ -2333,7 +2755,7 @@ impl State {
             if self.active_local_job_id.is_none() {
                 self.active_local_project_root = None;
                 self.active_local_steps.clear();
-                self.active_variation_run = None;
+                self.active_variation_runs.clear();
             }
             if !self.queue_running {
                 self.active_queue_source_map.clear();

@@ -11,12 +11,11 @@ use super::{InlineRenameKeys, InlineRenameLabels, InlineRenameStyle, inline_rena
 use crate::hf::cache::{self, ModelCategory};
 use crate::models::model_option_tooltip;
 use crate::project::{self, ModelAdapter, WorkInput, WorkItem, WorkItemKind};
-use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{compact_button, tip, tree_row_owned};
 use crate::workspace::{TreeNavNode, TreeSelection};
 use crate::{
     ActiveRenameTarget, ContextMenuState, ContextMenuTarget, DragHoverTarget, LigmaDragItem,
-    MenuTab, RenameOutputSource, State,
+    MenuTab, RenameOutputSource, State, WorkItemBadgeTone,
 };
 
 pub(super) fn render_work_items_section(
@@ -235,6 +234,7 @@ pub(super) fn render_work_items_section(
             );
         } else {
             let danger = tok::accent(2, s.config.dark_mode);
+            let warn_color = tok::accent(3, s.config.dark_mode);
             let ok_color = tok::accent(4, s.config.dark_mode);
 
             for (idx, item) in handle.project.work_items.iter().enumerate() {
@@ -243,46 +243,13 @@ pub(super) fn render_work_items_section(
                     &s.active_rename,
                     Some(ActiveRenameTarget::WorkItem(rid)) if rid == &item.id
                 );
-                let run_state = s.work_item_states.get(&item.id);
-                let report_key = s.report_key_for_work_item(&item.id);
-                let has_report = report_key.is_some();
+                let live_badge = s.work_item_live_badge(&item.id);
                 let pending_q_count = handle.project.queued_count_for_work_item(&item.id);
-                let status_tag = if let Some(var_run) = s.active_variation_run_for_base(&item.id) {
-                    match run_state {
-                        Some(WorkItemRunState::Running { step, total, .. }) => {
-                            let v = var_run
-                                .current_variation
-                                .unwrap_or((var_run.completed + 1).min(var_run.total));
-                            if *total > 0 {
-                                format!("var {v}/{} · {step}/{total}", var_run.total)
-                            } else {
-                                format!("var {v}/{}", var_run.total)
-                            }
-                        }
-                        Some(WorkItemRunState::Queued) => {
-                            format!("var 0/{}", var_run.total)
-                        }
-                        _ => run_state
-                            .map(WorkItemRunState::short_label)
-                            .unwrap_or_default(),
-                    }
-                } else {
-                    run_state
-                        .map(WorkItemRunState::short_label)
-                        .unwrap_or_default()
-                };
-                let status_color = match run_state {
-                    Some(WorkItemRunState::Completed) => ok_color,
-                    Some(WorkItemRunState::Failed { .. }) => danger,
-                    Some(WorkItemRunState::Running { .. }) => accent,
-                    _ => t.text_secondary,
-                };
 
                 let item_id_toggle = item.id.clone();
                 let item_id_select = item.id.clone();
                 let item_id_rename = item.id.clone();
                 let item_id_ctx = item.id.clone();
-                let item_id_report = report_key.unwrap_or_else(|| item.id.clone());
                 let item_id_drop_in = item.id.clone();
                 let item_id_drop_os = item.id.clone();
                 let drop_target = DragHoverTarget::WorkItem(item.id.clone());
@@ -470,32 +437,46 @@ pub(super) fn render_work_items_section(
                     .child(name_widget);
 
                 let mut actions = row().items_center().gap(4.0);
-                if !status_tag.is_empty() {
-                    if has_report {
+                if let Some(badge) = live_badge {
+                    let status_color = match badge.tone {
+                        WorkItemBadgeTone::Active => accent,
+                        WorkItemBadgeTone::Muted => t.text_secondary,
+                        WorkItemBadgeTone::Success => ok_color,
+                        WorkItemBadgeTone::Warning => warn_color,
+                        WorkItemBadgeTone::Danger => danger,
+                    };
+                    if let Some(report_id) = badge.report_key {
+                        let pill_col = if badge.tone == WorkItemBadgeTone::Warning {
+                            warn_color
+                        } else {
+                            danger
+                        };
                         actions = actions.child(tip(
-                        el().key(format!("wi-failed-badge-{idx}"))
-                            .role("button")
-                            .label(format!("View error report for {}", item.name))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .px(5.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .fill(danger.alpha(0.18))
-                            .hover_fill(danger.alpha(0.32))
-                            .on_press(move |s: &mut State| {
-                                s.show_work_item_report(&item_id_report);
-                            })
-                            .child(text(status_tag).font(type_::MONO_CAPTION).color(danger)),
-                        tips,
-                        "Failed — click to open the full error report & logs in the Preview panel",
-                    ));
+                            el().key(format!("wi-failed-badge-{idx}"))
+                                .role("button")
+                                .label(format!("View error report for {}", item.name))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(pill_col.alpha(0.18))
+                                .hover_fill(pill_col.alpha(0.32))
+                                .on_press(move |s: &mut State| {
+                                    s.show_work_item_report(&report_id);
+                                })
+                                .child(text(badge.label).font(type_::MONO_CAPTION).color(pill_col)),
+                            tips,
+                            badge.tooltip,
+                        ));
                     } else {
-                        actions = actions.child(
-                            text(status_tag)
+                        actions = actions.child(tip(
+                            text(badge.label)
                                 .font(type_::MONO_CAPTION)
                                 .color(status_color),
-                        );
+                            tips,
+                            badge.tooltip,
+                        ));
                     }
                 }
 

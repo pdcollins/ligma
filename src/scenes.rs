@@ -1164,6 +1164,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 items: vec![
                     network::QueuedJobItemSummary {
                         item_id: "loc-1".to_owned(),
+                        source_work_item_id: None,
+                        is_variation: false,
                         name: "Studio Backdrop".to_owned(),
                         kind_badge: "IMG".to_owned(),
                         subtitle: "FLUX.2-klein-9b-kv · seed 42 · 1024×1024".to_owned(),
@@ -1175,6 +1177,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                     },
                     network::QueuedJobItemSummary {
                         item_id: "loc-2".to_owned(),
+                        source_work_item_id: None,
+                        is_variation: false,
                         name: "Hero Turnaround".to_owned(),
                         kind_badge: "VID".to_owned(),
                         subtitle: "Wan2.2-TI2V-5B · seed 99 · 81f".to_owned(),
@@ -1204,6 +1208,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 items: vec![
                     network::QueuedJobItemSummary {
                         item_id: "rem-1".to_owned(),
+                        source_work_item_id: None,
+                        is_variation: false,
                         name: "Sleeping Orange Cat".to_owned(),
                         kind_badge: "IMG".to_owned(),
                         subtitle: "FLUX.2-klein-9b-kv · seed 42 · 1024×1024".to_owned(),
@@ -1215,6 +1221,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                     },
                     network::QueuedJobItemSummary {
                         item_id: "rem-2".to_owned(),
+                        source_work_item_id: None,
+                        is_variation: false,
                         name: "Warm Firelight Clip".to_owned(),
                         kind_badge: "VID".to_owned(),
                         subtitle: "Wan2.2-TI2V-5B · seed 77 · 81f · +audio".to_owned(),
@@ -1230,6 +1238,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                     },
                     network::QueuedJobItemSummary {
                         item_id: "rem-3".to_owned(),
+                        source_work_item_id: None,
+                        is_variation: false,
                         name: "Hearth Ambience".to_owned(),
                         kind_badge: "AUD".to_owned(),
                         subtitle: "stable-audio-open-1.0 · seed 7 · 10.0s".to_owned(),

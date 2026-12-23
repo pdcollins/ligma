@@ -719,8 +719,25 @@ pub(crate) struct ActiveRemoteJob {
     pub(crate) completed_step_ids: BTreeSet<String>,
     /// Frozen planned steps sent to the server (protects `.provenance/` inputs from GC until done).
     pub(crate) steps: Vec<crate::queue::PlannedStep>,
-    /// Per-job variation tracker when this remote job is an ephemeral seed-variation batch.
-    pub(crate) variation_run: Option<ActiveVariationRun>,
+    /// Per-base-work-item variation trackers when this remote job contains seed variations.
+    pub(crate) variation_runs: BTreeMap<String, ActiveVariationRun>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkItemBadgeTone {
+    Active,
+    Muted,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkItemLiveBadge {
+    pub(crate) label: String,
+    pub(crate) tooltip: String,
+    pub(crate) tone: WorkItemBadgeTone,
+    pub(crate) report_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -855,7 +872,7 @@ pub(crate) struct State {
     pub(crate) kb_search: TextEdit,
     pub(crate) queue_running: bool,
     pub(crate) queue_cancel: Option<Arc<AtomicBool>>,
-    pub(crate) active_variation_run: Option<ActiveVariationRun>,
+    pub(crate) active_variation_runs: BTreeMap<String, ActiveVariationRun>,
     /// Maps active execution step IDs (`QueuedWorkItem::id` or `::dep::`) back to their
     /// original project `WorkItem::id` for output history attribution and tree status badges.
     pub(crate) active_queue_source_map: BTreeMap<String, String>,
@@ -1054,7 +1071,7 @@ impl Default for State {
             kb_search: TextEdit::default(),
             queue_running: false,
             queue_cancel: None,
-            active_variation_run: None,
+            active_variation_runs: BTreeMap::new(),
             active_queue_source_map: BTreeMap::new(),
             active_queue_snapshots: BTreeMap::new(),
             failed_queue_snapshots: BTreeMap::new(),

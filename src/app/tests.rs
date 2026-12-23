@@ -1560,6 +1560,8 @@ fn client_remote_queue_card_and_fixed_width_resource_meters_work() {
         active_total: 30,
         items: vec![network::QueuedJobItemSummary {
             item_id: "vid-1".to_owned(),
+            source_work_item_id: Some("vid-1".to_owned()),
+            is_variation: false,
             name: "Wan 2.2 Video".to_owned(),
             kind_badge: "VID".to_owned(),
             subtitle: "Wan2.2-TI2V-5B · seed 42".to_owned(),
@@ -2213,6 +2215,8 @@ fn work_item_progress_resets_step_counters_on_status_transition() {
         active_total: 30,
         items: vec![network::QueuedJobItemSummary {
             item_id: wi_id.clone(),
+            source_work_item_id: Some(wi_id.clone()),
+            is_variation: false,
             name: "Video 1".to_owned(),
             kind_badge: "VID".to_owned(),
             subtitle: "Wan2.2-TI2V-5B · seed 42".to_owned(),
@@ -3600,8 +3604,8 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
     );
     let active_run = rt
         .state
-        .active_variation_run
-        .as_ref()
+        .active_variation_runs
+        .get("wi-hero")
         .expect("ActiveVariationRun should be tracked");
     assert_eq!(active_run.base_work_item_id, "wi-hero");
     assert_eq!(active_run.total, 3);
@@ -3638,8 +3642,8 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
             rt.frame(0.016);
             assert_eq!(
                 rt.state
-                    .active_variation_run
-                    .as_ref()
+                    .active_variation_runs
+                    .get("wi-hero")
                     .and_then(|r| r.current_variation),
                 Some(2)
             );
@@ -3667,7 +3671,7 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
     });
 
     assert!(!rt.state.queue_running);
-    assert!(rt.state.active_variation_run.is_none());
+    assert!(rt.state.active_variation_runs.is_empty());
     let history = &rt
         .state
         .active_project
@@ -3713,7 +3717,10 @@ fn generate_variations_context_menu_modal_validation_and_restore_flow() {
     rt.state.submit_variations_modal();
     assert!(rt.state.queue_running);
     assert_eq!(
-        rt.state.active_variation_run.as_ref().map(|r| r.total),
+        rt.state
+            .active_variation_runs
+            .get("wi-hero")
+            .map(|r| r.total),
         Some(2)
     );
 
@@ -5339,7 +5346,11 @@ fn lan_variations_survive_parent_deletion_and_concurrent_pipelining() {
     let var_runner_id = state.active_remote_jobs[0].runner_id.clone();
     let var_steps = state.active_remote_jobs[0].steps.clone();
     assert_eq!(var_steps.len(), 3);
-    assert!(state.active_remote_jobs[0].variation_run.is_some());
+    assert!(
+        state.active_remote_jobs[0]
+            .variation_runs
+            .contains_key("img-1")
+    );
 
     // 2. IMMEDIATELY delete img-1 on the client (which runs provenance GC!).
     //    The `.provenance/` blob MUST remain intact because remote job #1 pins it!
@@ -5364,7 +5375,11 @@ fn lan_variations_survive_parent_deletion_and_concurrent_pipelining() {
     state.enqueue_work_item(0);
     assert_eq!(state.active_remote_jobs.len(), 2);
     let other_runner_id = state.active_remote_jobs[1].runner_id.clone();
-    assert!(state.active_remote_jobs[0].variation_run.is_some());
+    assert!(
+        state.active_remote_jobs[0]
+            .variation_runs
+            .contains_key("img-1")
+    );
 
     // 4. Second job finishes first -> must NOT steal or clear variation job #1's tracking!
     state.apply_event(AppEvent::RemoteQueueEvent {
@@ -5376,7 +5391,11 @@ fn lan_variations_survive_parent_deletion_and_concurrent_pipelining() {
         },
     });
     assert_eq!(state.active_remote_jobs.len(), 1);
-    assert!(state.active_remote_jobs[0].variation_run.is_some());
+    assert!(
+        state.active_remote_jobs[0]
+            .variation_runs
+            .contains_key("img-1")
+    );
 
     // 5. All 3 variations stream back from server -> recorded with canonical `img-1` ID,
     //    no phantom `work_item_states` for deleted `img-1`, and full provenance preserved!
@@ -6363,16 +6382,19 @@ fn duplicate_audio_preserves_wav_and_variations_restore_never_stacks_seed_suffix
     state
         .active_queue_source_map
         .insert(queued_vars[0].id.clone(), "img-hero".to_owned());
-    state.active_variation_run = Some(crate::ActiveVariationRun {
-        base_work_item_id: "img-hero".to_owned(),
-        base_work_item_name: "Hero Portrait".to_owned(),
-        total: 2,
-        completed: 0,
-        failed: 0,
-        step_indices: BTreeMap::from([(queued_vars[0].id.clone(), 1)]),
-        completed_step_ids: std::collections::BTreeSet::new(),
-        current_variation: Some(1),
-    });
+    state.active_variation_runs.insert(
+        "img-hero".to_owned(),
+        crate::ActiveVariationRun {
+            base_work_item_id: "img-hero".to_owned(),
+            base_work_item_name: "Hero Portrait".to_owned(),
+            total: 2,
+            completed: 0,
+            failed: 0,
+            step_indices: BTreeMap::from([(queued_vars[0].id.clone(), 1)]),
+            completed_step_ids: std::collections::BTreeSet::new(),
+            current_variation: Some(1),
+        },
+    );
     state.apply_event(AppEvent::QueueEvent {
         project_root: dir.clone(),
         event: crate::worker::QueueRunEvent::ItemDone {
@@ -7020,16 +7042,19 @@ fn project_switch_preserves_local_queue_and_persists_background_item_done() {
     state
         .active_queue_source_map
         .insert(var_step_2.clone(), "img-1".to_owned());
-    state.active_variation_run = Some(crate::ActiveVariationRun {
-        base_work_item_id: "img-1".to_owned(),
-        base_work_item_name: "Sunset Shot".to_owned(),
-        total: 2,
-        completed: 0,
-        failed: 0,
-        step_indices: BTreeMap::from([(var_step_1.clone(), 1), (var_step_2.clone(), 2)]),
-        completed_step_ids: BTreeSet::new(),
-        current_variation: Some(1),
-    });
+    state.active_variation_runs.insert(
+        "img-1".to_owned(),
+        crate::ActiveVariationRun {
+            base_work_item_id: "img-1".to_owned(),
+            base_work_item_name: "Sunset Shot".to_owned(),
+            total: 2,
+            completed: 0,
+            failed: 0,
+            step_indices: BTreeMap::from([(var_step_1.clone(), 1), (var_step_2.clone(), 2)]),
+            completed_step_ids: BTreeSet::new(),
+            current_variation: Some(1),
+        },
+    );
 
     // Switch to Project B while Project A's local queue is running!
     state.activate_project(handle_b.clone(), "Opened");
@@ -7037,7 +7062,7 @@ fn project_switch_preserves_local_queue_and_persists_background_item_done() {
         state.active_variation_run_for_base("img-1").is_none(),
         "Project A's variation run must NOT bleed onto Project B's work item with the same ID"
     );
-    assert!(state.active_variation_run.is_some());
+    assert!(!state.active_variation_runs.is_empty());
     assert_eq!(
         state.active_local_project_root.as_deref(),
         Some(dir_a.as_path())
@@ -7079,7 +7104,10 @@ fn project_switch_preserves_local_queue_and_persists_background_item_done() {
             .is_empty(),
         "Project B must stay completely untouched by Project A's background ItemDone"
     );
-    assert_eq!(state.active_variation_run.as_ref().unwrap().completed, 1);
+    assert_eq!(
+        state.active_variation_runs.get("img-1").unwrap().completed,
+        1
+    );
 
     // Switching back to Project A loads the persisted OutputRecord with clean display name & canonical ID!
     let reloaded_a = Project::load(&dir_a).unwrap();
@@ -7453,6 +7481,8 @@ fn working_queue_renders_kill_item_and_waiting_item_cancel_controls_for_active_b
             items: vec![
                 crate::network::QueuedJobItemSummary {
                     item_id: "vid-1".to_owned(),
+                    source_work_item_id: Some("vid-1".to_owned()),
+                    is_variation: false,
                     name: "Wan Clip 1".to_owned(),
                     kind_badge: "VID".to_owned(),
                     subtitle: "Wan2.2-I2V-A14B-GGUF".to_owned(),
@@ -7468,6 +7498,8 @@ fn working_queue_renders_kill_item_and_waiting_item_cancel_controls_for_active_b
                 },
                 crate::network::QueuedJobItemSummary {
                     item_id: "vid-2".to_owned(),
+                    source_work_item_id: Some("vid-2".to_owned()),
+                    is_variation: false,
                     name: "Wan Clip 2".to_owned(),
                     kind_badge: "VID".to_owned(),
                     subtitle: "Wan2.2-I2V-A14B-GGUF".to_owned(),
@@ -7496,4 +7528,332 @@ fn working_queue_renders_kill_item_and_waiting_item_cancel_controls_for_active_b
         rt.find("queue-submitted-item-cancel-0").is_some(),
         "Waiting item cancel button must render for queued items inside an active batch"
     );
+}
+
+#[test]
+fn multi_item_base_plus_variations_40_batch_reports_consistent_single_active_and_per_item_progress()
+{
+    use crate::RemoteServerState;
+    use crate::network::{JobPhase, ServerInfo};
+    use crate::queue::WorkItemRunState;
+    use crate::worker::QueueRunEvent;
+
+    let dir =
+        std::env::temp_dir().join(format!("ligma-40-batch-state-audit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut handle = Project::create(&dir, "40 Batch Audit").unwrap();
+
+    // 4 work items matching the real-world scenario: 4 items x (1 base + 9 variations) = 40.
+    let names = ["Image 1", "Image 1 (copy)", "Image 2", "Image 2 (copy)"];
+    let ids = ["img-1", "img-1-copy", "img-2", "img-2-copy"];
+    for (id, name) in ids.iter().zip(names.iter()) {
+        let mut wi = WorkItem::new_image(*id, *name);
+        wi.adapter = ModelAdapter::Mock;
+        wi.model_id = "mock/flux2".to_owned();
+        wi.expand_prompt = true;
+        wi.output_path = format!("outputs/{id}.png");
+        handle.project.work_items.push(wi);
+    }
+
+    let srv = crate::config::RememberedServer {
+        id: "srv-studio".to_owned(),
+        name: "studio-rtx".to_owned(),
+        host: "192.168.1.99".to_owned(),
+        port: 47820,
+        last_gpu_summary: "RTX 4090".to_owned(),
+        auth_token: None,
+    };
+    handle.project.system.execution_server_id = Some(srv.id.clone());
+
+    let mut init = State::default();
+    init.config.remembered_servers.push(srv.clone());
+    init.remote_server_states.insert(
+        srv.id.clone(),
+        RemoteServerState::Connected(Box::new(ServerInfo {
+            server_id: srv.id.clone(),
+            server_name: srv.name.clone(),
+            hostname: "studio-rtx".to_owned(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            port: srv.port,
+            hardware: HardwareProfile::default(),
+            deps: DependencyReport {
+                checked: true,
+                venv_exists: true,
+                python_bin_used: "python3".to_owned(),
+                items: Vec::new(),
+            },
+            cached_models: Vec::new(),
+            queue: Vec::new(),
+        })),
+    );
+    init.apply_event(AppEvent::ProjectOpened(Ok(handle)));
+
+    // Enqueue 1 base + 9 variations for each of the 4 work items (40 total).
+    for (idx, id) in ids.iter().enumerate() {
+        init.enqueue_work_item(idx);
+        init.enqueue_variations((*id).to_owned(), 9);
+    }
+    assert_eq!(
+        init.active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        40
+    );
+
+    // Submit the entire 40-item batch to the LAN server.
+    init.spawn_run_queue();
+    assert_eq!(init.remote_queue.len(), 1);
+    assert_eq!(init.remote_queue[0].items.len(), 40);
+    let runner_id = init.remote_queue[0].job_id.clone();
+
+    // Every base work item must have its OWN 9-variation tracker (NEVER a single 36-var tracker!).
+    assert_eq!(init.active_remote_jobs[0].variation_runs.len(), 4);
+    for id in ids {
+        let vr = init.active_remote_jobs[0]
+            .variation_runs
+            .get(id)
+            .expect("each work item gets its own ActiveVariationRun");
+        assert_eq!(vr.total, 9);
+        assert_eq!(vr.base_work_item_id, id);
+    }
+
+    // Group step IDs by source work item (10 each: index 0 = base, 1..10 = variations).
+    let steps_for = |src: &str, st: &State| -> Vec<String> {
+        st.remote_queue[0]
+            .items
+            .iter()
+            .filter(|it| it.source_work_item_id.as_deref() == Some(src))
+            .map(|it| it.item_id.clone())
+            .collect()
+    };
+    let s1 = steps_for("img-1", &init);
+    let s1c = steps_for("img-1-copy", &init);
+    let s2 = steps_for("img-2", &init);
+    let s2c = steps_for("img-2-copy", &init);
+    assert_eq!((s1.len(), s1c.len(), s2.len(), s2c.len()), (10, 10, 10, 10));
+
+    // Simulate Phase 1 prompt expansion across multiple items:
+    // ItemStatus -> ItemPromptExpanded -> ItemQueued must NEVER leave >1 item Running!
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: runner_id.clone(),
+        event: QueueRunEvent::BatchQueued {
+            message: "Queued on studio-rtx".to_owned(),
+        },
+    });
+    for step_id in [&s2[0], &s2c[0], &s1[0], &s1c[0]] {
+        init.apply_event(AppEvent::RemoteQueueEvent {
+            project_root: dir.clone(),
+            runner_id: runner_id.clone(),
+            event: QueueRunEvent::ItemStatus {
+                work_item_id: step_id.clone(),
+                message: "Expanding prompt with local LLM...".to_owned(),
+            },
+        });
+        assert_eq!(
+            init.remote_queue[0]
+                .items
+                .iter()
+                .filter(|i| matches!(i.state, WorkItemRunState::Running { .. }))
+                .count(),
+            1,
+            "at most 1 item may be Running during prompt expansion"
+        );
+        init.apply_event(AppEvent::RemoteQueueEvent {
+            project_root: dir.clone(),
+            runner_id: runner_id.clone(),
+            event: QueueRunEvent::ItemPromptExpanded {
+                work_item_id: step_id.clone(),
+                expanded_prompt: "Expanded test prompt".to_owned(),
+                expanded_negative_prompt: None,
+            },
+        });
+        init.apply_event(AppEvent::RemoteQueueEvent {
+            project_root: dir.clone(),
+            runner_id: runner_id.clone(),
+            event: QueueRunEvent::ItemQueued {
+                work_item_id: step_id.clone(),
+            },
+        });
+    }
+    assert_eq!(
+        init.remote_queue[0]
+            .items
+            .iter()
+            .filter(|i| matches!(i.state, WorkItemRunState::Running { .. }))
+            .count(),
+        0,
+        "after Phase 1 returns items to Queued, zero items should remain stuck in Running"
+    );
+
+    // Phase 2: complete Image 1's base snapshot (1 of 10), then start Image 1's var 1/9.
+    let base1_item = init.active_project.as_ref().unwrap().project.work_items[0].clone();
+    std::fs::write(dir.join("outputs/img-1.png"), b"PNG").unwrap();
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: runner_id.clone(),
+        event: QueueRunEvent::ItemDone {
+            work_item_id: s1[0].clone(),
+            output_path: "outputs/img-1.png".to_owned(),
+            size_bytes: 3,
+            skipped: false,
+            elapsed_ms: 1500,
+            produced_item: Box::new(base1_item.clone()),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+    // Image 1 still has 9 variations queued -> MUST NOT say "done"!
+    let b1_after_base = init.work_item_live_badge("img-1").unwrap();
+    assert_eq!(b1_after_base.label, "1/10 queued");
+    assert_ne!(b1_after_base.tone, crate::WorkItemBadgeTone::Success);
+
+    // Now start Image 1's variation #1 at step 2/4.
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: runner_id.clone(),
+        event: QueueRunEvent::ItemProgress {
+            work_item_id: s1[1].clone(),
+            step: 2,
+            total: 4,
+            message: "Denoising".to_owned(),
+        },
+    });
+    assert_eq!(
+        init.work_item_live_badge("img-1").unwrap().label,
+        "run 2/10 · 2/4"
+    );
+    assert_eq!(
+        init.work_item_live_badge("img-1-copy").unwrap().label,
+        "queued (10)"
+    );
+    assert_eq!(
+        init.work_item_live_badge("img-2").unwrap().label,
+        "queued (10)"
+    );
+    assert_eq!(
+        init.work_item_live_badge("img-2-copy").unwrap().label,
+        "queued (10)"
+    );
+
+    // Complete all remaining 9 variations of Image 1, fail 1 item of Image 2 (copy), cancel 1 item.
+    for (k, step_id) in s1[1..].iter().enumerate() {
+        let out_rel = format!("outputs/img-1-v{k}.png");
+        std::fs::write(dir.join(&out_rel), b"PNG").unwrap();
+        let mut prod = base1_item.clone();
+        prod.id = step_id.clone();
+        prod.output_path = out_rel.clone();
+        init.apply_event(AppEvent::RemoteQueueEvent {
+            project_root: dir.clone(),
+            runner_id: runner_id.clone(),
+            event: QueueRunEvent::ItemDone {
+                work_item_id: step_id.clone(),
+                output_path: out_rel,
+                size_bytes: 3,
+                skipped: false,
+                elapsed_ms: 1200,
+                produced_item: Box::new(prod),
+                upstream_items: Vec::new(),
+                provenance_blobs: Vec::new(),
+            },
+        });
+    }
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: runner_id.clone(),
+        event: QueueRunEvent::ItemFailed {
+            work_item_id: s2c[1].clone(),
+            message: "Simulated OOM".to_owned(),
+            report: crate::workspace::ExecutionReport {
+                work_item_id: s2c[1].clone(),
+                work_item_name: "Image 2 (copy)".to_owned(),
+                stage: "Worker".to_owned(),
+                summary: "Simulated OOM".to_owned(),
+                details: "OOM details".to_owned(),
+                exit_code: Some(1),
+            },
+        },
+    });
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: runner_id.clone(),
+        event: QueueRunEvent::ItemCancelled {
+            work_item_id: s2c[2].clone(),
+            message: "Killed by user".to_owned(),
+        },
+    });
+    init.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id: runner_id.clone(),
+        event: QueueRunEvent::ItemStatus {
+            work_item_id: s2[0].clone(),
+            message: "Loading pipeline components: 40% (2/5)".to_owned(),
+        },
+    });
+
+    // Verify per-work-item badges:
+    assert_eq!(
+        init.work_item_live_badge("img-1").unwrap().label,
+        "10/10 done"
+    );
+    assert_eq!(
+        init.work_item_live_badge("img-1").unwrap().tone,
+        crate::WorkItemBadgeTone::Success
+    );
+    assert_eq!(
+        init.work_item_live_badge("img-2").unwrap().label,
+        "run 1/10"
+    );
+    assert_eq!(
+        init.work_item_live_badge("img-2-copy").unwrap().label,
+        "0/10 · 1 err"
+    );
+
+    // Render UI and verify QUEUE header counts never lump failed/cancelled into "done"
+    // and IN PROGRESS shows strictly 1 active item!
+    let mut rt = Runtime::new(
+        init,
+        view,
+        (1440.0, 960.0),
+        Env {
+            system_dark: true,
+            scale: 2.0,
+        },
+    );
+    rt.frame(0.0);
+    let a11y = rt.accessibility_json().to_string();
+    assert!(
+        a11y.contains("IN PROGRESS (1)"),
+        "expected exactly 1 active item, got: {a11y}"
+    );
+    assert!(
+        a11y.contains("1 active · 27 queued · 10 done · 1 failed · 1 cancelled"),
+        "QUEUE header must separate done, failed, and cancelled counts accurately"
+    );
+    assert!(a11y.contains("COMPLETED (10) · 1 failed · 1 cancelled"));
+    assert!(rt.find("queue-active-item-0").is_some());
+    assert!(rt.find("queue-active-item-1").is_none());
+
+    // Finish the batch and click Clear Done -> clears terminal work_item_states and Retry Failed!
+    rt.state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir.clone(),
+        runner_id,
+        event: QueueRunEvent::QueueFinished {
+            completed: 10,
+            failed: 1,
+        },
+    });
+    assert_eq!(rt.state.remote_queue[0].phase, JobPhase::Completed);
+    rt.state.clear_finished_queue_and_reports();
+    assert!(
+        rt.state.work_item_states.is_empty(),
+        "Clear Done must clear terminal work_item_states so stale done/failed badges vanish"
+    );
+    assert!(rt.state.work_item_live_badge("img-1").is_none());
+    assert!(rt.state.work_item_live_badge("img-2-copy").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

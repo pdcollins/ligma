@@ -582,6 +582,12 @@ where
         return Vec::new();
     }
 
+    let first_target_id = steps[targets[0].0].item.id.clone();
+    on_event(VisionDescribeEvent::Status {
+        work_item_id: first_target_id.clone(),
+        message: format!("Starting Vision llama-server ({})...", cfg.model_id),
+    });
+
     let llm_cfg = cfg.as_local_llm_config();
     let mut server = match spawn_llama_server(
         &llm_cfg,
@@ -635,6 +641,8 @@ where
         ExpansionFailure,
     > = std::collections::HashMap::new();
 
+    let mut active_item_id: Option<String> = Some(first_target_id);
+
     for (s_idx, i_idx, abs_path, role_label, source_hash) in targets {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -665,6 +673,15 @@ where
             }
             continue;
         }
+        if active_item_id.as_deref() != Some(item_id.as_str())
+            && let Some(prev_id) = active_item_id.take()
+            && !failed_ids.contains(&prev_id)
+        {
+            on_event(VisionDescribeEvent::Queued {
+                work_item_id: prev_id,
+            });
+        }
+        active_item_id = Some(item_id.clone());
         on_event(VisionDescribeEvent::Status {
             work_item_id: item_id.clone(),
             message: format!("Describing reference #{} with Vision LLM...", i_idx + 1),
@@ -705,8 +722,18 @@ where
                         failure,
                     });
                 }
+                active_item_id = None;
             }
         }
+    }
+
+    if let Some(prev_id) = active_item_id.take()
+        && !cancel.load(Ordering::Relaxed)
+        && !failed_ids.contains(&prev_id)
+    {
+        on_event(VisionDescribeEvent::Queued {
+            work_item_id: prev_id,
+        });
     }
 
     server.shutdown();

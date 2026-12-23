@@ -1915,17 +1915,6 @@ impl WorkItem {
 }
 
 impl QueuedWorkItem {
-    /// Concise single-line discriminator for the Working Queue list so multiple snapshots of
-    /// the same source work item are immediately distinguishable.
-    pub fn summary_subtitle(&self) -> String {
-        let base = self.item.queue_summary_subtitle();
-        if let Some((idx, total)) = self.variation_index {
-            format!("var {idx}/{total} · {base}")
-        } else {
-            base
-        }
-    }
-
     /// Detailed multi-line hover tooltip exposing the frozen parameters of this queued snapshot.
     pub fn detail_tooltip(&self) -> String {
         let mut lines = vec![format!(

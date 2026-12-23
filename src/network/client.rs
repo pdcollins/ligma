@@ -1026,29 +1026,27 @@ pub fn attach_remote_job_blocking<F>(
                     on_event(QueueRunEvent::QueueCancelled);
                     return;
                 }
-                if (poll_errors == 1 || poll_errors.is_multiple_of(5))
-                    && let Some(active_id) = steps
-                        .iter()
-                        .map(|s| s.item.id.as_str())
-                        .find(|id| {
-                            matches!(last_states.get(*id), Some(WorkItemRunState::Running { .. }))
-                        })
-                        .or_else(|| steps.first().map(|s| s.item.id.as_str()))
-                {
+                if poll_errors == 1 || poll_errors.is_multiple_of(5) {
                     let elapsed_s = elapsed.as_secs();
                     let msg = if elapsed_s >= 5 {
                         format!(
-                            "[{server_display_name}] Reconnecting ({elapsed_s}s, attempt {poll_errors}) — server continues rendering..."
+                            "Reconnecting to {server_display_name} ({elapsed_s}s, attempt {poll_errors}) — server continues rendering..."
                         )
                     } else {
                         format!(
-                            "[{server_display_name}] Connection interrupted — reconnecting (attempt {poll_errors})..."
+                            "Connection to {server_display_name} interrupted — reconnecting (attempt {poll_errors})..."
                         )
                     };
-                    on_event(QueueRunEvent::ItemStatus {
-                        work_item_id: active_id.to_owned(),
-                        message: msg,
-                    });
+                    if let Some(active_id) = steps.iter().map(|s| s.item.id.as_str()).find(|id| {
+                        matches!(last_states.get(*id), Some(WorkItemRunState::Running { .. }))
+                    }) {
+                        on_event(QueueRunEvent::ItemStatus {
+                            work_item_id: active_id.to_owned(),
+                            message: msg,
+                        });
+                    } else {
+                        on_event(QueueRunEvent::BatchQueued { message: msg });
+                    }
                 }
                 // Exponential backoff: 500ms -> 5s, rising to 10s after 2 minutes offline.
                 // Never gives up automatically; user can cancel anytime.
@@ -1080,7 +1078,7 @@ pub fn attach_remote_job_blocking<F>(
             }
         }
 
-        // Emit newly expanded prompts.
+        // Emit newly expanded prompts (metadata sync only).
         for (id, (exp, exp_neg)) in &status.expanded_prompts {
             if emitted_expanded.insert(id.clone()) {
                 on_event(QueueRunEvent::ItemPromptExpanded {
@@ -1100,62 +1098,17 @@ pub fn attach_remote_job_blocking<F>(
             }
         }
 
-        // If the server still has this batch waiting behind an earlier job, emit `BatchQueued`
-        // once so a re-attached or newly uploaded batch cleanly shows `Queued` instead of
-        // remaining stuck in a temporary "Re-attaching..." / "Uploading..." state.
-        if status.summary.phase == JobPhase::Queued {
-            if !emitted_queued {
-                emitted_queued = true;
-                on_event(QueueRunEvent::BatchQueued {
-                    message: format!("Queued on {server_display_name}"),
-                });
-            }
-        } else {
-            emitted_queued = false;
-        }
-
-        // Emit state transitions & live step progress.
-        for (id, st) in &status.item_states {
-            if last_states.get(id) != Some(st) {
-                last_states.insert(id.clone(), st.clone());
-                match st {
-                    WorkItemRunState::Running {
-                        step,
-                        total,
-                        message,
-                    } => {
-                        if *total > 0 {
-                            on_event(QueueRunEvent::ItemProgress {
-                                work_item_id: id.clone(),
-                                step: *step,
-                                total: *total,
-                                message: message.clone(),
-                            });
-                        } else {
-                            on_event(QueueRunEvent::ItemStatus {
-                                work_item_id: id.clone(),
-                                message: format!("[{server_display_name}] {message}"),
-                            });
-                        }
-                    }
-                    WorkItemRunState::Cancelled
-                        if status.summary.phase != JobPhase::Cancelled
-                            && emitted_cancelled.insert(id.clone()) =>
-                    {
-                        on_event(QueueRunEvent::ItemCancelled {
-                            work_item_id: id.clone(),
-                            message: "Cancelled on server".to_owned(),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Emit failure reports.
+        // Emit terminal failure reports and per-item cancellations BEFORE downloading or
+        // promoting the next running item so items transition cleanly without overlap.
         for (id, report) in &status.reports {
             if emitted_failed.insert(id.clone()) {
                 failed_count += 1;
+                last_states.insert(
+                    id.clone(),
+                    WorkItemRunState::Failed {
+                        message: report.summary.clone(),
+                    },
+                );
                 on_event(QueueRunEvent::ItemFailed {
                     work_item_id: id.clone(),
                     message: report.summary.clone(),
@@ -1163,8 +1116,22 @@ pub fn attach_remote_job_blocking<F>(
                 });
             }
         }
+        for (id, st) in &status.item_states {
+            if *st == WorkItemRunState::Cancelled
+                && status.summary.phase != JobPhase::Cancelled
+                && emitted_cancelled.insert(id.clone())
+            {
+                last_states.insert(id.clone(), WorkItemRunState::Cancelled);
+                on_event(QueueRunEvent::ItemCancelled {
+                    work_item_id: id.clone(),
+                    message: "Cancelled on server".to_owned(),
+                });
+            }
+        }
 
-        // Download any newly produced outputs into retained client paths.
+        // Download any newly produced outputs BEFORE emitting `Running` for the next item
+        // so the completed item finishes downloading and moves to COMPLETED before the next
+        // item moves into IN PROGRESS (never showing two items active at once).
         // Skipped outputs already exist locally on the client, so emit ItemDone immediately
         // without downloading or creating a duplicate retained copy.
         for out_meta in &status.outputs {
@@ -1188,6 +1155,13 @@ pub fn attach_remote_job_blocking<F>(
                     details: msg.clone(),
                     exit_code: None,
                 };
+                emitted_failed.insert(out_meta.work_item_id.clone());
+                last_states.insert(
+                    out_meta.work_item_id.clone(),
+                    WorkItemRunState::Failed {
+                        message: msg.clone(),
+                    },
+                );
                 on_event(QueueRunEvent::ItemFailed {
                     work_item_id: out_meta.work_item_id.clone(),
                     message: msg,
@@ -1209,6 +1183,7 @@ pub fn attach_remote_job_blocking<F>(
                 if completed_step_ids.insert(out_meta.work_item_id.clone()) {
                     completed_count += 1;
                 }
+                last_states.insert(out_meta.work_item_id.clone(), WorkItemRunState::Skipped);
                 let mut upstream_items = out_meta.upstream_items.clone();
                 for up in &mut upstream_items {
                     if let Some(local_up) = pending.downloaded_local_paths.get(&up.id) {
@@ -1269,6 +1244,7 @@ pub fn attach_remote_job_blocking<F>(
                     if completed_step_ids.insert(out_meta.work_item_id.clone()) {
                         completed_count += 1;
                     }
+                    last_states.insert(out_meta.work_item_id.clone(), WorkItemRunState::Completed);
                     on_event(QueueRunEvent::ItemDone {
                         work_item_id: out_meta.work_item_id.clone(),
                         output_path: local_rel,
@@ -1291,11 +1267,76 @@ pub fn attach_remote_job_blocking<F>(
                         details: err.clone(),
                         exit_code: None,
                     };
+                    emitted_failed.insert(out_meta.work_item_id.clone());
+                    last_states.insert(
+                        out_meta.work_item_id.clone(),
+                        WorkItemRunState::Failed {
+                            message: err.clone(),
+                        },
+                    );
                     on_event(QueueRunEvent::ItemFailed {
                         work_item_id: out_meta.work_item_id.clone(),
                         message: err,
                         report,
                     });
+                }
+            }
+        }
+
+        // If the server still has this batch waiting behind an earlier job, emit `BatchQueued`
+        // once so a re-attached or newly uploaded batch cleanly shows `Queued` instead of
+        // remaining stuck in a temporary "Re-attaching..." / "Uploading..." state.
+        if status.summary.phase == JobPhase::Queued {
+            if !emitted_queued {
+                emitted_queued = true;
+                on_event(QueueRunEvent::BatchQueued {
+                    message: format!("Queued on {server_display_name}"),
+                });
+            }
+        } else {
+            emitted_queued = false;
+        }
+
+        // Emit state transitions & live step progress: first demote any items that returned
+        // from a pre-pass (Vision/LLM) back to `Queued`, then emit the active `Running` item.
+        for (id, st) in &status.item_states {
+            if *st == WorkItemRunState::Queued
+                && matches!(last_states.get(id), Some(WorkItemRunState::Running { .. }))
+            {
+                last_states.insert(id.clone(), WorkItemRunState::Queued);
+                on_event(QueueRunEvent::ItemQueued {
+                    work_item_id: id.clone(),
+                });
+            }
+        }
+        for (id, st) in &status.item_states {
+            if completed_step_ids.contains(id)
+                || emitted_failed.contains(id)
+                || emitted_cancelled.contains(id)
+            {
+                continue;
+            }
+            if last_states.get(id) != Some(st) {
+                last_states.insert(id.clone(), st.clone());
+                if let WorkItemRunState::Running {
+                    step,
+                    total,
+                    message,
+                } = st
+                {
+                    if *total > 0 {
+                        on_event(QueueRunEvent::ItemProgress {
+                            work_item_id: id.clone(),
+                            step: *step,
+                            total: *total,
+                            message: message.clone(),
+                        });
+                    } else {
+                        on_event(QueueRunEvent::ItemStatus {
+                            work_item_id: id.clone(),
+                            message: message.clone(),
+                        });
+                    }
                 }
             }
         }

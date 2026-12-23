@@ -1389,6 +1389,8 @@ fn synthetic_fallback_item(job: &QueuedJobSummary) -> QueuedJobItemSummary {
     };
     QueuedJobItemSummary {
         item_id: job.job_id.clone(),
+        source_work_item_id: None,
+        is_variation: false,
         name,
         kind_badge: "JOB".to_owned(),
         subtitle,
@@ -1436,6 +1438,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         owner_color: Color,
         project_name: String,
         show_project_name: bool,
+        is_running_job: bool,
         has_running_item: bool,
         items: Vec<QueuedJobItemSummary>,
     }
@@ -1487,7 +1490,9 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
 
         let mut job_has_running = false;
         let mut job_queued_items: Vec<QueuedJobItemSummary> = Vec::new();
-        let batch_has_other_items = items.len() > 1;
+        let batch_has_other_items = items
+            .iter()
+            .any(|it| matches!(it.state, WorkItemRunState::Queued | WorkItemRunState::Idle));
 
         for item in items {
             if item.dismissed {
@@ -1557,6 +1562,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 owner_color,
                 project_name: job.project_name.clone(),
                 show_project_name,
+                is_running_job: job.phase == JobPhase::Running,
                 has_running_item: job_has_running,
                 items: job_queued_items,
             });
@@ -1579,6 +1585,8 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
             report_key: Some(wi_id.clone()),
             item: QueuedJobItemSummary {
                 item_id: wi_id.clone(),
+                source_work_item_id: Some(wi_id.clone()),
+                is_variation: false,
                 name: report.work_item_name.clone(),
                 kind_badge: "ERR".to_owned(),
                 subtitle: report.summary.clone(),
@@ -1606,8 +1614,19 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
     let submitted_queued_count: usize = submitted_groups.iter().map(|g| g.items.len()).sum();
     let total_queued_count = submitted_queued_count + staged_count;
     let completed_count = completed_rows.len();
+    let mut done_ok_count = 0usize;
+    let mut failed_rows_count = 0usize;
+    let mut cancelled_rows_count = 0usize;
+    for r in &completed_rows {
+        match &r.item.state {
+            WorkItemRunState::Failed { .. } => failed_rows_count += 1,
+            WorkItemRunState::Cancelled => cancelled_rows_count += 1,
+            _ => done_ok_count += 1,
+        }
+    }
 
     let has_failed_items = !s.failed_queue_snapshots.is_empty()
+        || failed_rows_count > 0
         || s.work_item_states
             .values()
             .any(|st| matches!(st, WorkItemRunState::Failed { .. }));
@@ -1625,8 +1644,14 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
     if total_queued_count > 0 {
         count_parts.push(format!("{total_queued_count} queued"));
     }
-    if completed_count > 0 {
-        count_parts.push(format!("{completed_count} done"));
+    if done_ok_count > 0 {
+        count_parts.push(format!("{done_ok_count} done"));
+    }
+    if failed_rows_count > 0 {
+        count_parts.push(format!("{failed_rows_count} failed"));
+    }
+    if cancelled_rows_count > 0 {
+        count_parts.push(format!("{cancelled_rows_count} cancelled"));
     }
 
     let header_title = if !count_parts.is_empty() {
@@ -2087,7 +2112,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
             let mut flat_sub_idx = 0usize;
             for (g_idx, group) in submitted_groups.into_iter().enumerate() {
                 let remaining = group.items.len();
-                let group_label = if group.has_running_item {
+                let group_label = if group.is_running_job || group.has_running_item {
                     format!("Active Run · {remaining} remaining")
                 } else {
                     format!("Submitted Batch · {remaining} waiting")
@@ -2301,7 +2326,12 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
 
                 for (q_idx, q_item) in queued_items.iter().enumerate() {
                     let remove_id = q_item.id.clone();
-                    let subtitle = q_item.summary_subtitle();
+                    let display_name = if let Some((v_idx, v_total)) = q_item.variation_index {
+                        format!("{} (var {v_idx}/{v_total})", q_item.item.name)
+                    } else {
+                        q_item.item.name.clone()
+                    };
+                    let subtitle = q_item.item.queue_summary_subtitle();
                     let detail_tip = q_item.detail_tooltip();
                     let waiting_upstream = s
                         .deferred_lan_queue_ids
@@ -2330,7 +2360,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                                 ),
                         )
                         .child(
-                            text(q_item.item.name.clone())
+                            text(display_name)
                                 .shrink()
                                 .min_w(0.0)
                                 .font(type_::LABEL)
@@ -2405,6 +2435,26 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                 list = list.child(el().w_full().py(2.0).child(hairline(t.separator)));
             }
 
+            let completed_section_title = if failed_rows_count == 0 && cancelled_rows_count == 0 {
+                format!("COMPLETED ({completed_count})")
+            } else if done_ok_count == 0 && cancelled_rows_count == 0 {
+                format!("FAILED ({failed_rows_count})")
+            } else if done_ok_count == 0 && failed_rows_count == 0 {
+                format!("CANCELLED ({cancelled_rows_count})")
+            } else {
+                let mut parts = Vec::new();
+                if done_ok_count > 0 {
+                    parts.push(format!("COMPLETED ({done_ok_count})"));
+                }
+                if failed_rows_count > 0 {
+                    parts.push(format!("{failed_rows_count} failed"));
+                }
+                if cancelled_rows_count > 0 {
+                    parts.push(format!("{cancelled_rows_count} cancelled"));
+                }
+                parts.join(" · ")
+            };
+
             list = list.child(
                 row()
                     .key("queue-section-completed")
@@ -2412,11 +2462,13 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
                     .justify_between()
                     .items_center()
                     .gap(6.0)
-                    .child(
-                        text(format!("COMPLETED ({completed_count})"))
-                            .font(type_::SECTION)
-                            .color(t.text_secondary),
-                    ),
+                    .child(text(completed_section_title).font(type_::SECTION).color(
+                        if done_ok_count == 0 && failed_rows_count > 0 {
+                            danger_color
+                        } else {
+                            t.text_secondary
+                        },
+                    )),
             );
 
             for (c_idx, done) in completed_rows.into_iter().enumerate() {

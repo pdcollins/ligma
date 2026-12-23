@@ -985,11 +985,21 @@ fn settings_networking_section(s: &State, t: Theme, accent: Color) -> El {
         for (idx, srv) in s.config.remembered_servers.iter().enumerate() {
             let (status_badge, badge_color, gpu_line) = match s.remote_server_states.get(&srv.id) {
                 Some(RemoteServerState::Connected(info)) => {
-                    let q_active = info.queue.iter().filter(|j| j.phase.is_active()).count();
-                    let extra = if q_active > 0 {
-                        format!(" · {q_active} running")
-                    } else {
-                        String::new()
+                    let q_running = info
+                        .queue
+                        .iter()
+                        .filter(|j| j.phase == crate::network::JobPhase::Running)
+                        .count();
+                    let q_queued = info
+                        .queue
+                        .iter()
+                        .filter(|j| j.phase == crate::network::JobPhase::Queued)
+                        .count();
+                    let extra = match (q_running, q_queued) {
+                        (0, 0) => String::new(),
+                        (r, 0) => format!(" · {r} running"),
+                        (0, q) => format!(" · {q} queued"),
+                        (r, q) => format!(" · {r} running, {q} queued"),
                     };
                     (
                         "ONLINE",

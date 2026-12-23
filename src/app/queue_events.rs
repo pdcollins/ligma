@@ -118,10 +118,11 @@ impl State {
         &mut self,
         runner_id: Option<&str>,
         cancelled: bool,
-    ) -> Option<crate::ActiveVariationRun> {
-        let finished_var_run = if let Some(rid) = runner_id {
+    ) -> (BTreeMap<String, crate::ActiveVariationRun>, Vec<String>) {
+        let mut finished_sources: BTreeSet<String> = BTreeSet::new();
+        let finished_var_runs = if let Some(rid) = runner_id {
             let mut finished_steps = BTreeSet::new();
-            let mut var_run = None;
+            let mut var_runs = BTreeMap::new();
             if let Some(pos) = self
                 .active_remote_jobs
                 .iter()
@@ -129,16 +130,20 @@ impl State {
             {
                 let removed = self.active_remote_jobs.remove(pos);
                 finished_steps = removed.step_ids;
-                var_run = removed.variation_run;
+                var_runs = removed.variation_runs;
             }
             if cancelled && !finished_steps.is_empty() {
                 self.clear_deferred_dependents_of(&finished_steps);
             }
             for step_id in &finished_steps {
-                self.active_queue_source_map.remove(step_id);
+                if let Some(src) = self.active_queue_source_map.remove(step_id) {
+                    finished_sources.insert(src);
+                } else {
+                    finished_sources.insert(step_id.clone());
+                }
                 self.active_queue_snapshots.remove(step_id);
             }
-            var_run
+            var_runs
         } else {
             self.active_local_job_id = None;
             self.active_local_project_root = None;
@@ -148,7 +153,14 @@ impl State {
                 .map(|s| s.item.id.clone())
                 .collect();
             self.active_local_steps.clear();
-            let var_run = self.active_variation_run.take();
+            let var_runs = std::mem::take(&mut self.active_variation_runs);
+            for step_id in &local_step_ids {
+                if let Some(src) = self.active_queue_source_map.get(step_id).cloned() {
+                    finished_sources.insert(src);
+                } else {
+                    finished_sources.insert(step_id.clone());
+                }
+            }
             if self.active_remote_jobs.is_empty() {
                 self.active_queue_source_map.clear();
                 self.active_queue_snapshots.clear();
@@ -158,7 +170,7 @@ impl State {
                     self.active_queue_snapshots.remove(step_id);
                 }
             }
-            var_run
+            var_runs
         };
         self.queue_running =
             self.active_local_job_id.is_some() || !self.active_remote_jobs.is_empty();
@@ -167,7 +179,23 @@ impl State {
         } else if let Some(next_rj) = self.active_remote_jobs.last() {
             self.queue_cancel = Some(next_rj.cancel.clone());
         }
-        finished_var_run
+        (finished_var_runs, finished_sources.into_iter().collect())
+    }
+
+    fn display_name_for_step(&self, work_item_id: &str, source_id: &str) -> String {
+        if let Some(snap) = self.active_queue_snapshots.get(work_item_id) {
+            return snap.item.name.clone();
+        }
+        if let Some(name) = self.active_project.as_ref().and_then(|h| {
+            h.project
+                .work_items
+                .iter()
+                .find(|w| w.id == source_id || w.id == work_item_id)
+                .map(|w| w.name.clone())
+        }) {
+            return name;
+        }
+        source_id.to_owned()
     }
 
     pub(super) fn handle_queue_event(
@@ -192,6 +220,18 @@ impl State {
             .active_project
             .as_ref()
             .is_some_and(|h| h.root == project_root);
+
+        // For real local coordinator runs, refresh `coordinator_queue` immediately because
+        // `QueueEvent` is sent right before `QueueCoordinatorUpdated`; otherwise our per-item
+        // aggregation and `QueueFinished` reconciliation would inspect a 1-event-stale snapshot.
+        if runner_id.is_none()
+            && let Some(local_id) = self.active_local_job_id.as_deref()
+        {
+            let live_snap = self.job_coordinator.snapshot_queue();
+            if live_snap.iter().any(|j| j.job_id == local_id) {
+                self.coordinator_queue = live_snap;
+            }
+        }
 
         // Mirror live progress/status into the matching client-side remote queue card.
         // Only match by `runner_id` for real remote runners (keeping legacy unit-test fallback
@@ -231,7 +271,7 @@ impl State {
                     _ => false,
                 };
                 let lookup_name = |wi_id: &str| {
-                    if let Some(run) = self.variation_run_for_runner(runner_id.as_deref())
+                    if let Some(run) = self.variation_run_for_step(runner_id.as_deref(), wi_id)
                         && let Some(&var_idx) = run.step_indices.get(wi_id)
                     {
                         return Some(format!(
@@ -253,14 +293,21 @@ impl State {
                 let active_name = match &ev {
                     QueueRunEvent::ItemStarted { work_item_id }
                     | QueueRunEvent::ItemStatus { work_item_id, .. }
-                    | QueueRunEvent::ItemReferenceDescribed { work_item_id, .. }
-                    | QueueRunEvent::ItemPromptExpanded { work_item_id, .. }
-                    | QueueRunEvent::ItemAudioPromptExpanded { work_item_id, .. }
                     | QueueRunEvent::ItemProgress { work_item_id, .. } => lookup_name(work_item_id),
                     _ => None,
                 };
                 let finish_seq = &mut self.queue_finish_seq;
                 let job = &mut self.remote_queue[ridx];
+                let demote_other_running =
+                    |items: &mut [crate::network::QueuedJobItemSummary], active_id: &str| {
+                        for item in items.iter_mut() {
+                            if item.item_id != active_id
+                                && matches!(item.state, WorkItemRunState::Running { .. })
+                            {
+                                item.state = WorkItemRunState::Queued;
+                            }
+                        }
+                    };
                 match &ev {
                     QueueRunEvent::RemoteJobAssigned { .. } => {}
                     QueueRunEvent::BatchQueued { message } => {
@@ -275,93 +322,78 @@ impl State {
                             }
                         }
                     }
-                    QueueRunEvent::ItemStarted { work_item_id } => {
-                        job.phase = crate::network::JobPhase::Running;
-                        job.active_item_name = active_name;
-                        job.active_message = "Starting...".to_owned();
-                        job.active_step = 0;
-                        job.active_total = 0;
+                    QueueRunEvent::ItemQueued { work_item_id } => {
                         if let Some(item) =
                             job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                            && !item.state.is_terminal()
                         {
-                            item.state = WorkItemRunState::Running {
-                                step: 0,
-                                total: 0,
-                                message: "Starting...".to_owned(),
-                            };
+                            item.state = WorkItemRunState::Queued;
+                        }
+                        if !job
+                            .items
+                            .iter()
+                            .any(|i| matches!(i.state, WorkItemRunState::Running { .. }))
+                        {
+                            job.active_item_name = None;
+                            job.active_step = 0;
+                            job.active_total = 0;
+                        }
+                    }
+                    QueueRunEvent::ItemStarted { work_item_id } => {
+                        let already_terminal = job
+                            .items
+                            .iter()
+                            .find(|i| i.item_id == *work_item_id)
+                            .is_some_and(|i| i.state.is_terminal());
+                        if !already_terminal {
+                            demote_other_running(&mut job.items, work_item_id);
+                            job.phase = crate::network::JobPhase::Running;
+                            job.active_item_name = active_name;
+                            job.active_message = "Starting...".to_owned();
+                            job.active_step = 0;
+                            job.active_total = 0;
+                            if let Some(item) =
+                                job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                            {
+                                item.state = WorkItemRunState::Running {
+                                    step: 0,
+                                    total: 0,
+                                    message: "Starting...".to_owned(),
+                                };
+                            }
                         }
                     }
                     QueueRunEvent::ItemStatus {
                         work_item_id,
                         message,
                     } => {
-                        job.phase = crate::network::JobPhase::Running;
-                        job.active_item_name = active_name;
-                        job.active_message = message.clone();
-                        job.active_step = 0;
-                        job.active_total = 0;
-                        if let Some(item) =
-                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
-                        {
-                            item.state = WorkItemRunState::Running {
-                                step: 0,
-                                total: 0,
-                                message: message.clone(),
-                            };
+                        let already_terminal = job
+                            .items
+                            .iter()
+                            .find(|i| i.item_id == *work_item_id)
+                            .is_some_and(|i| i.state.is_terminal());
+                        if !already_terminal {
+                            demote_other_running(&mut job.items, work_item_id);
+                            job.phase = crate::network::JobPhase::Running;
+                            job.active_item_name = active_name;
+                            job.active_message = message.clone();
+                            job.active_step = 0;
+                            job.active_total = 0;
+                            if let Some(item) =
+                                job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                            {
+                                item.state = WorkItemRunState::Running {
+                                    step: 0,
+                                    total: 0,
+                                    message: message.clone(),
+                                };
+                            }
                         }
                     }
-                    QueueRunEvent::ItemReferenceDescribed {
-                        work_item_id,
-                        input_idx,
-                        ..
-                    } => {
-                        let msg = format!("Described reference #{}", input_idx + 1);
-                        job.phase = crate::network::JobPhase::Running;
-                        job.active_item_name = active_name;
-                        job.active_message = msg.clone();
-                        job.active_step = 0;
-                        job.active_total = 0;
-                        if let Some(item) =
-                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
-                        {
-                            item.state = WorkItemRunState::Running {
-                                step: 0,
-                                total: 0,
-                                message: msg,
-                            };
-                        }
-                    }
-                    QueueRunEvent::ItemPromptExpanded { work_item_id, .. } => {
-                        job.phase = crate::network::JobPhase::Running;
-                        job.active_item_name = active_name;
-                        job.active_message = "Expanded prompt".to_owned();
-                        job.active_step = 0;
-                        job.active_total = 0;
-                        if let Some(item) =
-                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
-                        {
-                            item.state = WorkItemRunState::Running {
-                                step: 0,
-                                total: 0,
-                                message: "Expanded prompt".to_owned(),
-                            };
-                        }
-                    }
-                    QueueRunEvent::ItemAudioPromptExpanded { work_item_id, .. } => {
-                        job.phase = crate::network::JobPhase::Running;
-                        job.active_item_name = active_name;
-                        job.active_message = "Expanded audio prompt".to_owned();
-                        job.active_step = 0;
-                        job.active_total = 0;
-                        if let Some(item) =
-                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
-                        {
-                            item.state = WorkItemRunState::Running {
-                                step: 0,
-                                total: 0,
-                                message: "Expanded audio prompt".to_owned(),
-                            };
-                        }
+                    QueueRunEvent::ItemReferenceDescribed { .. }
+                    | QueueRunEvent::ItemPromptExpanded { .. }
+                    | QueueRunEvent::ItemAudioPromptExpanded { .. } => {
+                        // Pure metadata sync: never force items back into `Running`.
                     }
                     QueueRunEvent::ItemProgress {
                         work_item_id,
@@ -369,19 +401,27 @@ impl State {
                         total,
                         message,
                     } => {
-                        job.phase = crate::network::JobPhase::Running;
-                        job.active_item_name = active_name;
-                        job.active_message = message.clone();
-                        job.active_step = *step;
-                        job.active_total = *total;
-                        if let Some(item) =
-                            job.items.iter_mut().find(|i| i.item_id == *work_item_id)
-                        {
-                            item.state = WorkItemRunState::Running {
-                                step: *step,
-                                total: *total,
-                                message: message.clone(),
-                            };
+                        let already_terminal = job
+                            .items
+                            .iter()
+                            .find(|i| i.item_id == *work_item_id)
+                            .is_some_and(|i| i.state.is_terminal());
+                        if !already_terminal {
+                            demote_other_running(&mut job.items, work_item_id);
+                            job.phase = crate::network::JobPhase::Running;
+                            job.active_item_name = active_name;
+                            job.active_message = message.clone();
+                            job.active_step = *step;
+                            job.active_total = *total;
+                            if let Some(item) =
+                                job.items.iter_mut().find(|i| i.item_id == *work_item_id)
+                            {
+                                item.state = WorkItemRunState::Running {
+                                    step: *step,
+                                    total: *total,
+                                    message: message.clone(),
+                                };
+                            }
                         }
                     }
                     QueueRunEvent::ItemDone {
@@ -404,7 +444,13 @@ impl State {
                         if let Some(item) =
                             job.items.iter_mut().find(|i| i.item_id == *work_item_id)
                         {
-                            *finish_seq += 1;
+                            if !matches!(
+                                item.state,
+                                WorkItemRunState::Completed | WorkItemRunState::Skipped
+                            ) {
+                                *finish_seq += 1;
+                                item.finish_seq = *finish_seq;
+                            }
                             item.state = if *skipped {
                                 WorkItemRunState::Skipped
                             } else {
@@ -412,7 +458,6 @@ impl State {
                             };
                             item.output_path = Some(output_path.clone());
                             item.elapsed_ms = Some(*elapsed_ms);
-                            item.finish_seq = *finish_seq;
                         }
                     }
                     QueueRunEvent::ItemFailed {
@@ -420,18 +465,27 @@ impl State {
                         message,
                         ..
                     } => {
-                        job.failed_items += 1;
+                        let was_failed = job
+                            .items
+                            .iter()
+                            .find(|i| i.item_id == *work_item_id)
+                            .is_some_and(|i| matches!(i.state, WorkItemRunState::Failed { .. }));
+                        if !was_failed {
+                            job.failed_items += 1;
+                        }
                         job.active_message = format!("Failed: {message}");
                         job.active_step = 0;
                         job.active_total = 0;
                         if let Some(item) =
                             job.items.iter_mut().find(|i| i.item_id == *work_item_id)
                         {
-                            *finish_seq += 1;
+                            if !was_failed {
+                                *finish_seq += 1;
+                                item.finish_seq = *finish_seq;
+                            }
                             item.state = WorkItemRunState::Failed {
                                 message: message.clone(),
                             };
-                            item.finish_seq = *finish_seq;
                         }
                     }
                     QueueRunEvent::ItemCancelled {
@@ -451,15 +505,35 @@ impl State {
                         }
                     }
                     QueueRunEvent::QueueFinished { completed, failed } => {
+                        for item in &mut job.items {
+                            if !item.state.is_terminal() {
+                                *finish_seq += 1;
+                                item.state = WorkItemRunState::Cancelled;
+                                item.finish_seq = *finish_seq;
+                            }
+                        }
+                        let cancelled_count = job
+                            .items
+                            .iter()
+                            .filter(|i| i.state == WorkItemRunState::Cancelled)
+                            .count();
                         job.completed_items = *completed;
                         job.failed_items = *failed;
-                        job.phase = if *failed > 0 && *completed == 0 {
+                        job.phase = if *completed == 0 && *failed == 0 && cancelled_count > 0 {
+                            crate::network::JobPhase::Cancelled
+                        } else if *failed > 0 && *completed == 0 {
                             crate::network::JobPhase::Failed
                         } else {
                             crate::network::JobPhase::Completed
                         };
                         job.active_item_name = None;
-                        job.active_message = format!("{completed} done, {failed} failed");
+                        job.active_message = if cancelled_count > 0 {
+                            format!(
+                                "{completed} done, {failed} failed, {cancelled_count} cancelled"
+                            )
+                        } else {
+                            format!("{completed} done, {failed} failed")
+                        };
                         job.active_step = 0;
                         job.active_total = 0;
                     }
@@ -498,14 +572,12 @@ impl State {
                     let is_queued_snapshot =
                         self.active_queue_source_map.contains_key(&work_item_id);
                     let var_base_id = self
-                        .variation_run_for_runner_mut(runner_id.as_deref())
-                        .and_then(|run| {
-                            run.step_indices.get(&work_item_id).copied().map(|_| {
-                                if run.completed_step_ids.insert(work_item_id.clone()) {
-                                    run.completed += 1;
-                                }
-                                run.base_work_item_id.clone()
-                            })
+                        .variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
+                        .map(|run| {
+                            if run.completed_step_ids.insert(work_item_id.clone()) {
+                                run.completed += 1;
+                            }
+                            run.base_work_item_id.clone()
                         });
                     if !skipped {
                         if is_queued_snapshot || var_base_id.is_some() {
@@ -567,8 +639,8 @@ impl State {
                     }
                 }
                 QueueRunEvent::ItemFailed { work_item_id, .. } => {
-                    if let Some(run) = self.variation_run_for_runner_mut(runner_id.as_deref())
-                        && run.step_indices.contains_key(&work_item_id)
+                    if let Some(run) =
+                        self.variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
                     {
                         run.failed += 1;
                     }
@@ -609,20 +681,26 @@ impl State {
                     && let Some(rj) = self.active_remote_jobs.iter().find(|j| j.runner_id == rid)
                 {
                     let step_ids: Vec<String> = rj.step_ids.iter().cloned().collect();
+                    let mut sources: BTreeSet<String> = BTreeSet::new();
                     for step_id in step_ids {
                         let source_id = self
                             .active_queue_source_map
                             .get(&step_id)
                             .cloned()
                             .unwrap_or(step_id);
-                        if matches!(
-                            self.work_item_states.get(&source_id),
-                            Some(WorkItemRunState::Running {
-                                step: 0,
-                                total: 0,
-                                ..
-                            })
-                        ) {
+                        sources.insert(source_id);
+                    }
+                    for source_id in sources {
+                        if !self.sync_work_item_state_from_active_jobs(&source_id)
+                            && matches!(
+                                self.work_item_states.get(&source_id),
+                                Some(WorkItemRunState::Running {
+                                    step: 0,
+                                    total: 0,
+                                    ..
+                                })
+                            )
+                        {
                             self.work_item_states
                                 .insert(source_id, WorkItemRunState::Queued);
                         }
@@ -631,9 +709,27 @@ impl State {
                 self.status_text = message;
                 true
             }
+            QueueRunEvent::ItemQueued { work_item_id } => {
+                let source_id = self
+                    .variation_run_for_step(runner_id.as_deref(), &work_item_id)
+                    .map(|r| r.base_work_item_id.clone())
+                    .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
+                    .unwrap_or_else(|| work_item_id.clone());
+                if !self.sync_work_item_state_from_active_jobs(&source_id)
+                    && live_work_item_exists(self, &source_id)
+                    && matches!(
+                        self.work_item_states.get(&source_id),
+                        Some(WorkItemRunState::Running { .. })
+                    )
+                {
+                    self.work_item_states
+                        .insert(source_id, WorkItemRunState::Queued);
+                }
+                true
+            }
             QueueRunEvent::ItemStarted { work_item_id } => {
                 let var_info = self
-                    .variation_run_for_runner_mut(runner_id.as_deref())
+                    .variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
                     .and_then(|run| {
                         run.step_indices.get(&work_item_id).copied().map(|var_idx| {
                             run.current_variation = Some(var_idx);
@@ -647,7 +743,7 @@ impl State {
                     });
                 if let Some((var_idx, base_id, base_name, var_total)) = var_info {
                     if live_work_item_exists(self, &base_id) {
-                        self.work_item_reports.remove(&base_id);
+                        self.work_item_reports.remove(&work_item_id);
                         self.work_item_states.insert(
                             base_id,
                             WorkItemRunState::Running {
@@ -665,11 +761,7 @@ impl State {
                         .get(&work_item_id)
                         .cloned()
                         .unwrap_or_else(|| work_item_id.clone());
-                    let display_name = self
-                        .active_queue_snapshots
-                        .get(&work_item_id)
-                        .map(|q| q.item.name.clone())
-                        .unwrap_or_else(|| display_id.clone());
+                    let display_name = self.display_name_for_step(&work_item_id, &display_id);
                     self.work_item_reports.remove(&work_item_id);
                     self.work_item_reports.remove(&display_id);
                     if live_work_item_exists(self, &display_id) {
@@ -691,15 +783,20 @@ impl State {
                 message,
             } => {
                 let var_info = self
-                    .variation_run_for_runner_mut(runner_id.as_deref())
+                    .variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
                     .and_then(|run| {
                         run.step_indices.get(&work_item_id).copied().map(|var_idx| {
                             run.current_variation = Some(var_idx);
-                            (var_idx, run.base_work_item_id.clone(), run.total)
+                            (
+                                var_idx,
+                                run.base_work_item_id.clone(),
+                                run.base_work_item_name.clone(),
+                                run.total,
+                            )
                         })
                     });
-                if let Some((var_idx, base_id, var_total)) = var_info {
-                    let labeled = format!("var {var_idx}/{var_total} · {message}");
+                if let Some((var_idx, base_id, base_name, var_total)) = var_info {
+                    let labeled = format!("{base_name} var {var_idx}/{var_total} · {message}");
                     if live_work_item_exists(self, &base_id) {
                         self.work_item_states.insert(
                             base_id,
@@ -716,7 +813,7 @@ impl State {
                         .active_queue_source_map
                         .get(&work_item_id)
                         .cloned()
-                        .unwrap_or(work_item_id);
+                        .unwrap_or_else(|| work_item_id.clone());
                     if live_work_item_exists(self, &display_id) {
                         self.work_item_states.insert(
                             display_id,
@@ -753,11 +850,11 @@ impl State {
                 }
                 let queued_snap = self.active_queue_snapshots.get(&work_item_id).cloned();
                 let target_id = self
-                    .variation_run_for_runner(runner_id.as_deref())
-                    .filter(|r| r.step_indices.contains_key(&work_item_id))
+                    .variation_run_for_step(runner_id.as_deref(), &work_item_id)
                     .map(|r| r.base_work_item_id.clone())
                     .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
-                    .unwrap_or(work_item_id);
+                    .unwrap_or_else(|| work_item_id.clone());
+                let target_name = self.display_name_for_step(&work_item_id, &target_id);
                 if let Some(handle) = self.active_project.as_mut()
                     && let Some(item) = handle
                         .project
@@ -788,7 +885,7 @@ impl State {
                     }
                 }
                 self.status_text = format!(
-                    "Reference #{} description generated for {target_id}",
+                    "Reference #{} description generated for {target_name}",
                     input_idx + 1
                 );
                 true
@@ -800,11 +897,11 @@ impl State {
             } => {
                 let queued_snap = self.active_queue_snapshots.get(&work_item_id).cloned();
                 let target_id = self
-                    .variation_run_for_runner(runner_id.as_deref())
-                    .filter(|r| r.step_indices.contains_key(&work_item_id))
+                    .variation_run_for_step(runner_id.as_deref(), &work_item_id)
                     .map(|r| r.base_work_item_id.clone())
                     .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
-                    .unwrap_or(work_item_id);
+                    .unwrap_or_else(|| work_item_id.clone());
+                let target_name = self.display_name_for_step(&work_item_id, &target_id);
                 if let Some(handle) = self.active_project.as_mut() {
                     let llm_model = handle.project.system.local_llm.model_id.clone();
                     if let Some(item) = handle
@@ -835,7 +932,7 @@ impl State {
                         }
                     }
                 }
-                self.status_text = format!("Expanded prompt saved for {target_id}");
+                self.status_text = format!("Expanded prompt saved for {target_name}");
                 true
             }
             QueueRunEvent::ItemAudioPromptExpanded {
@@ -845,11 +942,11 @@ impl State {
             } => {
                 let queued_snap = self.active_queue_snapshots.get(&work_item_id).cloned();
                 let target_id = self
-                    .variation_run_for_runner(runner_id.as_deref())
-                    .filter(|r| r.step_indices.contains_key(&work_item_id))
+                    .variation_run_for_step(runner_id.as_deref(), &work_item_id)
                     .map(|r| r.base_work_item_id.clone())
                     .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
-                    .unwrap_or(work_item_id);
+                    .unwrap_or_else(|| work_item_id.clone());
+                let target_name = self.display_name_for_step(&work_item_id, &target_id);
                 if let Some(handle) = self.active_project.as_mut() {
                     let llm_model = handle.project.system.local_llm.model_id.clone();
                     if let Some(item) = handle
@@ -882,7 +979,7 @@ impl State {
                         }
                     }
                 }
-                self.status_text = format!("Expanded audio prompt saved for {target_id}");
+                self.status_text = format!("Expanded audio prompt saved for {target_name}");
                 true
             }
             QueueRunEvent::ItemProgress {
@@ -892,15 +989,20 @@ impl State {
                 message,
             } => {
                 let var_info = self
-                    .variation_run_for_runner_mut(runner_id.as_deref())
+                    .variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
                     .and_then(|run| {
                         run.step_indices.get(&work_item_id).copied().map(|var_idx| {
                             run.current_variation = Some(var_idx);
-                            (var_idx, run.base_work_item_id.clone(), run.total)
+                            (
+                                var_idx,
+                                run.base_work_item_id.clone(),
+                                run.base_work_item_name.clone(),
+                                run.total,
+                            )
                         })
                     });
-                if let Some((var_idx, base_id, var_total)) = var_info {
-                    let labeled = format!("var {var_idx}/{var_total} · {message}");
+                if let Some((var_idx, base_id, base_name, var_total)) = var_info {
+                    let labeled = format!("{base_name} var {var_idx}/{var_total} · {message}");
                     if live_work_item_exists(self, &base_id) {
                         self.work_item_states.insert(
                             base_id,
@@ -917,7 +1019,7 @@ impl State {
                         .active_queue_source_map
                         .get(&work_item_id)
                         .cloned()
-                        .unwrap_or(work_item_id);
+                        .unwrap_or_else(|| work_item_id.clone());
                     if live_work_item_exists(self, &display_id) {
                         self.work_item_states.insert(
                             display_id,
@@ -944,22 +1046,20 @@ impl State {
             } => {
                 let is_queued_snapshot = self.active_queue_source_map.contains_key(&work_item_id);
                 let var_base_id = self
-                    .variation_run_for_runner(runner_id.as_deref())
-                    .filter(|r| r.step_indices.contains_key(&work_item_id))
+                    .variation_run_for_step(runner_id.as_deref(), &work_item_id)
                     .map(|r| r.base_work_item_id.clone());
                 let source_id = var_base_id
                     .clone()
                     .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
                     .unwrap_or_else(|| work_item_id.clone());
-                let display_name = self
-                    .active_queue_snapshots
-                    .get(&work_item_id)
-                    .map(|q| q.item.name.clone())
-                    .unwrap_or_else(|| source_id.clone());
+                let display_name = self.display_name_for_step(&work_item_id, &source_id);
                 self.work_item_reports.remove(&work_item_id);
-                self.work_item_reports.remove(&source_id);
                 self.failed_queue_snapshots.remove(&work_item_id);
-                if live_work_item_exists(self, &source_id) {
+                // Recompute `work_item_states[source_id]` from active jobs first so completing 1 of
+                // 10 snapshots never prematurely marks the work item `Completed` while 9 remain queued.
+                if !self.sync_work_item_state_from_active_jobs(&source_id)
+                    && live_work_item_exists(self, &source_id)
+                {
                     self.work_item_states.insert(
                         source_id.clone(),
                         if skipped {
@@ -1018,7 +1118,7 @@ impl State {
                     }
                 }
                 let var_done_status = self
-                    .variation_run_for_runner_mut(runner_id.as_deref())
+                    .variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
                     .and_then(|run| {
                         run.step_indices.get(&work_item_id).copied().map(|var_idx| {
                             if run.completed_step_ids.insert(work_item_id.clone()) {
@@ -1063,8 +1163,13 @@ impl State {
                 failed_set.insert(work_item_id.clone());
                 self.clear_deferred_dependents_of(&failed_set);
 
+                if let Some(snap) = self.active_queue_snapshots.get(&work_item_id) {
+                    self.failed_queue_snapshots
+                        .insert(work_item_id.clone(), snap.clone());
+                }
+
                 let var_fail = self
-                    .variation_run_for_runner_mut(runner_id.as_deref())
+                    .variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
                     .and_then(|run| {
                         run.step_indices.get(&work_item_id).copied().map(|var_idx| {
                             run.failed += 1;
@@ -1079,7 +1184,15 @@ impl State {
                 if let Some((var_idx, base_id, base_name, var_total)) = var_fail {
                     if live_work_item_exists(self, &base_id) {
                         self.work_item_reports
-                            .insert(base_id.clone(), report.clone());
+                            .insert(work_item_id.clone(), report.clone());
+                        if !self.sync_work_item_state_from_active_jobs(&base_id) {
+                            self.work_item_states.insert(
+                                base_id.clone(),
+                                WorkItemRunState::Failed {
+                                    message: message.clone(),
+                                },
+                            );
+                        }
                     }
                     if self.should_auto_preview_failed_item(&base_id) {
                         self.show_report_preview(report);
@@ -1092,24 +1205,23 @@ impl State {
                         .get(&work_item_id)
                         .cloned()
                         .unwrap_or_else(|| work_item_id.clone());
-                    if let Some(snap) = self.active_queue_snapshots.get(&work_item_id) {
-                        self.failed_queue_snapshots
-                            .insert(work_item_id.clone(), snap.clone());
-                    }
+                    let display_name = self.display_name_for_step(&work_item_id, &source_id);
                     if live_work_item_exists(self, &source_id) {
-                        self.work_item_states.insert(
-                            source_id.clone(),
-                            WorkItemRunState::Failed {
-                                message: message.clone(),
-                            },
-                        );
                         self.work_item_reports
                             .insert(work_item_id.clone(), report.clone());
+                        if !self.sync_work_item_state_from_active_jobs(&source_id) {
+                            self.work_item_states.insert(
+                                source_id.clone(),
+                                WorkItemRunState::Failed {
+                                    message: message.clone(),
+                                },
+                            );
+                        }
                     }
                     if self.should_auto_preview_failed_item(&source_id) {
                         self.show_report_preview(report);
                     }
-                    self.status_text = format!("Work item `{}` failed: {message}", source_id);
+                    self.status_text = format!("Work item `{display_name}` failed: {message}");
                 }
                 true
             }
@@ -1122,28 +1234,100 @@ impl State {
                 self.clear_deferred_dependents_of(&cancelled_set);
 
                 let source_id = self
-                    .variation_run_for_runner(runner_id.as_deref())
-                    .filter(|r| r.step_indices.contains_key(&work_item_id))
+                    .variation_run_for_step(runner_id.as_deref(), &work_item_id)
                     .map(|r| r.base_work_item_id.clone())
                     .or_else(|| self.active_queue_source_map.get(&work_item_id).cloned())
                     .unwrap_or_else(|| work_item_id.clone());
-                if live_work_item_exists(self, &source_id) {
+                let display_name = self.display_name_for_step(&work_item_id, &source_id);
+                if !self.sync_work_item_state_from_active_jobs(&source_id)
+                    && live_work_item_exists(self, &source_id)
+                {
                     self.work_item_states
                         .insert(source_id.clone(), WorkItemRunState::Cancelled);
                 }
-                self.status_text = format!("Item `{source_id}` cancelled: {message}");
+                self.status_text = format!("Item `{display_name}` cancelled: {message}");
                 true
             }
             QueueRunEvent::QueueFinished { completed, failed } => {
-                let finished_var = self.finish_runner_bookkeeping(runner_id.as_deref(), false);
-                if let Some(run) = finished_var {
+                let finished_job_summary = if let Some(rid) = runner_id.as_deref() {
+                    self.remote_queue.iter().find(|j| j.job_id == rid).cloned()
+                } else {
+                    self.active_local_job_id.as_deref().and_then(|lid| {
+                        self.coordinator_queue
+                            .iter()
+                            .find(|j| j.job_id == lid)
+                            .cloned()
+                    })
+                };
+                let (finished_vars, finished_sources) =
+                    self.finish_runner_bookkeeping(runner_id.as_deref(), false);
+
+                // Reconcile every participating source work item's final badge state.
+                for run in finished_vars.values() {
                     for step_id in run.step_indices.keys() {
                         self.work_item_states.remove(step_id);
+                    }
+                }
+                for source_id in &finished_sources {
+                    if self.sync_work_item_state_from_active_jobs(source_id) {
+                        continue;
+                    }
+                    if !live_work_item_exists(self, source_id) {
+                        continue;
+                    }
+                    if let Some(job) = finished_job_summary.as_ref() {
+                        let mut f_done = 0usize;
+                        let mut f_skipped = 0usize;
+                        let mut f_failed = 0usize;
+                        let mut f_cancelled = 0usize;
+                        let mut last_err = String::new();
+                        for it in &job.items {
+                            let it_src = it.source_work_item_id.as_deref().unwrap_or(&it.item_id);
+                            if it_src == source_id {
+                                match &it.state {
+                                    WorkItemRunState::Completed => f_done += 1,
+                                    WorkItemRunState::Skipped => f_skipped += 1,
+                                    WorkItemRunState::Failed { message } => {
+                                        f_failed += 1;
+                                        last_err = message.clone();
+                                    }
+                                    WorkItemRunState::Cancelled => f_cancelled += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let f_total = f_done + f_skipped + f_failed + f_cancelled;
+                        if f_failed > 0 {
+                            self.work_item_states.insert(
+                                source_id.clone(),
+                                WorkItemRunState::Failed {
+                                    message: if f_total > 1 {
+                                        format!("{f_failed} of {f_total} item(s) failed")
+                                    } else {
+                                        last_err
+                                    },
+                                },
+                            );
+                        } else if f_done > 0 {
+                            self.work_item_states
+                                .insert(source_id.clone(), WorkItemRunState::Completed);
+                        } else if f_skipped > 0 {
+                            self.work_item_states
+                                .insert(source_id.clone(), WorkItemRunState::Skipped);
+                        } else if f_cancelled > 0 {
+                            self.work_item_states
+                                .insert(source_id.clone(), WorkItemRunState::Cancelled);
+                        }
+                    }
+                }
+                for run in finished_vars.values() {
+                    if self.sync_work_item_state_from_active_jobs(&run.base_work_item_id) {
+                        continue;
                     }
                     if live_work_item_exists(self, &run.base_work_item_id) {
                         if run.failed > 0 {
                             self.work_item_states.insert(
-                                run.base_work_item_id,
+                                run.base_work_item_id.clone(),
                                 WorkItemRunState::Failed {
                                     message: format!(
                                         "{} of {} variation(s) failed",
@@ -1151,76 +1335,87 @@ impl State {
                                     ),
                                 },
                             );
-                        } else if run.completed > 0 {
+                        } else if run.completed > 0
+                            && !matches!(
+                                self.work_item_states.get(&run.base_work_item_id),
+                                Some(WorkItemRunState::Failed { .. })
+                            )
+                        {
                             self.work_item_states
-                                .insert(run.base_work_item_id, WorkItemRunState::Completed);
+                                .insert(run.base_work_item_id.clone(), WorkItemRunState::Completed);
                         }
                     }
-                    if !self.queue_running {
-                        self.reset_active_work_item_states();
-                    }
-                    self.try_stream_unblocked_deferred_lan_items();
-                    let pending_count = self
-                        .active_project
+                }
+                if !self.queue_running {
+                    self.reset_active_work_item_states();
+                }
+                // Stream any deferred LAN chained items unblocked by this completed job.
+                self.try_stream_unblocked_deferred_lan_items();
+                let pending_count = self
+                    .active_project
+                    .as_ref()
+                    .map(|h| h.project.queued_items.len())
+                    .unwrap_or(0);
+                let cancelled_count = finished_job_summary
+                    .as_ref()
+                    .map(|j| {
+                        j.items
+                            .iter()
+                            .filter(|i| i.state == WorkItemRunState::Cancelled)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if !self.queue_running
+                    && pending_count > 0
+                    && self.config.queue_behavior == QueueBehavior::Continuous
+                {
+                    self.spawn_run_queue();
+                } else if finished_vars.len() == 1
+                    && finished_job_summary
                         .as_ref()
-                        .map(|h| h.project.queued_items.len())
-                        .unwrap_or(0);
-                    if !self.queue_running
-                        && pending_count > 0
-                        && self.config.queue_behavior == QueueBehavior::Continuous
-                    {
-                        self.spawn_run_queue();
-                    } else {
-                        self.status_text = format!(
-                            "Variations finished for {}: {} done, {} failed",
-                            run.base_work_item_name, run.completed, run.failed
-                        );
-                    }
+                        .is_none_or(|j| j.items.iter().all(|i| i.is_variation))
+                    && let Some(run) = finished_vars.values().next()
+                {
+                    self.status_text = format!(
+                        "Variations finished for {}: {} done, {} failed",
+                        run.base_work_item_name, run.completed, run.failed
+                    );
                 } else {
-                    if !self.queue_running {
-                        self.reset_active_work_item_states();
+                    let mut summary_parts =
+                        vec![format!("{completed} done"), format!("{failed} failed")];
+                    if cancelled_count > 0 {
+                        summary_parts.push(format!("{cancelled_count} cancelled"));
                     }
-                    // Stream any deferred LAN chained items unblocked by this completed job.
-                    self.try_stream_unblocked_deferred_lan_items();
-                    let pending_count = self
-                        .active_project
-                        .as_ref()
-                        .map(|h| h.project.queued_items.len())
-                        .unwrap_or(0);
-                    if !self.queue_running
-                        && pending_count > 0
-                        && self.config.queue_behavior == QueueBehavior::Continuous
-                    {
-                        self.spawn_run_queue();
-                    } else if pending_count > 0 {
-                        self.status_text = format!(
-                            "Queue finished: {completed} done, {failed} failed · {pending_count} item(s) waiting in queue"
-                        );
+                    let summary = summary_parts.join(", ");
+                    self.status_text = if pending_count > 0 {
+                        format!(
+                            "Queue finished: {summary} · {pending_count} item(s) waiting in queue"
+                        )
                     } else {
-                        self.status_text =
-                            format!("Queue finished: {completed} done, {failed} failed");
-                    }
+                        format!("Queue finished: {summary}")
+                    };
                 }
                 self.spawn_prune_provenance_and_rescan();
                 true
             }
             QueueRunEvent::QueueCancelled => {
-                let finished_var = self.finish_runner_bookkeeping(runner_id.as_deref(), true);
-                if let Some(run) = finished_var {
+                let (finished_vars, _) = self.finish_runner_bookkeeping(runner_id.as_deref(), true);
+                for run in finished_vars.values() {
                     for step_id in run.step_indices.keys() {
                         self.work_item_states.remove(step_id);
                     }
-                    if !self.queue_running {
-                        self.reset_active_work_item_states();
-                    }
+                }
+                if !self.queue_running {
+                    self.reset_active_work_item_states();
+                }
+                if finished_vars.len() == 1
+                    && let Some(run) = finished_vars.values().next()
+                {
                     self.status_text = format!(
                         "Variations cancelled ({}/{} completed)",
                         run.completed, run.total
                     );
                 } else {
-                    if !self.queue_running {
-                        self.reset_active_work_item_states();
-                    }
                     let pending_count = self
                         .active_project
                         .as_ref()

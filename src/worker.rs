@@ -160,6 +160,12 @@ pub enum QueueRunEvent {
     BatchQueued {
         message: String,
     },
+    /// Emitted when an item returns from a pre-pass phase (Vision I2T / Local LLM prompt
+    /// expansion) back to waiting in the queue for diffusion execution, or when a remote poll
+    /// observes a `Running -> Queued` state transition.
+    ItemQueued {
+        work_item_id: String,
+    },
     ItemStarted {
         work_item_id: String,
     },
@@ -568,14 +574,29 @@ pub fn run_queue_blocking_with_control<F>(
     let mut failed = 0usize;
     let mut cancelled = false;
 
+    // Pre-mark any items already cancelled before Phase 0 so Vision I2T & LLM expansion skip them.
+    for step in &working_steps {
+        if control.is_item_cancelled(&step.item.id) && cancelled_ids.insert(step.item.id.clone()) {
+            on_event(QueueRunEvent::ItemCancelled {
+                work_item_id: step.item.id.clone(),
+                message: "Cancelled before start".to_owned(),
+            });
+        }
+    }
+
     // --- Phase 0: Vision LLM (Image-to-Text) Reference Descriptions ---
     let hub_dir = resolve_hf_hub_dir(hf_home);
+    let mut vision_steps: Vec<PlannedStep> = working_steps
+        .iter()
+        .filter(|s| !cancelled_ids.contains(&s.item.id) && !control.is_item_cancelled(&s.item.id))
+        .cloned()
+        .collect();
     let vision_failed = prompt_expand::describe_batch_references(
         &system.vision_llm,
         &hub_dir,
         hf_token,
         project_root,
-        &mut working_steps,
+        &mut vision_steps,
         cancel,
         |ev| match ev {
             VisionDescribeEvent::Status {
@@ -585,6 +606,9 @@ pub fn run_queue_blocking_with_control<F>(
                 work_item_id,
                 message,
             }),
+            VisionDescribeEvent::Queued { work_item_id } => {
+                on_event(QueueRunEvent::ItemQueued { work_item_id });
+            }
             VisionDescribeEvent::Described {
                 work_item_id,
                 input_idx,
@@ -625,6 +649,15 @@ pub fn run_queue_blocking_with_control<F>(
     for id in vision_failed {
         failed_ids.insert(id);
     }
+    for vstep in vision_steps {
+        if let Some(wstep) = working_steps
+            .iter_mut()
+            .find(|w| w.item.id == vstep.item.id)
+        {
+            wstep.item.input_descriptions = vstep.item.input_descriptions;
+            wstep.item.input_description_hashes = vstep.item.input_description_hashes;
+        }
+    }
 
     if cancel.load(Ordering::Relaxed) {
         on_event(QueueRunEvent::QueueCancelled);
@@ -632,9 +665,24 @@ pub fn run_queue_blocking_with_control<F>(
     }
 
     // --- Phase 1: Local LLM Prompt Expansion (runs & shuts down before diffusion loads) ---
+    for step in &working_steps {
+        if control.is_item_cancelled(&step.item.id)
+            && !failed_ids.contains(&step.item.id)
+            && cancelled_ids.insert(step.item.id.clone())
+        {
+            on_event(QueueRunEvent::ItemCancelled {
+                work_item_id: step.item.id.clone(),
+                message: "Cancelled before start".to_owned(),
+            });
+        }
+    }
     let mut llm_steps: Vec<PlannedStep> = working_steps
         .iter()
-        .filter(|s| !failed_ids.contains(&s.item.id))
+        .filter(|s| {
+            !failed_ids.contains(&s.item.id)
+                && !cancelled_ids.contains(&s.item.id)
+                && !control.is_item_cancelled(&s.item.id)
+        })
         .cloned()
         .collect();
     let llm_failed = prompt_expand::expand_batch_prompts(
@@ -652,6 +700,9 @@ pub fn run_queue_blocking_with_control<F>(
                 work_item_id,
                 message,
             }),
+            ExpansionEvent::Queued { work_item_id } => {
+                on_event(QueueRunEvent::ItemQueued { work_item_id });
+            }
             ExpansionEvent::Expanded {
                 work_item_id,
                 result,

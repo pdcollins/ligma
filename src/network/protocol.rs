@@ -72,6 +72,10 @@ impl JobPhase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedJobItemSummary {
     pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_work_item_id: Option<String>,
+    #[serde(default)]
+    pub is_variation: bool,
     pub name: String,
     pub kind_badge: String,
     pub subtitle: String,
@@ -101,15 +105,17 @@ impl QueuedJobItemSummary {
         steps
             .iter()
             .map(|step| {
+                let is_variation = step.variation_of.is_some();
+                let source_work_item_id = step
+                    .source_work_item_id
+                    .clone()
+                    .or_else(|| step.variation_of.clone())
+                    .or_else(|| (!step.item.id.contains("::dep::")).then(|| step.item.id.clone()));
                 let name = if let Some(base_id) = step.variation_of.as_deref() {
                     let idx = var_seen.entry(base_id).or_insert(0);
                     *idx += 1;
                     let total = var_totals.get(base_id).copied().unwrap_or(1);
-                    if total > 1 {
-                        format!("{} (var {idx}/{total})", step.item.name)
-                    } else {
-                        step.item.name.clone()
-                    }
+                    format!("{} (var {idx}/{total})", step.item.name)
                 } else if step.item.id.contains("::dep::") {
                     format!("{} (upstream)", step.item.name)
                 } else {
@@ -117,6 +123,8 @@ impl QueuedJobItemSummary {
                 };
                 Self {
                     item_id: step.item.id.clone(),
+                    source_work_item_id,
+                    is_variation,
                     name,
                     kind_badge: step.item.badge().to_owned(),
                     subtitle: step.item.queue_summary_subtitle(),

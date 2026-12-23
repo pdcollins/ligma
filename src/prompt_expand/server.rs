@@ -717,12 +717,11 @@ where
         }
     };
 
-    for &idx in &all_target_indices {
-        on_event(ExpansionEvent::Status {
-            work_item_id: steps[idx].item.id.clone(),
-            message: format!("Starting llama-server ({})...", cfg.model_id),
-        });
-    }
+    let first_target_id = steps[all_target_indices[0]].item.id.clone();
+    on_event(ExpansionEvent::Status {
+        work_item_id: first_target_id.clone(),
+        message: format!("Starting llama-server ({})...", cfg.model_id),
+    });
 
     if cancel.load(Ordering::Relaxed) {
         return Vec::new();
@@ -776,26 +775,32 @@ where
         })
         .collect();
 
-    // Deduplicate expansions across seed variations of the same base work item so `llama-server`
-    // runs once and every variation uses the exact same expanded prompt (varying only seed).
-    let mut primary_var_cache: HashMap<String, ExpandedPromptResult> = HashMap::new();
-    let mut primary_var_failed: HashMap<String, ExpansionFailure> = HashMap::new();
+    // Deduplicate expansions across base + seed variations of the same work item that share
+    // an identical expansion fingerprint so `llama-server` runs once per distinct prompt.
+    let mut primary_var_cache: HashMap<(String, String), ExpandedPromptResult> = HashMap::new();
+    let mut primary_var_failed: HashMap<(String, String), ExpansionFailure> = HashMap::new();
+    let mut active_item_id: Option<String> = Some(first_target_id);
 
     for idx in primary_indices {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let item_id = steps[idx].item.id.clone();
-        if let Some(base_id) = steps[idx].variation_of.clone() {
-            if let Some(cached) = primary_var_cache.get(&base_id) {
+        let fp = steps[idx].item.expansion_fingerprint(&cfg.model_id);
+        let dedup_key = steps[idx]
+            .variation_of
+            .clone()
+            .or_else(|| steps[idx].source_work_item_id.clone())
+            .map(|src| (src, fp.clone()));
+        if let Some(ref key) = dedup_key {
+            if let Some(cached) = primary_var_cache.get(key) {
                 prompt_by_id.insert(item_id.clone(), cached.prompt.clone());
                 steps[idx].item.expanded_prompt = Some(cached.prompt.clone());
                 steps[idx].item.expanded_negative_prompt = cached.negative_prompt.clone();
-                steps[idx].item.expanded_source_hash =
-                    Some(steps[idx].item.expansion_fingerprint(&cfg.model_id));
+                steps[idx].item.expanded_source_hash = Some(fp);
                 continue;
             }
-            if let Some(failure) = primary_var_failed.get(&base_id) {
+            if let Some(failure) = primary_var_failed.get(key) {
                 failed_ids.push(item_id.clone());
                 on_event(ExpansionEvent::Failed {
                     work_item_id: item_id,
@@ -815,6 +820,15 @@ where
         } else {
             None
         };
+        if active_item_id.as_deref() != Some(item_id.as_str())
+            && let Some(prev_id) = active_item_id.take()
+            && !failed_ids.contains(&prev_id)
+        {
+            on_event(ExpansionEvent::Queued {
+                work_item_id: prev_id,
+            });
+        }
+        active_item_id = Some(item_id.clone());
         on_event(ExpansionEvent::Status {
             work_item_id: item_id.clone(),
             message: "Expanding prompt with local LLM...".to_owned(),
@@ -830,37 +844,41 @@ where
             cancel,
         ) {
             Ok(result) => {
-                if let Some(base_id) = steps[idx].variation_of.clone() {
-                    primary_var_cache.insert(base_id, result.clone());
+                if let Some(key) = dedup_key {
+                    primary_var_cache.insert(key, result.clone());
                 }
                 prompt_by_id.insert(item_id.clone(), result.prompt.clone());
                 steps[idx].item.expanded_prompt = Some(result.prompt.clone());
                 steps[idx].item.expanded_negative_prompt = result.negative_prompt.clone();
-                steps[idx].item.expanded_source_hash =
-                    Some(steps[idx].item.expansion_fingerprint(&cfg.model_id));
+                steps[idx].item.expanded_source_hash = Some(fp);
                 on_event(ExpansionEvent::Expanded {
-                    work_item_id: item_id,
+                    work_item_id: item_id.clone(),
                     result,
                 });
+                on_event(ExpansionEvent::Queued {
+                    work_item_id: item_id,
+                });
+                active_item_id = None;
             }
             Err(failure) => {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(base_id) = steps[idx].variation_of.clone() {
-                    primary_var_failed.insert(base_id, failure.clone());
+                if let Some(key) = dedup_key {
+                    primary_var_failed.insert(key, failure.clone());
                 }
                 failed_ids.push(item_id.clone());
                 on_event(ExpansionEvent::Failed {
                     work_item_id: item_id,
                     failure,
                 });
+                active_item_id = None;
             }
         }
     }
 
-    let mut audio_var_cache: HashMap<String, ExpandedPromptResult> = HashMap::new();
-    let mut audio_var_failed: HashMap<String, ExpansionFailure> = HashMap::new();
+    let mut audio_var_cache: HashMap<(String, String), ExpandedPromptResult> = HashMap::new();
+    let mut audio_var_failed: HashMap<(String, String), ExpansionFailure> = HashMap::new();
 
     for idx in audio_indices {
         if cancel.load(Ordering::Relaxed) {
@@ -870,20 +888,24 @@ where
         if failed_ids.contains(&item_id) {
             continue;
         }
-        if let Some(base_id) = steps[idx].variation_of.clone() {
-            if let Some(cached) = audio_var_cache.get(&base_id) {
+        let video_ctx = steps[idx].item.composite_prompt();
+        let audio_fp = steps[idx]
+            .item
+            .audio
+            .expansion_fingerprint(&video_ctx, &cfg.model_id);
+        let dedup_key = steps[idx]
+            .variation_of
+            .clone()
+            .or_else(|| steps[idx].source_work_item_id.clone())
+            .map(|src| (src, audio_fp.clone()));
+        if let Some(ref key) = dedup_key {
+            if let Some(cached) = audio_var_cache.get(key) {
                 steps[idx].item.audio.expanded_prompt = Some(cached.prompt.clone());
                 steps[idx].item.audio.expanded_negative_prompt = cached.negative_prompt.clone();
-                let video_ctx = steps[idx].item.composite_prompt();
-                steps[idx].item.audio.expanded_source_hash = Some(
-                    steps[idx]
-                        .item
-                        .audio
-                        .expansion_fingerprint(&video_ctx, &cfg.model_id),
-                );
+                steps[idx].item.audio.expanded_source_hash = Some(audio_fp);
                 continue;
             }
-            if let Some(failure) = audio_var_failed.get(&base_id) {
+            if let Some(failure) = audio_var_failed.get(key) {
                 failed_ids.push(item_id.clone());
                 on_event(ExpansionEvent::Failed {
                     work_item_id: item_id,
@@ -892,6 +914,15 @@ where
                 continue;
             }
         }
+        if active_item_id.as_deref() != Some(item_id.as_str())
+            && let Some(prev_id) = active_item_id.take()
+            && !failed_ids.contains(&prev_id)
+        {
+            on_event(ExpansionEvent::Queued {
+                work_item_id: prev_id,
+            });
+        }
+        active_item_id = Some(item_id.clone());
         on_event(ExpansionEvent::Status {
             work_item_id: item_id.clone(),
             message: "Expanding audio prompt with local LLM...".to_owned(),
@@ -899,37 +930,45 @@ where
 
         match request_audio_chat_expansion(port, cfg, &steps[idx].item, &server, cancel) {
             Ok(result) => {
-                if let Some(base_id) = steps[idx].variation_of.clone() {
-                    audio_var_cache.insert(base_id, result.clone());
+                if let Some(key) = dedup_key {
+                    audio_var_cache.insert(key, result.clone());
                 }
                 steps[idx].item.audio.expanded_prompt = Some(result.prompt.clone());
                 steps[idx].item.audio.expanded_negative_prompt = result.negative_prompt.clone();
-                let video_ctx = steps[idx].item.composite_prompt();
-                steps[idx].item.audio.expanded_source_hash = Some(
-                    steps[idx]
-                        .item
-                        .audio
-                        .expansion_fingerprint(&video_ctx, &cfg.model_id),
-                );
+                steps[idx].item.audio.expanded_source_hash = Some(audio_fp);
                 on_event(ExpansionEvent::AudioExpanded {
-                    work_item_id: item_id,
+                    work_item_id: item_id.clone(),
                     result,
                 });
+                on_event(ExpansionEvent::Queued {
+                    work_item_id: item_id,
+                });
+                active_item_id = None;
             }
             Err(failure) => {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(base_id) = steps[idx].variation_of.clone() {
-                    audio_var_failed.insert(base_id, failure.clone());
+                if let Some(key) = dedup_key {
+                    audio_var_failed.insert(key, failure.clone());
                 }
                 failed_ids.push(item_id.clone());
                 on_event(ExpansionEvent::Failed {
                     work_item_id: item_id,
                     failure,
                 });
+                active_item_id = None;
             }
         }
+    }
+
+    if let Some(prev_id) = active_item_id.take()
+        && !cancel.load(Ordering::Relaxed)
+        && !failed_ids.contains(&prev_id)
+    {
+        on_event(ExpansionEvent::Queued {
+            work_item_id: prev_id,
+        });
     }
 
     server.shutdown();
