@@ -14,8 +14,8 @@ use rune::{
 use crate::config::QueueBehavior;
 use crate::hf::cache;
 use crate::icons::{
-    ICON_EYE, ICON_EYE_OFF, ICON_LOOP, ICON_MUSIC, ICON_PAUSE, ICON_PLAY, ICON_REFRESH,
-    ICON_VOLUME, ICON_VOLUME_LOW, ICON_VOLUME_MUTE, ICON_ZOOM_IN, ICON_ZOOM_OUT,
+    ICON_EYE, ICON_EYE_OFF, ICON_FOLDER, ICON_LOOP, ICON_MUSIC, ICON_PAUSE, ICON_PLAY,
+    ICON_REFRESH, ICON_VOLUME, ICON_VOLUME_LOW, ICON_VOLUME_MUTE, ICON_ZOOM_IN, ICON_ZOOM_OUT,
 };
 use crate::network::{JobPhase, QueuedJobItemSummary, QueuedJobSummary};
 use crate::queue::WorkItemRunState;
@@ -1691,6 +1691,13 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         )
     };
 
+    let queue_folder_open = s.open_dropdown.as_deref() == Some("queue-output-folder");
+    let queue_folder_active: Option<(String, String)> = s.active_project.as_ref().and_then(|h| {
+        let fid = h.project.queue_output_folder_id.as_deref()?;
+        let folder = h.project.outputs_tree.folder(fid)?;
+        Some((folder.id.clone(), folder.name.clone()))
+    });
+
     let mut header_actions = row().items_center().gap(6.0);
     if has_failed_items && !s.is_gpu_busy() {
         header_actions = header_actions.child(tip(
@@ -1716,6 +1723,81 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
             ),
             tips,
             "Clear completed, failed, or cancelled items and error reports from the queue monitor",
+        ));
+    }
+    if s.active_project.is_some() {
+        let folder_label = queue_folder_active
+            .as_ref()
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "Outputs".to_owned());
+        let folder_selected = queue_folder_active.is_some();
+        let folder_tip = if let Some((_, name)) = &queue_folder_active {
+            format!(
+                "Batch outputs will be placed directly into folder '{name}'. Click to change or create a new root folder before running."
+            )
+        } else {
+            "Choose a root-level Outputs folder (or create a new one) to receive generated outputs from the next queue run.".to_owned()
+        };
+        let chevron = if queue_folder_open { "▴" } else { "▾" };
+        header_actions = header_actions.child(tip(
+            row()
+                .key("queue-output-folder-btn")
+                .role("button")
+                .label(format!("Queue output folder: {folder_label}"))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .items_center()
+                .gap(5.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(radius::SM)
+                .fill(if queue_folder_open || folder_selected {
+                    accent.alpha(0.14)
+                } else {
+                    t.control_track
+                })
+                .hover_fill(if folder_selected {
+                    accent.alpha(0.22)
+                } else {
+                    t.hover
+                })
+                .border(
+                    1.0,
+                    if queue_folder_open || folder_selected {
+                        accent.alpha(0.55)
+                    } else {
+                        t.card_border
+                    },
+                )
+                .on_press(|s: &mut State| {
+                    if s.open_dropdown.as_deref() == Some("queue-output-folder") {
+                        s.open_dropdown = None;
+                        s.cancel_queue_new_folder();
+                    } else {
+                        s.context_menu = None;
+                        s.cancel_queue_new_folder();
+                        s.open_dropdown = Some("queue-output-folder".to_owned());
+                    }
+                })
+                .child(icon(&ICON_FOLDER, 12.0).color(if folder_selected {
+                    accent
+                } else {
+                    t.text_secondary
+                }))
+                .child(
+                    text(folder_label)
+                        .max_w(112.0)
+                        .font(type_::MONO_CAPTION)
+                        .color(if folder_selected { accent } else { t.text })
+                        .truncate(),
+                )
+                .child(
+                    text(chevron)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                ),
+            tips,
+            folder_tip,
         ));
     }
     if s.queue_running {
@@ -1764,6 +1846,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
 
     let header = row()
         .w_full()
+        .flex_wrap()
         .px(12.0)
         .py(6.0)
         .justify_between()
@@ -1773,6 +1856,7 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
         .child(
             text(header_title)
                 .shrink()
+                .min_w(0.0)
                 .font(type_::SECTION)
                 .color(if active_count > 0 {
                     accent
@@ -2676,15 +2760,244 @@ fn working_queue_pane(s: &State, t: Theme, accent: Color) -> El {
 
     let resource_bar = resource_monitor_bar(s, t, accent);
 
-    col()
+    let mut pane = col()
         .key("working-queue-bar")
         .grow(1.0 - s.preview_queue_split_frac)
         .w_full()
         .min_h(100.0)
         .fill(t.card.alpha(0.35))
         .child(header)
-        .child(hairline(t.separator))
-        .child(list)
+        .child(hairline(t.separator));
+
+    if queue_folder_open && let Some(handle) = &s.active_project {
+        let root_folders = handle.project.outputs_tree.root_folders();
+        let active_fid = queue_folder_active.as_ref().map(|(id, _)| id.as_str());
+        let is_root = active_fid.is_none();
+
+        let mut opts_col = col()
+            .w_full()
+            .max_h(136.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .gap(2.0)
+            .child(
+                row()
+                    .key("queue-output-folder-opt-root")
+                    .role("button")
+                    .label("Outputs (Root)")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(4.0)
+                    .fill(if is_root {
+                        accent.alpha(0.14)
+                    } else {
+                        t.bg.alpha(0.0)
+                    })
+                    .hover_fill(t.hover)
+                    .on_press(|s: &mut State| s.set_queue_output_folder(None))
+                    .child(
+                        text("Outputs (Root)")
+                            .font(type_::MONO_CAPTION)
+                            .color(if is_root { accent } else { t.text }),
+                    )
+                    .child(
+                        text(if is_root { "✓" } else { "" })
+                            .font(type_::MONO_CAPTION)
+                            .color(accent),
+                    ),
+            );
+
+        for folder in root_folders {
+            let fid = folder.id.clone();
+            let is_sel = active_fid == Some(folder.id.as_str());
+            opts_col = opts_col.child(
+                row()
+                    .key(format!("queue-output-folder-opt-{}", folder.id))
+                    .role("button")
+                    .label(format!("Output folder: {}", folder.name))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(4.0)
+                    .fill(if is_sel {
+                        accent.alpha(0.14)
+                    } else {
+                        t.bg.alpha(0.0)
+                    })
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut State| s.set_queue_output_folder(Some(fid.clone())))
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .items_center()
+                            .gap(5.0)
+                            .child(icon(&ICON_FOLDER, 12.0).color(if is_sel {
+                                accent
+                            } else {
+                                t.text_secondary
+                            }))
+                            .child(
+                                text(folder.name.clone())
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if is_sel { accent } else { t.text })
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(if is_sel { "✓" } else { "" })
+                            .font(type_::MONO_CAPTION)
+                            .color(accent),
+                    ),
+            );
+        }
+
+        let new_folder_area = if s.queue_new_folder_creating {
+            let mut nf = col().w_full().gap(4.0).child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text_input(&s.queue_new_folder_edit, type_::MONO_CAPTION)
+                            .key("queue-output-new-folder-input")
+                            .label("New output folder name")
+                            .placeholder("New folder name...", t.text_secondary)
+                            .single_line()
+                            .autofocus()
+                            .grow(1.0)
+                            .min_w(80.0)
+                            .color(t.text)
+                            .padding(5.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .border(1.0, accent)
+                            .on_edit(|s: &mut State| &mut s.queue_new_folder_edit)
+                            .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                s.create_and_select_queue_output_folder();
+                            }),
+                    )
+                    .child(
+                        el().key("queue-output-new-folder-create")
+                            .role("button")
+                            .label("Create output folder")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(8.0)
+                            .py(5.0)
+                            .radius(4.0)
+                            .fill(accent)
+                            .hover_fill(accent.mix(Color::WHITE, 0.14))
+                            .on_press(|s: &mut State| {
+                                s.create_and_select_queue_output_folder();
+                            })
+                            .child(text("Create").font(type_::MONO_CAPTION).color(t.knob)),
+                    )
+                    .child(
+                        el().key("queue-output-new-folder-cancel")
+                            .role("button")
+                            .label("Cancel new folder")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(6.0)
+                            .py(5.0)
+                            .radius(4.0)
+                            .fill(t.control_track)
+                            .hover_fill(t.hover)
+                            .on_press(|s: &mut State| s.cancel_queue_new_folder())
+                            .child(
+                                text("Cancel")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    ),
+            );
+            if let Some(err) = &s.queue_new_folder_error {
+                nf = nf.child(
+                    text(err.clone())
+                        .font(type_::MONO_CAPTION)
+                        .color(danger_color)
+                        .wrap(),
+                );
+            }
+            nf
+        } else {
+            el().key("queue-output-folder-new-btn")
+                .role("button")
+                .label("Create new output folder")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .radius(4.0)
+                .hover_fill(accent.alpha(0.16))
+                .on_press(|s: &mut State, tx: &mut Tx| s.begin_queue_new_folder_tx(tx))
+                .child(
+                    text("+ New Folder...")
+                        .font(type_::MONO_CAPTION)
+                        .color(accent),
+                )
+        };
+
+        let dropdown_panel = col()
+            .key("queue-output-folder-dropdown")
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(4.0)
+            .fill(t.card)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        text("OUTPUT DESTINATION FOLDER")
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary),
+                    )
+                    .child(
+                        el().key("queue-output-folder-close")
+                            .role("button")
+                            .label("Close output folder selector")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(5.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .hover_fill(t.hover)
+                            .on_press(|s: &mut State| {
+                                s.open_dropdown = None;
+                                s.cancel_queue_new_folder();
+                            })
+                            .child(
+                                text("Close")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(t.text_secondary),
+                            ),
+                    ),
+            )
+            .child(opts_col)
+            .child(hairline(t.separator))
+            .child(new_folder_area);
+
+        pane = pane.child(dropdown_panel).child(hairline(t.separator));
+    }
+
+    pane.child(list)
         .child(hairline(t.separator))
         .child(resource_bar)
 }

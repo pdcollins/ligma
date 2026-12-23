@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use rune::tok::{self, Theme, radius, type_};
-use rune::{Color, Cursor, El, PayloadHoverPhase, PointerPress, Tx, col, el, row, text};
+use rune::{
+    Color, Cursor, El, Mods, PayloadHoverPhase, PointerPress, ScrollSpec, Tx, col, el, hairline,
+    row, text,
+};
 
 use super::folders::{
     build_folder_row, folder_recursive_stats, item_drop_position, with_drop_indicator,
@@ -213,6 +216,18 @@ pub(super) fn render_assets_section(
 
     if !s.assets_collapsed {
         let asset_danger = tok::accent(2, s.config.dark_mode);
+        if s.selected_assets.len() >= 2 {
+            assets_section = assets_section.child(multi_select_action_bar(
+                s,
+                &handle.project,
+                TreeSectionKind::Assets,
+                s.selected_assets.len(),
+                tips,
+                t,
+                accent,
+                asset_danger,
+            ));
+        }
         if !assets_has_any {
             assets_section = assets_section.child(
                 col()
@@ -430,6 +445,18 @@ pub(super) fn render_outputs_section(
         .child(outputs_header);
 
     if !s.outputs_collapsed {
+        if s.selected_outputs.len() >= 2 {
+            outputs_section = outputs_section.child(multi_select_action_bar(
+                s,
+                &handle.project,
+                TreeSectionKind::Outputs,
+                s.selected_outputs.len(),
+                tips,
+                t,
+                accent,
+                danger,
+            ));
+        }
         if !outputs_has_any {
             outputs_section = outputs_section.child(
                 col()
@@ -573,8 +600,9 @@ fn render_assets_tree_nodes(
                 }
 
                 let rel_prev = rel.clone();
+                let rel_cmd = rel.clone();
+                let rel_shift = rel.clone();
                 let rel_dbl = rel.clone();
-                let rel_drag = rel.clone();
                 let rel_ctx = rel.clone();
                 let rel_del = rel.clone();
                 let rel_hov = rel.clone();
@@ -585,6 +613,18 @@ fn render_assets_tree_nodes(
                     .file_sizes
                     .get(rel)
                     .map(|&b| cache::format_bytes(b));
+                let is_multi = s.selected_assets.contains(rel);
+                let is_single = s.is_tree_leaf_selected(
+                    &TreeNavNode::AssetFile(rel.clone()),
+                    &TreeSelection::AssetFile(rel.clone()),
+                );
+                let drag_item = s.drag_item_for_asset(rel);
+                let drag_label = match &drag_item {
+                    LigmaDragItem::MultiAssets { rel_paths } => {
+                        format!("{} Assets", rel_paths.len())
+                    }
+                    _ => format!("Asset: {disp_name}"),
+                };
                 let hover_pos = match &s.drag_hover_target {
                     Some(DragHoverTarget::AssetRow { rel_path, pos }) if rel_path == rel => {
                         Some(*pos)
@@ -592,92 +632,123 @@ fn render_assets_tree_nodes(
                     _ => None,
                 };
                 let asset_tip = format!(
-                    "File: {rel} · Click to preview · Double-click to rename · Drag onto a work item to attach or within Assets to reorder/folder · Shift+Up/Down to reorder"
+                    "File: {rel} · Click to preview · Cmd/Ctrl+Click or Shift+Click to multi-select · Double-click to rename · Drag into folders or onto work items"
                 );
+                let mut asset_btn = tree_row_owned(
+                    format!("tree-asset-{rel}"),
+                    disp_name.clone(),
+                    meta,
+                    is_single || is_multi,
+                    item_indent,
+                    t,
+                    accent,
+                    move |s: &mut State| {
+                        s.clear_multi_selection();
+                        s.select_tree_node_with_nav(
+                            TreeSelection::AssetFile(rel_prev.clone()),
+                            TreeNavNode::AssetFile(rel_prev.clone()),
+                        );
+                    },
+                )
+                .grow(1.0)
+                .min_w(0.0);
+                if is_multi {
+                    asset_btn = asset_btn
+                        .fill(accent.alpha(0.20))
+                        .border(1.0, accent.alpha(0.75));
+                }
                 let row_el = row()
                     .w_full()
                     .items_center()
                     .gap(4.0)
                     .child(
                         tip(
-                            tree_row_owned(
-                                format!("tree-asset-{rel}"),
-                                disp_name.clone(),
-                                meta,
-                                s.is_tree_leaf_selected(
-                                    &TreeNavNode::AssetFile(rel.clone()),
-                                    &TreeSelection::AssetFile(rel.clone()),
-                                ),
-                                item_indent,
-                                t,
-                                accent,
-                                move |s: &mut State| {
-                                    s.select_tree_node_with_nav(
-                                        TreeSelection::AssetFile(rel_prev.clone()),
-                                        TreeNavNode::AssetFile(rel_prev.clone()),
-                                    );
-                                },
-                            )
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .on_double_press(move |s: &mut State, tx: &mut Tx| {
-                                s.begin_rename_asset_tx(rel_dbl.clone(), false, tx);
-                            })
-                            .drag_payload(LigmaDragItem::Asset { rel_path: rel_drag })
-                            .drag_preview_label(format!("Asset: {disp_name}"))
-                            .on_payload_drag_end(|s: &mut State, _outcome, _tx: &mut Tx| {
-                                s.drag_hover_target = None;
-                            })
-                            .accepts_payload(|s: &State, payload| {
-                                payload.downcast_ref::<LigmaDragItem>().is_some_and(|d| {
-                                    s.dragged_entry_for_section(TreeSectionKind::Assets, d)
-                                        .is_some()
+                            asset_btn
+                                .on_press_with(Mods::CMD, move |s: &mut State| {
+                                    s.toggle_select_asset(rel_cmd.clone());
                                 })
-                            })
-                            .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
-                                if hover.phase() == PayloadHoverPhase::Leave {
-                                    if matches!(
-                                        &s.drag_hover_target,
-                                        Some(DragHoverTarget::AssetRow { rel_path, .. })
-                                            if rel_path == &rel_hov
-                                    ) {
-                                        s.drag_hover_target = None;
+                                .on_press_with(Mods::SHIFT, move |s: &mut State| {
+                                    s.range_select_asset(rel_shift.clone());
+                                })
+                                .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                                    s.clear_multi_selection();
+                                    s.begin_rename_asset_tx(rel_dbl.clone(), false, tx);
+                                })
+                                .drag_payload(drag_item)
+                                .drag_preview_label(drag_label)
+                                .on_payload_drag_end(|s: &mut State, _outcome, _tx: &mut Tx| {
+                                    s.drag_hover_target = None;
+                                })
+                                .accepts_payload(|s: &State, payload| {
+                                    payload.downcast_ref::<LigmaDragItem>().is_some_and(|d| {
+                                        !s.dragged_entries_for_section(TreeSectionKind::Assets, d)
+                                            .is_empty()
+                                    })
+                                })
+                                .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
+                                    if hover.phase() == PayloadHoverPhase::Leave {
+                                        if matches!(
+                                            &s.drag_hover_target,
+                                            Some(DragHoverTarget::AssetRow { rel_path, .. })
+                                                if rel_path == &rel_hov
+                                        ) {
+                                            s.drag_hover_target = None;
+                                        }
+                                    } else {
+                                        s.drag_hover_target = Some(DragHoverTarget::AssetRow {
+                                            rel_path: rel_hov.clone(),
+                                            pos: item_drop_position(hover.point()),
+                                        });
                                     }
-                                } else {
-                                    s.drag_hover_target = Some(DragHoverTarget::AssetRow {
-                                        rel_path: rel_hov.clone(),
-                                        pos: item_drop_position(hover.point()),
-                                    });
-                                }
-                            })
-                            .on_payload_drop_as(
-                                move |s: &mut State, dragged: &LigmaDragItem, pt, _tx: &mut Tx| {
-                                    let after =
-                                        item_drop_position(Some(pt)) == DropPosition::After;
-                                    s.move_dragged_entry_relative(
-                                        TreeSectionKind::Assets,
-                                        dragged,
-                                        OrganizedEntry::Item {
-                                            key: rel_drop.clone(),
-                                        },
-                                        after,
-                                    );
-                                },
-                            )
-                            .on_secondary_press(
-                                move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                                    s.cancel_active_rename();
-                                    s.open_dropdown = None;
-                                    s.context_menu = Some(ContextMenuState {
-                                        target: ContextMenuTarget::Asset {
-                                            rel_path: rel_ctx.clone(),
-                                            from_preview: false,
-                                        },
-                                        x: pos.x,
-                                        y: pos.y,
-                                    });
-                                },
-                            ),
+                                })
+                                .on_payload_drop_as(
+                                    move |s: &mut State,
+                                          dragged: &LigmaDragItem,
+                                          pt,
+                                          _tx: &mut Tx| {
+                                        let after =
+                                            item_drop_position(Some(pt)) == DropPosition::After;
+                                        s.move_dragged_entry_relative(
+                                            TreeSectionKind::Assets,
+                                            dragged,
+                                            OrganizedEntry::Item {
+                                                key: rel_drop.clone(),
+                                            },
+                                            after,
+                                        );
+                                    },
+                                )
+                                .on_secondary_press(
+                                    move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                        s.cancel_active_rename();
+                                        s.open_dropdown = None;
+                                        if s.selected_assets.len() >= 2
+                                            && s.selected_assets.contains(&rel_ctx)
+                                        {
+                                            let keys = s.selected_keys_in_visual_order(
+                                                TreeSectionKind::Assets,
+                                            );
+                                            s.context_menu = Some(ContextMenuState {
+                                                target: ContextMenuTarget::MultiSelection {
+                                                    section: TreeSectionKind::Assets,
+                                                    keys,
+                                                },
+                                                x: pos.x,
+                                                y: pos.y,
+                                            });
+                                        } else {
+                                            s.clear_multi_selection();
+                                            s.context_menu = Some(ContextMenuState {
+                                                target: ContextMenuTarget::Asset {
+                                                    rel_path: rel_ctx.clone(),
+                                                    from_preview: false,
+                                                },
+                                                x: pos.x,
+                                                y: pos.y,
+                                            });
+                                        }
+                                    },
+                                ),
                             tips,
                             asset_tip,
                         )
@@ -821,22 +892,37 @@ fn render_outputs_tree_nodes(
                 }
 
                 let rel_sel = rel.clone();
+                let rel_cmd = rel.clone();
+                let rel_shift = rel.clone();
+                let key_cmd = out_key.clone();
+                let key_shift = out_key.clone();
+                let key_ctx = out_key.clone();
                 let rel_ctx = rel.clone();
                 let rel_dbl = rel.clone();
                 let rec_ctx = rec_id.clone();
                 let key_hov = out_key.clone();
                 let key_drop = out_key.clone();
                 let meta = sz.filter(|&b| b > 0).map(cache::format_bytes);
+                let is_multi = s.selected_outputs.contains(out_key);
+                let is_single = s.is_tree_leaf_selected(
+                    &TreeNavNode::OutputFile(rel.clone()),
+                    &TreeSelection::OutputFile(rel.clone()),
+                );
+                let drag_item = s.drag_item_for_output(out_key, rec_id.clone(), rel);
+                let drag_label = match &drag_item {
+                    LigmaDragItem::MultiOutputs { items } => format!("{} Outputs", items.len()),
+                    _ => format!("Output: {disp_label}"),
+                };
                 let tip_str = if let Some(oid) = rec_id.as_deref()
                     && let Some(rec) = proj.output_record_by_id(oid)
                 {
                     format!(
-                        "Generated by: {} · Seed: {} · File: {rel}\nClick to preview · Double-click to rename · Drag onto a work item to attach or within Outputs to reorder/folder · Shift+Up/Down to reorder",
+                        "Generated by: {} · Seed: {} · File: {rel}\nClick to preview · Cmd/Ctrl+Click or Shift+Click to multi-select · Double-click to rename · Drag into folders or onto work items",
                         rec.work_item_name, rec.work_item_snapshot.tuning.seed
                     )
                 } else {
                     format!(
-                        "File: {rel}\nClick to preview · Double-click to rename · Drag onto a work item to attach or within Outputs to reorder/folder · Shift+Up/Down to reorder"
+                        "File: {rel}\nClick to preview · Cmd/Ctrl+Click or Shift+Click to multi-select · Double-click to rename · Drag into folders or onto work items"
                     )
                 };
                 let hover_pos = match &s.drag_hover_target {
@@ -846,93 +932,118 @@ fn render_outputs_tree_nodes(
                 let rel_del = rel.clone();
                 let rec_del = rec_id.clone();
                 let rec_restore = rec_id.clone();
+                let mut out_btn = tree_row_owned(
+                    format!("tree-output-{out_key}"),
+                    disp_label.clone(),
+                    meta,
+                    is_single || is_multi,
+                    item_indent,
+                    t,
+                    accent,
+                    move |s: &mut State| {
+                        s.clear_multi_selection();
+                        s.select_tree_node_with_nav(
+                            TreeSelection::OutputFile(rel_sel.clone()),
+                            TreeNavNode::OutputFile(rel_sel.clone()),
+                        );
+                    },
+                )
+                .grow(1.0)
+                .min_w(0.0);
+                if is_multi {
+                    out_btn = out_btn
+                        .fill(accent.alpha(0.20))
+                        .border(1.0, accent.alpha(0.75));
+                }
                 let mut out_row = row().w_full().items_center().gap(4.0).child(
                     tip(
-                        tree_row_owned(
-                            format!("tree-output-{out_key}"),
-                            disp_label.clone(),
-                            meta,
-                            s.is_tree_leaf_selected(
-                                &TreeNavNode::OutputFile(rel.clone()),
-                                &TreeSelection::OutputFile(rel.clone()),
-                            ),
-                            item_indent,
-                            t,
-                            accent,
-                            move |s: &mut State| {
-                                s.select_tree_node_with_nav(
-                                    TreeSelection::OutputFile(rel_sel.clone()),
-                                    TreeNavNode::OutputFile(rel_sel.clone()),
-                                );
-                            },
-                        )
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .on_double_press(move |s: &mut State, tx: &mut Tx| {
-                            s.begin_rename_output_from_tx(
-                                rel_dbl.clone(),
-                                RenameOutputSource::OutputsList,
-                                tx,
-                            );
-                        })
-                        .drag_payload(LigmaDragItem::Output {
-                            output_id: rec_id.clone(),
-                            rel_path: rel_ctx.clone(),
-                        })
-                        .drag_preview_label(format!("Output: {disp_label}"))
-                        .on_payload_drag_end(|s: &mut State, _outcome, _tx: &mut Tx| {
-                            s.drag_hover_target = None;
-                        })
-                        .accepts_payload(|s: &State, payload| {
-                            payload.downcast_ref::<LigmaDragItem>().is_some_and(|d| {
-                                s.dragged_entry_for_section(TreeSectionKind::Outputs, d)
-                                    .is_some()
+                        out_btn
+                            .on_press_with(Mods::CMD, move |s: &mut State| {
+                                s.toggle_select_output(key_cmd.clone(), rel_cmd.clone());
                             })
-                        })
-                        .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
-                            if hover.phase() == PayloadHoverPhase::Leave {
-                                if matches!(
-                                    &s.drag_hover_target,
-                                    Some(DragHoverTarget::OutputRow { key, .. })
-                                        if key == &key_hov
-                                ) {
-                                    s.drag_hover_target = None;
-                                }
-                            } else {
-                                s.drag_hover_target = Some(DragHoverTarget::OutputRow {
-                                    key: key_hov.clone(),
-                                    pos: item_drop_position(hover.point()),
-                                });
-                            }
-                        })
-                        .on_payload_drop_as(
-                            move |s: &mut State, dragged: &LigmaDragItem, pt, _tx: &mut Tx| {
-                                let after = item_drop_position(Some(pt)) == DropPosition::After;
-                                s.move_dragged_entry_relative(
-                                    TreeSectionKind::Outputs,
-                                    dragged,
-                                    OrganizedEntry::Item {
-                                        key: key_drop.clone(),
-                                    },
-                                    after,
+                            .on_press_with(Mods::SHIFT, move |s: &mut State| {
+                                s.range_select_output(key_shift.clone(), rel_shift.clone());
+                            })
+                            .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                                s.clear_multi_selection();
+                                s.begin_rename_output_from_tx(
+                                    rel_dbl.clone(),
+                                    RenameOutputSource::OutputsList,
+                                    tx,
                                 );
-                            },
-                        )
-                        .on_secondary_press(
-                            move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
-                                s.cancel_active_rename();
-                                s.open_dropdown = None;
-                                s.context_menu = Some(ContextMenuState {
-                                    target: ContextMenuTarget::Output {
-                                        rel_path: rel_ctx.clone(),
-                                        output_record_id: rec_ctx.clone(),
-                                        source: RenameOutputSource::OutputsList,
-                                    },
-                                    x: pos.x,
-                                    y: pos.y,
-                                });
-                            },
-                        ),
+                            })
+                            .drag_payload(drag_item)
+                            .drag_preview_label(drag_label)
+                            .on_payload_drag_end(|s: &mut State, _outcome, _tx: &mut Tx| {
+                                s.drag_hover_target = None;
+                            })
+                            .accepts_payload(|s: &State, payload| {
+                                payload.downcast_ref::<LigmaDragItem>().is_some_and(|d| {
+                                    !s.dragged_entries_for_section(TreeSectionKind::Outputs, d)
+                                        .is_empty()
+                                })
+                            })
+                            .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
+                                if hover.phase() == PayloadHoverPhase::Leave {
+                                    if matches!(
+                                        &s.drag_hover_target,
+                                        Some(DragHoverTarget::OutputRow { key, .. })
+                                            if key == &key_hov
+                                    ) {
+                                        s.drag_hover_target = None;
+                                    }
+                                } else {
+                                    s.drag_hover_target = Some(DragHoverTarget::OutputRow {
+                                        key: key_hov.clone(),
+                                        pos: item_drop_position(hover.point()),
+                                    });
+                                }
+                            })
+                            .on_payload_drop_as(
+                                move |s: &mut State, dragged: &LigmaDragItem, pt, _tx: &mut Tx| {
+                                    let after = item_drop_position(Some(pt)) == DropPosition::After;
+                                    s.move_dragged_entry_relative(
+                                        TreeSectionKind::Outputs,
+                                        dragged,
+                                        OrganizedEntry::Item {
+                                            key: key_drop.clone(),
+                                        },
+                                        after,
+                                    );
+                                },
+                            )
+                            .on_secondary_press(
+                                move |s: &mut State, pos: PointerPress, _tx: &mut Tx| {
+                                    s.cancel_active_rename();
+                                    s.open_dropdown = None;
+                                    if s.selected_outputs.len() >= 2
+                                        && s.selected_outputs.contains(&key_ctx)
+                                    {
+                                        let keys = s.selected_keys_in_visual_order(
+                                            TreeSectionKind::Outputs,
+                                        );
+                                        s.context_menu = Some(ContextMenuState {
+                                            target: ContextMenuTarget::MultiSelection {
+                                                section: TreeSectionKind::Outputs,
+                                                keys,
+                                            },
+                                            x: pos.x,
+                                            y: pos.y,
+                                        });
+                                    } else {
+                                        s.clear_multi_selection();
+                                        s.context_menu = Some(ContextMenuState {
+                                            target: ContextMenuTarget::Output {
+                                                rel_path: rel_ctx.clone(),
+                                                output_record_id: rec_ctx.clone(),
+                                                source: RenameOutputSource::OutputsList,
+                                            },
+                                            x: pos.x,
+                                            y: pos.y,
+                                        });
+                                    }
+                                },
+                            ),
                         tips,
                         tip_str,
                     )
@@ -987,4 +1098,224 @@ fn render_outputs_tree_nodes(
         }
     }
     container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn multi_select_action_bar(
+    s: &State,
+    proj: &project::Project,
+    section: TreeSectionKind,
+    count: usize,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    danger: Color,
+) -> El {
+    let prefix = match section {
+        TreeSectionKind::Assets => "assets",
+        TreeSectionKind::Outputs => "outputs",
+    };
+    let dropdown_key = match section {
+        TreeSectionKind::Assets => "move-selected-assets",
+        TreeSectionKind::Outputs => "move-selected-outputs",
+    };
+    let dropdown_open = s.open_dropdown.as_deref() == Some(dropdown_key);
+
+    let bar = row()
+        .key(format!("{prefix}-multi-select-bar"))
+        .w_full()
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .gap(6.0)
+        .px(8.0)
+        .py(4.0)
+        .radius(radius::SM)
+        .fill(accent.alpha(0.10))
+        .border(1.0, accent.alpha(0.35))
+        .child(
+            text(format!("{count} selected"))
+                .font(type_::MONO_CAPTION)
+                .color(accent),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(tip(
+                    el().key(format!("{prefix}-move-selected-btn"))
+                        .role("button")
+                        .label(format!("Move {count} selected items to folder"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if dropdown_open {
+                            accent.alpha(0.24)
+                        } else {
+                            t.control_track
+                        })
+                        .hover_fill(accent.alpha(0.22))
+                        .on_press(move |s: &mut State| {
+                            if s.open_dropdown.as_deref() == Some(dropdown_key) {
+                                s.open_dropdown = None;
+                            } else {
+                                s.open_dropdown = Some(dropdown_key.to_owned());
+                            }
+                        })
+                        .child(
+                            text(if dropdown_open {
+                                "Move to... ▴"
+                            } else {
+                                "Move to... ▾"
+                            })
+                            .font(type_::MONO_CAPTION)
+                            .color(accent),
+                        ),
+                    tips,
+                    "Move all selected items into a folder (or drag any selected row directly onto a folder)",
+                ))
+                .child(tip(
+                    el().key(format!("{prefix}-delete-selected-btn"))
+                        .role("button")
+                        .label(format!("Delete {count} selected items"))
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(danger.alpha(0.16))
+                        .hover_fill(danger.alpha(0.30))
+                        .on_press(move |s: &mut State| {
+                            s.request_delete_selected(section);
+                        })
+                        .child(text("Delete").font(type_::MONO_CAPTION).color(danger)),
+                    tips,
+                    "Delete all selected items (opens a confirmation dialog first)",
+                ))
+                .child(tip(
+                    el().key(format!("{prefix}-clear-selected-btn"))
+                        .role("button")
+                        .label("Clear selection")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(t.control_track)
+                        .hover_fill(t.hover)
+                        .on_press(|s: &mut State| {
+                            s.clear_multi_selection();
+                        })
+                        .child(
+                            text("Clear")
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text_secondary),
+                        ),
+                    tips,
+                    "Clear multi-selection (Esc)",
+                )),
+        );
+
+    let mut wrapper = col().w_full().gap(4.0).child(bar);
+    if dropdown_open {
+        let keys = s.selected_keys_in_visual_order(section);
+        let folders = proj.section_tree(section).ordered_folders_with_depth();
+        let keys_root = keys.clone();
+        let keys_new = keys.clone();
+
+        let mut folder_list = col()
+            .w_full()
+            .max_h(160.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .gap(2.0)
+            .child(
+                el().key(format!("{prefix}-move-opt-root"))
+                    .role("button")
+                    .label("Move to Root")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(4.0)
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut State| {
+                        s.move_selected_entries_into_folder(section, keys_root.clone(), None);
+                    })
+                    .child(
+                        text(format!("{} (Root)", section.label()))
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text),
+                    ),
+            );
+
+        for (folder, depth) in folders {
+            let fid = folder.id.clone();
+            let keys_f = keys.clone();
+            let indent_str = "  ".repeat(depth.min(6));
+            let label = format!("{indent_str}{}", folder.name);
+            folder_list = folder_list.child(
+                el().key(format!("{prefix}-move-opt-{}", folder.id))
+                    .role("button")
+                    .label(format!("Move to folder {}", folder.name))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(4.0)
+                    .hover_fill(t.hover)
+                    .on_press(move |s: &mut State| {
+                        s.move_selected_entries_into_folder(
+                            section,
+                            keys_f.clone(),
+                            Some(fid.as_str()),
+                        );
+                    })
+                    .child(
+                        text(label)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text)
+                            .truncate(),
+                    ),
+            );
+        }
+
+        let picker = col()
+            .key(format!("{prefix}-move-selected-dropdown"))
+            .w_full()
+            .padding(6.0)
+            .gap(4.0)
+            .radius(radius::SM)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(folder_list)
+            .child(hairline(t.separator))
+            .child(
+                el().key(format!("{prefix}-move-new-folder-btn"))
+                    .role("button")
+                    .label("New Folder with Selection")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(4.0)
+                    .hover_fill(accent.alpha(0.16))
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.create_folder_with_selected_tx(section, keys_new.clone(), tx);
+                    })
+                    .child(
+                        text("+ New Folder with Selection")
+                            .font(type_::MONO_CAPTION)
+                            .color(accent),
+                    ),
+            );
+        wrapper = wrapper.child(picker);
+    }
+
+    wrapper
 }

@@ -255,6 +255,7 @@ pub(crate) fn has_blocking_modal(s: &State) -> bool {
         || s.delete_output_confirm.is_some()
         || s.delete_asset_confirm.is_some()
         || s.delete_folder_confirm.is_some()
+        || s.delete_multi_confirm.is_some()
         || s.model_change_confirm.is_some()
         || s.restore_output_modal.is_some()
         || s.variations_modal.is_some()
@@ -283,6 +284,30 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         s.save_current_work();
         return true;
+    }
+    if (ev.mods.cmd || ev.mods.ctrl)
+        && matches!(&ev.key, Key::Text(ch) if ch.eq_ignore_ascii_case("a"))
+        && !has_blocking_modal(s)
+        && tx.focused().is_none()
+        && s.active_menu.is_none()
+        && !s.is_renaming()
+    {
+        return s.select_all_in_focused_section();
+    }
+    if matches!(ev.key, Key::Delete | Key::Backspace)
+        && !has_blocking_modal(s)
+        && tx.focused().is_none()
+        && s.active_menu.is_none()
+        && !s.is_renaming()
+    {
+        if !s.selected_assets.is_empty() {
+            s.request_delete_selected(crate::project::TreeSectionKind::Assets);
+            return true;
+        }
+        if !s.selected_outputs.is_empty() {
+            s.request_delete_selected(crate::project::TreeSectionKind::Outputs);
+            return true;
+        }
     }
     if ev.key == Key::Enter && s.is_renaming() && !has_blocking_modal(s) {
         let anchor = s.active_rename_nav_anchor();
@@ -330,6 +355,10 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.delete_folder_confirm = None;
             return true;
         }
+        if s.delete_multi_confirm.is_some() {
+            s.delete_multi_confirm = None;
+            return true;
+        }
         if s.model_change_confirm.is_some() {
             s.model_change_confirm = None;
             return true;
@@ -372,6 +401,7 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.open_dropdown.is_some() {
             s.open_dropdown = None;
+            s.cancel_queue_new_folder();
             return true;
         }
         if s.is_renaming() {
@@ -380,6 +410,10 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.active_menu.is_some() {
             s.active_menu = None;
+            return true;
+        }
+        if !s.selected_assets.is_empty() || !s.selected_outputs.is_empty() {
+            s.clear_multi_selection();
             return true;
         }
     }

@@ -2222,6 +2222,12 @@ impl State {
             };
 
         let remote_target = self.selected_remote_server().map(|(srv, _)| srv.clone());
+        let target_output_folder_id = handle
+            .project
+            .queue_output_folder_id
+            .as_deref()
+            .filter(|fid| handle.project.outputs_tree.folder(fid).is_some())
+            .map(str::to_owned);
 
         if let Some(srv) = remote_target {
             let cancel = Arc::new(AtomicBool::new(false));
@@ -2237,6 +2243,7 @@ impl State {
                 completed_step_ids: BTreeSet::new(),
                 steps: steps.clone(),
                 variation_runs: active_variations,
+                target_output_folder_id: target_output_folder_id.clone(),
             });
             self.queue_running = true;
             self.queue_cancel = Some(cancel.clone());
@@ -2295,6 +2302,7 @@ impl State {
                         project_name: &handle.project.name,
                         system: &handle.project.system,
                         steps: &steps,
+                        target_output_folder_id: target_output_folder_id.as_deref(),
                     },
                     &cancel,
                     |ev| {
@@ -2315,6 +2323,7 @@ impl State {
         self.active_variation_runs = active_variations;
         self.active_local_project_root = Some(handle.root.clone());
         self.active_local_steps = steps.clone();
+        self.active_local_output_folder_id = target_output_folder_id;
         self.sync_node_snapshot();
         self.queue_running = true;
         self.status_text = if let Some((count, base_name)) = variation_summary {
@@ -2457,6 +2466,7 @@ impl State {
                 completed_step_ids: completed_step_ids.clone(),
                 steps: pending.steps.clone(),
                 variation_runs,
+                target_output_folder_id: pending.target_output_folder_id.clone(),
             });
             self.queue_running = true;
             self.queue_cancel = Some(cancel.clone());
@@ -2719,6 +2729,7 @@ impl State {
                 self.active_local_job_id = None;
                 self.active_local_project_root = None;
                 self.active_local_steps.clear();
+                self.active_local_output_folder_id = None;
                 self.active_variation_runs.clear();
                 self.active_remote_jobs.clear();
                 self.active_queue_source_map.clear();
@@ -2755,6 +2766,7 @@ impl State {
             if self.active_local_job_id.is_none() {
                 self.active_local_project_root = None;
                 self.active_local_steps.clear();
+                self.active_local_output_folder_id = None;
                 self.active_variation_runs.clear();
             }
             if !self.queue_running {

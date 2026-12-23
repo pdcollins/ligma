@@ -147,6 +147,7 @@ impl State {
         } else {
             self.active_local_job_id = None;
             self.active_local_project_root = None;
+            self.active_local_output_folder_id = None;
             let local_step_ids: Vec<String> = self
                 .active_local_steps
                 .iter()
@@ -603,6 +604,14 @@ impl State {
                             None
                         };
                         let bg_root = project_root.clone();
+                        let bg_target_folder_id = if let Some(rid) = runner_id.as_deref() {
+                            self.active_remote_jobs
+                                .iter()
+                                .find(|j| j.runner_id == rid)
+                                .and_then(|j| j.target_output_folder_id.clone())
+                        } else {
+                            self.active_local_output_folder_id.clone()
+                        };
                         let item_val = *produced_item;
                         if let Some(waker) = self.waker.clone() {
                             let tx = self.event_tx.clone();
@@ -616,11 +625,13 @@ impl State {
                                         upstream_items,
                                         provenance_blobs,
                                         display_override,
+                                        bg_target_folder_id.as_deref(),
                                     )
                                 {
                                     let _ = tx.send(AppEvent::BackgroundOutputRecorded {
                                         project_root: bg_root,
                                         record: Box::new(rec),
+                                        target_folder_id: bg_target_folder_id,
                                     });
                                     waker();
                                 }
@@ -634,6 +645,7 @@ impl State {
                                 upstream_items,
                                 provenance_blobs,
                                 display_override,
+                                bg_target_folder_id.as_deref(),
                             );
                         }
                     }
@@ -1093,13 +1105,22 @@ impl State {
                         } else {
                             None
                         };
-                        let rec = handle.project.record_output_with_display_name(
+                        let target_folder_id = if let Some(rid) = runner_id.as_deref() {
+                            self.active_remote_jobs
+                                .iter()
+                                .find(|j| j.runner_id == rid)
+                                .and_then(|j| j.target_output_folder_id.clone())
+                        } else {
+                            self.active_local_output_folder_id.clone()
+                        };
+                        let rec = handle.project.record_output_into_folder(
                             output_path.clone(),
                             size_bytes,
                             *produced_item,
                             upstream_items,
                             provenance_blobs,
                             display_override,
+                            target_folder_id.as_deref(),
                         );
                         if is_queued_snapshot {
                             self.completed_queue_outputs

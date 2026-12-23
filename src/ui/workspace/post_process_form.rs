@@ -1498,7 +1498,9 @@ fn input_video_card(
                                 })
                         })
                 }
-                LigmaDragItem::Folder { .. } => false,
+                LigmaDragItem::Folder { .. }
+                | LigmaDragItem::MultiAssets { .. }
+                | LigmaDragItem::MultiOutputs { .. } => false,
             }
         })
         .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {

@@ -327,6 +327,10 @@ pub struct PendingRemoteJob {
     /// so downstream chained steps archive the exact downloaded file (even across restarts).
     #[serde(default)]
     pub downloaded_local_paths: BTreeMap<String, String>,
+    /// Optional Outputs virtual folder ID frozen at queue submission time so outputs land
+    /// in the chosen folder even after app restart / job re-attach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_output_folder_id: Option<String>,
     #[serde(default)]
     pub submitted_at_unix: u64,
 }

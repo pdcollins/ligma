@@ -154,6 +154,7 @@ pub(crate) enum AppEvent {
     BackgroundOutputRecorded {
         project_root: PathBuf,
         record: Box<crate::project::OutputRecord>,
+        target_folder_id: Option<String>,
     },
     OnDemandReferenceDescribed {
         project_root: PathBuf,
@@ -565,6 +566,10 @@ pub(crate) enum ContextMenuTarget {
     ErrorReport {
         work_item_id: String,
     },
+    MultiSelection {
+        section: crate::project::TreeSectionKind,
+        keys: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -623,6 +628,13 @@ pub(crate) struct DeleteFolderConfirmState {
     pub(crate) folder_name: String,
     pub(crate) descendant_item_count: usize,
     pub(crate) descendant_folder_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeleteMultiConfirmState {
+    pub(crate) section: crate::project::TreeSectionKind,
+    pub(crate) keys: Vec<String>,
+    pub(crate) display_names: Vec<String>,
 }
 
 /// Identifies the currently active inline rename input across Work Items, Outputs, Assets, and Folders.
@@ -721,6 +733,8 @@ pub(crate) struct ActiveRemoteJob {
     pub(crate) steps: Vec<crate::queue::PlannedStep>,
     /// Per-base-work-item variation trackers when this remote job contains seed variations.
     pub(crate) variation_runs: BTreeMap<String, ActiveVariationRun>,
+    /// Root-level `outputs_tree` folder ID frozen when this remote batch launched.
+    pub(crate) target_output_folder_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -778,6 +792,13 @@ pub(crate) enum LigmaDragItem {
         section: crate::project::TreeSectionKind,
         folder_id: String,
     },
+    MultiAssets {
+        rel_paths: Vec<String>,
+    },
+    MultiOutputs {
+        /// `(output_record_id, rel_path)` pairs in visual tree order.
+        items: Vec<(Option<String>, String)>,
+    },
 }
 
 pub(crate) const PREVIEW_LRU_CAP: usize = 24;
@@ -824,6 +845,7 @@ pub(crate) struct State {
     pub(crate) delete_asset_confirm: Option<DeleteAssetConfirmState>,
     pub(crate) delete_output_confirm: Option<DeleteOutputConfirmState>,
     pub(crate) delete_folder_confirm: Option<DeleteFolderConfirmState>,
+    pub(crate) delete_multi_confirm: Option<DeleteMultiConfirmState>,
     pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
     pub(crate) model_change_confirm: Option<ModelChangeConfirmState>,
     pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
@@ -841,6 +863,16 @@ pub(crate) struct State {
     pub(crate) prompt_file_loaded_text: String,
     pub(crate) tree_selection: TreeSelection,
     pub(crate) tree_nav_focus: Option<TreeNavNode>,
+    /// Multi-selected Asset keys (`rel_path`) for bulk move/drag/delete.
+    pub(crate) selected_assets: BTreeSet<String>,
+    /// Multi-selected Output keys (`OutputRecord::id` or untracked `rel_path`) for bulk move/drag/delete.
+    pub(crate) selected_outputs: BTreeSet<String>,
+    pub(crate) asset_selection_anchor: Option<String>,
+    pub(crate) output_selection_anchor: Option<String>,
+    /// Inline "+ New Folder..." creation state inside the Queue Output Folder dropdown.
+    pub(crate) queue_new_folder_creating: bool,
+    pub(crate) queue_new_folder_edit: TextEdit,
+    pub(crate) queue_new_folder_error: Option<String>,
     pub(crate) expanded_items: ExpandedWorkItems,
     pub(crate) expanded_prompt_sections: BTreeSet<String>,
     pub(crate) expanded_audio_sections: BTreeSet<String>,
@@ -898,6 +930,8 @@ pub(crate) struct State {
     pub(crate) active_local_project_root: Option<PathBuf>,
     /// Frozen planned steps for the active local job (protects `.provenance/` inputs from GC).
     pub(crate) active_local_steps: Vec<crate::queue::PlannedStep>,
+    /// Root-level `outputs_tree` folder ID frozen when the active local job launched.
+    pub(crate) active_local_output_folder_id: Option<String>,
     pub(crate) node_snapshot: Arc<RwLock<LocalNodeSnapshot>>,
     pub(crate) job_coordinator: Arc<JobCoordinator>,
     pub(crate) coordinator_queue: Vec<QueuedJobSummary>,
@@ -1019,6 +1053,7 @@ impl Default for State {
             delete_asset_confirm: None,
             delete_output_confirm: None,
             delete_folder_confirm: None,
+            delete_multi_confirm: None,
             delete_project_confirm: None,
             model_change_confirm: None,
             restore_output_modal: None,
@@ -1036,6 +1071,13 @@ impl Default for State {
             prompt_file_loaded_text: String::new(),
             tree_selection: TreeSelection::None,
             tree_nav_focus: None,
+            selected_assets: BTreeSet::new(),
+            selected_outputs: BTreeSet::new(),
+            asset_selection_anchor: None,
+            output_selection_anchor: None,
+            queue_new_folder_creating: false,
+            queue_new_folder_edit: TextEdit::default(),
+            queue_new_folder_error: None,
             expanded_items: ExpandedWorkItems::new(),
             expanded_prompt_sections: BTreeSet::new(),
             expanded_audio_sections: BTreeSet::new(),
@@ -1085,6 +1127,7 @@ impl Default for State {
             active_local_job_id: None,
             active_local_project_root: None,
             active_local_steps: Vec::new(),
+            active_local_output_folder_id: None,
             node_snapshot,
             job_coordinator,
             coordinator_queue: Vec::new(),

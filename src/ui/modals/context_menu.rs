@@ -24,6 +24,7 @@ pub(crate) fn context_menu_overlay(
         ContextMenuTarget::SectionHeader { .. } => 3,
         ContextMenuTarget::HfModel { .. } => 5,
         ContextMenuTarget::ErrorReport { .. } => 3,
+        ContextMenuTarget::MultiSelection { .. } => 5,
     };
     let menu_h = (est_rows as f32 * 30.0 + 18.0).clamp(64.0, 360.0);
     let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
@@ -913,6 +914,79 @@ pub(crate) fn context_menu_overlay(
                     t.hover,
                     move |s, tx| s.export_error_report(export_rep.clone(), tx),
                 ))
+        }
+        ContextMenuTarget::MultiSelection { section, keys } => {
+            let sec = *section;
+            let count = keys.len();
+            let keys_new = keys.clone();
+            let keys_root = keys.clone();
+            let any_nested = s.active_project.as_ref().is_some_and(|h| {
+                let tree = h.project.section_tree(sec);
+                keys.iter().any(|k| {
+                    tree.parent_of_entry(&OrganizedEntry::Item { key: k.clone() })
+                        .is_some()
+                })
+            });
+            let del_label = format!("Delete {count} Selected...");
+            let mut c = col()
+                .key("multi-select-context-menu")
+                .w(menu_w)
+                .padding(5.0)
+                .gap(2.0)
+                .radius(radius::MD)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .shadow(6.0, 18.0, t.shadow)
+                .absolute(left, top)
+                .child(context_menu_item_tx(
+                    "ctx-multi-new-folder",
+                    "New Folder with Selection",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s, tx| {
+                        s.create_folder_with_selected_tx(sec, keys_new.clone(), tx);
+                    },
+                ));
+            if any_nested {
+                c = c.child(context_menu_item(
+                    "ctx-multi-move-root",
+                    "Move Selected to Root",
+                    t.text,
+                    t.hover,
+                    move |s| {
+                        s.move_selected_entries_into_folder(sec, keys_root.clone(), None);
+                    },
+                ));
+            }
+            c = c
+                .child(context_menu_item(
+                    "ctx-multi-clear",
+                    "Clear Selection",
+                    t.text,
+                    t.hover,
+                    |s| {
+                        s.context_menu = None;
+                        s.clear_multi_selection();
+                    },
+                ))
+                .child(hairline(t.separator))
+                .child(
+                    el().key("ctx-multi-delete")
+                        .role("button")
+                        .label(del_label.clone())
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .px(8.0)
+                        .py(5.0)
+                        .radius(4.0)
+                        .hover_fill(danger.alpha(0.18))
+                        .on_press(move |s: &mut State| {
+                            s.request_delete_selected(sec);
+                        })
+                        .child(text(del_label).font(type_::LABEL).color(danger)),
+                );
+            c
         }
     };
 

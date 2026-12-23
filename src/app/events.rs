@@ -563,6 +563,8 @@ impl State {
                             self.cancel_active_rename();
                         }
                         self.completed_queue_outputs.clear();
+                        self.selected_outputs.clear();
+                        self.output_selection_anchor = None;
                         self.restore_output_modal = None;
                         self.status_text =
                             format!("Cleared {count} output file(s) and output history");
@@ -659,6 +661,7 @@ impl State {
             AppEvent::BackgroundOutputRecorded {
                 project_root,
                 record,
+                target_folder_id,
             } => {
                 let mut changed = false;
                 if let Some(handle) = self.active_project.as_mut()
@@ -671,11 +674,15 @@ impl State {
                 {
                     let rec_id = record.id.clone();
                     handle.project.output_history.insert(0, *record);
-                    if !handle.project.outputs_tree.is_empty() {
-                        handle
-                            .project
-                            .outputs_tree
-                            .insert_item_in_folder(rec_id, None, true);
+                    let resolved_target = target_folder_id
+                        .as_deref()
+                        .filter(|fid| handle.project.outputs_tree.folder(fid).is_some());
+                    if resolved_target.is_some() || !handle.project.outputs_tree.is_empty() {
+                        handle.project.outputs_tree.insert_item_in_folder_quiet(
+                            rec_id,
+                            resolved_target,
+                            true,
+                        );
                     }
                     changed = true;
                 }

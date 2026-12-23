@@ -647,6 +647,7 @@ pub struct RemoteQueueRequest<'a> {
     pub project_name: &'a str,
     pub system: &'a SystemConfig,
     pub steps: &'a [PlannedStep],
+    pub target_output_folder_id: Option<&'a str>,
 }
 
 /// Bundles a queued batch of work items, submits them to a connected LAN `ligma` server,
@@ -811,6 +812,7 @@ pub fn run_remote_queue_blocking<F>(
         steps: steps.to_vec(),
         downloaded_keys: Vec::new(),
         downloaded_local_paths: BTreeMap::new(),
+        target_output_folder_id: req.target_output_folder_id.map(str::to_owned),
         submitted_at_unix,
     };
     let _ = upsert_pending_remote_job(project_root, &pending);

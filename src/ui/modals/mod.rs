@@ -7,9 +7,9 @@ mod workflows;
 
 pub(crate) use confirm::{
     clear_outputs_confirm_modal, delete_asset_confirm_modal, delete_folder_confirm_modal,
-    delete_output_confirm_modal, delete_project_confirm_modal, delete_work_item_confirm_modal,
-    hf_delete_confirm_modal, hf_delete_variant_confirm_modal, model_change_confirm_modal,
-    restore_output_modal,
+    delete_multi_confirm_modal, delete_output_confirm_modal, delete_project_confirm_modal,
+    delete_work_item_confirm_modal, hf_delete_confirm_modal, hf_delete_variant_confirm_modal,
+    model_change_confirm_modal, restore_output_modal,
 };
 pub(crate) use context_menu::context_menu_overlay;
 pub(crate) use tour::welcome_tour_modal;

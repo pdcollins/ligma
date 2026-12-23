@@ -20,10 +20,11 @@ use crate::ui::help::help_drawer_content;
 use crate::ui::hf_drawer::hf_drawer_content;
 use crate::ui::modals::{
     clear_outputs_confirm_modal, context_menu_overlay, delete_asset_confirm_modal,
-    delete_folder_confirm_modal, delete_output_confirm_modal, delete_project_confirm_modal,
-    delete_work_item_confirm_modal, generate_variations_modal, hf_delete_confirm_modal,
-    hf_delete_variant_confirm_modal, model_change_confirm_modal, new_project_modal, notice_modal,
-    preflight_warning_modal, restore_output_modal, welcome_tour_modal,
+    delete_folder_confirm_modal, delete_multi_confirm_modal, delete_output_confirm_modal,
+    delete_project_confirm_modal, delete_work_item_confirm_modal, generate_variations_modal,
+    hf_delete_confirm_modal, hf_delete_variant_confirm_modal, model_change_confirm_modal,
+    new_project_modal, notice_modal, preflight_warning_modal, restore_output_modal,
+    welcome_tour_modal,
 };
 use crate::ui::preview::preview_panel_view;
 use crate::ui::projects::projects_drawer_content;
@@ -410,6 +411,13 @@ pub(crate) fn view(s: &State, _: &mut Cx<State>) -> El {
         ));
     } else if let Some(confirm) = &s.delete_folder_confirm {
         root = root.child(delete_folder_confirm_modal(
+            confirm,
+            s.config.dark_mode,
+            t,
+            accent,
+        ));
+    } else if let Some(confirm) = &s.delete_multi_confirm {
+        root = root.child(delete_multi_confirm_modal(
             confirm,
             s.config.dark_mode,
             t,

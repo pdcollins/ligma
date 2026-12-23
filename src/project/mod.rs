@@ -128,6 +128,10 @@ pub struct Project {
     pub assets_tree: SectionTree,
     #[serde(default, skip_serializing_if = "SectionTree::is_empty")]
     pub outputs_tree: SectionTree,
+    /// Optional root-level folder ID in `outputs_tree` where newly generated outputs from
+    /// the next queue run will be placed (`None` = Outputs root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_output_folder_id: Option<String>,
 }
 
 impl Default for Project {
@@ -148,6 +152,7 @@ impl Default for Project {
             output_history: Vec::new(),
             assets_tree: SectionTree::default(),
             outputs_tree: SectionTree::default(),
+            queue_output_folder_id: None,
         }
     }
 }
@@ -1052,10 +1057,34 @@ impl Project {
         &mut self,
         output_path: String,
         size_bytes: u64,
+        produced_item: WorkItem,
+        upstream_items: Vec<WorkItem>,
+        provenance_blobs: Vec<ProvenanceBlob>,
+        display_name_override: Option<String>,
+    ) -> OutputRecord {
+        self.record_output_into_folder(
+            output_path,
+            size_bytes,
+            produced_item,
+            upstream_items,
+            provenance_blobs,
+            display_name_override,
+            None,
+        )
+    }
+
+    /// Appends an immutable `OutputRecord` and places it directly inside `target_folder_id`
+    /// (if that folder still exists in `outputs_tree`, otherwise falling back to Outputs root).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_output_into_folder(
+        &mut self,
+        output_path: String,
+        size_bytes: u64,
         mut produced_item: WorkItem,
         upstream_items: Vec<WorkItem>,
         provenance_blobs: Vec<ProvenanceBlob>,
         display_name_override: Option<String>,
+        target_folder_id: Option<&str>,
     ) -> OutputRecord {
         let created_unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1095,9 +1124,13 @@ impl Project {
         };
         // Keep newest first in `output_history` so the Outputs list shows latest creations at top.
         self.output_history.insert(0, record.clone());
-        if !self.outputs_tree.children.is_empty() || !self.outputs_tree.folders.is_empty() {
+        let valid_target = target_folder_id.filter(|fid| self.outputs_tree.folder(fid).is_some());
+        if valid_target.is_some()
+            || !self.outputs_tree.children.is_empty()
+            || !self.outputs_tree.folders.is_empty()
+        {
             self.outputs_tree
-                .insert_item_in_folder(record.id.clone(), None, true);
+                .insert_item_in_folder_quiet(record.id.clone(), valid_target, true);
         }
         record
     }
@@ -1676,8 +1709,10 @@ impl Project {
     }
 
     /// Atomically loads `project.json` for a non-active background project, records a completed
-    /// `OutputRecord` (with full provenance & display name), and writes the updated manifest back
-    /// under `PROJECT_DISK_LOCK` so concurrent completions or project switches never race.
+    /// `OutputRecord` (with full provenance, display name, and optional output folder), and writes
+    /// the updated manifest back under `PROJECT_DISK_LOCK` so concurrent completions or project
+    /// switches never race.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_background_output_on_disk(
         root: &Path,
         output_path: String,
@@ -1686,16 +1721,18 @@ impl Project {
         upstream_items: Vec<WorkItem>,
         provenance_blobs: Vec<ProvenanceBlob>,
         display_name_override: Option<String>,
+        target_folder_id: Option<&str>,
     ) -> Result<OutputRecord, ProjectError> {
         let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut handle = Self::load_unlocked(root)?;
-        let rec = handle.project.record_output_with_display_name(
+        let rec = handle.project.record_output_into_folder(
             output_path,
             size_bytes,
             produced_item,
             upstream_items,
             provenance_blobs,
             display_name_override,
+            target_folder_id,
         );
         handle.project.save_unlocked(root)?;
         Ok(rec)

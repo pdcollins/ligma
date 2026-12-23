@@ -88,6 +88,63 @@ impl SectionTree {
         self.folders.iter_mut().find(|f| f.id == id)
     }
 
+    /// Returns all root-level folders in display order (including any orphan folders not nested
+    /// under another folder).
+    pub fn root_folders(&self) -> Vec<&VirtualFolder> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        if let Some(root_entries) = self.children.get(SECTION_ROOT_KEY) {
+            for e in root_entries {
+                if let OrganizedEntry::Folder { id } = e
+                    && let Some(f) = self.folder(id)
+                    && seen.insert(f.id.as_str())
+                {
+                    out.push(f);
+                }
+            }
+        }
+        for f in &self.folders {
+            let entry = OrganizedEntry::Folder { id: f.id.clone() };
+            if self.parent_of_entry(&entry).is_none() && seen.insert(f.id.as_str()) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    /// Returns all folders in depth-first display order alongside their nesting depth (`0` = root).
+    pub fn ordered_folders_with_depth(&self) -> Vec<(&VirtualFolder, usize)> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        fn walk<'a>(
+            tree: &'a SectionTree,
+            container_key: &str,
+            depth: usize,
+            seen: &mut HashSet<&'a str>,
+            out: &mut Vec<(&'a VirtualFolder, usize)>,
+        ) {
+            if let Some(entries) = tree.children.get(container_key) {
+                for e in entries {
+                    if let OrganizedEntry::Folder { id } = e
+                        && let Some(f) = tree.folder(id)
+                        && seen.insert(f.id.as_str())
+                    {
+                        out.push((f, depth));
+                        walk(tree, &f.id, depth + 1, seen, out);
+                    }
+                }
+            }
+        }
+        walk(self, SECTION_ROOT_KEY, 0, &mut seen, &mut out);
+        for f in &self.folders {
+            if seen.insert(f.id.as_str()) {
+                out.push((f, 0));
+                walk(self, &f.id, 1, &mut seen, &mut out);
+            }
+        }
+        out
+    }
+
     /// Returns `Some(parent_folder_id)` if `entry` is currently nested inside a folder,
     /// or `None` if it is at the section root (or not present).
     pub fn parent_of_entry(&self, entry: &OrganizedEntry) -> Option<String> {
@@ -297,8 +354,30 @@ impl SectionTree {
         changed
     }
 
-    /// Inserts an item key into `folder_id` (`None` = section root) if not already placed.
+    /// Inserts an item key into `folder_id` (`None` = section root) if not already placed,
+    /// expanding the target folder so the newly placed item is immediately visible.
     pub fn insert_item_in_folder(&mut self, key: String, folder_id: Option<&str>, at_top: bool) {
+        self.insert_item_in_folder_inner(key, folder_id, at_top, true);
+    }
+
+    /// Same as `insert_item_in_folder`, but preserves the target folder's collapsed state
+    /// (used when automated batch outputs stream into a selected output folder).
+    pub fn insert_item_in_folder_quiet(
+        &mut self,
+        key: String,
+        folder_id: Option<&str>,
+        at_top: bool,
+    ) {
+        self.insert_item_in_folder_inner(key, folder_id, at_top, false);
+    }
+
+    fn insert_item_in_folder_inner(
+        &mut self,
+        key: String,
+        folder_id: Option<&str>,
+        at_top: bool,
+        expand_target: bool,
+    ) {
         let entry = OrganizedEntry::Item { key };
         // Remove any prior occurrence to guarantee uniqueness.
         for list in self.children.values_mut() {
@@ -308,7 +387,8 @@ impl SectionTree {
             .filter(|fid| self.folder(fid).is_some())
             .unwrap_or(SECTION_ROOT_KEY)
             .to_owned();
-        if !parent_key.is_empty()
+        if expand_target
+            && !parent_key.is_empty()
             && let Some(f) = self.folder_mut(&parent_key)
         {
             f.collapsed = false;

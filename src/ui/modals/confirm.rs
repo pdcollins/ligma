@@ -1,15 +1,15 @@
 //! Confirmation modals for destructive actions, model changes, output clearing, and restores.
 
 use rune::tok::{self, Theme, radius, type_};
-use rune::{Color, El, col, hairline, row, text};
+use rune::{Color, Cursor, El, col, el, hairline, row, text};
 
 use super::{danger_button, modal_backdrop, modal_card, modal_checkbox_row, modal_footer_with_esc};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
 use crate::ui::widgets::{primary_button, secondary_button, secondary_button_tx, tip};
 use crate::{
     DeleteAssetConfirmState, DeleteFolderConfirmState, DeleteHfVariantConfirmState,
-    DeleteOutputConfirmState, DeleteProjectConfirmState, DeleteWorkItemConfirmState,
-    ModelChangeConfirmState, RestoreOutputModalState, State,
+    DeleteMultiConfirmState, DeleteOutputConfirmState, DeleteProjectConfirmState,
+    DeleteWorkItemConfirmState, ModelChangeConfirmState, RestoreOutputModalState, State,
 };
 
 pub(crate) fn delete_project_confirm_modal(
@@ -378,6 +378,105 @@ pub(crate) fn delete_folder_confirm_modal(
         .child(modal_footer_with_esc(actions, t));
 
     modal_backdrop("delete-folder-confirm-backdrop", dialog)
+}
+
+pub(crate) fn delete_multi_confirm_modal(
+    confirm: &DeleteMultiConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let count = confirm.keys.len();
+    let (title, body_msg, note_msg, btn_label) = match confirm.section {
+        crate::project::TreeSectionKind::Assets => (
+            format!("Delete {count} Imported Asset Copies?"),
+            format!(
+                "Remove {count} selected asset(s) from this project and delete their copied files from disk?"
+            ),
+            "This only deletes the copies stored inside this project's assets/ folder. Your original source files outside the project will NOT be deleted, and any work items referencing these assets keep their preserved copies.",
+            format!("Delete {count} Assets"),
+        ),
+        crate::project::TreeSectionKind::Outputs => (
+            format!("Delete {count} Generated Outputs?"),
+            format!(
+                "Permanently delete {count} selected output file(s) from disk and remove them from Outputs history?"
+            ),
+            "Any work item using these outputs as a reference keeps its preserved copy; producing work items will show Output: n/a until regenerated.",
+            format!("Delete {count} Outputs"),
+        ),
+    };
+
+    let max_preview = 6usize;
+    let mut preview_lines: Vec<String> = confirm
+        .display_names
+        .iter()
+        .take(max_preview)
+        .map(|name| format!("• {name}"))
+        .collect();
+    if confirm.display_names.len() > max_preview {
+        preview_lines.push(format!(
+            "…and {} more",
+            confirm.display_names.len() - max_preview
+        ));
+    }
+
+    let actions = row()
+        .gap(8.0)
+        .child(secondary_button(
+            "delete-multi-cancel",
+            "Cancel",
+            t,
+            accent,
+            |s: &mut State| s.delete_multi_confirm = None,
+        ))
+        .child(
+            el().key("delete-multi-confirm")
+                .role("button")
+                .label(btn_label.clone())
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(14.0)
+                .py(7.0)
+                .radius(radius::SM)
+                .fill(danger)
+                .hover_fill(danger.mix(Color::WHITE, 0.14))
+                .press_fill(danger.mix(Color::BLACK, 0.14))
+                .on_press(|s: &mut State| {
+                    if let Some(c) = s.delete_multi_confirm.clone() {
+                        s.execute_delete_selected(c.section, c.keys);
+                    }
+                })
+                .child(text(btn_label).font(type_::LABEL).color(Color::WHITE)),
+        );
+
+    let dialog = modal_card("delete-multi-confirm-modal", 480.0, danger.alpha(0.55), t)
+        .child(text(title).font(type_::TITLE).color(danger))
+        .child(text(body_msg).font(type_::BODY).color(t.text).wrap())
+        .child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .radius(radius::SM)
+                .fill(danger.alpha(0.10))
+                .border(1.0, danger.alpha(0.30))
+                .child(
+                    text(preview_lines.join("\n"))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text)
+                        .wrap(),
+                ),
+        )
+        .child(
+            text(note_msg)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(hairline(t.separator))
+        .child(modal_footer_with_esc(actions, t));
+
+    modal_backdrop("delete-multi-confirm-backdrop", dialog)
 }
 
 pub(crate) fn model_change_confirm_modal(

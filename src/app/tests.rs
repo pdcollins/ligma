@@ -6822,6 +6822,7 @@ fn project_switch_during_active_remote_job_does_not_duplicate_or_fail() {
         downloaded_keys: Vec::new(),
         downloaded_local_paths: BTreeMap::new(),
         submitted_at_unix: 1,
+        target_output_folder_id: None,
     };
     upsert_pending_remote_job(&dir_a, &pending).unwrap();
 
@@ -7856,4 +7857,660 @@ fn multi_item_base_plus_variations_40_batch_reports_consistent_single_active_and
     assert!(rt.state.work_item_live_badge("img-2-copy").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn test_temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "ligma-test-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn multi_select_assets_and_outputs_toggle_range_drag_into_folder_and_bulk_delete() {
+    use crate::project::{OrganizedEntry, TreeSectionKind};
+    use crate::workspace::TreeNavNode;
+
+    let dir = test_temp_dir("multi-select-ops");
+    let mut handle = Project::create(&dir, "Multi Select".to_owned()).unwrap();
+    let wi = WorkItem::new_image("img-1", "Hero");
+    let pp = WorkItem::new_video_post_process("pp-1", "Upscale");
+    handle.project.work_items = vec![wi.clone(), pp];
+
+    // Seed 4 asset files on disk and in project_files.
+    let asset_paths = [
+        "assets/a1.png",
+        "assets/a2.png",
+        "assets/a3.png",
+        "assets/a4.png",
+    ];
+    for p in &asset_paths {
+        std::fs::write(dir.join(p), b"PNG").unwrap();
+    }
+
+    // Seed 3 output files and records.
+    let mut out_ids = Vec::new();
+    for i in 1..=3 {
+        let rel = format!("outputs/out-{i}.png");
+        std::fs::write(dir.join(&rel), b"OUT").unwrap();
+        let rec = handle.project.record_output_with_display_name(
+            rel,
+            3,
+            wi.clone(),
+            Vec::new(),
+            Vec::new(),
+            Some(format!("Output {i}")),
+        );
+        out_ids.push(rec.id);
+    }
+
+    let asset_folder = handle.project.assets_tree.create_folder(None, "Refs");
+    let out_folder = handle.project.outputs_tree.create_folder(None, "Finals");
+
+    let mut state = State::default();
+    state.activate_project(handle, "Opened");
+    state.project_files.assets = asset_paths.iter().map(|s| (*s).to_owned()).collect();
+    state.project_files.outputs = (1..=3).map(|i| format!("outputs/out-{i}.png")).collect();
+
+    // 1. Cmd+click toggle seeds from active single selection and toggles cleanly.
+    state.select_tree_node_with_nav(
+        TreeSelection::AssetFile("assets/a1.png".to_owned()),
+        TreeNavNode::AssetFile("assets/a1.png".to_owned()),
+    );
+    state.toggle_select_asset("assets/a3.png".to_owned());
+    assert_eq!(state.selected_assets.len(), 2);
+    assert!(state.selected_assets.contains("assets/a1.png"));
+    assert!(state.selected_assets.contains("assets/a3.png"));
+
+    // 2. Shift+click range selection selects contiguous visual slice [a2..=a4].
+    state.toggle_select_asset("assets/a1.png".to_owned()); // removes a1, anchor -> a3
+    state.toggle_select_asset("assets/a3.png".to_owned()); // clears
+    state.toggle_select_asset("assets/a2.png".to_owned()); // anchor -> a2
+    state.range_select_asset("assets/a4.png".to_owned());
+    assert_eq!(
+        state.selected_keys_in_visual_order(TreeSectionKind::Assets),
+        vec![
+            "assets/a2.png".to_owned(),
+            "assets/a3.png".to_owned(),
+            "assets/a4.png".to_owned()
+        ]
+    );
+
+    // 3. Multi-drag payload packs all selected assets in visual order; Video Post-Process rejects multi-drop,
+    // while regular image work item attaches all 3 cleanly!
+    let drag_assets = state.drag_item_for_asset("assets/a3.png");
+    assert!(matches!(
+        &drag_assets,
+        LigmaDragItem::MultiAssets { rel_paths } if rel_paths.len() == 3
+    ));
+    state.attach_dropped_item_to_work_item("pp-1", &drag_assets);
+    assert!(
+        state.active_project.as_ref().unwrap().project.work_items[1]
+            .inputs
+            .is_empty(),
+        "Video Post-Process must reject multi-item drop"
+    );
+    state.attach_dropped_item_to_work_item("img-1", &drag_assets);
+    assert_eq!(
+        state.active_project.as_ref().unwrap().project.work_items[0]
+            .inputs
+            .len(),
+        3
+    );
+
+    // 4. Dragging MultiAssets into folder moves all 3 and clears selection.
+    assert!(state.can_drop_in_section_folder(
+        TreeSectionKind::Assets,
+        &drag_assets,
+        Some(asset_folder.as_str())
+    ));
+    state.move_dragged_entry_into_folder(
+        TreeSectionKind::Assets,
+        &drag_assets,
+        Some(asset_folder.as_str()),
+    );
+    assert!(state.selected_assets.is_empty());
+    let folder_children = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .assets_tree
+        .children
+        .get(&asset_folder)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        folder_children,
+        vec![
+            OrganizedEntry::Item {
+                key: "assets/a2.png".to_owned()
+            },
+            OrganizedEntry::Item {
+                key: "assets/a3.png".to_owned()
+            },
+            OrganizedEntry::Item {
+                key: "assets/a4.png".to_owned()
+            },
+        ]
+    );
+
+    // 5. Outputs multi-select: selecting outputs clears assets selection, Move to folder works,
+    // and bulk delete requires confirmation modal before deleting files & records.
+    state.toggle_select_output(out_ids[0].clone(), "outputs/out-1.png".to_owned());
+    state.toggle_select_output(out_ids[2].clone(), "outputs/out-3.png".to_owned());
+    assert_eq!(state.selected_outputs.len(), 2);
+    let drag_outs =
+        state.drag_item_for_output(&out_ids[0], Some(out_ids[0].clone()), "outputs/out-1.png");
+    assert!(matches!(
+        &drag_outs,
+        LigmaDragItem::MultiOutputs { items } if items.len() == 2
+    ));
+    let keys = state.selected_keys_in_visual_order(TreeSectionKind::Outputs);
+    state.move_selected_entries_into_folder(
+        TreeSectionKind::Outputs,
+        keys,
+        Some(out_folder.as_str()),
+    );
+    assert_eq!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .outputs_tree
+            .children
+            .get(&out_folder)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Select 2 outputs again and invoke bulk delete -> opens destructive confirmation modal!
+    state.toggle_select_output(out_ids[0].clone(), "outputs/out-1.png".to_owned());
+    state.toggle_select_output(out_ids[2].clone(), "outputs/out-3.png".to_owned());
+    state.request_delete_selected(TreeSectionKind::Outputs);
+    let confirm = state
+        .delete_multi_confirm
+        .clone()
+        .expect("bulk delete must open confirmation dialog");
+    assert_eq!(confirm.section, TreeSectionKind::Outputs);
+    assert_eq!(confirm.keys.len(), 2);
+    // Files are still untouched before confirmation.
+    assert!(dir.join("outputs/out-1.png").is_file());
+    assert!(dir.join("outputs/out-3.png").is_file());
+
+    // Confirm bulk delete -> removes selected outputs from disk and output_history, keeps out-2.
+    state.execute_delete_selected(confirm.section, confirm.keys);
+    assert!(state.delete_multi_confirm.is_none());
+    assert!(state.selected_outputs.is_empty());
+    assert!(!dir.join("outputs/out-1.png").exists());
+    assert!(dir.join("outputs/out-2.png").is_file());
+    assert!(!dir.join("outputs/out-3.png").exists());
+    assert_eq!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .output_history
+            .len(),
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_select_ui_bar_context_menu_and_bulk_delete_modal_render() {
+    use crate::project::TreeSectionKind;
+
+    let dir = test_temp_dir("multi-select-ui");
+    let mut handle = Project::create(&dir, "Multi Select UI".to_owned()).unwrap();
+    let wi = WorkItem::new_image("img-1", "Shot");
+    handle.project.work_items = vec![wi.clone()];
+    let mut out_ids = Vec::new();
+    for i in 1..=3 {
+        let rel = format!("outputs/s{i}.png");
+        std::fs::write(dir.join(&rel), b"PNG").unwrap();
+        let rec = handle.project.record_output_with_display_name(
+            rel,
+            3,
+            wi.clone(),
+            Vec::new(),
+            Vec::new(),
+            Some(format!("Shot {i}")),
+        );
+        out_ids.push(rec.id);
+    }
+    let root_f = handle.project.outputs_tree.create_folder(None, "Best");
+    let _sub_f = handle
+        .project
+        .outputs_tree
+        .create_folder(Some(&root_f), "Sub");
+
+    let mut init = State::default();
+    init.activate_project(handle, "Opened");
+    init.work_items_collapsed = true;
+    init.assets_collapsed = true;
+    init.project_files.outputs = (1..=3).map(|i| format!("outputs/s{i}.png")).collect();
+    init.toggle_select_output(out_ids[0].clone(), "outputs/s1.png".to_owned());
+    init.toggle_select_output(out_ids[1].clone(), "outputs/s2.png".to_owned());
+
+    let mut rt = Runtime::new(
+        init,
+        view,
+        (1280.0, 860.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("outputs-multi-select-bar").is_some());
+    assert!(rt.find("outputs-move-selected-btn").is_some());
+    assert!(rt.find("outputs-delete-selected-btn").is_some());
+    assert!(rt.find("outputs-clear-selected-btn").is_some());
+
+    // Open "Move to..." picker via real click -> shows root, nested folders, and "+ New Folder with Selection".
+    rt.click("outputs-move-selected-btn");
+    assert!(rt.find("outputs-move-selected-dropdown").is_some());
+    assert!(rt.find("outputs-move-opt-root").is_some());
+    assert!(rt.find("outputs-move-new-folder-btn").is_some());
+
+    // Open bulk delete modal via real click -> renders confirmation card & blocks background.
+    rt.click("outputs-delete-selected-btn");
+    assert!(crate::has_blocking_modal(&rt.state));
+    assert!(rt.find("delete-multi-confirm-modal").is_some());
+    assert!(rt.find("delete-multi-confirm").is_some());
+
+    // Cancel modal via real click.
+    rt.click("delete-multi-cancel");
+    assert!(!crate::has_blocking_modal(&rt.state));
+
+    // Context menu for multi-selection renders cleanly.
+    let mut ctx_state = rt.state;
+    ctx_state.context_menu = Some(ContextMenuState {
+        target: ContextMenuTarget::MultiSelection {
+            section: TreeSectionKind::Outputs,
+            keys: vec![out_ids[0].clone(), out_ids[1].clone()],
+        },
+        x: 200.0,
+        y: 300.0,
+    });
+    let mut rt_ctx = Runtime::new(
+        ctx_state,
+        view,
+        (1280.0, 860.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt_ctx.frame(0.0);
+    assert!(rt_ctx.find("multi-select-context-menu").is_some());
+    assert!(rt_ctx.find("ctx-multi-new-folder").is_some());
+    assert!(rt_ctx.find("ctx-multi-delete").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn queue_output_folder_selector_creates_folder_after_queuing_and_routes_local_outputs() {
+    use crate::project::{OrganizedEntry, TreeSectionKind};
+    use crate::worker::QueueRunEvent;
+
+    let dir = test_temp_dir("queue-output-folder-local");
+    let mut handle = Project::create(&dir, "Batch Output Folder".to_owned()).unwrap();
+    let mut wi = WorkItem::new_image("img-1", "Concept");
+    wi.adapter = ModelAdapter::Mock;
+    wi.model_id = "mock/image".to_owned();
+    handle.project.work_items = vec![wi.clone()];
+
+    // Create one root folder + one nested subfolder to verify dropdown only lists root folders.
+    let existing_root = handle.project.outputs_tree.create_folder(None, "Shots");
+    let nested_sub = handle
+        .project
+        .outputs_tree
+        .create_folder(Some(&existing_root), "Nested Sub");
+
+    let mut init = State::default();
+    init.activate_project(handle, "Opened");
+
+    // Stage 3 items FIRST before choosing any output folder (e.g. user queued 100+ items first!).
+    for _ in 0..3 {
+        init.enqueue_work_item(0);
+    }
+    assert_eq!(
+        init.active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queued_items
+            .len(),
+        3
+    );
+    assert_eq!(
+        init.active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queue_output_folder_id,
+        None
+    );
+
+    let mut rt = Runtime::new(
+        init,
+        view,
+        (1280.0, 860.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("queue-output-folder-btn").is_some());
+
+    // Open dropdown via real click: verify Outputs (Root), root folder "Shots", and "+ New Folder..." are shown,
+    // while nested subfolder is NOT listed.
+    rt.click("queue-output-folder-btn");
+    assert!(rt.find("queue-output-folder-dropdown").is_some());
+    assert!(rt.find("queue-output-folder-opt-root").is_some());
+    assert!(
+        rt.find(&format!("queue-output-folder-opt-{existing_root}"))
+            .is_some()
+    );
+    assert!(
+        rt.find(&format!("queue-output-folder-opt-{nested_sub}"))
+            .is_none(),
+        "queue output folder selector should only show root-level folders"
+    );
+    assert!(rt.find("queue-output-folder-new-btn").is_some());
+
+    // Click "+ New Folder..." and create a brand-new root folder directly from the selector AFTER queuing items!
+    rt.click("queue-output-folder-new-btn");
+    assert!(rt.find("queue-output-new-folder-input").is_some());
+    rt.state.queue_new_folder_edit = rune::TextEdit::new("Batch 42");
+    rt.click("queue-output-new-folder-create");
+    assert!(rt.state.open_dropdown.is_none());
+    let batch_folder_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queue_output_folder_id
+        .clone()
+        .expect("new folder must be selected");
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .outputs_tree
+            .folder(&batch_folder_id)
+            .unwrap()
+            .name,
+        "Batch 42"
+    );
+
+    // Run queued items locally -> active_local_output_folder_id freezes the selected folder.
+    let queued = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items
+        .clone();
+    let step_ids: Vec<String> = queued.iter().map(|q| q.id.clone()).collect();
+    rt.state.execute_queued_items(queued, true);
+    assert_eq!(
+        rt.state.active_local_output_folder_id.as_deref(),
+        Some(batch_folder_id.as_str())
+    );
+
+    // Simulate all 3 items finishing -> every output lands directly inside "Batch 42"!
+    for (idx, sid) in step_ids.iter().enumerate() {
+        let rel = format!("outputs/batch42_{idx}.png");
+        std::fs::write(dir.join(&rel), b"PNG").unwrap();
+        let mut prod = wi.clone();
+        prod.id = sid.clone();
+        prod.output_path = rel.clone();
+        rt.state.apply_event(AppEvent::QueueEvent {
+            project_root: dir.clone(),
+            event: QueueRunEvent::ItemDone {
+                work_item_id: sid.clone(),
+                output_path: rel,
+                size_bytes: 3,
+                skipped: false,
+                elapsed_ms: 100,
+                produced_item: Box::new(prod),
+                upstream_items: Vec::new(),
+                provenance_blobs: Vec::new(),
+            },
+        });
+    }
+    rt.state.apply_event(AppEvent::QueueEvent {
+        project_root: dir.clone(),
+        event: QueueRunEvent::QueueFinished {
+            completed: 3,
+            failed: 0,
+        },
+    });
+    assert!(rt.state.active_local_output_folder_id.is_none());
+
+    let proj = &rt.state.active_project.as_ref().unwrap().project;
+    assert_eq!(proj.output_history.len(), 3);
+    let placed = proj
+        .outputs_tree
+        .children
+        .get(&batch_folder_id)
+        .expect("Batch 42 folder should contain generated outputs");
+    assert_eq!(placed.len(), 3);
+    for rec in &proj.output_history {
+        assert!(placed.contains(&OrganizedEntry::Item {
+            key: rec.id.clone()
+        }));
+    }
+
+    // Deleting the selected folder safely resets `queue_output_folder_id` back to None (Root).
+    rt.state
+        .execute_delete_folder(TreeSectionKind::Outputs, batch_folder_id, false);
+    assert_eq!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .queue_output_folder_id,
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn queue_output_folder_pipelined_lan_batches_and_background_recording_isolate_targets() {
+    use crate::RemoteServerState;
+    use crate::config::RememberedServer;
+    use crate::project::OrganizedEntry;
+    use crate::worker::QueueRunEvent;
+
+    let dir_a = test_temp_dir("queue-folder-lan-a");
+    let dir_b = test_temp_dir("queue-folder-lan-b");
+    let mut handle_a = Project::create(&dir_a, "Project A".to_owned()).unwrap();
+    let handle_b = Project::create(&dir_b, "Project B".to_owned()).unwrap();
+
+    let mut wi = WorkItem::new_image("img-1", "Scene");
+    wi.adapter = ModelAdapter::Mock;
+    wi.model_id = "mock/image".to_owned();
+    handle_a.project.work_items = vec![wi.clone()];
+    let folder_a = handle_a.project.outputs_tree.create_folder(None, "Pass 1");
+    let folder_b = handle_a.project.outputs_tree.create_folder(None, "Pass 2");
+    handle_a.project.save(&dir_a).unwrap();
+
+    let mut state = State::default();
+    let srv_id = "srv-folder-test".to_owned();
+    state.config.remembered_servers.push(RememberedServer {
+        id: srv_id.clone(),
+        name: "Studio RTX".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        port: 47820,
+        last_gpu_summary: "RTX".to_owned(),
+        auth_token: None,
+    });
+    state.remote_server_states.insert(
+        srv_id.clone(),
+        RemoteServerState::Connected(Box::new(crate::network::ServerInfo {
+            server_id: srv_id.clone(),
+            server_name: "Studio RTX".to_owned(),
+            hostname: "studio-rtx".to_owned(),
+            app_version: "0.1.0".to_owned(),
+            hardware: crate::hardware::HardwareProfile::default(),
+            deps: crate::deps::DependencyReport::default(),
+            cached_models: Vec::new(),
+            port: 47820,
+            queue: Vec::new(),
+        })),
+    );
+    handle_a.project.system.execution_server_id = Some(srv_id);
+    state.activate_project(handle_a, "Opened");
+
+    // Batch 1 -> Pass 1
+    state.set_queue_output_folder(Some(folder_a.clone()));
+    state.enqueue_work_item(0);
+    let batch1 = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items
+        .clone();
+    let b1_id = batch1[0].id.clone();
+    state.execute_queued_items(batch1, true);
+    let runner1 = state.active_remote_jobs[0].runner_id.clone();
+    assert_eq!(
+        state.active_remote_jobs[0]
+            .target_output_folder_id
+            .as_deref(),
+        Some(folder_a.as_str())
+    );
+
+    // Batch 2 (pipelined) -> Pass 2
+    state.set_queue_output_folder(Some(folder_b.clone()));
+    state.enqueue_work_item(0);
+    let batch2 = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .queued_items
+        .clone();
+    let b2_id = batch2[0].id.clone();
+    state.execute_queued_items(batch2, true);
+    let runner2 = state.active_remote_jobs[1].runner_id.clone();
+    assert_eq!(
+        state.active_remote_jobs[1]
+            .target_output_folder_id
+            .as_deref(),
+        Some(folder_b.as_str())
+    );
+
+    // Complete Batch 1 while Project A is active -> lands in Pass 1 (NOT Pass 2!).
+    std::fs::write(dir_a.join("outputs/p1.png"), b"P1").unwrap();
+    let mut prod1 = wi.clone();
+    prod1.id = b1_id.clone();
+    prod1.output_path = "outputs/p1.png".to_owned();
+    state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir_a.clone(),
+        runner_id: runner1,
+        event: QueueRunEvent::ItemDone {
+            work_item_id: b1_id,
+            output_path: "outputs/p1.png".to_owned(),
+            size_bytes: 2,
+            skipped: false,
+            elapsed_ms: 50,
+            produced_item: Box::new(prod1),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+    let rec1_id = state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .output_history[0]
+        .id
+        .clone();
+    assert!(
+        state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .outputs_tree
+            .children
+            .get(&folder_a)
+            .unwrap()
+            .contains(&OrganizedEntry::Item { key: rec1_id })
+    );
+
+    // Persist Project A and switch to Project B, then complete Batch 2 in background!
+    state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .save(&dir_a)
+        .unwrap();
+    state.activate_project(handle_b, "Opened");
+
+    std::fs::write(dir_a.join("outputs/p2.png"), b"P2").unwrap();
+    let mut prod2 = wi.clone();
+    prod2.id = b2_id.clone();
+    prod2.output_path = "outputs/p2.png".to_owned();
+    state.apply_event(AppEvent::RemoteQueueEvent {
+        project_root: dir_a.clone(),
+        runner_id: runner2,
+        event: QueueRunEvent::ItemDone {
+            work_item_id: b2_id,
+            output_path: "outputs/p2.png".to_owned(),
+            size_bytes: 2,
+            skipped: false,
+            elapsed_ms: 50,
+            produced_item: Box::new(prod2),
+            upstream_items: Vec::new(),
+            provenance_blobs: Vec::new(),
+        },
+    });
+
+    // Reload Project A from disk and verify Batch 2's background output landed in Pass 2!
+    let reloaded = Project::load(&dir_a).unwrap();
+    let rec2 = reloaded
+        .project
+        .output_record_by_path("outputs/p2.png")
+        .expect("background output recorded on disk");
+    assert!(
+        reloaded
+            .project
+            .outputs_tree
+            .children
+            .get(&folder_b)
+            .unwrap()
+            .contains(&OrganizedEntry::Item {
+                key: rec2.id.clone()
+            })
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
 }

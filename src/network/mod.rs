@@ -94,6 +94,7 @@ mod tests {
             downloaded_keys: Vec::new(),
             downloaded_local_paths: std::collections::BTreeMap::new(),
             submitted_at_unix: 100,
+            target_output_folder_id: None,
         };
 
         // Legacy single-object JSON loads cleanly as a 1-element list.
@@ -210,6 +211,7 @@ mod tests {
                 project_name: &handle.project.name,
                 system: &handle.project.system,
                 steps: &steps,
+                target_output_folder_id: None,
             },
             &cancel,
             |ev| match ev {
@@ -337,6 +339,7 @@ mod tests {
             downloaded_keys: Vec::new(),
             downloaded_local_paths: std::collections::BTreeMap::new(),
             submitted_at_unix: 0,
+            target_output_folder_id: None,
         };
         save_pending_remote_job(&handle.root, &pending).unwrap();
         let loaded = load_pending_remote_job(&handle.root).expect("load pending job");
@@ -437,6 +440,7 @@ mod tests {
                 project_name: &handle.project.name,
                 system: &handle.project.system,
                 steps: &steps,
+                target_output_folder_id: None,
             },
             &cancel,
             |ev| match ev {
@@ -668,6 +672,7 @@ mod tests {
                 project_name: &handle.project.name,
                 system: &handle.project.system,
                 steps: &steps,
+                target_output_folder_id: None,
             },
             &cancel,
             |ev| match ev {
