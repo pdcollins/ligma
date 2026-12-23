@@ -106,7 +106,8 @@ class FaceRestorer:
     def _run_face_model(self, aligned_rgb: np.ndarray) -> np.ndarray:
         import torch
 
-        # Spandrel wraps CodeFormer & GFPGAN to accept normalized [0, 1] tensors.
+        # CodeFormer and GFPGANv1Clean operate on [-1, 1] normalized RGB tensors and return
+        # `(image_tensor, ...)` in [-1, 1] (Spandrel's FaceSR `call_fn` does not remap range).
         ten = (
             torch.from_numpy(np.ascontiguousarray(aligned_rgb))
             .permute(2, 0, 1)
@@ -114,15 +115,18 @@ class FaceRestorer:
             .to(device=self.device, dtype=self.dtype)
             / 255.0
         )
+        ten_norm = ten * 2.0 - 1.0
         with torch.inference_mode():
             if self.engine == "codeformer":
-                try:
-                    out = self.model_desc.model(ten * 2.0 - 1.0, w=self.fidelity, adain=True)
-                    if isinstance(out, tuple):
-                        out = out[0]
-                    out = (out + 1.0) * 0.5
-                except TypeError:
-                    out = self.model_desc(ten)
+                out = self.model_desc.model(ten_norm, weight=self.fidelity)
+                if isinstance(out, tuple):
+                    out = out[0]
+                out = (out + 1.0) * 0.5
+            elif self.engine == "gfpgan_v14":
+                out = self.model_desc.model(ten_norm)
+                if isinstance(out, tuple):
+                    out = out[0]
+                out = (out + 1.0) * 0.5
             else:
                 out = self.model_desc(ten)
         arr = out.squeeze(0).clamp(0.0, 1.0).permute(1, 2, 0).float().cpu().numpy()

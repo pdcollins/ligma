@@ -378,7 +378,7 @@ def execute_run_item(
         except Exception:
             pass
         manager.unload()
-        msg = str(exc)
+        msg = str(exc).strip() or type(exc).__name__
         if isinstance(exc, ModuleNotFoundError):
             msg = (
                 f"{msg} — Open Settings -> Runtime Dependencies and click "

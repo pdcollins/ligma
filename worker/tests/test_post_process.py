@@ -821,6 +821,57 @@ class PostProcessUnitTests(unittest.TestCase):
         self.assertIn("prores_ks", build_encoder_args({"codec": "pro_res422_hq"}))
         validate_codec_output_extension({"codec": "pro_res422_hq"}, Path("clip.mov"))
 
+    def test_spandrel_extra_arches_registers_codeformer_and_face_restorer_passes_weight(self) -> None:
+        try:
+            import spandrel
+            import torch
+        except ImportError:
+            self.skipTest("torch/spandrel not installed in this Python interpreter")
+
+        from worker.postprocess.face_restore import FaceRestorer
+        from worker.postprocess.models import load_spandrel_model
+
+        # Loading an unrecognizable checkpoint must raise a descriptive RuntimeError (not empty UnsupportedModelError)
+        # and must also have registered spandrel_extra_arches (CodeFormer) even without torch.jit.script.
+        with tempfile.TemporaryDirectory() as tmp:
+            bogus = Path(tmp) / "bogus.pth"
+            torch.save({"unrelated.weight": torch.zeros(1)}, bogus)
+            with self.assertRaises(RuntimeError) as ctx:
+                load_spandrel_model(bogus, "cpu", half_precision=False)
+            self.assertIn("bogus.pth", str(ctx.exception))
+
+        arch_ids = {a.architecture.id for a in spandrel.MAIN_REGISTRY}
+        self.assertIn("CodeFormer", arch_ids)
+
+        # Verify FaceRestorer passes `weight=fidelity` (not `w=`) and normalizes [-1, 1] -> [0, 1].
+        seen: dict[str, Any] = {}
+
+        class _FakeCodeFormerModel:
+            def __call__(self, x: Any, weight: float = 0.5) -> tuple[Any, Any]:
+                seen["weight"] = weight
+                seen["min"] = float(x.min())
+                seen["max"] = float(x.max())
+                return x, None
+
+        class _FakeDesc:
+            model = _FakeCodeFormerModel()
+
+        fr = object.__new__(FaceRestorer)
+        fr.model_desc = _FakeDesc()
+        fr.device = "cpu"
+        fr.dtype = torch.float32
+        fr.engine = "codeformer"
+        fr.fidelity = 0.72
+        img = np.full((64, 64, 3), 128, dtype=np.uint8)
+        img[0, 0] = [0, 0, 0]
+        img[0, 1] = [255, 255, 255]
+        out = fr._run_face_model(img)
+        self.assertAlmostEqual(seen["weight"], 0.72, places=4)
+        self.assertAlmostEqual(seen["min"], -1.0, places=3)
+        self.assertAlmostEqual(seen["max"], 1.0, places=3)
+        self.assertEqual(int(out[0, 0, 0]), 0)
+        self.assertEqual(int(out[0, 1, 0]), 255)
+
 
 if __name__ == "__main__":
     unittest.main()

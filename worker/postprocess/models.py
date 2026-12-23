@@ -258,16 +258,32 @@ def load_spandrel_model(weight_path: Path, device: str, half_precision: bool = T
             "Open Settings -> Runtime Dependencies and click Install/Update."
         ) from exc
 
+    # PyTorch 2.16+ removed `torch.jit.script`, which `spandrel_extra_arches` uses as a
+    # decorator on `CodeFormer`'s `swish()` helper. Install a transparent no-op shim before
+    # importing so CodeFormer and all extra architectures register cleanly.
+    if hasattr(torch, "jit") and not hasattr(torch.jit, "script"):
+        def _compat_jit_script(obj: Any, *_args: Any, **_kwargs: Any) -> Any:
+            return obj
+
+        torch.jit.script = _compat_jit_script  # type: ignore[attr-defined]
+
     try:
         import spandrel_extra_arches
 
-        spandrel.MAIN_REGISTRY.add(*spandrel_extra_arches.EXTRA_REGISTRY)
-    except Exception:
-        # Either optional extra arches aren't installed or already registered
+        spandrel_extra_arches.install(ignore_duplicates=True)
+    except ModuleNotFoundError:
+        # Optional extra architectures package isn't installed
         pass
 
     loader = spandrel.ModelLoader(device=torch.device("cpu"))
-    desc = loader.load_from_file(str(weight_path))
+    try:
+        desc = loader.load_from_file(str(weight_path))
+    except spandrel.UnsupportedModelError as exc:
+        raise RuntimeError(
+            f"Spandrel could not recognize model architecture for `{weight_path.name}`. "
+            "Ensure `spandrel-extra-arches` is installed (Settings -> Runtime Dependencies) "
+            "and the checkpoint is a supported Spandrel SR or face-restoration weight."
+        ) from exc
     if not isinstance(desc, spandrel.ImageModelDescriptor):
         raise RuntimeError(f"Weight `{weight_path.name}` is not a supported Spandrel image model")
 
