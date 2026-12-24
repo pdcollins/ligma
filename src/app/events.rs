@@ -344,7 +344,9 @@ impl State {
                                             item.audio.inputs.push(input);
                                         }
                                         last_idx = item.audio.inputs.len().checked_sub(1);
-                                    } else if target_is_post_process {
+                                    } else if target_is_post_process
+                                        || item.kind == crate::project::WorkItemKind::VideoConcat
+                                    {
                                         if !crate::project::is_video_path(rel) {
                                             rejected_non_video = true;
                                             continue;
@@ -354,11 +356,10 @@ impl State {
                                             path: rel.clone(),
                                             role,
                                         };
-                                        item.inputs.clear();
-                                        item.input_descriptions.clear();
-                                        item.input_description_hashes.clear();
-                                        item.inputs.push(input);
-                                        last_idx = Some(0);
+                                        if !item.inputs.contains(&input) {
+                                            item.inputs.push(input);
+                                        }
+                                        last_idx = item.inputs.len().checked_sub(1);
                                     } else {
                                         let role = workspace::default_chain_role(item);
                                         let input = WorkInput::AssetFile {

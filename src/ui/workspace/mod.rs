@@ -2,6 +2,7 @@
 //! Simple/Advanced System Config & Tuning forms, and multi-line text editor.
 
 mod audio_form;
+mod concat_form;
 mod editor;
 mod post_process_form;
 mod system_form;

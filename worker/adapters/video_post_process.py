@@ -34,19 +34,22 @@ def run_item(
     if not clips:
         raise ValueError("video_post_process requires an input video clip (`video_clip`)")
 
-    input_video = clips[0]
-    if not input_video.is_file():
-        raise FileNotFoundError(f"missing input video clip: {input_video}")
+    for clip in clips:
+        if not clip.is_file():
+            raise FileNotFoundError(f"missing input video clip: {clip}")
 
     tuning = item.get("tuning") if isinstance(item.get("tuning"), dict) else {}
     pp_cfg = tuning.get("post_process") if isinstance(tuning.get("post_process"), dict) else {}
+    concat_cfg = tuning.get("concat") if isinstance(tuning.get("concat"), dict) else None
     out_path = project_root / str(item["output_path"])
 
     from ..postprocess import run_post_process_pipeline
 
     return run_post_process_pipeline(
         project_root=project_root,
-        input_video_path=input_video,
+        input_video_path=clips[0],
+        input_video_paths=clips,
+        concat_cfg=concat_cfg,
         out_path=out_path,
         pp_cfg=pp_cfg,
         system=system,

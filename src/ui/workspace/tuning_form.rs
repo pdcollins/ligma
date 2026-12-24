@@ -46,6 +46,9 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     if caps.uses_post_process {
         return super::post_process_form::simple_post_process_view(s, item_id, t, accent);
     }
+    if item.kind == WorkItemKind::VideoConcat {
+        return super::concat_form::simple_concat_view(s, item_id, t, accent);
+    }
     let llm_enabled = handle.project.system.local_llm.enabled
         && !handle.project.system.local_llm.model_id.trim().is_empty();
     let id_for_cb = item.id.clone();

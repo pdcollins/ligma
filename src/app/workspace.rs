@@ -1086,22 +1086,6 @@ impl State {
         self.drag_hover_target = None;
         match dragged {
             LigmaDragItem::MultiAssets { rel_paths } => {
-                let is_pp = self
-                    .active_project
-                    .as_ref()
-                    .and_then(|h| {
-                        h.project
-                            .work_items
-                            .iter()
-                            .find(|w| w.id == target_work_item_id)
-                    })
-                    .is_some_and(WorkItem::is_video_post_process);
-                if is_pp {
-                    self.status_text =
-                        "Video Post-Process accepts a single video clip — drag one video file instead"
-                            .to_owned();
-                    return;
-                }
                 let mut attached = 0usize;
                 for rel in rel_paths {
                     let single = LigmaDragItem::Asset {
@@ -1140,22 +1124,6 @@ impl State {
                 return;
             }
             LigmaDragItem::MultiOutputs { items } => {
-                let is_pp = self
-                    .active_project
-                    .as_ref()
-                    .and_then(|h| {
-                        h.project
-                            .work_items
-                            .iter()
-                            .find(|w| w.id == target_work_item_id)
-                    })
-                    .is_some_and(WorkItem::is_video_post_process);
-                if is_pp {
-                    self.status_text =
-                        "Video Post-Process accepts a single video clip — drag one video file instead"
-                            .to_owned();
-                    return;
-                }
                 let mut attached = 0usize;
                 for (oid, rel) in items {
                     let single = LigmaDragItem::Output {
@@ -1226,13 +1194,21 @@ impl State {
                 }),
             _ => None,
         };
-        let target_is_post_process = handle
+        let target_video_only_label = handle
             .project
             .work_items
             .iter()
             .find(|w| w.id == target_work_item_id)
-            .is_some_and(WorkItem::is_video_post_process);
-        if target_is_post_process {
+            .and_then(|w| {
+                if w.is_video_post_process() {
+                    Some("Video Post-Process")
+                } else if w.kind == WorkItemKind::VideoConcat {
+                    Some("Video Concat")
+                } else {
+                    None
+                }
+            });
+        if let Some(kind_label) = target_video_only_label {
             let valid_video = match dragged {
                 LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
                     project::is_video_path(rel_path)
@@ -1254,8 +1230,7 @@ impl State {
             };
             if !valid_video {
                 self.status_text =
-                    "Video Post-Process only accepts video files or Video/Concat work items"
-                        .to_owned();
+                    format!("{kind_label} only accepts video files or Video/Concat work items");
                 return;
             }
         }
@@ -1317,12 +1292,6 @@ impl State {
         if item.inputs.contains(&next_input) {
             self.status_text = format!("Input already attached to '{target_name}'");
             return;
-        }
-        if item.is_video_post_process() {
-            // Video Post-Process takes a single source video clip — replace cleanly.
-            item.inputs.clear();
-            item.input_descriptions.clear();
-            item.input_description_hashes.clear();
         }
         item.inputs.push(next_input);
         self.expanded_items.insert(target_work_item_id.to_owned());

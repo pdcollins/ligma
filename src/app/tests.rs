@@ -7362,8 +7362,8 @@ fn video_post_process_review_ui_section_toggles_preset_sync_lut_and_idle_poll() 
         PostProcessPreset::RealisticCinemaUpscale
     );
 
-    // 3. Dropping a PNG onto VPP is rejected; dropping an MP4 attaches it, and dropping a
-    //    second MP4 replaces the single input cleanly (never stacking extra clips).
+    // 3. Dropping a PNG onto VPP is rejected; dropping MP4/MOV clips appends them in order
+    //    so multi-clip post-processing can stitch & transition them before upscaling/encoding.
     rt.state.attach_dropped_item_to_work_item(
         "post-1",
         &crate::LigmaDragItem::Asset {
@@ -7390,10 +7390,14 @@ fn video_post_process_review_ui_section_toggles_preset_sync_lut_and_idle_poll() 
         },
     );
     let wi = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
-    assert_eq!(wi.inputs.len(), 1);
+    assert_eq!(wi.inputs.len(), 2);
     assert!(matches!(
         &wi.inputs[0],
-        WorkInput::AssetFile { path, .. } if path == "assets/clip2.mov"
+        WorkInput::AssetFile { path, .. } if path.ends_with("clip1.mp4")
+    ));
+    assert!(matches!(
+        &wi.inputs[1],
+        WorkInput::AssetFile { path, .. } if path.ends_with("clip2.mov")
     ));
 
     // 4. Async AssetImported for VPP keeps WorkItemConfig selected (does not jump to WorkItemInput).
@@ -7942,8 +7946,8 @@ fn multi_select_assets_and_outputs_toggle_range_drag_into_folder_and_bulk_delete
         ]
     );
 
-    // 3. Multi-drag payload packs all selected assets in visual order; Video Post-Process rejects multi-drop,
-    // while regular image work item attaches all 3 cleanly!
+    // 3. Multi-drag payload packs all selected assets in visual order; Video Post-Process rejects
+    // non-video PNG images, while regular image work item attaches all 3 cleanly!
     let drag_assets = state.drag_item_for_asset("assets/a3.png");
     assert!(matches!(
         &drag_assets,
@@ -7954,7 +7958,7 @@ fn multi_select_assets_and_outputs_toggle_range_drag_into_folder_and_bulk_delete
         state.active_project.as_ref().unwrap().project.work_items[1]
             .inputs
             .is_empty(),
-        "Video Post-Process must reject multi-item drop"
+        "Video Post-Process must reject non-video image drops"
     );
     state.attach_dropped_item_to_work_item("img-1", &drag_assets);
     assert_eq!(
@@ -8513,4 +8517,155 @@ fn queue_output_folder_pipelined_lan_batches_and_background_recording_isolate_ta
 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn concat_and_multiclip_post_process_ui_reorder_per_join_override_and_multi_drop() {
+    use crate::project::{ConcatConfig, ConcatTransitionKind, VideoCodec};
+
+    let dir = test_temp_dir("concat-multiclip-ui");
+    let mut handle = Project::create(&dir, "Concat & Multi-Clip Post".to_owned()).unwrap();
+    let pp = WorkItem::new_video_post_process("pp-1", "Multi Post");
+    let concat_wi = WorkItem::new_concat("concat-1", "Final Stitch");
+    handle.project.work_items = vec![pp, concat_wi];
+
+    for i in 1..=3 {
+        std::fs::write(dir.join(format!("assets/clip{i}.mp4")), b"MP4").unwrap();
+    }
+
+    // 1. ConcatConfig serde roundtrip, legacy alias parsing, sanitize, and per-join overrides.
+    let raw_json = r#"{
+        "transition": "fadeblack",
+        "transition_duration_s": 99.0,
+        "morph_frames": 100,
+        "trim_start_frames": 99,
+        "trim_end_frames": 2,
+        "drop_duplicate_bridge_frame": true,
+        "target_fps": 60,
+        "join_overrides": [
+            {"join_index": 1, "transition": "rife_morph"},
+            {"join_index": 0, "transition": "smoothleft"}
+        ]
+    }"#;
+    let mut parsed: ConcatConfig = serde_json::from_str(raw_json).unwrap();
+    parsed.sanitize();
+    assert_eq!(parsed.transition, ConcatTransitionKind::DipToBlack);
+    assert!((parsed.transition_duration_s - 3.0).abs() < 1e-4);
+    assert_eq!(parsed.morph_frames, 24);
+    assert_eq!(parsed.trim_start_frames, 24);
+    assert_eq!(parsed.trim_end_frames, 2);
+    assert!(parsed.drop_duplicate_bridge_frame);
+    assert_eq!(parsed.target_fps, Some(60));
+    assert_eq!(
+        parsed.effective_join_transition(0),
+        ConcatTransitionKind::SmoothLeft
+    );
+    assert_eq!(
+        parsed.effective_join_transition(1),
+        ConcatTransitionKind::RifeMorph
+    );
+    assert!(parsed.uses_rife_morph(3));
+    parsed.prune_overrides_for_clip_count(2);
+    assert!(!parsed.uses_rife_morph(2));
+
+    // 2. Multi-select drop of 3 videos onto VideoPostProcess attaches all 3 clips!
+    let mut init = State::default();
+    init.activate_project(handle, "Opened");
+    init.project_files.assets = vec![
+        "assets/clip1.mp4".to_owned(),
+        "assets/clip2.mp4".to_owned(),
+        "assets/clip3.mp4".to_owned(),
+    ];
+    let multi_vids = LigmaDragItem::MultiAssets {
+        rel_paths: init.project_files.assets.clone(),
+    };
+    init.attach_dropped_item_to_work_item("pp-1", &multi_vids);
+    assert_eq!(
+        init.active_project.as_ref().unwrap().project.work_items[0]
+            .inputs
+            .len(),
+        3,
+        "VideoPostProcess must accept multiple dropped video clips"
+    );
+
+    // 3. Render multi-clip VideoPostProcess UI -> Clip Stitching & Transitions card + per-join controls appear!
+    init.select_tree_node(TreeSelection::WorkItemConfig("pp-1".to_owned()));
+    let mut rt = Runtime::new(
+        init,
+        view,
+        (1280.0, 960.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("pp-input-video-card").is_some());
+    assert!(rt.find("pp-stage-stitch").is_some());
+    assert!(rt.find("pp-join-btn-0").is_some());
+    assert!(rt.find("pp-join-btn-1").is_some());
+    assert!(rt.find("pp-move-dn-0").is_some());
+
+    // Reorder clip 1 down -> clip2.mp4 moves to index 0, clip1.mp4 moves to index 1!
+    rt.click("pp-move-dn-0");
+    assert!(matches!(
+        &rt.state.active_project.as_ref().unwrap().project.work_items[0].inputs[0],
+        WorkInput::AssetFile {
+            path,
+            role: InputRole::VideoClip,
+        } if path.ends_with("clip2.mp4")
+    ));
+
+    // Open Join 1->2 override menu and pick RIFE Morph.
+    rt.click("pp-join-btn-0");
+    assert!(rt.find("pp-join-0-opt-rife_morph").is_some());
+    rt.click("pp-join-0-opt-rife_morph");
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .concat
+            .effective_join_transition(0),
+        ConcatTransitionKind::RifeMorph
+    );
+
+    // 4. Switch to standalone VideoConcat work item -> dedicated concat form renders with FPS/codec controls.
+    let mut c_state = rt.state;
+    c_state.attach_dropped_item_to_work_item("concat-1", &multi_vids);
+    c_state.select_tree_node(TreeSelection::WorkItemConfig("concat-1".to_owned()));
+    let mut rt_c = Runtime::new(
+        c_state,
+        view,
+        (1280.0, 960.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt_c.frame(0.0);
+    assert!(rt_c.find("simple-concat-config").is_some());
+    assert!(rt_c.find("concat-transitions-card").is_some());
+    assert!(rt_c.find("concat-encoding-card").is_some());
+    assert!(rt_c.find("wi-fps-match").is_some());
+    assert!(rt_c.find("wi-fps-60").is_some());
+    assert!(rt_c.find("concat-codec-prores_422_hq").is_some());
+
+    // Selecting ProRes 422 HQ on standalone Concat syncs output extension to .mov!
+    rt_c.state.mutate_work_item_autosave("concat-1", |wi| {
+        wi.tuning.concat.encoding.codec = VideoCodec::ProRes422Hq;
+        wi.tuning.concat.sanitize();
+        wi.output_path =
+            crate::project::sync_video_output_extension(&wi.output_path, VideoCodec::ProRes422Hq);
+    });
+    assert!(
+        rt_c.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items[1]
+            .output_path
+            .ends_with(".mov")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,28 +1,22 @@
 //! Dedicated Simple Tuning form for standalone Video Post-Processing work items
 //! (`ModelAdapter::VideoPostProcess`).
 
-use std::path::PathBuf;
+use rune::tok::{Theme, radius, type_};
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, hairline, row, text, text_input};
 
-use rune::tok::{self, Theme, radius, type_};
-use rune::{
-    Color, Cursor, El, PayloadHoverPhase, ScrollSpec, Tx, col, el, hairline, row, text, text_input,
-};
-
+use crate::State;
 use crate::hf::cache::{self, ModelCategory};
 use crate::project::{
     BRIGHTNESS_RANGE, CONTRAST_RANGE, ColorLookPreset, DebandMode, FaceRestoreEngine,
     FilmGrainPreset, GAMMA_RANGE, PostProcessAudioMode, PostProcessPreset, SATURATION_RANGE,
     SCENE_CUT_RANGE, SharpenMode, TEMPERATURE_RANGE, TemporalCleanupMode, TileSizeMode,
     UNIT_STRENGTH_RANGE, UpscaleEngine, UpscaleTargetMode, VfiEngine, VfiRateMode, VideoCodec,
-    VideoPostProcessConfig, VideoQualityPreset, WorkInput, WorkItemKind, is_video_path,
-    sync_video_output_extension,
+    VideoPostProcessConfig, VideoQualityPreset, sync_video_output_extension,
 };
 use crate::ui::widgets::{
     secondary_button_tx, section_header_with_help, simple_dropdown, simple_field_row,
     simple_slider_row, simple_toggle_row, tip,
 };
-use crate::workspace;
-use crate::{DragHoverTarget, LigmaDragItem, State};
 
 const LABEL_W: f32 = 108.0;
 
@@ -289,8 +283,35 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         |s| &mut s.simple_tuning.output_path,
     ));
 
-    // Input Video section
-    form = form.child(input_video_card(s, handle, item, tips, t, accent));
+    // Input Video(s) section (supports 1 or many clips; attaching 2+ enables stitching & transitions)
+    form = form.child(super::concat_form::video_clips_card(
+        s, handle, item, "pp", tips, t, accent,
+    ));
+
+    if item.inputs.len() >= 2 {
+        let concat_badge = item.tuning.concat.compact_summary(item.inputs.len());
+        let mut stitch_body =
+            super::concat_form::concat_transitions_body(s, item, "pp", tips, t, accent);
+        if pp.temporal_cleanup.stabilize {
+            stitch_body = stitch_body.child(
+                text("Note: Optical-Flow Stabilization runs independently on each clip before stitching so camera smoothing never glitches across cuts.")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        }
+        form = form.child(collapsible_stage_card(
+            s,
+            "stitch",
+            "CLIP STITCHING & TRANSITIONS",
+            concat_badge,
+            true,
+            stitch_body,
+            tips,
+            t,
+            accent,
+        ));
+    }
 
     // =========================================================================
     // STAGE 1: SPATIAL UPSCALING
@@ -1443,258 +1464,6 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
         tips,
         t,
         accent,
-    ))
-}
-
-fn input_video_card(
-    s: &State,
-    handle: &crate::project::ProjectHandle,
-    item: &crate::project::WorkItem,
-    tips: bool,
-    t: Theme,
-    accent: Color,
-) -> El {
-    let id_base = item.id.clone();
-    let drop_target = DragHoverTarget::WorkItemRefs(item.id.clone());
-    let drop_p = drop_target.clone();
-    let drop_f = drop_target.clone();
-    let id_drop_p = item.id.clone();
-    let id_drop_f = item.id.clone();
-    let id_accept = item.id.clone();
-    let is_hovered = s.drag_hover_target.as_ref() == Some(&drop_target);
-
-    let mut card = col()
-        .key("pp-input-video-card")
-        .w_full()
-        .gap(8.0)
-        .padding(8.0)
-        .radius(radius::SM)
-        .fill(if is_hovered {
-            accent.alpha(0.14)
-        } else {
-            t.card.alpha(0.45)
-        })
-        .border(1.0, if is_hovered { accent } else { t.card_border })
-        .accepts_payload(move |st: &State, payload| {
-            let Some(dragged) = payload.downcast_ref::<LigmaDragItem>() else {
-                return false;
-            };
-            match dragged {
-                LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
-                    is_video_path(rel_path)
-                }
-                LigmaDragItem::WorkItem { work_item_id } => {
-                    *work_item_id != id_accept
-                        && st.active_project.as_ref().is_some_and(|h| {
-                            h.project
-                                .work_items
-                                .iter()
-                                .find(|w| w.id == *work_item_id)
-                                .is_some_and(|w| {
-                                    matches!(
-                                        w.kind,
-                                        WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat
-                                    )
-                                })
-                        })
-                }
-                LigmaDragItem::Folder { .. }
-                | LigmaDragItem::MultiAssets { .. }
-                | LigmaDragItem::MultiOutputs { .. } => false,
-            }
-        })
-        .on_payload_hover(move |s: &mut State, hover, _tx: &mut Tx| {
-            if hover.phase() == PayloadHoverPhase::Leave {
-                if s.drag_hover_target.as_ref() == Some(&drop_p) {
-                    s.drag_hover_target = None;
-                }
-            } else {
-                s.drag_hover_target = Some(drop_p.clone());
-            }
-        })
-        .on_payload_drop_as(
-            move |s: &mut State, dragged: &LigmaDragItem, _pt, _tx: &mut Tx| {
-                s.attach_dropped_item_to_work_item(&id_drop_p, dragged);
-            },
-        )
-        .on_drop_hover(move |s: &mut State, hovered: bool, _tx: &mut Tx| {
-            if hovered {
-                s.drag_hover_target = Some(drop_f.clone());
-            } else if s.drag_hover_target.as_ref() == Some(&drop_f) {
-                s.drag_hover_target = None;
-            }
-        })
-        .on_drop_files(move |s: &mut State, files: &[PathBuf], _tx: &mut Tx| {
-            s.drag_hover_target = None;
-            if !files.is_empty() {
-                s.spawn_import_reference_files(id_drop_f.clone(), files.to_vec());
-            }
-        })
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .child(
-                    text(format!("INPUT VIDEO ({})", item.inputs.len()))
-                        .font(type_::SECTION)
-                        .color(t.text_secondary),
-                )
-                .child(
-                    text("Drag from Outputs, Assets, or Work Items")
-                        .shrink()
-                        .min_w(0.0)
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .truncate(),
-                ),
-        );
-
-    if item.inputs.is_empty() {
-        card = card.child(
-            text("Attach a source video clip (.mp4, .mov, .mkv, .webm) to post-process — drag one here, chain an upstream Video/Concat work item below, or click Browse.")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .wrap(),
-        );
-    } else {
-        let danger = tok::accent(2, s.config.dark_mode);
-        for (inp_idx, inp) in item.inputs.iter().enumerate() {
-            let desc = match inp {
-                WorkInput::AssetFile { path, .. } => {
-                    if crate::project::is_preserved_input_path(path) {
-                        format!(
-                            "{} (preserved)",
-                            crate::project::display_name_for_input_path(path)
-                        )
-                    } else {
-                        handle.project.asset_display_name(path)
-                    }
-                }
-                WorkInput::OutputRef { output_id, .. } => handle
-                    .project
-                    .output_record_by_id(output_id)
-                    .map(|r| handle.project.output_display_name(r))
-                    .unwrap_or_else(|| "missing output".to_owned()),
-                WorkInput::WorkItemOutput { work_item_id, .. } => {
-                    let up_name = handle
-                        .project
-                        .work_items
-                        .iter()
-                        .find(|w| w.id == *work_item_id)
-                        .map(|w| w.name.as_str())
-                        .unwrap_or(work_item_id.as_str());
-                    format!("Upstream: {up_name}")
-                }
-            };
-            let id_rm = id_base.clone();
-            card = card.child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(6.0)
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(radius::SM)
-                    .fill(t.card)
-                    .border(1.0, t.card_border)
-                    .child(
-                        text(format!("[Video Clip] {desc}"))
-                            .shrink()
-                            .min_w(0.0)
-                            .font(type_::MONO_CAPTION)
-                            .color(t.text)
-                            .truncate(),
-                    )
-                    .child(tip(
-                        el().key(format!("pp-rm-input-{inp_idx}"))
-                            .role("button")
-                            .label("Remove input video")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .size(18.0, 18.0)
-                            .radius(4.0)
-                            .center()
-                            .hover_fill(danger.alpha(0.25))
-                            .on_press(move |s: &mut State| {
-                                s.mutate_work_item_autosave(&id_rm, |wi| {
-                                    wi.remove_input(inp_idx);
-                                });
-                                s.spawn_prune_provenance_and_rescan();
-                            })
-                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                        tips,
-                        "Detach this video input",
-                    )),
-            );
-        }
-    }
-
-    let upstream_opts: Vec<(String, String, String)> = handle
-        .project
-        .work_items
-        .iter()
-        .filter(|w| {
-            w.id != item.id
-                && matches!(
-                    w.kind,
-                    WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat
-                )
-        })
-        .map(|w| {
-            (
-                w.id.clone(),
-                format!("{} ({})", w.name, w.badge()),
-                format!(
-                    "Feed `{}` (`{}`) into this post-processing pass",
-                    w.name, w.output_path
-                ),
-            )
-        })
-        .collect();
-    if !upstream_opts.is_empty() {
-        let id_up = id_base.clone();
-        card = card.child(simple_dropdown(
-            "pp-add-upstream",
-            "Chain Video",
-            "Chain an upstream Video or Concat work item's output into this post-process pass",
-            "Select upstream video...".to_owned(),
-            upstream_opts,
-            s.open_dropdown.as_deref() == Some("pp-add-upstream"),
-            tips,
-            t,
-            accent,
-            move |s, up_id| {
-                s.mutate_work_item_autosave(&id_up, |wi| {
-                    let role = workspace::default_chain_role(wi);
-                    let next = WorkInput::WorkItemOutput {
-                        work_item_id: up_id,
-                        role,
-                    };
-                    wi.inputs.clear();
-                    wi.input_descriptions.clear();
-                    wi.input_description_hashes.clear();
-                    wi.inputs.push(next);
-                });
-            },
-        ));
-    }
-
-    let id_browse = id_base.clone();
-    card.child(tip(
-        secondary_button_tx(
-            "pp-browse-video-btn",
-            "+ Browse Video File...",
-            t,
-            accent,
-            move |s: &mut State, tx: &mut Tx| {
-                s.open_reference_file_picker(id_browse.clone(), tx);
-            },
-        )
-        .w_full(),
-        tips,
-        "Choose a video file (.mp4, .mov, .mkv, .webm) from disk to copy into assets/ and post-process",
     ))
 }
 

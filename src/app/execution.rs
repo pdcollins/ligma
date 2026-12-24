@@ -1481,6 +1481,16 @@ impl State {
                 });
             }
         }
+        let uses_rife_morph = steps.iter().any(|s| {
+            matches!(
+                s.item.adapter,
+                ModelAdapter::VideoConcat | ModelAdapter::VideoPostProcess
+            ) && s
+                .item
+                .tuning
+                .concat
+                .uses_rife_morph(s.resolved_inputs.len())
+        });
         let has_real_gpu_work = steps.iter().any(|s| {
             if s.item.adapter == ModelAdapter::VideoPostProcess {
                 s.item.tuning.post_process.needs_gpu()
@@ -1639,6 +1649,17 @@ impl State {
                     } else {
                         "Click 'Install Missing Deps' below (or Settings -> Runtime Dependencies) to install `spandrel` and `spandrel-extra-arches`.".to_owned()
                     },
+                });
+            }
+            if eff_deps.checked && uses_rife_morph && !eff_deps.is_installed("torch") {
+                missing_deps = !targeting_remote;
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Warning,
+                    scope: "RIFE Morph".to_owned(),
+                    title: format!(
+                        "RIFE Optical-Flow Morph requires PyTorch (torch), which is not installed on {target_noun}"
+                    ),
+                    suggestion: "Install PyTorch via Settings -> Runtime Dependencies, or proceed anyway to fall back cleanly to Crossfade.".to_owned(),
                 });
             }
             if eff_deps.checked

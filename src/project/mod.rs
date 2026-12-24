@@ -2,6 +2,7 @@
 //! Separates project-level hardware/offload `SystemConfig` from per-`WorkItem` creative
 //! prompts, inputs (including output-to-input chaining), models, and tuning parameters.
 
+mod concat;
 mod config;
 mod paths;
 mod post_process;
@@ -12,6 +13,7 @@ mod work_item;
 #[cfg(test)]
 mod tests;
 
+pub use concat::*;
 pub use config::*;
 pub(crate) use paths::{FNV1A_64_OFFSET_BASIS, fnv1a_64_mix_field, fnv1a_64_update};
 pub use paths::{

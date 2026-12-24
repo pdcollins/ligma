@@ -1161,12 +1161,34 @@ fn video_post_process_sanitize_extension_edge_cases_and_review_guards() {
     }));
     assert!(warns_bad.iter().any(|w| {
         w.severity == crate::hardware::WarningSeverity::Warning
-            && w.title.contains("only the first clip")
-    }));
-    assert!(warns_bad.iter().any(|w| {
-        w.severity == crate::hardware::WarningSeverity::Warning
             && w.title.contains("will run on CPU")
     }));
+
+    // Multi-clip VideoPostProcess with 2 valid video clips should NOT warn about "only the first clip".
+    let mut multi_ok_pp = WorkItem::new_video_post_process("post-multi", "MultiClip");
+    multi_ok_pp.inputs.push(WorkInput::AssetFile {
+        path: "assets/clip1.mp4".to_owned(),
+        role: InputRole::VideoClip,
+    });
+    multi_ok_pp.inputs.push(WorkInput::AssetFile {
+        path: "assets/clip2.mp4".to_owned(),
+        role: InputRole::VideoClip,
+    });
+    let proj_multi = Project {
+        work_items: vec![multi_ok_pp],
+        ..Project::new("MultiClip")
+    };
+    let steps_multi =
+        crate::queue::plan_execution(&proj_multi.work_items, &["post-multi".to_owned()], true)
+            .unwrap();
+    let warns_multi =
+        crate::hardware::evaluate_queue_compatibility(&cpu_hw, &proj_multi.system, &steps_multi);
+    assert!(
+        !warns_multi
+            .iter()
+            .any(|w| w.severity == crate::hardware::WarningSeverity::Critical),
+        "2 valid video clips on VideoPostProcess should have zero critical warnings: {warns_multi:?}"
+    );
 
     // Diffusion VSR on CPU stays Critical and emits the Experimental warning.
     let mut vsr_pp = WorkItem::new_video_post_process("post-vsr", "Vsr");

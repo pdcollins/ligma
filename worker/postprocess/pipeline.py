@@ -434,6 +434,115 @@ def _stream_rife_frames(
             yield anchor_frame
 
 
+def _stabilize_single_clip_to_file(
+    ffmpeg_bin: str,
+    clip_path: Path,
+    out_mkv: Path,
+    smoothing: float,
+    *,
+    is_cancelled: Callable[[], bool],
+    on_progress: Callable[[int, int, str], None],
+    clip_label: str,
+) -> Path:
+    """Stabilizes one clip in isolation into a visually-lossless intermediate `.mkv` so
+    multi-clip optical-flow stabilization never glitches across cuts."""
+    import numpy as np
+
+    from .stabilize import apply_stabilization_frame, compute_stabilization_transforms
+
+    meta = _probe_dimensions_and_meta(clip_path)
+    src_w = meta["width"]
+    src_h = meta["height"]
+    src_fps_rational = meta["fps_rational"]
+    has_audio = meta["has_audio"]
+
+    frames = list(
+        _iter_decoded_rgb_frames(
+            ffmpeg_bin,
+            clip_path,
+            src_w,
+            src_h,
+            [],
+            is_cancelled,
+            fps_rational=src_fps_rational,
+        )
+    )
+    if not frames:
+        return clip_path
+
+    on_progress(1, 2, f"Stabilizing {clip_label} ({len(frames)} frames)...")
+    mats = compute_stabilization_transforms(
+        frames, smoothing=smoothing, is_cancelled=is_cancelled
+    )
+    for i, mat in enumerate(mats):
+        if is_cancelled():
+            raise CancelledError("cancelled during per-clip stabilization")
+        frames[i] = apply_stabilization_frame(frames[i], mat)
+
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{src_w}x{src_h}",
+        "-r",
+        src_fps_rational,
+        "-i",
+        "-",
+    ]
+    if has_audio:
+        cmd += ["-i", str(clip_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "pcm_s16le"]
+    else:
+        cmd += ["-map", "0:v:0", "-an"]
+    cmd += [
+        "-c:v",
+        "libx264",
+        "-crf",
+        "10",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        str(out_mkv),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    drain = _StderrDrain(proc.stderr)
+    assert proc.stdin is not None
+    try:
+        for fr in frames:
+            if is_cancelled():
+                raise CancelledError("cancelled during per-clip stabilization encode")
+            proc.stdin.write(np.ascontiguousarray(fr, dtype=np.uint8).tobytes())
+        proc.stdin.close()
+    except (BrokenPipeError, OSError) as exc:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        proc.wait(timeout=10.0)
+        err_txt = drain.finish()
+        raise RuntimeError(f"Per-clip stabilization encode failed: {err_txt[-800:] or exc}") from exc
+    proc.wait()
+    err_txt = drain.finish()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Per-clip stabilization encode failed (exit {proc.returncode}): {err_txt[-800:]}"
+        )
+    return out_mkv
+
+
 def run_post_process_pipeline(
     *,
     project_root: Path,
@@ -444,8 +553,80 @@ def run_post_process_pipeline(
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None],
     job_id: int = 0,
+    input_video_paths: list[Path] | None = None,
+    concat_cfg: dict[str, Any] | None = None,
 ) -> Path:
-    """Executes the full Video Post-Processing pipeline atomically into `out_path`."""
+    """Executes the full Video Post-Processing pipeline atomically into `out_path`.
+    When `input_video_paths` has 2+ clips, stabilizes each clip independently (if stabilization
+    is enabled), stitches them with the configured transitions & AI seam trims into a visually
+    lossless intermediate, and then runs the unified upscale/face-restore/RIFE/polish/encode pass."""
+    clips = list(input_video_paths) if input_video_paths else [input_video_path]
+    if len(clips) >= 2:
+        import tempfile
+
+        from .stitch import stitch_video_clips
+
+        for clip in clips:
+            if not clip.is_file():
+                raise FileNotFoundError(f"Input video not found: `{clip}`")
+        if is_cancelled():
+            raise CancelledError("cancelled before multi-clip video post-processing")
+
+        ffmpeg_bin = resolve_ffmpeg_bin()
+        eff_pp_cfg = dict(pp_cfg)
+        cleanup_cfg = dict(eff_pp_cfg.get("temporal_cleanup") or {})
+        enc_cfg = dict(eff_pp_cfg.get("encoding") or {})
+        validate_codec_output_extension(enc_cfg, out_path)
+
+        with tempfile.TemporaryDirectory(prefix="ligma-pp-multi-") as tmp_dir_str:
+            work_dir = Path(tmp_dir_str)
+            clips_to_stitch: list[Path] = []
+            if bool(cleanup_cfg.get("stabilize", False)):
+                smoothing = float(cleanup_cfg.get("stabilize_smoothing", 0.5))
+                for idx, clip in enumerate(clips):
+                    stab_out = work_dir / f"stab_clip_{idx}.mkv"
+                    clips_to_stitch.append(
+                        _stabilize_single_clip_to_file(
+                            ffmpeg_bin,
+                            clip,
+                            stab_out,
+                            smoothing,
+                            is_cancelled=is_cancelled,
+                            on_progress=on_progress,
+                            clip_label=f"clip {idx + 1}/{len(clips)}",
+                        )
+                    )
+                cleanup_cfg["stabilize"] = False
+                eff_pp_cfg["temporal_cleanup"] = cleanup_cfg
+            else:
+                clips_to_stitch = clips
+
+            eff_concat = dict(concat_cfg or {})
+            eff_concat["encoding"] = enc_cfg
+            stitched_mkv = work_dir / "stitched_input.mkv"
+            stitch_video_clips(
+                clips_to_stitch,
+                stitched_mkv,
+                eff_concat,
+                system=system,
+                is_cancelled=is_cancelled,
+                on_progress=on_progress,
+                job_id=job_id,
+                lossless_intermediate=True,
+            )
+            return run_post_process_pipeline(
+                project_root=project_root,
+                input_video_path=stitched_mkv,
+                out_path=out_path,
+                pp_cfg=eff_pp_cfg,
+                system=system,
+                is_cancelled=is_cancelled,
+                on_progress=on_progress,
+                job_id=job_id,
+                input_video_paths=None,
+                concat_cfg=None,
+            )
+
     if not input_video_path.is_file():
         raise FileNotFoundError(f"Input video not found: `{input_video_path}`")
     if is_cancelled():

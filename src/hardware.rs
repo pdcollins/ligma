@@ -585,38 +585,27 @@ pub fn evaluate_queue_compatibility(
                 }
             }
             ModelAdapter::VideoPostProcess => {
-                match step.resolved_inputs.first() {
-                    None => {
-                        warnings.push(PreflightWarning {
-                            severity: WarningSeverity::Critical,
-                            scope: scope.clone(),
-                            title: "Video Post-Process has no input video attached".to_owned(),
-                            suggestion: "Attach an input video clip (drag any video from Outputs, Assets, or an upstream Video/Concat work item, or click + Browse...).".to_owned(),
-                        });
-                    }
-                    Some(first) if !crate::project::is_video_path(&first.path) => {
-                        warnings.push(PreflightWarning {
-                            severity: WarningSeverity::Critical,
-                            scope: scope.clone(),
-                            title: format!(
-                                "Video Post-Process input `{}` is not a video file",
-                                first.path
-                            ),
-                            suggestion: "Attach a video clip (.mp4, .mov, .mkv, .webm, .avi, .m4v) instead of an image or audio file.".to_owned(),
-                        });
-                    }
-                    Some(_) => {}
-                }
-                if step.resolved_inputs.len() > 1 {
+                if step.resolved_inputs.is_empty() {
                     warnings.push(PreflightWarning {
-                        severity: WarningSeverity::Warning,
+                        severity: WarningSeverity::Critical,
                         scope: scope.clone(),
-                        title: format!(
-                            "Video Post-Process has {} inputs attached — only the first clip is processed",
-                            step.resolved_inputs.len()
-                        ),
-                        suggestion: "Remove extra inputs (or combine clips with Video Concat before post-processing).".to_owned(),
+                        title: "Video Post-Process has no input video attached".to_owned(),
+                        suggestion: "Attach one or more video clips (drag videos from Outputs, Assets, or upstream Video/Concat work items, or click + Browse...).".to_owned(),
                     });
+                } else {
+                    for inp in &step.resolved_inputs {
+                        if !crate::project::is_video_path(&inp.path) {
+                            warnings.push(PreflightWarning {
+                                severity: WarningSeverity::Critical,
+                                scope: scope.clone(),
+                                title: format!(
+                                    "Video Post-Process input `{}` is not a video file",
+                                    inp.path
+                                ),
+                                suggestion: "Attach video clips (.mp4, .mov, .mkv, .webm, .avi, .m4v) instead of images or audio files.".to_owned(),
+                            });
+                        }
+                    }
                 }
                 let pp = &item.tuning.post_process;
                 if pp.upscale.enabled

@@ -1051,6 +1051,10 @@ pub struct ModelTuning {
         skip_serializing_if = "super::VideoPostProcessConfig::is_default"
     )]
     pub post_process: super::VideoPostProcessConfig,
+    /// Multi-clip concatenation, transitions, and AI seam-stitching configuration
+    /// (used by both `WorkItemKind::VideoConcat` and multi-clip `ModelAdapter::VideoPostProcess`).
+    #[serde(default, skip_serializing_if = "super::ConcatConfig::is_default")]
+    pub concat: super::ConcatConfig,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -1123,6 +1127,7 @@ impl Default for ModelTuning {
             audio_strength: None,
             voice_preset: None,
             post_process: super::VideoPostProcessConfig::default(),
+            concat: super::ConcatConfig::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -1626,10 +1631,38 @@ impl WorkItem {
             if idx < self.input_description_hashes.len() {
                 self.input_description_hashes.remove(idx);
             }
+            self.tuning
+                .concat
+                .prune_overrides_for_clip_count(self.inputs.len());
             self.expanded_prompt = None;
             self.expanded_negative_prompt = None;
             self.expanded_source_hash = None;
         }
+    }
+
+    pub fn move_input(&mut self, idx: usize, delta: isize) -> bool {
+        let len = self.inputs.len();
+        if idx >= len || len < 2 {
+            return false;
+        }
+        let target = idx as isize + delta;
+        if target < 0 || target as usize >= len {
+            return false;
+        }
+        let dest = target as usize;
+        self.inputs.swap(idx, dest);
+        if self.input_descriptions.len() < len {
+            self.input_descriptions.resize(len, String::new());
+        }
+        self.input_descriptions.swap(idx, dest);
+        if self.input_description_hashes.len() < len {
+            self.input_description_hashes.resize(len, String::new());
+        }
+        self.input_description_hashes.swap(idx, dest);
+        self.expanded_prompt = None;
+        self.expanded_negative_prompt = None;
+        self.expanded_source_hash = None;
+        true
     }
 
     /// Deterministic content fingerprint for Vision LLM reference description caching.
@@ -1861,8 +1894,11 @@ impl WorkItem {
     pub fn queue_summary_subtitle(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         if self.kind == WorkItemKind::VideoConcat {
-            parts.push(format!("{} clip(s)", self.inputs.len()));
+            parts.push(self.tuning.concat.compact_summary(self.inputs.len()));
         } else if self.is_video_post_process() {
+            if self.inputs.len() >= 2 {
+                parts.push(self.tuning.concat.compact_summary(self.inputs.len()));
+            }
             parts.push(self.tuning.post_process.compact_summary());
             if self.audio.enabled {
                 parts.push("+audio".to_owned());
@@ -1923,6 +1959,15 @@ impl QueuedWorkItem {
             self.item.badge()
         )];
         if self.item.is_video_post_process() {
+            if self.item.inputs.len() >= 2 {
+                lines.push(format!(
+                    "Stitch: {}",
+                    self.item
+                        .tuning
+                        .concat
+                        .compact_summary(self.item.inputs.len())
+                ));
+            }
             lines.push(format!(
                 "Post-Process: {}",
                 self.item.tuning.post_process.compact_summary()
@@ -1942,7 +1987,20 @@ impl QueuedWorkItem {
                     }
                 ));
             }
-        } else if self.item.kind != WorkItemKind::VideoConcat {
+        } else if self.item.kind == WorkItemKind::VideoConcat {
+            lines.push(format!(
+                "Concat: {}",
+                self.item
+                    .tuning
+                    .concat
+                    .compact_summary(self.item.inputs.len())
+            ));
+            lines.push(format!(
+                "Encoding: {} · Audio: {}",
+                self.item.tuning.concat.encoding.codec.label(),
+                self.item.tuning.concat.encoding.audio_mode.label()
+            ));
+        } else {
             let model = if self.item.model_id.trim().is_empty() {
                 "<none selected>"
             } else {
@@ -1990,8 +2048,6 @@ impl QueuedWorkItem {
                 }
                 WorkItemKind::VideoConcat => {}
             }
-        } else {
-            lines.push(format!("Clips: {}", self.item.inputs.len()));
         }
         if self.item.kind != WorkItemKind::VideoConcat && !self.item.is_video_post_process() {
             let prompt_clean: String = self

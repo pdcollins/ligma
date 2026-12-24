@@ -1083,6 +1083,7 @@ impl Default for State {
             expanded_audio_sections: BTreeSet::new(),
             expanded_audio_prompt_sections: BTreeSet::new(),
             expanded_post_process_sections: BTreeSet::from([
+                "stitch".to_owned(),
                 "upscale".to_owned(),
                 "vfi".to_owned(),
                 "encoding".to_owned(),

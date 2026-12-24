@@ -1166,6 +1166,26 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                     if a_stream and a_stream.get("codec_name")
                     else None
                 )
+                audio_sample_rate = (
+                    int(a_stream["sample_rate"])
+                    if a_stream and str(a_stream.get("sample_rate", "")).isdigit()
+                    else None
+                )
+                audio_channels = (
+                    int(a_stream["channels"])
+                    if a_stream and str(a_stream.get("channels", "")).isdigit()
+                    else None
+                )
+                video_codec = (
+                    str(v_stream.get("codec_name")).lower()
+                    if v_stream and v_stream.get("codec_name")
+                    else None
+                )
+                pix_fmt = (
+                    str(v_stream.get("pix_fmt")).lower()
+                    if v_stream and v_stream.get("pix_fmt")
+                    else None
+                )
                 fps = fallback_fps
                 fps_rational: str | None = None
                 frame_count = fallback_frames
@@ -1220,6 +1240,10 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                         "frame_count": int(frame_count),
                         "has_audio": bool(has_audio),
                         "audio_codec": audio_codec,
+                        "audio_sample_rate": audio_sample_rate,
+                        "audio_channels": audio_channels,
+                        "video_codec": video_codec,
+                        "pix_fmt": pix_fmt,
                         "rotation": int(rotation),
                     }
                     if width and height:

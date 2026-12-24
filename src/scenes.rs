@@ -1299,4 +1299,37 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.system_usage = demo_usage(22.0, 13_400, 32_768, Some((64.0, 4_200, 12_288)));
         s.workspace_editor_split_frac = 0.34;
     }),
+    ("concat", |s| {
+        let mut proj = demo_orange_cat_project();
+        let mut cat = WorkItem::new_concat("cat-001", "Fireplace Sequence");
+        cat.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "vid-001".to_owned(),
+            role: InputRole::VideoClip,
+        });
+        cat.inputs.push(WorkInput::AssetFile {
+            path: "assets/firelight-shot2.mp4".to_owned(),
+            role: InputRole::VideoClip,
+        });
+        cat.inputs.push(WorkInput::AssetFile {
+            path: "assets/firelight-shot3.mp4".to_owned(),
+            role: InputRole::VideoClip,
+        });
+        cat.tuning.concat.transition = crate::project::ConcatTransitionKind::Dissolve;
+        cat.tuning.concat.transition_duration_s = 0.35;
+        cat.tuning.concat.drop_duplicate_bridge_frame = true;
+        cat.tuning
+            .concat
+            .set_join_override(1, Some(crate::project::ConcatTransitionKind::RifeMorph));
+        cat.output_path = "outputs/fireplace-sequence.mp4".to_owned();
+        proj.work_items.push(cat);
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("cat-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemConfig("cat-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(14.0, 10_800, 32_768, Some((0.0, 1_024, 12_288)));
+        s.workspace_editor_split_frac = 0.34;
+    }),
 ];
