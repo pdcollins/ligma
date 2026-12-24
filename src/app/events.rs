@@ -360,6 +360,19 @@ impl State {
                                             item.inputs.push(input);
                                         }
                                         last_idx = item.inputs.len().checked_sub(1);
+                                    } else if item.kind == crate::project::WorkItemKind::LoraTrain {
+                                        if !crate::project::is_image_path(rel) {
+                                            continue;
+                                        }
+                                        let role = workspace::default_chain_role(item);
+                                        let input = WorkInput::AssetFile {
+                                            path: rel.clone(),
+                                            role,
+                                        };
+                                        if !item.inputs.contains(&input) {
+                                            item.inputs.push(input);
+                                        }
+                                        last_idx = item.inputs.len().checked_sub(1);
                                     } else {
                                         let role = workspace::default_chain_role(item);
                                         let input = WorkInput::AssetFile {
@@ -593,6 +606,7 @@ impl State {
                 rel_path,
                 abs_path,
                 result,
+                lora_payload,
             } => {
                 if !self.config.preview_enabled {
                     return false;
@@ -646,6 +660,30 @@ impl State {
                             bytes_len,
                         };
                         self.open_native_media_preview(rel_path, abs_path, mtime_nanos, true);
+                    }
+                    Some((bytes_len, _, PreviewMediaKind::Lora)) => {
+                        self.clear_media_preview();
+                        let (summary, preview_image, preview_image_rel) = match lora_payload {
+                            Some(payload) => {
+                                let (img, img_rel) = match payload.sample_image {
+                                    Some((srel, sabs, sbytes, smtime)) => {
+                                        let img = self
+                                            .lookup_or_load_preview_image(&sabs, sbytes, smtime);
+                                        (img, Some(srel))
+                                    }
+                                    None => (None, None),
+                                };
+                                (payload.summary, img, img_rel)
+                            }
+                            None => (None, None, None),
+                        };
+                        self.preview = PreviewContent::Lora {
+                            rel_path,
+                            bytes_len,
+                            summary: summary.map(Box::new),
+                            preview_image,
+                            preview_image_rel,
+                        };
                     }
                 }
                 true

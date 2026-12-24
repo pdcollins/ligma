@@ -249,7 +249,10 @@ pub fn build_vision_describe_messages(
         | ModelAdapter::TangoFlux => {
             "Target model: video-aligned audio generation. Describe the visual scene's implied acoustic environment, materials, surfaces, weather, and visible sound-producing actions in 1–2 concise sentences so downstream audio synthesis matches the scene."
         }
-        ModelAdapter::VideoConcat | ModelAdapter::VideoPostProcess | ModelAdapter::Mock => {
+        ModelAdapter::VideoConcat
+        | ModelAdapter::VideoPostProcess
+        | ModelAdapter::LoraTrain
+        | ModelAdapter::Mock => {
             "Describe the main subject, appearance, colors, lighting, and setting in 1–3 clear, concrete sentences."
         }
     };
@@ -267,6 +270,60 @@ pub fn build_vision_describe_messages(
         "Analyze this {role_label} image (Reference #{}, label `{anchor}`) and generate the optimal visual description.",
         ref_idx + 1
     );
+    (system, user)
+}
+
+/// Builds preset-aware Vision LLM captioning messages for a `WorkItemKind::LoraTrain` dataset image.
+/// Follows the LoRA captioning rule: describe everything that should remain controllable, while
+/// omitting immutable traits bound to the trigger token so the adapter absorbs them cleanly.
+pub fn build_lora_caption_messages(lora_cfg: &crate::project::LoraTrainConfig) -> (String, String) {
+    use crate::project::LoraTrainPreset;
+    let phrase = lora_cfg.effective_trigger_phrase();
+    let trigger_ref = if phrase.is_empty() {
+        "the subject".to_owned()
+    } else {
+        phrase.clone()
+    };
+
+    let preset_rules = match lora_cfg.preset {
+        LoraTrainPreset::Character => format!(
+            "Goal: Character / Person LoRA dataset caption.\n\
+             - Refer to the person strictly as `{trigger_ref}`.\n\
+             - Describe pose, camera framing/angle, facial expression, clothing, accessories, lighting direction/mood, and background setting in 1–2 natural sentences.\n\
+             - DO NOT describe immutable facial/body traits (eye color, nose/jaw/face shape, skin tone, natural hair color/texture, freckles, scars, age) so those identity traits bind cleanly to `{trigger_ref}`."
+        ),
+        LoraTrainPreset::Style => format!(
+            "Goal: Art Style / Aesthetic LoRA dataset caption.\n\
+             - Describe every literal subject, action, object, setting, and composition in 1–2 concrete sentences.\n\
+             - Append `, in {trigger_ref}` cleanly at the end.\n\
+             - DO NOT describe the artistic medium, brushwork, color palette, shading technique, or art style name so the entire aesthetic binds cleanly to `{trigger_ref}`."
+        ),
+        LoraTrainPreset::Object => format!(
+            "Goal: Object / Product LoRA dataset caption.\n\
+             - Refer to the target item strictly as `{trigger_ref}`.\n\
+             - Describe its placement, camera angle, surrounding surfaces, lighting, and background in 1–2 sentences.\n\
+             - Omit permanent design/logo details of `{trigger_ref}` so the adapter learns them directly."
+        ),
+        LoraTrainPreset::Clothing => format!(
+            "Goal: Clothing / Outfit LoRA dataset caption.\n\
+             - Refer to the target garment strictly as `{trigger_ref}`.\n\
+             - Thoroughly describe the wearer's appearance, pose, other clothing items, lighting, and setting in 1–2 sentences.\n\
+             - Omit the garment's specific cut, pattern, and fabric details so only `{trigger_ref}` binds to the adapter."
+        ),
+        LoraTrainPreset::Concept | LoraTrainPreset::Custom => format!(
+            "Goal: General LoRA dataset caption.\n\
+             - Include `{trigger_ref}` naturally and describe the visible scene, subjects, framing, and details in 1–2 concise natural sentences."
+        ),
+    };
+
+    let system = format!(
+        "You are an expert diffusion LoRA dataset captioner.\n\
+         {preset_rules}\n\
+         Rules:\n\
+         - Output ONLY the plain caption text (no markdown, no quotes around the trigger word, no bullet lists, no 'Reference 1:' prefix, no preamble).\n\
+         - Be strictly faithful to what is visible in the image; keep under 55 words."
+    );
+    let user = "Write the optimal LoRA training caption for this dataset image.".to_owned();
     (system, user)
 }
 
@@ -302,11 +359,16 @@ fn request_vision_description(
     adapter: ModelAdapter,
     ref_idx: usize,
     role_label: &str,
+    lora_cfg: Option<&crate::project::LoraTrainConfig>,
     server: &ManagedServer,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, ExpansionFailure> {
     let data_uri = image_file_to_data_uri(image_path)?;
-    let (system_msg, user_msg) = build_vision_describe_messages(adapter, ref_idx, role_label);
+    let (system_msg, user_msg) = if let Some(lt) = lora_cfg {
+        build_lora_caption_messages(lt)
+    } else {
+        build_vision_describe_messages(adapter, ref_idx, role_label)
+    };
     let body = serde_json::json!({
         "model": if cfg.model_id.trim().is_empty() { "local-vision-llm" } else { cfg.model_id.trim() },
         "temperature": cfg.temperature,
@@ -453,7 +515,72 @@ pub fn describe_single_reference_image(
         });
     }
     let res = request_vision_description(
-        port, cfg, image_path, adapter, ref_idx, role_label, &server, cancel,
+        port, cfg, image_path, adapter, ref_idx, role_label, None, &server, cancel,
+    );
+    server.shutdown();
+    res
+}
+
+/// Runs Vision I2T `llama-server` on a single LoRA training image using preset-aware
+/// captioning instructions (Character, Style, Object, Clothing, Concept, Custom).
+#[allow(clippy::too_many_arguments)]
+pub fn describe_single_lora_training_image(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    image_path: &Path,
+    lora_cfg: &crate::project::LoraTrainConfig,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Vision LLM (Image-to-Text) is not enabled or no model is selected".to_owned(),
+            details: "Open System Config -> Vision LLM (Image-to-Text), enable it, and select a vision-capable GGUF model.".to_owned(),
+            exit_code: None,
+        });
+    }
+    let mmproj = resolve_cached_mmproj_path(hf_hub_dir, &cfg.model_id, cfg.mmproj_file.as_deref());
+    ensure_mmproj_for_local_vision(cfg, hf_hub_dir, mmproj.as_deref())?;
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExpansionFailure {
+            summary: "LoRA dataset captioning cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let llm_cfg = cfg.as_local_llm_config();
+    let mut server = spawn_llama_server(
+        &llm_cfg,
+        hf_hub_dir,
+        hf_token,
+        port,
+        mmproj.as_deref(),
+        cancel,
+    )?;
+    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        server.shutdown();
+        return Err(ExpansionFailure {
+            summary: "LoRA dataset captioning cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let res = request_vision_description(
+        port,
+        cfg,
+        image_path,
+        ModelAdapter::LoraTrain,
+        0,
+        "Training Image",
+        Some(lora_cfg),
+        &server,
+        cancel,
     );
     server.shutdown();
     res
@@ -489,6 +616,11 @@ where
     let mut targets: Vec<(usize, usize, PathBuf, String, String)> = Vec::new();
     for (s_idx, step) in steps.iter().enumerate() {
         if step.skip_unchanged_output.is_some() {
+            continue;
+        }
+        if step.item.kind == crate::project::WorkItemKind::LoraTrain
+            && !step.item.tuning.lora_train.auto_caption_with_vision
+        {
             continue;
         }
         for (i_idx, inp) in step.item.inputs.iter().enumerate() {
@@ -686,6 +818,8 @@ where
             work_item_id: item_id.clone(),
             message: format!("Describing reference #{} with Vision LLM...", i_idx + 1),
         });
+        let lora_cfg_opt = (steps[s_idx].item.kind == crate::project::WorkItemKind::LoraTrain)
+            .then(|| steps[s_idx].item.tuning.lora_train.clone());
         match request_vision_description(
             port,
             cfg,
@@ -693,6 +827,7 @@ where
             adapter,
             i_idx,
             &role_label,
+            lora_cfg_opt.as_ref(),
             &server,
             cancel,
         ) {

@@ -675,6 +675,120 @@ impl State {
         self.create_post_process_work_item_with_input(input, rel_path, None);
     }
 
+    /// 1-click shortcut from a trained `.safetensors` LoRA output or Preview card: creates a
+    /// new `ImageGenerate` work item pre-wired to a compatible cached base model (preferring
+    /// fast distilled `FLUX.2-klein-9b-kv` / `4B` matching the LoRA's variant) with the
+    /// trained LoRA and its trigger phrase attached.
+    pub(crate) fn create_image_work_item_for_lora(&mut self, rel_path: String) {
+        self.context_menu = None;
+        let (target_adapter, target_variant, trigger_word, base_model_hint) = self
+            .active_project
+            .as_ref()
+            .and_then(|h| {
+                h.project
+                    .output_history
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        r.path == rel_path && r.work_item_snapshot.kind == WorkItemKind::LoraTrain
+                    })
+                    .map(|r| {
+                        let bm = r.work_item_snapshot.model_id.clone();
+                        let adapter = crate::models::lora_train_target_adapter(&bm);
+                        let variant = adapter
+                            .and_then(|a| crate::models::model_architecture_variant(a, &bm))
+                            .map(str::to_owned);
+                        let trig = r
+                            .work_item_snapshot
+                            .tuning
+                            .lora_train
+                            .effective_trigger_phrase();
+                        let trig_opt = (!trig.is_empty()).then_some(trig);
+                        (adapter, variant, trig_opt, Some(bm))
+                    })
+            })
+            .unwrap_or_else(|| {
+                let trig = if let PreviewContent::Lora {
+                    rel_path: ref p,
+                    summary: Some(ref s),
+                    ..
+                } = self.preview
+                {
+                    if p == &rel_path {
+                        s.trigger_word.clone()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (Some(project::ModelAdapter::Flux2KleinKv), None, trig, None)
+            });
+
+        // Pick the best cached compatible inference checkpoint (preferring fast `kv` variant matching 9B/4B).
+        let eff = self.effective_cached_models();
+        let chosen = eff
+            .iter()
+            .filter(|m| {
+                !m.incomplete
+                    && m.supported
+                    && m.supports_category(crate::hf::cache::ModelCategory::ImageGeneration)
+                    && target_adapter.is_none_or(|ta| {
+                        m.detected_adapter == Some(ta)
+                            || crate::models::detect_supported_repo_id(&m.repo_id)
+                                .is_some_and(|(_, a)| a == ta)
+                    })
+                    && target_variant.as_deref().is_none_or(|tv| {
+                        let a = target_adapter.unwrap_or(project::ModelAdapter::Flux2KleinKv);
+                        crate::models::model_architecture_variant(a, &m.repo_id)
+                            .is_none_or(|mv| mv == tv)
+                    })
+            })
+            .min_by_key(|m| {
+                let low = m.repo_id.to_ascii_lowercase();
+                (
+                    !low.contains("kv"),
+                    base_model_hint.as_deref() != Some(m.repo_id.as_str()),
+                    low,
+                )
+            })
+            .map(|m| (m.repo_id.clone(), m.detected_adapter));
+
+        let id = self
+            .active_project
+            .as_ref()
+            .map(|h| h.project.next_work_item_id("img"))
+            .unwrap_or_else(project::new_uuid_v4);
+        let (label, out_path) = self
+            .active_project
+            .as_ref()
+            .map(|h| {
+                h.project
+                    .next_unique_work_item_name_and_path(Some(&h.root), "Image", "png")
+            })
+            .unwrap_or_else(|| ("Image 1".to_owned(), "outputs/image-1.png".to_owned()));
+        let mut item = WorkItem::new_image(id, label);
+        item.output_path = out_path;
+        if let Some((repo_id, det)) = chosen {
+            item.model_id.clear();
+            item.select_model(repo_id, det);
+        } else {
+            item.model_id.clear();
+        }
+        let mut lora_cfg = project::LoraConfig::new(rel_path);
+        lora_cfg.trigger_word = trigger_word.clone();
+        lora_cfg.auto_apply_trigger = true;
+        item.tuning.loras = vec![lora_cfg];
+        if let Some(trig) = trigger_word {
+            item.prompt = format!(
+                "Editorial photograph of {trig} in warm natural window light, crisp detail, 85mm lens."
+            );
+        }
+        self.work_items_collapsed = false;
+        self.add_work_item(item);
+        self.status_text = "Created Image work item with trained LoRA attached".to_owned();
+    }
+
     fn create_post_process_work_item_with_input(
         &mut self,
         input: WorkInput,
@@ -1234,6 +1348,45 @@ impl State {
                 return;
             }
         }
+        let target_is_lora_train = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == target_work_item_id)
+            .is_some_and(|w| w.kind == WorkItemKind::LoraTrain);
+        if target_is_lora_train {
+            let valid_image = match dragged {
+                LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
+                    project::is_image_path(rel_path)
+                }
+                LigmaDragItem::WorkItem { work_item_id } => handle
+                    .project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *work_item_id)
+                    .is_some_and(|w| w.kind == WorkItemKind::ImageGenerate),
+                LigmaDragItem::Folder { .. }
+                | LigmaDragItem::MultiAssets { .. }
+                | LigmaDragItem::MultiOutputs { .. } => false,
+            };
+            if !valid_image {
+                self.status_text =
+                    "LoRA Trainer only accepts image files or Image work items".to_owned();
+                return;
+            }
+        }
+        let dragged_is_lora = match dragged {
+            LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
+                project::is_safetensors_path(rel_path)
+            }
+            LigmaDragItem::WorkItem { work_item_id } => handle
+                .project
+                .work_items
+                .iter()
+                .find(|w| w.id == *work_item_id)
+                .is_some_and(|w| w.kind == WorkItemKind::LoraTrain),
+            _ => false,
+        };
         let Some(item) = handle
             .project
             .work_items
@@ -1242,7 +1395,12 @@ impl State {
         else {
             return;
         };
-        let role = workspace::default_chain_role(item);
+        let role = if dragged_is_lora && item.adapter.capabilities(&item.model_id).uses_lora_weights
+        {
+            crate::project::InputRole::Lora
+        } else {
+            workspace::default_chain_role(item)
+        };
         let mut archive_job: Option<(String, Option<String>, Option<String>)> = None;
         let next_input = if let Some(up_id) = active_upstream_id {
             WorkInput::WorkItemOutput {

@@ -52,6 +52,7 @@ impl State {
             PreviewContent::Image { .. }
             | PreviewContent::Video { .. }
             | PreviewContent::Audio { .. }
+            | PreviewContent::Lora { .. }
             | PreviewContent::Report(_) => false,
             PreviewContent::Empty => {
                 (self.tree_selection == TreeSelection::None && self.tree_nav_focus.is_none())

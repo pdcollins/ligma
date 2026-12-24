@@ -546,7 +546,10 @@ pub fn build_expansion_messages_with_context(
                 audio_adapter_contract(item.adapter, &item.model_id, expand_neg, target_dur);
             (RUNTIME_AUDIO_RULES, contract)
         }
-        ModelAdapter::VideoConcat | ModelAdapter::VideoPostProcess | ModelAdapter::Mock => (
+        ModelAdapter::VideoConcat
+        | ModelAdapter::VideoPostProcess
+        | ModelAdapter::LoraTrain
+        | ModelAdapter::Mock => (
             "",
             wrap_output_format(
                 "Refine and clarify the user's prompt concisely while preserving all original intent.",

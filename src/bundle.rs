@@ -491,6 +491,17 @@ pub fn pack_job_bundle_to_writer<W: Write>(
                 rel_paths.insert(repo.trim().to_owned());
             }
         }
+        // Include any project-relative local `.safetensors` LoRA files referenced in `tuning.loras`
+        // (such as LoRAs trained by a prior `+LoRA` work item in this project).
+        for lora in step.item.tuning.effective_loras() {
+            let repo = lora.repo_id.trim();
+            if crate::project::is_local_weight_file_path(repo)
+                && validate_bundle_rel_path(repo).is_ok()
+                && project_root.join(repo).is_file()
+            {
+                rel_paths.insert(repo.to_owned());
+            }
+        }
         if let Some(existing) = &step.skip_unchanged_output
             && !existing.trim().is_empty()
         {
@@ -611,6 +622,19 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
             && !gf.trim().is_empty()
         {
             validate_bundle_rel_path(gf)?;
+        }
+        if step.item.kind == crate::project::WorkItemKind::LoraTrain {
+            step.item.tuning.lora_train.sanitize();
+        }
+        for lora in &step.item.tuning.loras {
+            let repo = lora.repo_id.trim();
+            if !repo.is_empty() {
+                if crate::project::is_local_weight_file_path(repo) {
+                    validate_bundle_rel_path(repo)?;
+                } else {
+                    validate_untrusted_model_id(repo)?;
+                }
+            }
         }
         if step.item.is_video_post_process() {
             step.item.tuning.post_process.sanitize();

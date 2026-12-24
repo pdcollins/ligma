@@ -584,6 +584,87 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
+            ModelAdapter::LoraTrain => {
+                let target = crate::models::lora_train_target_adapter(&item.model_id);
+                if target.is_none() {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Base model `{}` is not supported for built-in LoRA training yet",
+                            if item.model_id.trim().is_empty() {
+                                "<none>"
+                            } else {
+                                item.model_id.as_str()
+                            }
+                        ),
+                        suggestion: "Select a cached FLUX.2-klein checkpoint (recommended: black-forest-labs/FLUX.2-klein-base-9B or FLUX.2-klein-base-4B).".to_owned(),
+                    });
+                } else if crate::models::is_lora_train_distilled_checkpoint(&item.model_id) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "`{}` is a step-distilled checkpoint — undistilled base recommended for LoRA training",
+                            item.model_id
+                        ),
+                        suggestion: "For best identity retention and stability, train on `black-forest-labs/FLUX.2-klein-base-9B` (or `base-4B`). The resulting LoRA loads cleanly on `FLUX.2-klein-9b-kv` at 4 steps.".to_owned(),
+                    });
+                }
+                let training_imgs: Vec<&crate::queue::ResolvedInput> = step
+                    .resolved_inputs
+                    .iter()
+                    .filter(|inp| {
+                        matches!(
+                            inp.role,
+                            crate::project::InputRole::TrainingSample
+                                | crate::project::InputRole::Reference
+                        )
+                    })
+                    .collect();
+                if training_imgs.is_empty() {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope: scope.clone(),
+                        title: "LoRA Trainer has no training images attached".to_owned(),
+                        suggestion: "Attach training images from Assets, Outputs, OS files, or upstream Image work items (10–30 varied images recommended for characters).".to_owned(),
+                    });
+                } else {
+                    for inp in &training_imgs {
+                        if !crate::project::is_image_path(&inp.path) {
+                            warnings.push(PreflightWarning {
+                                severity: WarningSeverity::Critical,
+                                scope: scope.clone(),
+                                title: format!(
+                                    "LoRA training input `{}` is not an image file",
+                                    inp.path
+                                ),
+                                suggestion: "Attach image files (.png, .jpg, .jpeg, .webp) for image LoRA training.".to_owned(),
+                            });
+                        }
+                    }
+                    if training_imgs.len() < 5 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "Small LoRA dataset ({} image{})",
+                                training_imgs.len(),
+                                if training_imgs.len() == 1 { "" } else { "s" }
+                            ),
+                            suggestion: "LoRAs train best with 10–30 varied images (angles, expressions, lighting, crops). Small datasets can overfit quickly—consider fewer steps or generating extra angles first.".to_owned(),
+                        });
+                    }
+                }
+                if item.tuning.lora_train.trigger_word.trim().is_empty() {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: "No LoRA trigger word configured".to_owned(),
+                        suggestion: "Set a unique rare trigger token (e.g. `ohwx`) in LoRA Training settings so downstream prompts can invoke the trained concept cleanly.".to_owned(),
+                    });
+                }
+            }
             ModelAdapter::VideoPostProcess => {
                 if step.resolved_inputs.is_empty() {
                     warnings.push(PreflightWarning {
@@ -1671,6 +1752,41 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
+            ModelAdapter::LoraTrain => {
+                let is_4b = lower_model.contains("4b");
+                let lt = &item.tuning.lora_train;
+                if hw.backend != GpuBackend::CpuOnly && vram_gb > 0.0 {
+                    let est_min_gb = match (is_4b, is_nf4) {
+                        (true, true) => 7.0,
+                        (true, false) => 11.0,
+                        (false, true) => 11.0,
+                        (false, false) => 20.0,
+                    };
+                    if vram_gb < est_min_gb {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.2-klein LoRA training on {:.1} GB VRAM may be tight (est. ~{:.0} GB)",
+                                vram_gb, est_min_gb
+                            ),
+                            suggestion: if !is_nf4 && hw.backend == GpuBackend::Cuda {
+                                "Enable 4-bit NF4 Quantization in System Config (QLoRA), keep Gradient Checkpointing on, and use 512–768 px resolution with Attention Only targets.".to_owned()
+                            } else {
+                                "Keep Gradient Checkpointing enabled, use 512–768 px resolution, batch size 1, and Attention Only target layers to minimize memory usage.".to_owned()
+                            },
+                        });
+                    }
+                    if !lt.gradient_checkpointing && vram_gb < 36.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: "Gradient Checkpointing is disabled for LoRA training".to_owned(),
+                            suggestion: "Enable Gradient Checkpointing in LoRA Training settings to cut activation VRAM dramatically with minimal speed impact.".to_owned(),
+                        });
+                    }
+                }
+            }
             ModelAdapter::VideoConcat
             | ModelAdapter::Mock
             | ModelAdapter::StableAudio
@@ -2088,6 +2204,35 @@ fn auto_adjust_system_and_items(
                     if hw.backend != GpuBackend::CpuOnly && vram_gb > 0.0 && vram_gb < 12.0 {
                         need_offload_upgrade = true;
                     }
+                }
+            }
+            ModelAdapter::LoraTrain => {
+                let lt = &mut item.tuning.lora_train;
+                lt.sanitize();
+                if hw.backend != GpuBackend::CpuOnly
+                    && vram_gb > 0.0
+                    && vram_gb < 32.0
+                    && !lt.gradient_checkpointing
+                {
+                    lt.gradient_checkpointing = true;
+                    changes.push(format!("{}: enabled Gradient Checkpointing", item.name));
+                }
+                if hw.backend != GpuBackend::CpuOnly
+                    && vram_gb > 0.0
+                    && vram_gb < 18.0
+                    && lt.resolution > 768
+                {
+                    lt.resolution = 768;
+                    changes.push(format!("{}: Training Resolution -> 768 px", item.name));
+                }
+                if hw.backend == GpuBackend::Cuda
+                    && vram_gb > 0.0
+                    && vram_gb < 20.0
+                    && !item.model_id.to_ascii_lowercase().contains("4b")
+                    && system.quantization == QuantizationMode::None
+                {
+                    system.quantization = QuantizationMode::BnbNf4;
+                    changes.push("Quantization -> 4-bit NF4 (QLoRA)".to_owned());
                 }
             }
             ModelAdapter::VideoConcat

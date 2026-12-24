@@ -710,7 +710,13 @@ fn inspect_safetensors_lora_header(path: &Path) -> Option<(bool, Option<String>,
                 break;
             }
         }
-        for key in ["instance_prompt", "trigger_word", "trigger_words"] {
+        for key in [
+            "instance_prompt",
+            "trigger_word",
+            "trigger_words",
+            "modelspec.trigger_phrase",
+            "ss_trigger_word",
+        ] {
             if let Some(s) = meta.get(key).and_then(|v| v.as_str()).map(str::trim)
                 && !s.is_empty()
             {
@@ -720,6 +726,87 @@ fn inspect_safetensors_lora_header(path: &Path) -> Option<(bool, Option<String>,
     }
 
     Some((is_lora, arch, triggers))
+}
+
+/// Lightweight metadata extracted from a `.safetensors` LoRA file header (without loading tensors).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SafetensorsLoraSummary {
+    pub base_model: Option<String>,
+    pub architecture: Option<String>,
+    pub trigger_word: Option<String>,
+    pub rank: Option<u32>,
+    pub alpha: Option<u32>,
+    pub preset: Option<String>,
+    pub steps: Option<u32>,
+    pub final_loss: Option<String>,
+    pub preview_image: Option<String>,
+    pub target_adapter: Option<ModelAdapter>,
+    pub target_variant: Option<String>,
+    pub target_label: String,
+}
+
+/// Reads metadata headers from a local `.safetensors` LoRA file (header-only, <1 ms).
+pub fn read_safetensors_lora_summary(path: &Path) -> Option<SafetensorsLoraSummary> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf).ok()?;
+    let header_len = u64::from_le_bytes(len_buf);
+    if header_len == 0 || header_len > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut header = vec![0u8; header_len as usize];
+    file.read_exact(&mut header).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&header).ok()?;
+    let obj = val.as_object()?;
+
+    let mut summary = SafetensorsLoraSummary::default();
+    if let Some(meta) = obj.get("__metadata__").and_then(|v| v.as_object()) {
+        let get_str = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                if let Some(s) = meta.get(*k).and_then(|v| v.as_str()).map(str::trim)
+                    && !s.is_empty()
+                {
+                    return Some(s.to_owned());
+                }
+            }
+            None
+        };
+        summary.base_model = get_str(&["base_model", "ss_base_model_version", "ss_sd_model_name"]);
+        summary.architecture = get_str(&["modelspec.architecture"]);
+        summary.trigger_word = get_str(&[
+            "trigger_word",
+            "modelspec.trigger_phrase",
+            "ss_trigger_word",
+            "instance_prompt",
+            "trigger_words",
+        ]);
+        summary.rank = get_str(&["ss_network_dim"]).and_then(|s| s.parse::<u32>().ok());
+        summary.alpha = get_str(&["ss_network_alpha"]).and_then(|s| s.parse::<u32>().ok());
+        summary.preset = get_str(&["ligma.preset"]);
+        summary.steps = get_str(&["ligma.steps"]).and_then(|s| s.parse::<u32>().ok());
+        summary.final_loss = get_str(&["ligma.final_loss"]);
+        summary.preview_image = get_str(&["ligma.preview_image"]);
+    }
+
+    let base_models: Vec<String> = summary.base_model.iter().cloned().collect();
+    let triggers: Vec<String> = summary.trigger_word.iter().cloned().collect();
+    let repo_hint = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local-lora");
+    let (lm, _) = crate::models::detect_lora_target(
+        &base_models,
+        repo_hint,
+        &[],
+        summary.architecture.as_deref(),
+        triggers,
+        Vec::new(),
+    );
+    summary.target_adapter = lm.target_adapter;
+    summary.target_variant = lm.target_variant;
+    summary.target_label = lm.target_label;
+    Some(summary)
 }
 
 #[derive(Default)]

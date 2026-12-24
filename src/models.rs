@@ -276,6 +276,9 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
     if kind == WorkItemKind::VideoConcat {
         return ModelAdapter::VideoConcat;
     }
+    if kind == WorkItemKind::LoraTrain {
+        return ModelAdapter::LoraTrain;
+    }
     if kind == WorkItemKind::VideoGenerate && crate::project::is_post_process_sentinel(&lower) {
         return ModelAdapter::VideoPostProcess;
     }
@@ -290,6 +293,7 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
     // Permissive fallbacks for shorthand user strings (`qwen`, `flux`, `ltx`, `hunyuan`).
     match kind {
         WorkItemKind::VideoConcat => ModelAdapter::VideoConcat,
+        WorkItemKind::LoraTrain => ModelAdapter::LoraTrain,
         WorkItemKind::AudioGenerate => infer_audio_adapter(model_id),
         WorkItemKind::VideoGenerate => {
             if lower.contains("ltx") {
@@ -523,8 +527,55 @@ pub fn adapter_supports_lora(adapter: ModelAdapter, model_id: &str) -> bool {
         | ModelAdapter::Bark
         | ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
+        | ModelAdapter::LoraTrain
         | ModelAdapter::Mock => false,
     }
+}
+
+/// Returns the target inference `ModelAdapter` supported by ligma's built-in `+LoRA` trainer
+/// for `model_id`, or `None` if LoRA training is not yet implemented for that model family.
+/// Currently supports `FLUX.2-klein` (`FLUX.2-klein-base-9B`, `base-4B`, `9b-kv`, `9B`, `4B`).
+pub fn lora_train_target_adapter(model_id: &str) -> Option<ModelAdapter> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("mock/") {
+        return Some(ModelAdapter::Mock);
+    }
+    if lower.contains("gguf") {
+        return None;
+    }
+    match detect_supported_repo_id(trimmed) {
+        Some((_, ModelAdapter::Flux2KleinKv)) => Some(ModelAdapter::Flux2KleinKv),
+        _ => None,
+    }
+}
+
+/// Returns true when a cached Hugging Face model can be selected as the base checkpoint
+/// for a `WorkItemKind::LoraTrain` work item.
+pub fn is_lora_trainable_model(model: &cache::CachedModel) -> bool {
+    if model.incomplete || !model.supported || !model.gguf_variants.is_empty() {
+        return false;
+    }
+    matches!(model.detected_adapter, Some(ModelAdapter::Flux2KleinKv))
+        || lora_train_target_adapter(&model.repo_id) == Some(ModelAdapter::Flux2KleinKv)
+}
+
+/// Returns true when `model_id` appears to be a step-distilled checkpoint rather than an
+/// undistilled base model (e.g. `FLUX.2-klein-9b-kv` or `FLUX.2-klein-9B` vs `FLUX.2-klein-base-9B`).
+/// Training LoRAs on undistilled base checkpoints yields much better stability and still loads
+/// cleanly on the fast distilled variant at inference time.
+pub fn is_lora_train_distilled_checkpoint(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.starts_with("mock/") || lower.is_empty() {
+        return false;
+    }
+    if lower.contains("flux") && lower.contains("klein") {
+        return !lower.contains("base");
+    }
+    lower.contains("schnell") || lower.contains("turbo") || lower.contains("kv")
 }
 
 /// Extracts a size/architecture sub-variant constraint when a model family has incompatible

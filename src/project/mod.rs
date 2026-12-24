@@ -4,6 +4,7 @@
 
 mod concat;
 mod config;
+mod lora_train;
 mod paths;
 mod post_process;
 mod provenance;
@@ -15,6 +16,7 @@ mod tests;
 
 pub use concat::*;
 pub use config::*;
+pub use lora_train::*;
 pub(crate) use paths::{FNV1A_64_OFFSET_BASIS, fnv1a_64_mix_field, fnv1a_64_update};
 pub use paths::{
     allocate_retained_output_path, clear_outputs_on_disk, directory_size_bytes, import_asset_file,
@@ -1276,7 +1278,10 @@ impl Project {
             .iter()
             .find(|w| w.id == base_work_item_id)?
             .clone();
-        if source.kind == WorkItemKind::VideoConcat {
+        if matches!(
+            source.kind,
+            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain
+        ) {
             return None;
         }
         let (upstream_snapshots, linked_queue_deps) =

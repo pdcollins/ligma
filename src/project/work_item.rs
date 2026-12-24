@@ -11,6 +11,7 @@ pub enum WorkItemKind {
     VideoGenerate,
     AudioGenerate,
     VideoConcat,
+    LoraTrain,
 }
 
 impl WorkItemKind {
@@ -20,6 +21,7 @@ impl WorkItemKind {
             WorkItemKind::VideoGenerate => "VID",
             WorkItemKind::AudioGenerate => "AUD",
             WorkItemKind::VideoConcat => "CAT",
+            WorkItemKind::LoraTrain => "LORA",
         }
     }
 
@@ -28,6 +30,7 @@ impl WorkItemKind {
             WorkItemKind::ImageGenerate => "png",
             WorkItemKind::AudioGenerate => "wav",
             WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat => "mp4",
+            WorkItemKind::LoraTrain => "safetensors",
         }
     }
 }
@@ -67,6 +70,7 @@ pub enum ModelAdapter {
     Bark,
     VideoConcat,
     VideoPostProcess,
+    LoraTrain,
     Mock,
 }
 
@@ -97,6 +101,7 @@ pub struct ModelCapabilities {
     pub uses_audio_top_k: bool,
     pub uses_voice_preset: bool,
     pub uses_post_process: bool,
+    pub uses_lora_train: bool,
 }
 
 impl ModelCapabilities {
@@ -125,6 +130,7 @@ impl ModelCapabilities {
             uses_audio_top_k: false,
             uses_voice_preset: false,
             uses_post_process: false,
+            uses_lora_train: false,
         }
     }
 }
@@ -138,6 +144,7 @@ impl ModelAdapter {
         }
         match kind {
             WorkItemKind::VideoConcat => self == ModelAdapter::VideoConcat,
+            WorkItemKind::LoraTrain => self == ModelAdapter::LoraTrain,
             WorkItemKind::VideoGenerate => matches!(
                 self,
                 ModelAdapter::Wan22
@@ -201,6 +208,7 @@ impl ModelAdapter {
             ModelAdapter::Bark => "bark",
             ModelAdapter::VideoConcat => "video_concat",
             ModelAdapter::VideoPostProcess => "video_post_process",
+            ModelAdapter::LoraTrain => "lora_train",
             ModelAdapter::Mock => "mock",
         }
     }
@@ -232,6 +240,7 @@ impl ModelAdapter {
             ModelAdapter::Bark => "Suno Bark",
             ModelAdapter::VideoConcat => "Video Concat (ffmpeg)",
             ModelAdapter::VideoPostProcess => "Video Post-Process",
+            ModelAdapter::LoraTrain => "LoRA Trainer",
             ModelAdapter::Mock => "Mock (Test)",
         }
     }
@@ -273,6 +282,7 @@ impl ModelAdapter {
             | ModelAdapter::CogVideoX
             | ModelAdapter::VideoConcat => vec![ModelCategory::VideoGeneration],
             ModelAdapter::VideoPostProcess => vec![ModelCategory::PostProcessing],
+            ModelAdapter::LoraTrain => vec![ModelCategory::ImageGeneration],
             ModelAdapter::StableAudio
             | ModelAdapter::AudioLdm2
             | ModelAdapter::MusicGen
@@ -546,6 +556,10 @@ impl ModelAdapter {
                 uses_post_process: true,
                 ..ModelCapabilities::base()
             },
+            ModelAdapter::LoraTrain => ModelCapabilities {
+                uses_lora_train: true,
+                ..ModelCapabilities::base()
+            },
             ModelAdapter::Mock => ModelCapabilities {
                 uses_prompt: true,
                 uses_seed_steps_size: true,
@@ -582,6 +596,8 @@ pub enum InputRole {
     LastFrame,
     VideoClip,
     AudioReference,
+    TrainingSample,
+    Lora,
 }
 
 impl InputRole {
@@ -592,6 +608,8 @@ impl InputRole {
             InputRole::LastFrame => "Last Frame",
             InputRole::VideoClip => "Video Clip",
             InputRole::AudioReference => "Audio Ref",
+            InputRole::TrainingSample => "Training Image",
+            InputRole::Lora => "LoRA",
         }
     }
 }
@@ -1055,6 +1073,9 @@ pub struct ModelTuning {
     /// (used by both `WorkItemKind::VideoConcat` and multi-clip `ModelAdapter::VideoPostProcess`).
     #[serde(default, skip_serializing_if = "super::ConcatConfig::is_default")]
     pub concat: super::ConcatConfig,
+    /// Generalized LoRA training configuration (`WorkItemKind::LoraTrain`).
+    #[serde(default, skip_serializing_if = "super::LoraTrainConfig::is_default")]
+    pub lora_train: super::LoraTrainConfig,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -1128,6 +1149,7 @@ impl Default for ModelTuning {
             voice_preset: None,
             post_process: super::VideoPostProcessConfig::default(),
             concat: super::ConcatConfig::default(),
+            lora_train: super::LoraTrainConfig::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -1209,6 +1231,13 @@ impl WorkItem {
         }
 
         // Start from clean defaults so no previous model's overrides leak across switches.
+        // Preserve `lora_train` parameters when switching base models on a `LoraTrain` item.
+        let preserved_lora_train = if self.kind == WorkItemKind::LoraTrain {
+            Some(self.tuning.lora_train.clone())
+        } else {
+            None
+        };
+        let preserved_seed = self.tuning.seed;
         self.tuning = ModelTuning::default();
 
         match self.kind {
@@ -1357,6 +1386,16 @@ impl WorkItem {
             WorkItemKind::VideoConcat => {
                 self.tuning.steps = 1;
                 self.tuning.fps = Some(24);
+            }
+            WorkItemKind::LoraTrain => {
+                self.tuning.seed = preserved_seed;
+                let mut lt = preserved_lora_train.unwrap_or_default();
+                let is_distilled =
+                    lower.contains("kv") || lower.contains("schnell") || lower.contains("turbo");
+                lt.sample_steps = if is_distilled { 4 } else { 20 };
+                lt.sanitize();
+                self.tuning.steps = lt.steps;
+                self.tuning.lora_train = lt;
             }
         }
 
@@ -1535,6 +1574,41 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.mp4"),
+        }
+    }
+
+    pub fn new_lora_train(id: impl Into<String>, name: impl Into<String>) -> Self {
+        let id = id.into();
+        let name = name.into();
+        let slug = sanitize_name_for_output(&name, &id);
+        let lora_train = super::LoraTrainConfig::default();
+        Self {
+            id,
+            name,
+            description: "Train a custom LoRA adapter (.safetensors) from image inputs".to_owned(),
+            kind: WorkItemKind::LoraTrain,
+            adapter: ModelAdapter::LoraTrain,
+            model_id: String::new(),
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
+            expanded_source_hash: None,
+            prompt_format: PromptFormat::Plain,
+            prompt_file: None,
+            expand_prompt: false,
+            expand_negative_prompt: false,
+            inputs: Vec::new(),
+            input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
+            tuning: ModelTuning {
+                seed: 42,
+                steps: lora_train.steps,
+                lora_train,
+                ..ModelTuning::default()
+            },
+            audio: VideoAudioConfig::default(),
+            output_path: format!("outputs/{slug}.safetensors"),
         }
     }
     /// Swaps two attached inputs along with their parallel Vision I2T descriptions and hashes.
@@ -1895,6 +1969,17 @@ impl WorkItem {
         let mut parts: Vec<String> = Vec::new();
         if self.kind == WorkItemKind::VideoConcat {
             parts.push(self.tuning.concat.compact_summary(self.inputs.len()));
+        } else if self.kind == WorkItemKind::LoraTrain {
+            let model_short = if self.model_id.trim().is_empty() {
+                "no model"
+            } else {
+                self.model_id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(self.model_id.as_str())
+            };
+            parts.push(model_short.to_owned());
+            parts.push(self.tuning.lora_train.compact_summary(self.inputs.len()));
         } else if self.is_video_post_process() {
             if self.inputs.len() >= 2 {
                 parts.push(self.tuning.concat.compact_summary(self.inputs.len()));
@@ -1931,10 +2016,14 @@ impl WorkItem {
                         parts.push(format!("{dur:.1}s"));
                     }
                 }
-                WorkItemKind::VideoConcat => {}
+                WorkItemKind::VideoConcat | WorkItemKind::LoraTrain => {}
             }
         }
-        if self.kind != WorkItemKind::VideoConcat && !self.is_video_post_process() {
+        if !matches!(
+            self.kind,
+            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain
+        ) && !self.is_video_post_process()
+        {
             let prompt_clean: String = self.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
             if !prompt_clean.is_empty() {
                 let snippet = if prompt_clean.chars().count() > 42 {
@@ -2000,6 +2089,26 @@ impl QueuedWorkItem {
                 self.item.tuning.concat.encoding.codec.label(),
                 self.item.tuning.concat.encoding.audio_mode.label()
             ));
+        } else if self.item.kind == WorkItemKind::LoraTrain {
+            let model = if self.item.model_id.trim().is_empty() {
+                "<none selected>"
+            } else {
+                self.item.model_id.as_str()
+            };
+            let lt = &self.item.tuning.lora_train;
+            lines.push(format!("Base Model: {model}"));
+            lines.push(format!(
+                "LoRA Train: {}",
+                lt.compact_summary(self.item.inputs.len())
+            ));
+            lines.push(format!(
+                "Rank: {} (α={}) · LR: {:.1e} ({}) · Optimizer: {}",
+                lt.rank,
+                lt.alpha,
+                lt.learning_rate,
+                lt.lr_scheduler.label(),
+                lt.optimizer.label()
+            ));
         } else {
             let model = if self.item.model_id.trim().is_empty() {
                 "<none selected>"
@@ -2046,10 +2155,14 @@ impl QueuedWorkItem {
                         self.item.tuning.seed, self.item.tuning.steps
                     ));
                 }
-                WorkItemKind::VideoConcat => {}
+                WorkItemKind::VideoConcat | WorkItemKind::LoraTrain => {}
             }
         }
-        if self.item.kind != WorkItemKind::VideoConcat && !self.item.is_video_post_process() {
+        if !matches!(
+            self.item.kind,
+            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain
+        ) && !self.item.is_video_post_process()
+        {
             let prompt_clean: String = self
                 .item
                 .prompt

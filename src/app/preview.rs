@@ -23,6 +23,8 @@ fn classify_preview_media(rel_path: &str) -> PreviewMediaKind {
         || lower.ends_with(".aac")
     {
         PreviewMediaKind::Audio
+    } else if lower.ends_with(".safetensors") {
+        PreviewMediaKind::Lora
     } else {
         PreviewMediaKind::Video
     }
@@ -134,6 +136,7 @@ impl State {
                         rel_path,
                         abs_path: full,
                         result: None,
+                        lora_payload: None,
                     });
                     waker();
                     return;
@@ -147,11 +150,44 @@ impl State {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
+            let lora_payload = if kind == PreviewMediaKind::Lora {
+                let summary = crate::hf::cache::read_safetensors_lora_summary(&full);
+                let sample_rel_candidate = summary
+                    .as_ref()
+                    .and_then(|s| s.preview_image.clone())
+                    .or_else(|| {
+                        let stem = full.file_stem()?.to_str()?;
+                        let parent_rel = Path::new(&rel_path).parent()?;
+                        let fallback = parent_rel.join(format!("{stem}_preview.png"));
+                        Some(fallback.to_string_lossy().replace('\\', "/"))
+                    });
+                let sample_image = sample_rel_candidate.and_then(|srel| {
+                    let sabs = project_root.join(&srel);
+                    let smeta = std::fs::metadata(&sabs).ok()?;
+                    if !smeta.is_file() {
+                        return None;
+                    }
+                    let smtime = smeta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    Some((srel, sabs, smeta.len(), smtime))
+                });
+                Some(Box::new(crate::app::state::LoraPreviewPayload {
+                    summary,
+                    sample_image,
+                }))
+            } else {
+                None
+            };
             let _ = tx.send(AppEvent::PreviewLoaded {
                 project_root,
                 rel_path,
                 abs_path: full,
                 result: Some((bytes_len, mtime_nanos, kind)),
+                lora_payload,
             });
             waker();
         });

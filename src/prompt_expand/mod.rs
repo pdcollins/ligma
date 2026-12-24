@@ -10,7 +10,9 @@ pub use server::{
     expand_batch_prompts, expand_single_audio_prompt, expand_single_work_item_prompt,
 };
 pub(crate) use vision::{decode_base64, encode_base64};
-pub use vision::{describe_batch_references, describe_single_reference_image};
+pub use vision::{
+    describe_batch_references, describe_single_lora_training_image, describe_single_reference_image,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpandedPromptResult {

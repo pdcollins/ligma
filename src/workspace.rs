@@ -569,6 +569,13 @@ pub enum PreviewContent {
         rel_path: String,
         bytes_len: u64,
     },
+    Lora {
+        rel_path: String,
+        bytes_len: u64,
+        summary: Option<Box<crate::hf::cache::SafetensorsLoraSummary>>,
+        preview_image: Option<Image>,
+        preview_image_rel: Option<String>,
+    },
     Report(ExecutionReport),
 }
 
@@ -929,6 +936,7 @@ pub fn default_chain_role(downstream: &WorkItem) -> InputRole {
             }
         }
         WorkItemKind::VideoConcat => InputRole::VideoClip,
+        WorkItemKind::LoraTrain => InputRole::TrainingSample,
     }
 }
 
@@ -1105,6 +1113,7 @@ pub fn dimensions_for_preset(
         },
         ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
+        | ModelAdapter::LoraTrain
         | ModelAdapter::Mock
         | ModelAdapter::StableAudio
         | ModelAdapter::AudioLdm2
@@ -1170,6 +1179,7 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
         ModelAdapter::Bark
         | ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
+        | ModelAdapter::LoraTrain
         | ModelAdapter::Mock => (0.0, 10.0, 3.5),
     }
 }
@@ -1217,7 +1227,8 @@ pub fn steps_range_for_model(adapter: ModelAdapter, model_id: &str) -> (u32, u32
         ModelAdapter::MusicGen
         | ModelAdapter::Bark
         | ModelAdapter::VideoConcat
-        | ModelAdapter::VideoPostProcess => (1, 50, 8),
+        | ModelAdapter::VideoPostProcess
+        | ModelAdapter::LoraTrain => (1, 50, 8),
     }
 }
 

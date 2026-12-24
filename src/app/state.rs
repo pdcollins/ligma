@@ -73,6 +73,13 @@ pub(crate) enum PreviewMediaKind {
     Image,
     Video,
     Audio,
+    Lora,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LoraPreviewPayload {
+    pub(crate) summary: Option<crate::hf::cache::SafetensorsLoraSummary>,
+    pub(crate) sample_image: Option<(String, PathBuf, u64, u128)>,
 }
 
 pub(crate) enum AppEvent {
@@ -138,6 +145,7 @@ pub(crate) enum AppEvent {
         rel_path: String,
         abs_path: PathBuf,
         result: Option<(u64, u128, PreviewMediaKind)>,
+        lora_payload: Option<Box<LoraPreviewPayload>>,
     },
     QueueEvent {
         project_root: PathBuf,
@@ -308,6 +316,10 @@ pub(crate) struct SimpleTuningEdits {
     pub(crate) lora_triggers: Vec<TextEdit>,
     pub(crate) pp_custom_model_repo: TextEdit,
     pub(crate) pp_lut_path: TextEdit,
+    pub(crate) lora_trigger_word: TextEdit,
+    pub(crate) lora_class_token: TextEdit,
+    pub(crate) lora_default_caption: TextEdit,
+    pub(crate) lora_sample_prompt: TextEdit,
 }
 
 impl SimpleTuningEdits {
@@ -340,6 +352,10 @@ impl SimpleTuningEdits {
                     .as_deref()
                     .unwrap_or(""),
             ),
+            lora_trigger_word: TextEdit::new(&item.tuning.lora_train.trigger_word),
+            lora_class_token: TextEdit::new(&item.tuning.lora_train.class_token),
+            lora_default_caption: TextEdit::new(&item.tuning.lora_train.default_caption),
+            lora_sample_prompt: TextEdit::new(&item.tuning.lora_train.sample_prompt),
         }
     }
 
@@ -371,8 +387,10 @@ impl SimpleTuningEdits {
             {
                 return false;
             }
-        } else if item.kind == crate::project::WorkItemKind::AudioGenerate
-            && self.seed.text.trim().parse::<u64>().ok() != Some(item.tuning.seed)
+        } else if matches!(
+            item.kind,
+            crate::project::WorkItemKind::AudioGenerate | crate::project::WorkItemKind::LoraTrain
+        ) && self.seed.text.trim().parse::<u64>().ok() != Some(item.tuning.seed)
         {
             return false;
         }
@@ -419,6 +437,16 @@ impl SimpleTuningEdits {
                 return false;
             }
         }
+        if caps.uses_lora_train {
+            let lt = &item.tuning.lora_train;
+            if self.lora_trigger_word.text.trim() != lt.trigger_word.trim()
+                || self.lora_class_token.text.trim() != lt.class_token.trim()
+                || self.lora_default_caption.text.trim() != lt.default_caption.trim()
+                || self.lora_sample_prompt.text.trim() != lt.sample_prompt.trim()
+            {
+                return false;
+            }
+        }
         true
     }
 
@@ -455,7 +483,10 @@ impl SimpleTuningEdits {
                 .parse::<u32>()
                 .map_err(|_| "Height must be a positive integer".to_owned())?
                 .max(16);
-        } else if item.kind == crate::project::WorkItemKind::AudioGenerate {
+        } else if matches!(
+            item.kind,
+            crate::project::WorkItemKind::AudioGenerate | crate::project::WorkItemKind::LoraTrain
+        ) {
             item.tuning.seed = self
                 .seed
                 .text
@@ -500,6 +531,15 @@ impl SimpleTuningEdits {
                 (!lut_trimmed.is_empty()).then(|| lut_trimmed.to_owned());
             item.tuning.post_process.sanitize();
             item.tuning.post_process.sync_preset_match();
+        }
+        if caps.uses_lora_train {
+            item.tuning.lora_train.trigger_word = self.lora_trigger_word.text.trim().to_owned();
+            item.tuning.lora_train.class_token = self.lora_class_token.text.trim().to_owned();
+            item.tuning.lora_train.default_caption =
+                self.lora_default_caption.text.trim().to_owned();
+            item.tuning.lora_train.sample_prompt = self.lora_sample_prompt.text.trim().to_owned();
+            item.tuning.lora_train.sanitize();
+            item.tuning.steps = item.tuning.lora_train.steps;
         }
         Ok(())
     }

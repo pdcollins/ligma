@@ -220,6 +220,8 @@ impl State {
         let project_root = handle.root.clone();
         let project_name = handle.project.name.clone();
         let work_item_name = wi.name.clone();
+        let lora_train_cfg =
+            (wi.kind == WorkItemKind::LoraTrain).then(|| wi.tuning.lora_train.clone());
         let hf_home = self.config.hf_cache_dir.clone();
 
         let _ = rune::task::spawn("vision-describe-ref", move || {
@@ -248,16 +250,27 @@ impl State {
                 let store = rune::credentials::Credentials::system();
                 let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
                 let hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
-                crate::prompt_expand::describe_single_reference_image(
-                    &vision_cfg,
-                    &hub_dir,
-                    hf_token.as_deref(),
-                    &abs_path,
-                    adapter,
-                    input_idx,
-                    &role_label,
-                    &cancel,
-                )
+                if let Some(ref lt) = lora_train_cfg {
+                    crate::prompt_expand::describe_single_lora_training_image(
+                        &vision_cfg,
+                        &hub_dir,
+                        hf_token.as_deref(),
+                        &abs_path,
+                        lt,
+                        &cancel,
+                    )
+                } else {
+                    crate::prompt_expand::describe_single_reference_image(
+                        &vision_cfg,
+                        &hub_dir,
+                        hf_token.as_deref(),
+                        &abs_path,
+                        adapter,
+                        input_idx,
+                        &role_label,
+                        &cancel,
+                    )
+                }
             };
             let _ = tx.send(AppEvent::OnDemandReferenceDescribed {
                 project_root,
@@ -574,9 +587,15 @@ impl State {
         else {
             return;
         };
-        if item.kind == WorkItemKind::VideoConcat {
-            self.status_text =
-                "Video concatenation is deterministic and does not use a seed.".to_owned();
+        if matches!(
+            item.kind,
+            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain
+        ) {
+            self.status_text = if item.kind == WorkItemKind::LoraTrain {
+                "Seed variations do not apply to LoRA training work items.".to_owned()
+            } else {
+                "Video concatenation is deterministic and does not use a seed.".to_owned()
+            };
             return;
         }
         let caps = item.adapter.capabilities(&item.model_id);
@@ -1581,6 +1600,8 @@ impl State {
                 && steps.iter().any(|s| {
                     !s.resolved_inputs.is_empty()
                         && !s.item.is_video_post_process()
+                        && (s.item.kind != crate::project::WorkItemKind::LoraTrain
+                            || s.item.tuning.lora_train.auto_caption_with_vision)
                         && !matches!(
                             s.item.kind,
                             crate::project::WorkItemKind::VideoConcat
