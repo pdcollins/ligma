@@ -15,6 +15,7 @@ from . import (
     hunyuan_foley,
     hunyuan_video,
     ideogram46,
+    lora_train,
     ltx_video,
     minimax_h3,
     mmaudio,
@@ -59,6 +60,7 @@ ADAPTERS: dict[str, Any] = {
     "bark": bark,
     "video_concat": video_concat,
     "video_post_process": video_post_process,
+    "lora_train": lora_train,
     "mock": mock,
 }
 

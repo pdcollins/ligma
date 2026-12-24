@@ -156,6 +156,7 @@ class WorkerProtocolTests(unittest.TestCase):
             "bark",
             "video_concat",
             "video_post_process",
+            "lora_train",
             "mock",
         }
         self.assertEqual(set(ADAPTERS.keys()), expected)

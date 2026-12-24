@@ -34,6 +34,7 @@ from worker.common import (
     init_protocol_stdout,
     mux_video_and_audio,
     probe_video_metadata,
+    read_safetensors_trigger_word,
     release_pipeline_hooks,
 )
 
@@ -92,7 +93,7 @@ class PipelineManager:
         sig = self._system_signature(system, tuning)
         key = (adapter_name, model_id, sig)
 
-        if reuse and self._pipe is not None and self._key == key:
+        if reuse and adapter_name != "lora_train" and self._pipe is not None and self._key == key:
             return self._pipe
 
         if self._pipe is not None:
@@ -198,6 +199,38 @@ def execute_run_item(
     adapter_name = str(item["adapter"])
     model_id = str(item["model_id"])
     tuning = dict(item.get("tuning", {}))
+    system["_project_root"] = str(project_root)
+
+    # Merge any DAG-chained `role == "lora"` inputs (e.g. outputs of an upstream `+LoRA`
+    # training work item) into `tuning["loras"]` so they load seamlessly via `maybe_load_lora`
+    # and auto-apply their embedded trigger word when present.
+    chained_loras = [
+        entry for entry in resolved_inputs if str(entry.get("role", "")).lower() == "lora"
+    ]
+    if chained_loras:
+        existing_loras = list(tuning.get("loras") or [])
+        existing_repos = {
+            str(e.get("repo_id", "")).strip() for e in existing_loras if isinstance(e, dict)
+        }
+        for entry in chained_loras:
+            rel_lora = str(entry.get("path") or "").strip()
+            if not rel_lora or rel_lora in existing_repos:
+                continue
+            trig = read_safetensors_trigger_word(project_root / rel_lora)
+            existing_loras.append(
+                {
+                    "repo_id": rel_lora,
+                    "weight_name": None,
+                    "scale": 1.0,
+                    "target": None,
+                    "trigger_word": trig,
+                    "auto_apply_trigger": True,
+                }
+            )
+            existing_repos.add(rel_lora)
+        tuning["loras"] = existing_loras
+        item["tuning"] = tuning
+
     adapter = get_adapter(adapter_name)
 
     audio_cfg = item.get("audio") if isinstance(item.get("audio"), dict) else None

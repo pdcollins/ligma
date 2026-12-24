@@ -1,0 +1,253 @@
+"""Unit tests for ligma's generalized `+LoRA` training backend (FLUX.2-klein + dataset utils)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from worker.adapters import get_adapter
+from worker.common import read_safetensors_trigger_word, resolve_lora_source
+from worker.lora_train import detect_trainer_family, get_trainer_module
+from worker.lora_train.dataset import (
+    choose_bucket,
+    crop_and_resize_for_bucket,
+    effective_sample_prompt,
+    effective_trigger_phrase,
+    resolve_sample_caption,
+)
+from worker.lora_train.flux2_klein import (
+    build_lora_metadata,
+    compute_lr_scale,
+    detect_flux2_arch_tag,
+    flux2_target_modules_regex,
+    save_flux2_lora_atomic,
+)
+
+
+class LoraTrainDatasetTests(unittest.TestCase):
+    def test_detect_trainer_family(self) -> None:
+        self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.2-klein-base-9B"), "flux2_klein")
+        self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.2-klein-base-4B"), "flux2_klein")
+        self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.2-klein-9b-kv"), "flux2_klein")
+        self.assertEqual(detect_trainer_family("mock/flux2-klein"), "mock")
+        self.assertIsNone(detect_trainer_family("some/flux2-klein-gguf"))
+        self.assertIsNone(detect_trainer_family("stabilityai/stable-diffusion-xl-base-1.0"))
+        self.assertIsNotNone(get_trainer_module("black-forest-labs/FLUX.2-klein-base-9B"))
+        with self.assertRaises(ValueError):
+            get_trainer_module("stabilityai/stable-diffusion-xl-base-1.0")
+
+    def test_choose_bucket_alignment_and_aspect(self) -> None:
+        # Portrait 2:3 -> tall bucket, both multiples of 16
+        w, h = choose_bucket(800, 1200, 768, align=16, aspect_bucketing=True)
+        self.assertEqual(w % 16, 0)
+        self.assertEqual(h % 16, 0)
+        self.assertLess(w, h)
+        # Landscape 16:9 -> wide bucket
+        w2, h2 = choose_bucket(1920, 1080, 768, align=16, aspect_bucketing=True)
+        self.assertEqual(w2 % 16, 0)
+        self.assertEqual(h2 % 16, 0)
+        self.assertGreater(w2, h2)
+        # Bucketing disabled -> square
+        self.assertEqual(choose_bucket(1920, 1080, 768, align=16, aspect_bucketing=False), (768, 768))
+
+    def test_caption_resolution_and_trigger_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img_p = Path(td) / "portrait_01.png"
+            img_p.write_bytes(b"png")
+
+            cfg_char = {"preset": "character", "trigger_word": "ohwx", "class_token": "woman"}
+            self.assertEqual(effective_trigger_phrase(cfg_char), "ohwx woman")
+
+            # Explicit input_description missing trigger -> prepends trigger phrase
+            cap = resolve_sample_caption(img_p, 0, ["Reference 1: standing in a snowy street"], cfg_char)
+            self.assertEqual(cap, "ohwx woman, standing in a snowy street")
+
+            # Sibling .txt sidecar used when input_descriptions empty
+            img_p.with_suffix(".txt").write_text("wearing a navy coat in a cafe", encoding="utf-8")
+            cap2 = resolve_sample_caption(img_p, 0, [""], cfg_char)
+            self.assertEqual(cap2, "ohwx woman, wearing a navy coat in a cafe")
+
+            # Style preset appends `, in <trigger> <class>`
+            cfg_style = {"preset": "style", "trigger_word": "wtrclr", "class_token": "style"}
+            cap3 = resolve_sample_caption(img_p, 0, ["a mountain village at sunrise"], cfg_style)
+            self.assertEqual(cap3, "a mountain village at sunrise, in wtrclr style")
+
+            # Custom preset respects raw caption verbatim
+            cfg_custom = {"preset": "custom", "trigger_word": "ohwx", "class_token": ""}
+            cap4 = resolve_sample_caption(img_p, 0, ["raw exact manual caption"], cfg_custom)
+            self.assertEqual(cap4, "raw exact manual caption")
+
+            # Fallback sample prompt contains trigger phrase
+            self.assertIn("ohwx woman", effective_sample_prompt(cfg_char))
+
+    def test_lr_scheduler_curve(self) -> None:
+        self.assertAlmostEqual(compute_lr_scale(0, 100, 10, "cosine"), 0.1, places=5)
+        self.assertAlmostEqual(compute_lr_scale(9, 100, 10, "cosine"), 1.0, places=5)
+        self.assertAlmostEqual(compute_lr_scale(99, 100, 10, "cosine"), 0.05, places=2)
+        self.assertEqual(compute_lr_scale(50, 100, 10, "constant"), 1.0)
+        self.assertEqual(compute_lr_scale(50, 100, 10, "constant_with_warmup"), 1.0)
+
+    def test_mock_lora_train_and_project_relative_resolution(self) -> None:
+        adapter = get_adapter("lora_train")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            item = {
+                "id": "lora-1",
+                "kind": "lora_train",
+                "adapter": "lora_train",
+                "model_id": "mock/flux2-klein",
+                "output_path": "outputs/hero-char.safetensors",
+                "tuning": {
+                    "seed": 42,
+                    "lora_train": {
+                        "preset": "character",
+                        "trigger_word": "ohwx",
+                        "class_token": "woman",
+                        "rank": 16,
+                        "alpha": 16,
+                        "steps": 3,
+                    },
+                },
+            }
+            events: list[tuple[int, int, str]] = []
+            pipe = adapter.load_pipeline("mock/flux2-klein", {}, item["tuning"])
+            out_path = adapter.run_item(
+                pipe,
+                root,
+                item,
+                [],
+                {},
+                lambda: False,
+                lambda s, t, m: events.append((s, t, m)),
+            )
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(len(events), 3)
+            self.assertEqual(read_safetensors_trigger_word(out_path), "ohwx woman")
+            src, wn = resolve_lora_source("outputs/hero-char.safetensors", None, project_root=root)
+            self.assertEqual(Path(src), out_path.parent)
+            self.assertEqual(wn, "hero-char.safetensors")
+
+    def test_crop_and_resize_exact_dimensions(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        img = Image.new("RGB", (1000, 600), color=(40, 80, 120))
+        out = crop_and_resize_for_bucket(img, 512, 768, face_aware=True)
+        self.assertEqual(out.size, (512, 768))
+
+    def test_flux2_peft_mini_training_and_reload_roundtrip(self) -> None:
+        try:
+            import torch
+            import torch.nn.functional as F
+            from diffusers import Flux2KleinPipeline, Flux2Transformer2DModel
+            from peft import LoraConfig
+            from safetensors import safe_open
+        except ImportError:
+            self.skipTest("torch/diffusers/peft/safetensors not installed")
+
+        torch.manual_seed(0)
+        transformer = Flux2Transformer2DModel(
+            patch_size=1,
+            in_channels=16,
+            num_layers=1,
+            num_single_layers=1,
+            attention_head_dim=16,
+            num_attention_heads=2,
+            joint_attention_dim=32,
+            timestep_guidance_channels=32,
+            axes_dims_rope=(4, 4, 4, 4),
+            guidance_embeds=False,
+        )
+        transformer.requires_grad_(False)
+        peft_cfg = LoraConfig(
+            r=4,
+            lora_alpha=8,
+            init_lora_weights="gaussian",
+            target_modules=flux2_target_modules_regex("attention_and_mlp"),
+        )
+        transformer.add_adapter(peft_cfg)
+        trainable = [p for p in transformer.parameters() if p.requires_grad]
+        self.assertGreater(len(trainable), 0)
+
+        opt = torch.optim.AdamW(trainable, lr=1e-2)
+        x0 = torch.randn(1, 4, 16)
+        noise = torch.randn(1, 4, 16)
+        sigma = torch.tensor([0.5])
+        xt = (1.0 - sigma.view(1, 1, 1)) * x0 + sigma.view(1, 1, 1) * noise
+        vel_target = noise - x0
+        prompt_embeds = torch.randn(1, 6, 32)
+        txt_ids = torch.zeros(1, 6, 4, dtype=torch.long)
+        img_ids = torch.zeros(1, 4, 4, dtype=torch.long)
+
+        losses = []
+        for _ in range(5):
+            opt.zero_grad()
+            pred = transformer(
+                hidden_states=xt,
+                timestep=sigma,
+                guidance=None,
+                encoder_hidden_states=prompt_embeds,
+                txt_ids=txt_ids,
+                img_ids=img_ids,
+                return_dict=False,
+            )[0]
+            loss = F.mse_loss(pred, vel_target)
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.item()))
+
+        self.assertLess(losses[-1], losses[0], f"Expected training loss to decrease: {losses}")
+
+        lora_cfg = {
+            "preset": "character",
+            "trigger_word": "ohwx",
+            "class_token": "person",
+            "rank": 4,
+            "alpha": 8,
+        }
+        meta = build_lora_metadata(
+            model_id="black-forest-labs/FLUX.2-klein-base-9B",
+            lora_cfg=lora_cfg,
+            steps_completed=5,
+            final_loss=losses[-1],
+            preview_rel="outputs/test_preview.png",
+        )
+        self.assertEqual(detect_flux2_arch_tag("black-forest-labs/FLUX.2-klein-base-4B"), "flux2-klein-4b")
+        self.assertEqual(meta["modelspec.architecture"], "flux2-klein-9b")
+
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "trained.safetensors"
+            save_flux2_lora_atomic(transformer, out_file, meta)
+            self.assertTrue(out_file.is_file())
+            with safe_open(str(out_file), framework="pt") as f:
+                hdr = f.metadata()
+            self.assertEqual(hdr["trigger_word"], "ohwx person")
+            self.assertEqual(hdr["ss_base_model_version"], "black-forest-labs/FLUX.2-klein-base-9B")
+            parsed_adapter_meta = json.loads(hdr["lora_adapter_metadata"])
+            self.assertEqual(parsed_adapter_meta["transformer.r"], 4)
+            self.assertEqual(parsed_adapter_meta["transformer.lora_alpha"], 8)
+
+            # Reload into a brand-new Flux2Transformer2DModel via Flux2KleinPipeline.lora_state_dict!
+            fresh = Flux2Transformer2DModel(
+                patch_size=1,
+                in_channels=16,
+                num_layers=1,
+                num_single_layers=1,
+                attention_head_dim=16,
+                num_attention_heads=2,
+                joint_attention_dim=32,
+                timestep_guidance_channels=32,
+                axes_dims_rope=(4, 4, 4, 4),
+                guidance_embeds=False,
+            )
+            sd = Flux2KleinPipeline.lora_state_dict(td, weight_name="trained.safetensors")
+            t_sd = {k.removeprefix("transformer."): v for k, v in sd.items() if k.startswith("transformer.")}
+            fresh.load_lora_adapter(t_sd, adapter_name="ligma_lora_0", prefix=None)
+            self.assertIn("ligma_lora_0", fresh.peft_config)
+
+
+if __name__ == "__main__":
+    unittest.main()

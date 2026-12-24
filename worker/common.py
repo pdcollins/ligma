@@ -744,16 +744,60 @@ def _pick_weight_file_in_dir(root: Path, requested: str | None) -> str | None:
     return None
 
 
-def resolve_lora_source(repo_id: str, weight_name: str | None = None) -> tuple[str, str | None]:
-    """Resolves a LoRA repo ID or local path into `(source_dir_or_repo, weight_name)`.
-    Auto-detects non-default `.safetensors` filenames inside cached HF snapshots so
-    `diffusers.load_lora_weights` never fails when a repo omits `pytorch_lora_weights.safetensors`."""
+def read_safetensors_trigger_word(path: Path) -> str | None:
+    """Fast header-only read of the trigger phrase stored in a `.safetensors` LoRA file."""
+    import struct
+
+    if not path.is_file() or path.suffix.lower() != ".safetensors":
+        return None
+    try:
+        with path.open("rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) != 8:
+                return None
+            header_len = struct.unpack("<Q", raw_len)[0]
+            if header_len == 0 or header_len > 2 * 1024 * 1024:
+                return None
+            header = json.loads(f.read(header_len).decode("utf-8"))
+        meta = header.get("__metadata__")
+        if isinstance(meta, dict):
+            for key in (
+                "trigger_word",
+                "modelspec.trigger_phrase",
+                "ss_trigger_word",
+                "instance_prompt",
+                "trigger_words",
+            ):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    except Exception:
+        return None
+    return None
+
+
+def resolve_lora_source(
+    repo_id: str,
+    weight_name: str | None = None,
+    project_root: Path | None = None,
+) -> tuple[str, str | None]:
+    """Resolves a LoRA repo ID, absolute path, or project-relative `.safetensors` path into
+    `(source_dir_or_repo, weight_name)`. Auto-detects non-default `.safetensors` filenames inside
+    cached HF snapshots so `diffusers.load_lora_weights` never fails when a repo omits
+    `pytorch_lora_weights.safetensors`."""
     direct = Path(repo_id)
     if direct.is_file():
         return str(direct.parent), direct.name
     if direct.is_dir():
         picked = _pick_weight_file_in_dir(direct, weight_name)
         return str(direct), picked
+    if project_root is not None and _is_safe_rel_subpath(repo_id):
+        rel_candidate = project_root / repo_id
+        if rel_candidate.is_file():
+            return str(rel_candidate.parent), rel_candidate.name
+        if rel_candidate.is_dir():
+            picked = _pick_weight_file_in_dir(rel_candidate, weight_name)
+            return str(rel_candidate), picked
     snap = _find_lora_snapshot_dir(repo_id)
     if snap is not None:
         picked = _pick_weight_file_in_dir(snap, weight_name)
@@ -939,9 +983,13 @@ def maybe_load_lora(
     # alongside BFL fused-QKV LoKrs (e.g. on FLUX.2-klein), load and bake unfused LoRAs into the
     # base linear weights FIRST so `fuse_qkv_projections()` concatenates the LoRA-adapted Q/K/V
     # weights cleanly before loading LoKr adapters on top (order-independent linear sum!).
+    proj_root_raw = (system or {}).get("_project_root")
+    proj_root = Path(str(proj_root_raw)) if proj_root_raw else None
     resolved_entries: list[tuple[dict[str, Any], str, str | None, bool]] = []
     for entry in loras:
-        source, weight_name = resolve_lora_source(entry["repo_id"], entry.get("weight_name"))
+        source, weight_name = resolve_lora_source(
+            entry["repo_id"], entry.get("weight_name"), project_root=proj_root
+        )
         is_lokr = _is_lokr_safetensors(source, weight_name)
         resolved_entries.append((entry, source, weight_name, is_lokr))
 
