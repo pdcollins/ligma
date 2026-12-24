@@ -1332,4 +1332,76 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.system_usage = demo_usage(14.0, 10_800, 32_768, Some((0.0, 1_024, 12_288)));
         s.workspace_editor_split_frac = 0.34;
     }),
+    ("lora-train", |s| {
+        let mut proj = demo_orange_cat_project();
+        let mut lt = WorkItem::new_lora_train("lora-001", "Orange Cat Character LoRA");
+        lt.select_model(
+            "black-forest-labs/FLUX.2-klein-base-9B".to_owned(),
+            Some(crate::project::ModelAdapter::LoraTrain),
+        );
+        lt.tuning.lora_train.trigger_word = "milo9k".to_owned();
+        lt.tuning.lora_train.class_token = "orange tabby cat".to_owned();
+        lt.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-001".to_owned(),
+            role: InputRole::TrainingSample,
+        });
+        lt.inputs.push(WorkInput::AssetFile {
+            path: "assets/milo_portrait_front.png".to_owned(),
+            role: InputRole::TrainingSample,
+        });
+        lt.inputs.push(WorkInput::AssetFile {
+            path: "assets/milo_side_profile.png".to_owned(),
+            role: InputRole::TrainingSample,
+        });
+        lt.input_descriptions = vec![
+            String::new(),
+            "milo9k orange tabby cat sitting on a sunlit windowsill, warm morning light, 85mm lens"
+                .to_owned(),
+            "milo9k orange tabby cat in side profile on a woven rug, soft studio sidelight"
+                .to_owned(),
+        ];
+        lt.output_path = "outputs/milo-character.safetensors".to_owned();
+        proj.work_items.push(lt);
+        proj.system.vision_llm.enabled = true;
+        proj.system.vision_llm.model_id = "Qwen/Qwen2.5-VL-7B-Instruct-GGUF".to_owned();
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("lora-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemConfig("lora-001".to_owned()));
+        let sample_path = PathBuf::from("docs/media/demo-orange-cat.jpg");
+        let sample_img = if sample_path.is_file() {
+            let cache = s
+                .image_cache
+                .get_or_insert_with(|| rune::ImageCache::new(Arc::new(|| {})));
+            let img = cache.file_scaled(&sample_path, 960.0, 2.0);
+            let _ = img.wait();
+            Some(img)
+        } else {
+            None
+        };
+        s.preview = PreviewContent::Lora {
+            rel_path: "outputs/milo-character.safetensors".to_owned(),
+            bytes_len: 142_600_000,
+            summary: Some(Box::new(crate::hf::cache::SafetensorsLoraSummary {
+                base_model: Some("black-forest-labs/FLUX.2-klein-base-9B".to_owned()),
+                architecture: Some("flux2-klein-9b".to_owned()),
+                trigger_word: Some("milo9k orange tabby cat".to_owned()),
+                rank: Some(16),
+                alpha: Some(16),
+                preset: Some("character".to_owned()),
+                steps: Some(1000),
+                final_loss: Some("0.04120".to_owned()),
+                preview_image: Some("outputs/milo-character_preview.png".to_owned()),
+                target_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                target_variant: Some("klein-9b".to_owned()),
+                target_label: "FLUX.2-klein 9B".to_owned(),
+            })),
+            preview_image: sample_img,
+            preview_image_rel: Some("outputs/milo-character_preview.png".to_owned()),
+        };
+        s.system_usage = demo_usage(34.0, 18_200, 32_768, Some((92.0, 14_800, 24_576)));
+        s.workspace_editor_split_frac = 0.30;
+    }),
 ];

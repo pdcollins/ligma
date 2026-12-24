@@ -47,8 +47,10 @@ pub(crate) fn context_menu_overlay(
             };
             let report_key = s.report_key_for_work_item(&item.id);
             let has_report = report_key.is_some();
-            let supports_variations =
-                item.kind != project::WorkItemKind::VideoConcat && !item.is_video_post_process();
+            let supports_variations = !matches!(
+                item.kind,
+                project::WorkItemKind::VideoConcat | project::WorkItemKind::LoraTrain
+            ) && !item.is_video_post_process();
             let id_rename = item.id.clone();
             let id_run = item.id.clone();
             let id_vars = item.id.clone();
@@ -221,6 +223,7 @@ pub(crate) fn context_menu_overlay(
                     .as_deref(),
                 Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v")
             );
+            let is_lora_file = project::is_safetensors_path(rel_path);
             c = c.child(context_menu_item_tx(
                 "ctx-output-rename",
                 "Rename...",
@@ -244,6 +247,16 @@ pub(crate) fn context_menu_overlay(
                             pp_rec_id.clone(),
                         )
                     },
+                ));
+            }
+            if is_lora_file {
+                let lora_rel = rel_path.clone();
+                c = c.child(context_menu_item(
+                    "ctx-output-use-lora",
+                    "Use LoRA in New Image...",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s| s.create_image_work_item_for_lora(lora_rel.clone()),
                 ));
             }
             c = c

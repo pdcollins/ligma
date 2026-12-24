@@ -46,6 +46,9 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     if caps.uses_post_process {
         return super::post_process_form::simple_post_process_view(s, item_id, t, accent);
     }
+    if caps.uses_lora_train {
+        return super::lora_train_form::simple_lora_train_view(s, item_id, t, accent);
+    }
     if item.kind == WorkItemKind::VideoConcat {
         return super::concat_form::simple_concat_view(s, item_id, t, accent);
     }
@@ -1739,7 +1742,7 @@ fn lora_stack_section(
 ) -> El {
     let dark = s.config.dark_mode;
     let danger = tok::accent(2, dark);
-    let compatible_loras: Vec<&CachedModel> = eff_models
+    let mut compatible_loras: Vec<CachedModel> = eff_models
         .iter()
         .filter(|m| {
             m.category == ModelCategory::Lora
@@ -1749,7 +1752,70 @@ fn lora_stack_section(
                     crate::models::is_lora_compatible_with_model(lm, item.adapter, &item.model_id)
                 })
         })
+        .cloned()
         .collect();
+
+    // Also include compatible project-trained `.safetensors` LoRA outputs (zero disk I/O:
+    // derived purely from `output_history` snapshots!).
+    if let Some(handle) = &s.active_project {
+        let mut seen_paths = std::collections::BTreeSet::new();
+        for rec in handle.project.output_history.iter().rev() {
+            if rec.work_item_snapshot.kind != WorkItemKind::LoraTrain {
+                continue;
+            }
+            if !seen_paths.insert(rec.path.clone()) {
+                continue;
+            }
+            let bm = &rec.work_item_snapshot.model_id;
+            let target_adapter = crate::models::lora_train_target_adapter(bm);
+            let target_variant = target_adapter
+                .and_then(|a| crate::models::model_architecture_variant(a, bm))
+                .map(str::to_owned);
+            let trig = rec
+                .work_item_snapshot
+                .tuning
+                .lora_train
+                .effective_trigger_phrase();
+            let lm = cache::LoraMetadata {
+                base_models: vec![bm.clone()],
+                target_adapter,
+                target_variant: target_variant.clone(),
+                target_label: target_adapter
+                    .map(|a| crate::models::format_lora_target_label(a, target_variant.as_deref()))
+                    .unwrap_or_else(|| "Project LoRA".to_owned()),
+                trigger_words: if trig.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![trig]
+                },
+                weight_files: Vec::new(),
+            };
+            if crate::models::is_lora_compatible_with_model(&lm, item.adapter, &item.model_id) {
+                compatible_loras.insert(
+                    0,
+                    CachedModel {
+                        repo_id: rec.path.clone(),
+                        size_bytes: rec.size_bytes,
+                        category: ModelCategory::Lora,
+                        snapshot_count: 1,
+                        path: handle.root.join(&rec.path),
+                        gguf_files: Vec::new(),
+                        gguf_variants: Vec::new(),
+                        mmproj_files: Vec::new(),
+                        cached_weight_files: vec![rec.path.clone()],
+                        supported: true,
+                        detected_adapter: target_adapter,
+                        supported_categories: vec![ModelCategory::Lora],
+                        incomplete: false,
+                        incomplete_bytes: 0,
+                        incomplete_blob_count: 0,
+                        pending_download_selection: None,
+                        lora: Some(lm),
+                    },
+                );
+            }
+        }
+    }
 
     let active_loras = item.tuning.effective_loras();
     let id_base = item.id.clone();
@@ -1771,8 +1837,7 @@ fn lora_stack_section(
         let next_pick = compatible_loras
             .iter()
             .find(|m| !active_loras.iter().any(|l| l.repo_id == m.repo_id))
-            .copied()
-            .unwrap_or(compatible_loras[0]);
+            .unwrap_or(&compatible_loras[0]);
         let next_cfg = build_default_lora_config(next_pick, adapter, &base_model_id);
         let id_add = id_base.clone();
         header_right = header_right.child(tip(

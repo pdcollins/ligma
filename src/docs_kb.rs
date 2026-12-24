@@ -149,9 +149,17 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
     KbArticle {
         id: "loras",
         category: "Models",
-        title: "LoRA Adapters, Custom LoRAs & Troubleshooting",
-        summary: "Downloading and stacking LoRAs/LoKrs, installing custom local .safetensors LoRAs, and fixing black images or compatibility issues.",
+        title: "LoRA Adapters, Built-In LoRA Training & Troubleshooting",
+        summary: "Training custom LoRAs directly in ligma (+ LoRA for FLUX.2-klein), downloading/stacking HF LoRAs, and fixing black images or compatibility issues.",
         sections: &[
+            KbSection {
+                heading: "Built-In LoRA Training (`+ LoRA` Work Item)",
+                body: "• Click **+ LoRA** in the Work Items header to train a custom `.safetensors` LoRA adapter directly inside your project — starting with **`FLUX.2-klein`** (`black-forest-labs/FLUX.2-klein-base-9B` or `base-4B` recommended; trained LoRAs load cleanly on fast 4-step `FLUX.2-klein-9b-kv`).\n\
+• **Generalized Presets**: Pick a **Training Goal** preset — **Character / Person**, **Art Style / Aesthetic**, **Object / Product**, **Clothing / Outfit**, **Concept / Lighting / Pose**, or **Custom** — to apply recommended rank, steps, learning rate, aspect bucketing, and optional **Face-Aware Crop** (OpenCV YuNet/Haar) without losing your trigger word.\n\
+• **Dataset & Vision Auto-Captioning**: Drag-and-drop training images (including multi-select from `ASSETS`/`OUTPUTS` or OS files) or chain upstream `Image` work items (ideal for bootstrapping a synthetic multi-angle character sheet in one DAG!). When **Vision Auto-Caption** is enabled with a Vision LLM in System Config, Phase 0 automatically captions uncaptioned training images using preset-specific rules (e.g. Character omits immutable facial traits so identity binds cleanly to your trigger word; Style omits brushwork/medium words). Sibling `.txt` sidecar caption files are also picked up automatically.\n\
+• **Memory-Efficient 3-Phase Training & Live Previews**: ligma caches VAE latents and Qwen3 caption embeddings to CPU first and unloads both encoders before loading the transformer (with Gradient Checkpointing and optional 4-bit NF4 QLoRA on CUDA). Enable **Validation Preview** to render periodic sample PNGs during training so you can visually check likeness and stop before overfitting.\n\
+• **Using Trained LoRAs**: Trained `.safetensors` files embed standard Diffusers + `modelspec` + trigger metadata. Click **Use in New Image...** from the LoRA preview card or output context menu, select your project-trained LoRA directly from the **LORAS** dropdown on any compatible Image work item, or drag the `+ LoRA` work item onto a downstream Image work item to chain training → inference in one queue run.",
+            },
             KbSection {
                 heading: "Finding, Downloading & Stacking LoRAs",
                 body: "• Open the **HF** sidebar drawer and switch to the **LoRAs** tab to browse and download LoRA/LoKr adapters from Hugging Face. Use **Supported only** and the quick base-model filter pills to narrow results, inspect individual `.safetensors` files before downloading, and manage cached adapters in **Downloaded LoRAs** (each row displays a **Supported** or **Not supported** badge plus whether its base model is installed).\n\

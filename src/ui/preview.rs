@@ -19,7 +19,7 @@ use crate::icons::{
 };
 use crate::network::{JobPhase, QueuedJobItemSummary, QueuedJobSummary};
 use crate::queue::WorkItemRunState;
-use crate::ui::widgets::{secondary_button, tip};
+use crate::ui::widgets::{secondary_button, secondary_button_tx, tip};
 use crate::workspace::PreviewContent;
 use crate::{
     ActiveRenameTarget, ContextMenuState, ContextMenuTarget, LigmaDragItem, RenameOutputSource,
@@ -221,6 +221,15 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
             PreviewContent::Audio {
                 rel_path,
                 bytes_len,
+            } => Some(format!(
+                "{} · {}",
+                preview_display_name(s, rel_path),
+                cache::format_bytes(*bytes_len)
+            )),
+            PreviewContent::Lora {
+                rel_path,
+                bytes_len,
+                ..
             } => Some(format!(
                 "{} · {}",
                 preview_display_name(s, rel_path),
@@ -1049,6 +1058,198 @@ fn preview_top_pane(s: &State, t: Theme, accent: Color) -> El {
                         .color(t.text_secondary)
                         .wrap(),
                 ),
+            PreviewContent::Lora {
+                rel_path,
+                bytes_len: _,
+                summary,
+                preview_image,
+                preview_image_rel,
+            } => {
+                let rel_use = rel_path.clone();
+                let rel_reveal = rel_path.clone();
+                let rel_export = rel_path.clone();
+                let mut card = col()
+                    .key("preview-lora-card")
+                    .grow(1.0)
+                    .w_full()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .padding(16.0)
+                    .gap(12.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                col()
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(
+                                        text(preview_display_name(s, rel_path))
+                                            .font(type_::TITLE)
+                                            .color(t.text)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(rel_path.clone())
+                                            .font(type_::MONO_CAPTION)
+                                            .color(t.text_secondary)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(tip(
+                                        el().key("preview-lora-use-in-image")
+                                            .role("button")
+                                            .label("Use trained LoRA in new Image work item")
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .px(10.0)
+                                            .py(5.0)
+                                            .radius(radius::SM)
+                                            .fill(accent)
+                                            .hover_fill(accent.alpha(0.88))
+                                            .on_press(move |s: &mut State| {
+                                                s.create_image_work_item_for_lora(rel_use.clone());
+                                            })
+                                            .child(
+                                                text("Use in New Image...")
+                                                    .font(type_::LABEL)
+                                                    .color(Color::WHITE),
+                                            ),
+                                        tips,
+                                        "Create a new Image work item pre-configured with this LoRA and its trigger phrase",
+                                    ))
+                                    .child(secondary_button_tx(
+                                        "preview-lora-export",
+                                        "Export",
+                                        t,
+                                        accent,
+                                        move |s: &mut State, tx| {
+                                            s.open_export_file_dialog(rel_export.clone(), tx)
+                                        },
+                                    ))
+                                    .child(tip(
+                                        el().key("preview-lora-reveal")
+                                            .role("button")
+                                            .label("Reveal LoRA in file browser")
+                                            .focusable(true)
+                                            .cursor(Cursor::Pointer)
+                                            .px(8.0)
+                                            .py(5.0)
+                                            .radius(radius::SM)
+                                            .fill(t.control_track)
+                                            .hover_fill(t.hover)
+                                            .on_press(move |s: &mut State| {
+                                                s.spawn_reveal_in_file_browser(rel_reveal.clone());
+                                            })
+                                            .child(
+                                                text("Reveal")
+                                                    .font(type_::MONO_CAPTION)
+                                                    .color(t.text),
+                                            ),
+                                        tips,
+                                        "Show this .safetensors file in Finder / File Explorer",
+                                    )),
+                            ),
+                    );
+
+                let mut meta_box = col()
+                    .w_full()
+                    .padding(10.0)
+                    .gap(6.0)
+                    .radius(radius::MD)
+                    .fill(t.card.alpha(0.65))
+                    .border(1.0, t.card_border);
+                let add_meta_row = |box_el: El, k: &str, v: String, accent_val: bool| -> El {
+                    box_el.child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(text(k).w(120.0).font(type_::LABEL).color(t.text_secondary))
+                            .child(
+                                text(v)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .font(type_::MONO_CAPTION)
+                                    .color(if accent_val { accent } else { t.text })
+                                    .truncate(),
+                            ),
+                    )
+                };
+                if let Some(sum) = summary {
+                    meta_box = add_meta_row(meta_box, "Target Model", sum.target_label.clone(), true);
+                    if let Some(ref bm) = sum.base_model {
+                        meta_box = add_meta_row(meta_box, "Trained On", bm.clone(), false);
+                    }
+                    if let Some(ref trig) = sum.trigger_word {
+                        meta_box = add_meta_row(meta_box, "Trigger Phrase", trig.clone(), true);
+                    }
+                    if let (Some(r), Some(a)) = (sum.rank, sum.alpha) {
+                        meta_box = add_meta_row(
+                            meta_box,
+                            "Rank / Alpha",
+                            format!("r={r} · α={a}"),
+                            false,
+                        );
+                    }
+                    if let Some(ref p) = sum.preset {
+                        meta_box = add_meta_row(meta_box, "Preset", p.clone(), false);
+                    }
+                    if let Some(st) = sum.steps {
+                        let loss_str = sum
+                            .final_loss
+                            .as_deref()
+                            .map(|l| format!("{st} steps · final loss {l}"))
+                            .unwrap_or_else(|| format!("{st} steps"));
+                        meta_box = add_meta_row(meta_box, "Training", loss_str, false);
+                    }
+                } else {
+                    meta_box = add_meta_row(
+                        meta_box,
+                        "Format",
+                        "LoRA Adapter (.safetensors)".to_owned(),
+                        false,
+                    );
+                }
+                card = card.child(meta_box);
+
+                if let Some(img) = preview_image {
+                    let cap_label = preview_image_rel
+                        .as_deref()
+                        .map(|p| format!("Validation Sample ({p})"))
+                        .unwrap_or_else(|| "Validation Sample".to_owned());
+                    card = card.child(
+                        col()
+                            .w_full()
+                            .gap(6.0)
+                            .child(text(cap_label).font(type_::SECTION).color(t.text_secondary))
+                            .child(
+                                el().w_full()
+                                    .h(280.0)
+                                    .radius(radius::MD)
+                                    .clip_rounded(radius::MD)
+                                    .fill(t.card.alpha(0.4))
+                                    .border(1.0, t.card_border)
+                                    .center()
+                                    .child(
+                                        el().w_full()
+                                            .h_full()
+                                            .pixels_fit(img.pixels(), SurfaceFit::Fit),
+                                    ),
+                            ),
+                    );
+                }
+                card
+            }
             PreviewContent::Empty => col()
                 .grow(1.0)
                 .w_full()

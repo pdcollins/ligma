@@ -3304,6 +3304,7 @@ fn tuning_default_buttons_selected_for_all_models_and_ux_cleanup() {
             project::WorkItemKind::VideoGenerate => WorkItem::new_video("wi-1", "Item"),
             project::WorkItemKind::AudioGenerate => WorkItem::new_audio("wi-1", "Item"),
             project::WorkItemKind::VideoConcat => WorkItem::new_concat("wi-1", "Item"),
+            project::WorkItemKind::LoraTrain => WorkItem::new_lora_train("wi-1", "Item"),
         };
         wi.model_id.clear();
         wi.select_model(model_id.to_owned(), None);
@@ -3915,6 +3916,7 @@ fn workspace_tree_arrow_navigation_respects_collapse_preview_and_text_inputs() {
         rel_path: "outputs/cat-2.png".to_owned(),
         abs_path: dir.join("outputs/cat-2.png"),
         result: None,
+        lora_payload: None,
     });
     assert!(
         !applied_hidden,
@@ -3928,6 +3930,7 @@ fn workspace_tree_arrow_navigation_respects_collapse_preview_and_text_inputs() {
         rel_path: "outputs/cat.png".to_owned(),
         abs_path: dir.join("outputs/cat.png"),
         result: None,
+        lora_payload: None,
     });
     assert!(
         !applied_stale,
@@ -8665,6 +8668,185 @@ fn concat_and_multiclip_post_process_ui_reorder_per_join_override_and_multi_drop
             .work_items[1]
             .output_path
             .ends_with(".mov")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lora_train_work_item_ui_workflow_and_downstream_chaining() {
+    let dir = std::env::temp_dir().join(format!(
+        "ligma-lora-train-ui-test-{}",
+        project::new_uuid_v4()
+    ));
+    let _ = std::fs::create_dir_all(dir.join("assets"));
+    let _ = std::fs::create_dir_all(dir.join("outputs"));
+    std::fs::write(dir.join("assets/ref1.png"), b"png1").unwrap();
+    std::fs::write(dir.join("assets/ref2.png"), b"png2").unwrap();
+
+    let mut proj = Project::new("LoRA UI Test");
+    let mut img_wi = WorkItem::new_image("img-1", "Scene 1");
+    img_wi.select_model("black-forest-labs/FLUX.2-klein-9b-kv".to_owned(), None);
+    proj.work_items = vec![img_wi];
+
+    let state = State {
+        active_project: Some(ProjectHandle {
+            root: dir.clone(),
+            project: proj,
+        }),
+        hf_cached_models: vec![
+            crate::hf::cache::CachedModel {
+                repo_id: "black-forest-labs/FLUX.2-klein-base-9B".to_owned(),
+                category: crate::hf::cache::ModelCategory::ImageGeneration,
+                size_bytes: 29_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/hf/klein-base-9b"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![crate::hf::cache::ModelCategory::ImageGeneration],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            crate::hf::cache::CachedModel {
+                repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                category: crate::hf::cache::ModelCategory::ImageGeneration,
+                size_bytes: 29_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/hf/klein-9b-kv"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![crate::hf::cache::ModelCategory::ImageGeneration],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+        ],
+        ..State::default()
+    };
+
+    // 1. Click `+ LoRA` button in workspace tree -> adds LoraTrain work item.
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1280.0, 960.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    let (bx, by) = rt.find("wi-add-lora").expect("+ LoRA button should render");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+
+    let lora_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.kind == project::WorkItemKind::LoraTrain)
+        .expect("LoraTrain work item should be added")
+        .id
+        .clone();
+
+    // 2. Select FLUX.2-klein-base-9B -> dedicated LoRA training form renders with presets & rank controls.
+    let mut state2 = rt.state;
+    state2.mutate_work_item_autosave(&lora_id, |wi| {
+        wi.select_model(
+            "black-forest-labs/FLUX.2-klein-base-9B".to_owned(),
+            Some(project::ModelAdapter::LoraTrain),
+        );
+    });
+    state2.select_tree_node(TreeSelection::WorkItemConfig(lora_id.clone()));
+    let mut rt = Runtime::new(
+        state2,
+        view,
+        (1280.0, 960.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("simple-lora-train-config").is_some());
+    assert!(rt.find("lt-preset-character").is_some());
+    assert!(rt.find("lt-preset-style").is_some());
+    assert!(rt.find("lt-rank-16").is_some());
+
+    // 3. Multi-drop image assets onto LoraTrain -> attaches with TrainingSample role; rejects non-images.
+    let multi_imgs = LigmaDragItem::MultiAssets {
+        rel_paths: vec!["assets/ref1.png".to_owned(), "assets/ref2.png".to_owned()],
+    };
+    rt.state
+        .attach_dropped_item_to_work_item(&lora_id, &multi_imgs);
+    let lora_wi = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == lora_id)
+        .unwrap();
+    assert_eq!(lora_wi.inputs.len(), 2);
+    assert_eq!(lora_wi.inputs[0].role(), project::InputRole::TrainingSample);
+
+    // 4. Dragging the LoraTrain work item onto Scene 1 (ImageGenerate) attaches with InputRole::Lora!
+    rt.state.attach_dropped_item_to_work_item(
+        "img-1",
+        &LigmaDragItem::WorkItem {
+            work_item_id: lora_id.clone(),
+        },
+    );
+    let scene_wi = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == "img-1")
+        .unwrap();
+    assert_eq!(scene_wi.inputs.len(), 1);
+    assert_eq!(scene_wi.inputs[0].role(), project::InputRole::Lora);
+
+    // 5. One-click `create_image_work_item_for_lora` creates a pre-configured FLUX.2-klein Image item.
+    rt.state
+        .create_image_work_item_for_lora("outputs/lora-1.safetensors".to_owned());
+    let created = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .last()
+        .unwrap();
+    assert_eq!(created.kind, project::WorkItemKind::ImageGenerate);
+    assert_eq!(created.model_id, "black-forest-labs/FLUX.2-klein-9b-kv");
+    assert_eq!(created.tuning.loras.len(), 1);
+    assert_eq!(
+        created.tuning.loras[0].repo_id,
+        "outputs/lora-1.safetensors"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

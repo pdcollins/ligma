@@ -1391,3 +1391,87 @@ fn video_post_process_queue_summary_omits_unused_prompt_and_uses_post_badge() {
     assert!(!summaries[0].subtitle.contains(&wi.prompt));
     assert!(!summaries[0].subtitle.contains('"'));
 }
+
+#[test]
+fn lora_train_config_presets_sanitize_and_preflight_validation() {
+    let mut wi = WorkItem::new_lora_train("lora-1", "Character LoRA");
+    assert_eq!(wi.kind, WorkItemKind::LoraTrain);
+    assert_eq!(wi.adapter, ModelAdapter::LoraTrain);
+    assert_eq!(wi.badge(), "LORA");
+    assert!(wi.output_path.ends_with(".safetensors"));
+    assert_eq!(wi.tuning.lora_train.preset, LoraTrainPreset::Character);
+    assert!(wi.tuning.lora_train.face_aware_crop);
+    assert_eq!(
+        wi.tuning.lora_train.effective_trigger_phrase(),
+        "ohwx person"
+    );
+
+    // Switching presets updates hyperparams + default class token while keeping trigger_word.
+    wi.tuning.lora_train.trigger_word = "mira9k".to_owned();
+    wi.tuning.lora_train.apply_preset(LoraTrainPreset::Style);
+    assert_eq!(wi.tuning.lora_train.trigger_word, "mira9k");
+    assert_eq!(wi.tuning.lora_train.class_token, "style");
+    assert_eq!(wi.tuning.lora_train.rank, 32);
+    assert!(!wi.tuning.lora_train.face_aware_crop);
+
+    // Sanitize clamps out-of-range values and snaps resolution to 16 px grid.
+    wi.tuning.lora_train.resolution = 777;
+    wi.tuning.lora_train.rank = 999;
+    wi.tuning.lora_train.learning_rate = 5.0;
+    wi.tuning.lora_train.sanitize();
+    assert_eq!(wi.tuning.lora_train.resolution % 16, 0);
+    assert_eq!(wi.tuning.lora_train.rank, 128);
+    assert!(wi.tuning.lora_train.learning_rate <= 1e-2);
+
+    // Selecting a FLUX.2-klein base vs distilled checkpoint preserves lora_train config & updates sample_steps.
+    wi.select_model(
+        "black-forest-labs/FLUX.2-klein-base-9B".to_owned(),
+        Some(ModelAdapter::LoraTrain),
+    );
+    assert_eq!(wi.tuning.lora_train.trigger_word, "mira9k");
+    assert_eq!(wi.tuning.lora_train.sample_steps, 20);
+    wi.select_model(
+        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        Some(ModelAdapter::LoraTrain),
+    );
+    assert_eq!(wi.tuning.lora_train.trigger_word, "mira9k");
+    assert_eq!(wi.tuning.lora_train.sample_steps, 4);
+
+    // Preflight warns on distilled checkpoint and blocks missing training images.
+    let hw = crate::hardware::HardwareProfile {
+        backend: crate::hardware::GpuBackend::Cuda,
+        gpu_name: Some("RTX 4090".to_owned()),
+        vram_mb: 24_576,
+        system_ram_mb: 65_536,
+        unified_memory: false,
+        supports_bf16: true,
+        supports_fp8: true,
+        compute_cap: Some((8, 9)),
+        tier: crate::hardware::HardwareTier::HighVram,
+    };
+    let sys = SystemConfig::default();
+    let step = crate::queue::PlannedStep {
+        item: wi.clone(),
+        resolved_inputs: Vec::new(),
+        audio_resolved_inputs: Vec::new(),
+        skip_unchanged_output: None,
+        skip_unchanged_backup: None,
+        variation_of: None,
+        source_work_item_id: None,
+    };
+    let warns = crate::hardware::evaluate_queue_compatibility(&hw, &sys, &[step]);
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.severity == crate::hardware::WarningSeverity::Critical
+                && w.title.contains("no training images")),
+        "expected critical missing-images warning: {warns:?}"
+    );
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.severity == crate::hardware::WarningSeverity::Warning
+                && w.title.contains("step-distilled")),
+        "expected distilled base warning: {warns:?}"
+    );
+}

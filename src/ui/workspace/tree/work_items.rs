@@ -208,6 +208,34 @@ pub(super) fn render_work_items_section(
                     }),
                     tips,
                     "Add an ffmpeg lossless video concatenation step to join prior video clips",
+                ))
+                .child(tip(
+                    compact_button("wi-add-lora", "+ LoRA", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("lora"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "LoRA",
+                                    "safetensors",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("LoRA 1".to_owned(), "outputs/lora-1.safetensors".to_owned())
+                            });
+                        let mut item = WorkItem::new_lora_train(id, label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                    }),
+                    tips,
+                    "Add a LoRA training work item to train a custom .safetensors LoRA adapter (Character, Style, Object, Clothing, Concept) for FLUX.2-klein",
                 )),
         );
 
@@ -227,10 +255,12 @@ pub(super) fn render_work_items_section(
     if !s.work_items_collapsed {
         if handle.project.work_items.is_empty() {
             wi_section = wi_section.child(
-                text("Use + Image, + Video, + Audio, or + Concat above to add a work item.")
-                    .font(type_::MONO_CAPTION)
-                    .color(t.text_secondary)
-                    .wrap(),
+                text(
+                    "Use + Image, + Video, + Audio, + Concat, or + LoRA above to add a work item.",
+                )
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
             );
         } else {
             let danger = tok::accent(2, s.config.dark_mode);
@@ -609,6 +639,12 @@ pub(super) fn render_work_items_section(
                     let model_selected = item.has_model_selected();
                     let inputs_meta = if item.is_video_post_process() {
                         item.tuning.post_process.compact_summary()
+                    } else if item.kind == WorkItemKind::LoraTrain {
+                        if model_selected {
+                            item.tuning.lora_train.compact_summary(item.inputs.len())
+                        } else {
+                            "select base model".to_owned()
+                        }
                     } else if model_selected {
                         format!("{} in · {}", item.inputs.len(), item.adapter.label())
                     } else {
@@ -630,6 +666,10 @@ pub(super) fn render_work_items_section(
                                 ModelCategory::AudioGeneration,
                                 "No cached audio models found",
                             ),
+                            WorkItemKind::LoraTrain => (
+                                ModelCategory::ImageGeneration,
+                                "No cached FLUX.2-klein models found (download FLUX.2-klein-base-9B or base-4B in Hugging Face)",
+                            ),
                             WorkItemKind::VideoConcat => unreachable!(),
                         };
                         let mut cached_opts: Vec<(String, String, String, Option<ModelAdapter>)> =
@@ -642,37 +682,76 @@ pub(super) fn render_work_items_section(
                                 Some(ModelAdapter::VideoPostProcess),
                             ));
                         }
-                        cached_opts.extend(
-                            s.effective_cached_models()
+                        if item.kind == WorkItemKind::LoraTrain {
+                            let mut trainable: Vec<_> = s
+                                .effective_cached_models()
                                 .iter()
-                                .filter(|m| {
-                                    m.supports_category(target_cat)
-                                        && m.supported
-                                        && (item.kind != WorkItemKind::AudioGenerate
-                                            || m.detected_adapter
-                                                .map(|a| {
-                                                    a.is_valid_for_kind(WorkItemKind::AudioGenerate)
-                                                })
-                                                .unwrap_or_else(|| {
-                                                    ModelAdapter::infer_for_audio_model(&m.repo_id)
+                                .filter(|m| crate::models::is_lora_trainable_model(m))
+                                .collect();
+                            // Sort undistilled base checkpoints first (`base-9B`, `base-4B`).
+                            trainable.sort_by_key(|m| {
+                                (
+                                    crate::models::is_lora_train_distilled_checkpoint(&m.repo_id),
+                                    m.repo_id.to_ascii_lowercase(),
+                                )
+                            });
+                            cached_opts.extend(trainable.into_iter().map(|m| {
+                                let distilled_tag =
+                                    if crate::models::is_lora_train_distilled_checkpoint(&m.repo_id)
+                                    {
+                                        " · distilled"
+                                    } else {
+                                        " · recommended base"
+                                    };
+                                (
+                                    m.repo_id.clone(),
+                                    format!(
+                                        "{} ({}{})",
+                                        m.repo_id,
+                                        cache::format_bytes(m.size_bytes),
+                                        distilled_tag
+                                    ),
+                                    model_option_tooltip(&m.repo_id, m.size_bytes),
+                                    Some(ModelAdapter::LoraTrain),
+                                )
+                            }));
+                        } else {
+                            cached_opts.extend(
+                                s.effective_cached_models()
+                                    .iter()
+                                    .filter(|m| {
+                                        m.supports_category(target_cat)
+                                            && m.supported
+                                            && (item.kind != WorkItemKind::AudioGenerate
+                                                || m.detected_adapter
+                                                    .map(|a| {
+                                                        a.is_valid_for_kind(
+                                                            WorkItemKind::AudioGenerate,
+                                                        )
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        ModelAdapter::infer_for_audio_model(
+                                                            &m.repo_id,
+                                                        )
                                                         .is_valid_for_kind(
                                                             WorkItemKind::AudioGenerate,
                                                         )
-                                                }))
-                                })
-                                .map(|m| {
-                                    (
-                                        m.repo_id.clone(),
-                                        format!(
-                                            "{} ({})",
-                                            m.repo_id,
-                                            cache::format_bytes(m.size_bytes)
-                                        ),
-                                        model_option_tooltip(&m.repo_id, m.size_bytes),
-                                        m.detected_adapter,
-                                    )
-                                }),
-                        );
+                                                    }))
+                                    })
+                                    .map(|m| {
+                                        (
+                                            m.repo_id.clone(),
+                                            format!(
+                                                "{} ({})",
+                                                m.repo_id,
+                                                cache::format_bytes(m.size_bytes)
+                                            ),
+                                            model_option_tooltip(&m.repo_id, m.size_bytes),
+                                            m.detected_adapter,
+                                        )
+                                    }),
+                            );
+                        }
                         let dd_id = format!("wi-model-{}", item.id);
                         wi_section = wi_section.child(tree_model_dropdown(
                             dd_id.clone(),
@@ -1076,6 +1155,8 @@ pub(super) fn render_work_items_section(
                         .child(
                             text(if item.is_video_post_process() {
                                 format!("Input Video ({})", item.inputs.len())
+                            } else if item.kind == WorkItemKind::LoraTrain {
+                                format!("Training Images ({})", item.inputs.len())
                             } else {
                                 format!("References ({})", item.inputs.len())
                             })
