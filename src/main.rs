@@ -131,7 +131,7 @@ pub(crate) fn reveal_path_in_os_file_manager(abs_path: &Path) -> Result<String, 
         // Windows `explorer.exe` conventionally exits with code 1 even on success.
         cmd.status()
             .map_err(|e| format!("failed running `explorer`: {e}"))?;
-        return Ok(format!("Revealed {normalized} in File Explorer"));
+        Ok(format!("Revealed {normalized} in File Explorer"))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

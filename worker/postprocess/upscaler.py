@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def _even(n: int) -> int:
@@ -69,6 +70,8 @@ def resolve_tile_size(tile_mode: str, device: str, width: int, height: int) -> i
 
 def _make_tile_weight_1d(length: int, overlap_left: int, overlap_right: int) -> np.ndarray:
     """Smooth raised-cosine feather mask along 1D to guarantee zero tile seams."""
+    import numpy as np
+
     w = np.ones(length, dtype=np.float32)
     if overlap_left > 0:
         ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, overlap_left, endpoint=False, dtype=np.float32)))
@@ -90,6 +93,8 @@ def run_tiled_sr_tensor(
     """Runs an RGB `[H, W, 3]` uint8 -> `[H*S, W*S, 3]` float32 `[0, 1]` super-resolution callable
     with seamless cosine-blended overlapping tiles. Pure NumPy orchestration so it is unit-testable
     without GPU weights."""
+    import numpy as np
+
     h, w = img_rgb.shape[:2]
     if tile_size <= 0 or (h <= tile_size and w <= tile_size):
         out = np.asarray(infer_fn(img_rgb), dtype=np.float32)
@@ -157,6 +162,7 @@ class SpandrelUpscaler:
         self.detail_blend = max(0.0, min(1.0, float(detail_blend)))
 
     def upscale_frame(self, frame_rgb: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+        import numpy as np
         import torch
         from PIL import Image
 

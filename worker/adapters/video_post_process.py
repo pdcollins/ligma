@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..common import inputs_by_role
-from ..postprocess import run_post_process_pipeline
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
@@ -42,6 +41,8 @@ def run_item(
     tuning = item.get("tuning") if isinstance(item.get("tuning"), dict) else {}
     pp_cfg = tuning.get("post_process") if isinstance(tuning.get("post_process"), dict) else {}
     out_path = project_root / str(item["output_path"])
+
+    from ..postprocess import run_post_process_pipeline
 
     return run_post_process_pipeline(
         project_root=project_root,

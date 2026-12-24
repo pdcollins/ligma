@@ -3,26 +3,25 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 # Standard FFHQ 512x512 5-point reference landmarks (left eye, right eye, nose, left mouth, right mouth)
-_FFHQ_512_LANDMARKS = np.array(
-    [
-        [192.98138, 239.94708],
-        [318.90277, 240.19360],
-        [256.63416, 314.01935],
-        [201.26117, 371.41043],
-        [313.08905, 371.15118],
-    ],
-    dtype=np.float32,
+_FFHQ_512_LANDMARKS_COORDS = (
+    (192.98138, 239.94708),
+    (318.90277, 240.19360),
+    (256.63416, 314.01935),
+    (201.26117, 371.41043),
+    (313.08905, 371.15118),
 )
 
 
 def _feathered_ellipse_mask(size: int = 512) -> np.ndarray:
     """Soft elliptical alpha mask in `[0, 1]` eliminating hard square paste-back edges."""
     import cv2
+    import numpy as np
 
     mask = np.zeros((size, size), dtype=np.float32)
     cv2.ellipse(
@@ -79,6 +78,8 @@ class FaceRestorer:
         self._prev_tracks: list[np.ndarray] = []
 
     def _smooth_landmarks(self, landmarks_list: list[np.ndarray]) -> list[np.ndarray]:
+        import numpy as np
+
         if not self.temporal_smoothing or not landmarks_list:
             self._prev_tracks = [lm.copy() for lm in landmarks_list]
             return landmarks_list
@@ -104,6 +105,7 @@ class FaceRestorer:
         return smoothed
 
     def _run_face_model(self, aligned_rgb: np.ndarray) -> np.ndarray:
+        import numpy as np
         import torch
 
         # CodeFormer and GFPGANv1Clean operate on [-1, 1] normalized RGB tensors and return
@@ -134,6 +136,7 @@ class FaceRestorer:
 
     def restore_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
         import cv2
+        import numpy as np
 
         h, w = frame_rgb.shape[:2]
         bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
@@ -168,8 +171,9 @@ class FaceRestorer:
         smoothed_landmarks = self._smooth_landmarks(raw_landmarks)
         canvas = frame_rgb.astype(np.float32)
 
+        ffhq_512 = np.array(_FFHQ_512_LANDMARKS_COORDS, dtype=np.float32)
         for lm in smoothed_landmarks:
-            m_mat, _ = cv2.estimateAffinePartial2D(lm, _FFHQ_512_LANDMARKS, method=cv2.LMEDS)
+            m_mat, _ = cv2.estimateAffinePartial2D(lm, ffhq_512, method=cv2.LMEDS)
             if m_mat is None:
                 continue
             aligned = cv2.warpAffine(

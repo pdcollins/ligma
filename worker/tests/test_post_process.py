@@ -10,7 +10,10 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional in bare CI Python
+    np = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -44,6 +47,8 @@ class PostProcessUnitTests(unittest.TestCase):
         self.assertEqual((sw, sh), (1248, 720))
 
     def test_cosine_tiled_sr_has_zero_seam_error(self) -> None:
+        if np is None:
+            self.skipTest("numpy not installed in this Python interpreter")
         from worker.postprocess.upscaler import run_tiled_sr_tensor
 
         # Smooth RGB gradient image 100x120 upscaled 2x via 64px tiles with 16px overlap
@@ -110,6 +115,8 @@ class PostProcessUnitTests(unittest.TestCase):
         self.assertAlmostEqual(fast_density, 0.5)
 
     def test_stream_rife_frames_upsample_downsample_cut_and_dedup(self) -> None:
+        if np is None:
+            self.skipTest("numpy not installed in this Python interpreter")
         from worker.postprocess.pipeline import _stream_rife_frames
 
         class StubRife:
@@ -223,6 +230,8 @@ class PostProcessUnitTests(unittest.TestCase):
         self.assertEqual(len(out_dedup_dn), 5)
 
     def test_ifnet_v4_padding_at_720p_and_1080p_uhd(self) -> None:
+        if np is None:
+            self.skipTest("numpy not installed in this Python interpreter")
         try:
             import torch
         except ImportError:
@@ -402,6 +411,8 @@ class PostProcessUnitTests(unittest.TestCase):
             self.assertTrue(out_meta["has_audio"])
 
     def test_decoder_corrupt_file_raises_runtime_error(self) -> None:
+        if np is None:
+            self.skipTest("numpy not installed in this Python interpreter")
         from worker.common import resolve_ffmpeg_bin
         from worker.postprocess.pipeline import _iter_decoded_rgb_frames
 
@@ -485,6 +496,8 @@ class PostProcessUnitTests(unittest.TestCase):
         self.assertIn("nonexistent_ligma_probe", msg)
 
         # Also test neural-path BrokenPipeError conversion when encoder exits immediately
+        if np is None:
+            return
         try:
             import torch  # noqa: F401
         except ImportError:
@@ -726,6 +739,8 @@ class PostProcessUnitTests(unittest.TestCase):
         self.assertEqual(snap_chunk_4n_plus_1(11), 13)
         self.assertEqual(snap_chunk_4n_plus_1(19), 21)
 
+        if np is None:
+            self.skipTest("numpy not installed in this Python interpreter")
         try:
             import PIL  # noqa: F401
         except ImportError:
@@ -768,6 +783,8 @@ class PostProcessUnitTests(unittest.TestCase):
         self.assertIn("internal tensor dtype mismatch", str(ctx.exception))
 
     def test_stabilize_cancel_raises_and_single_warp(self) -> None:
+        if np is None:
+            self.skipTest("numpy not installed in this Python interpreter")
         try:
             import cv2  # noqa: F401
         except ImportError:
@@ -822,6 +839,8 @@ class PostProcessUnitTests(unittest.TestCase):
         validate_codec_output_extension({"codec": "pro_res422_hq"}, Path("clip.mov"))
 
     def test_spandrel_extra_arches_registers_codeformer_and_face_restorer_passes_weight(self) -> None:
+        if np is None:
+            self.skipTest("numpy not installed in this Python interpreter")
         try:
             import spandrel
             import torch

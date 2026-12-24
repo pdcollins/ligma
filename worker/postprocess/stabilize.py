@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from ..common import CancelledError
 
@@ -16,6 +17,7 @@ def compute_stabilization_transforms(
 ) -> list[np.ndarray]:
     """Computes per-frame 2x3 affine stabilization matrices using LK optical flow + moving average."""
     import cv2
+    import numpy as np
 
     n = len(frames_rgb)
     if n < 3:
@@ -80,6 +82,7 @@ def apply_stabilization_frame(
 ) -> np.ndarray:
     """Applies stabilization + gentle center zoom in a single affine warp to avoid double-resampling blur."""
     import cv2
+    import numpy as np
 
     h, w = frame_rgb.shape[:2]
     combined = affine_mat.astype(np.float64, copy=False)

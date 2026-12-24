@@ -9,13 +9,16 @@ anime duplicate-frame deduplication, and ensemble/TTA flow averaging.
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def compute_frame_diff(frame_a: np.ndarray, frame_b: np.ndarray) -> float:
     """Fast normalized mean absolute pixel difference (`0.0..=1.0`) for scene-cut & anime dedup."""
+    import numpy as np
+
     if frame_a.shape != frame_b.shape:
         return 1.0
     # Subsample stride-4 for negligible CPU overhead even on 4K frames
@@ -308,6 +311,7 @@ class RifeInterpolator:
         return scale_list, pad_div
 
     def _to_tensor(self, frame_rgb: np.ndarray, pad_div: int) -> tuple[Any, int, int]:
+        import numpy as np
         import torch
         import torch.nn.functional as F
 
@@ -326,6 +330,7 @@ class RifeInterpolator:
         return ten, h, w
 
     def interpolate(self, frame0_rgb: np.ndarray, frame1_rgb: np.ndarray, timestep: float) -> np.ndarray:
+        import numpy as np
         import torch
 
         if timestep <= 1e-4:

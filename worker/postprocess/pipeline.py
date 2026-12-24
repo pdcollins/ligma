@@ -16,9 +16,10 @@ import time
 from collections import deque
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from ..common import (
     CancelledError,
@@ -201,6 +202,8 @@ def _iter_decoded_rgb_frames(
     fps_rational: str | None = None,
 ) -> Iterator[np.ndarray]:
     """Streams CFR-normalized decoded RGB24 frames `[src_h, src_w, 3]` from FFmpeg."""
+    import numpy as np
+
     cmd = [
         ffmpeg_bin,
         "-nostdin",
@@ -687,6 +690,7 @@ def run_post_process_pipeline(
 
             # Build the per-source-frame generator: Decode -> Stage 1 (SR) -> Stage 2 (Face Restore)
             def _iter_enhanced_source_frames() -> Iterator[np.ndarray]:
+                import numpy as np
                 from PIL import Image
 
                 raw_iter: Any = (
@@ -778,6 +782,8 @@ def run_post_process_pipeline(
             enc_drain = _StderrDrain(enc_proc.stderr)
             assert enc_proc.stdin is not None
             try:
+                import numpy as np
+
                 for out_frame in final_frames_iter:
                     if is_cancelled():
                         raise CancelledError("cancelled during video encode")

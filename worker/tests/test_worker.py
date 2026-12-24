@@ -1285,6 +1285,31 @@ class WorkerProtocolTests(unittest.TestCase):
                 f"{py_file.name} should use switch_pipeline_class instead of raw .from_pipe()",
             )
 
+    def test_worker_startup_requires_only_stdlib_without_numpy_or_torch(self) -> None:
+        """Guards against eager third-party imports in `worker/adapters/*` breaking bare CI Python."""
+        code = (
+            "import sys\n"
+            "class _Block:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name.split('.')[0] in {'numpy', 'torch', 'diffusers', 'PIL', 'cv2', 'spandrel'}:\n"
+            "            raise ModuleNotFoundError(f'blocked optional dep: {name}')\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, _Block())\n"
+            "import worker.main\n"
+            "import worker.adapters\n"
+            "import worker.postprocess\n"
+            "assert worker.adapters.get_adapter('mock') is not None\n"
+            "assert worker.adapters.get_adapter('video_post_process') is not None\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

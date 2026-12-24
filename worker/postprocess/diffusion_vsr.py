@@ -7,9 +7,10 @@ chunk boundaries so 1080p/4K diffusion video upscaling fits comfortably on 8–2
 from __future__ import annotations
 
 import inspect
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from ..common import CancelledError, apply_offload, apply_vae_memory_opts, cleanup_gpu, pick_dtype
 from .models import DIFFUSION_VSR_DEFAULT_REPOS
@@ -191,6 +192,7 @@ class DiffusionVideoUpscaler:
         target_w: int,
         target_h: int,
     ) -> np.ndarray:
+        import numpy as np
         from PIL import Image
 
         if isinstance(raw, Image.Image):
@@ -224,6 +226,8 @@ class DiffusionVideoUpscaler:
         is_cancelled: Callable[[], bool],
         on_progress: Callable[[int, int, str], None],
     ) -> list[np.ndarray]:
+        import numpy as np
+
         windows = plan_temporal_chunks(len(frames_rgb), self.chunk_frames, overlap=4)
         out: list[np.ndarray] = []
         total_w = max(1, len(windows))
