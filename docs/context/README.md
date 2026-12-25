@@ -19,6 +19,7 @@ Distilled, low-token Markdown references for coding agents and local models with
 | [rune-api.md](rune-api.md) | Exact method names and signatures for `rune` rev `477074258972d2fed0321a2c11b7a625d91f47d7` | ~80 lines (~0.7k tok) |
 | [rust.md](rust.md) | Rust 2024 idioms, ownership, layout, performance, concurrency rules | ~55 lines (~0.5k tok) |
 | [python-worker.md](python-worker.md) | Python venv, PyTorch devices (MPS/CUDA/ROCm), JSONL IPC protocol | ~70 lines (~0.45k tok) |
+| [apple-silicon-mlx.md](apple-silicon-mlx.md) | Native Apple Silicon MLX (`mflux`, `mlx-video`, `mlx-audio`, SeedVR2) & unified-memory `StagedUnload` | ~70 lines (~0.65k tok) |
 | [huggingface.md](huggingface.md) | `huggingface_hub` auth (token + keychain), `hf` CLI, `snapshot_download`, `rune::credentials` | ~65 lines (~0.5k tok) |
 | [local-llm.md](local-llm.md) | `llama-server` task-by-task prompt expansion & Vision I2T (`--mmproj`) | ~90 lines (~0.75k tok) |
 

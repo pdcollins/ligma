@@ -110,6 +110,8 @@ pip install --upgrade pip
 | `bitsandbytes` | Optional (≤16 GB VRAM) | 4-bit NF4 quantization (`BitsAndBytesConfig`) for `Ideogram-4.6-dev`, `FLUX.2`, `FLUX.1`, `SD 3.5`, `HiDream-I1`, and `HunyuanVideo` v1 on 12–16 GB GPUs (CUDA on Linux/Windows; note `HunyuanVideo-1.5` does not use NF4) |
 | `imageio` + `imageio-ffmpeg` | Required (video) | Exporting WAN frames to MP4 via `export_to_video` |
 | `ftfy` | Required (video) | Unicode prompt text normalization required by Diffusers `WanImageToVideoPipeline` / `WanPipeline` |
+| `mlx` + `mflux` + `mlx-audio` + `mlx-video-with-audio` | Optional (macOS Apple Silicon) | Native Apple Silicon MLX acceleration for FLUX.2-klein, FLUX.1, Qwen-Image/Edit, Z-Image-Turbo, SeedVR2 upscaling, LTX-2, Wan 2.x, and MLX Audio (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`, `Stable Audio`, `MiniMax Music`) with native 4/8-bit quantization (installed automatically by the one-click `.venv` installer on macOS MPS) |
+| `diffusionkit` | Optional (macOS Apple Silicon) | Optional Apple MLX/CoreML pipeline for `argmaxinc/mlx-stable-diffusion-3.5-*` and `argmaxinc/mlx-FLUX.1-*` |
 | `mlx-lm` *(alternative)* | Optional (macOS only) | Apple Silicon-only prompt-expansion alternative |
 
 ### Platform GPU check
@@ -156,6 +158,7 @@ Keep weights outside Git (default `~/.cache/huggingface` or custom `HF_HOME`).
 | `tencent/HunyuanVideo-Foley` | Audio (Video-to-Audio Foley) | Supported (Optional pkg) | High-fidelity 48 kHz video-synchronized Foley (`hunyuanvideo_foley`). |
 | `declare-lab/TangoFlux` | Audio (Fast Flow SFX) | Supported (Optional `tangoflux` pkg) | 44.1 kHz rectified-flow text-to-audio in ~25–50 steps. |
 | `suno/bark-small` / `suno/bark` | Audio (Speech & Vocals) | Supported (Ungated) | `BarkModel`, 24 kHz expressive speech, voice presets (`v2/en_speaker_*`), non-verbal cues (`[laughs]`, `[sighs]`, `[gasps]`, `[clears throat]`). |
+| `mlx-community/Kokoro-82M-bf16`, `Qwen3-TTS-*`, `Dia-*`, `Chatterbox-*`, `F5-TTS-*`, `MiniMax-Music-*` | Audio (Apple Silicon MLX) | Supported (macOS Apple Silicon) | Native MLX speech/TTS, voice cloning, and music via `mlx-audio` (`ModelAdapter::MlxAudio`), plus MLX ports of `FLUX.2-klein`, `FLUX.1`, `Qwen-Image/Edit`, `Z-Image-Turbo`, `LTX-2`, `Wan 2.x`, `Stable Audio`, and `SeedVR2` via `mflux` / `mlx-video`. |
 | Local GGUF Prompt Expansion LLM | Prompt Expansion (Phase 1) | Optional | GGUF via `llama-server`; expands image, video, and audio prompts (with parent video visual context); unloaded before diffusion loads. |
 | Local GGUF Vision I2T LLM (`*mmproj*.gguf`) | Reference Description (Phase 0) | Optional | Multimodal GGUF + projector via `llama-server --mmproj`; unloaded before Phase 1 / diffusion. |
 

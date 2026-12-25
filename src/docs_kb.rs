@@ -73,7 +73,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
                 body: "• NVIDIA Turing (RTX 2060–2080 Ti, sm_75): Supports FP16 tensor cores, NO native bfloat16 — use Precision = float16.\n\
 • NVIDIA Ampere (RTX 3060–3090, RTX 3080 Ti 12 GB, sm_86): Native bfloat16 + TF32. No native FP8 — prefer BF16 + offload or 4-bit NF4.\n\
 • NVIDIA Ada Lovelace (RTX 4060–4090, sm_89) & Blackwell (RTX 5070–5090, sm_120): Native BF16, TF32, and FP8.\n\
-• Apple Silicon (M1–M5+ Pro/Max/Ultra): Uses Metal (MPS) unified memory (~75% of RAM usable by GPU) with automatic `PYTORCH_ENABLE_MPS_FALLBACK=1`. M2+ supports native BF16; M1 works best in FP16. Keep Quantization = None (full BF16) or GGUF (`bitsandbytes` NF4 and FP8 are NVIDIA CUDA-only).\n\
+• Apple Silicon (M1–M5+ Pro/Max/Ultra): Uses unified memory (~75% of RAM usable by Metal GPU) over PyTorch **MPS** (with automatic `PYTORCH_ENABLE_MPS_FALLBACK=1`) or native **MLX** (`mflux`, `mlx-video`, `mlx-audio`, `SeedVR2`). M2+ supports native BF16; M1 works best in FP16. On tight unified RAM, use **Offload Mode = Staged Unload (Unified Memory)** and **4-bit / 8-bit MLX** quantization (never CUDA-only `bitsandbytes` NF4 or FP8).\n\
 • AMD ROCm (RX 7800/7900 XT/XTX, 9070 XT): Supported on Linux with ROCm PyTorch wheels.",
             },
             KbSection {
@@ -302,7 +302,7 @@ Because duration, FPS, and resolution are inferred automatically from the video,
             KbSection {
                 heading: "Device & Precision (dtype)",
                 body: concat!(
-                    "• Device (`Auto`, `CUDA`, `MPS`, `CPU`): Auto picks CUDA on Linux/Windows NVIDIA, ROCm on Linux AMD, or MPS on Apple Silicon.\n",
+                    "• Device (`Auto`, `CUDA`, `MPS`, `MLX`, `CPU`): Auto picks CUDA on Linux/Windows NVIDIA, ROCm on Linux AMD, MPS on Apple Silicon, and automatically routes `mlx-community/*` / `mflux-community/*` repos to native MLX on macOS.\n",
                     "• Precision (`bfloat16`, `float16`, `float32`):\n",
                     "  - `bfloat16` (Recommended on RTX 30xx/40xx/50xx & M2+): Same wide dynamic range as FP32 (prevents NaN black frames) at half the memory.\n",
                     "  - `float16`: Best for older GPUs without native BF16 (RTX 20xx Turing, Apple M1).\n",

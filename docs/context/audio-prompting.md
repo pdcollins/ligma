@@ -14,6 +14,7 @@ Compact prompting reference for local LLMs ([local-llm.md](local-llm.md)) expand
 | **MusicGen / MusicGen-Melody** | Instrumental scores & cues | Genre + instrumentation + tempo/BPM + mood/energy + production texture | Not used | Lead with genre & lead instruments (*"warm acoustic guitar fingerpicking, soft cello pad, 84 BPM, intimate film score"*) |
 | **TangoFlux** | Fast stereo SFX & soundscapes | Direct event-driven sound description with temporal flow | Not used | State foreground actions and background bed clearly in plain English |
 | **Suno Bark** | Expressive speech, narration & vocal cues | Exact spoken script + optional inline cues (`[laughs]`, `[sighs]`, `[clears throat]`, `...`, `♪`) | Not used | Write speakable dialogue/narration directly — never write metadata instructions like "say in a calm voice" |
+| **MLX Audio** (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`) | Fast native Apple Silicon speech, narration & voice cloning | Clean, natural punctuated spoken dialogue/narration sized to target duration | Not used | Write speakable text directly without outer quotes or stage directions; select a voice preset or attach an Audio Ref for voice cloning |
 
 ## 2. Video-Aligned Audio Rules
 

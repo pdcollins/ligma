@@ -15,6 +15,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/rune-api.md`](docs/context/rune-api.md) — Exact verified `El`/`AppSpec`/`tok`/`Runtime` signatures.
 - [`docs/context/rust.md`](docs/context/rust.md) — Rust 2024 rules and cross-platform hygiene.
 - [`docs/context/python-worker.md`](docs/context/python-worker.md) — Python venv, PyTorch devices (MPS/CUDA/ROCm), and JSONL stdio IPC.
+- [`docs/context/apple-silicon-mlx.md`](docs/context/apple-silicon-mlx.md) — Native Apple Silicon MLX (`mflux`, `mlx-video`, `mlx-audio`, SeedVR2) & unified-memory `StagedUnload`.
 - [`docs/context/huggingface.md`](docs/context/huggingface.md) — `huggingface_hub` auth, `hf` CLI, cache scanning, and `rune::credentials`.
 - [`docs/context/local-llm.md`](docs/context/local-llm.md) — `llama-server` task-by-task prompt expansion & Vision I2T (`--mmproj`).
 

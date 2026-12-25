@@ -13,6 +13,7 @@ Concise reference for `ligma`'s Hugging Face audio model adapters (`worker/adapt
 | `hunyuan_foley` | `tencent/HunyuanVideo-Foley` | Optional `hunyuanvideo_foley` package | Open-weight | 48 kHz | `num_inference_steps` (30), `guidance_scale` (4.5), `negative_prompt` | **V2A**: directly feeds rendered video frames + probed duration & fps |
 | `tangoflux` | `declare-lab/TangoFlux` | Optional `tangoflux` package (`diffusers` DiT + Oobleck VAE) | Ungated | 44.1 kHz stereo | `steps` (25), `guidance_scale` (4.5), `duration` (up to 30s) | Duration inferred from video (`duration`) |
 | `bark` | `suno/bark-small`, `suno/bark` | `transformers.BarkModel` + `AutoProcessor` | Ungated (MIT) | 24 kHz mono | `voice_preset` (e.g. `v2/en_speaker_6`), `temperature` (0.7) | Post-video speech/vocal track aligned/trimmed to video duration |
+| `mlx_audio` | `mlx-community/Kokoro-82M-bf16`, `Qwen3-TTS-*`, `Dia-*`, `Chatterbox-*`, `F5-TTS-*`, `MiniMax-Music-*` | Optional `mlx-audio` (macOS Apple Silicon) | Ungated | 24–48 kHz | `voice_preset` (Kokoro `af_heart`, Qwen3-TTS `Vivian`), `temperature` (0.7), optional `audio_reference` for voice cloning | Post-video speech/music track trimmed to video duration; `stable_audio` & `musicgen` MLX repos also route here on macOS |
 
 ## 2. Standalone Audio Work Items & Video Parameter Inference
 

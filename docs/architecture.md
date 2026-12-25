@@ -33,7 +33,7 @@ Native Rust GPU-rendered desktop application (built with [Rune](https://github.c
 
 | Platform | UI Backend (Rune) | ML Backend (Python Worker) |
 | --- | --- | --- |
-| macOS (Apple Silicon) | Native Metal + AppKit (`dev.pdcollins.ligma`) | PyTorch `mps` (`bfloat16` / `float16`) |
+| macOS (Apple Silicon) | Native Metal + AppKit (`dev.pdcollins.ligma`) | PyTorch `mps` (`bfloat16`/`float16` + unified-memory `StagedUnload`) & native **MLX** (`mflux`, `mlx-video`, `mlx-audio`, `SeedVR2`) |
 | Linux (Arch / Ubuntu / Fedora) | Vulkan (Wayland/X11) + CPU fallback | PyTorch `cuda` (NVIDIA) or `rocm` (AMD) |
 | Windows (x86_64) | Win32 + GPU / CPU fallback | PyTorch `cuda` (NVIDIA `cu126` wheels) |
 

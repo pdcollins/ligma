@@ -117,6 +117,7 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 | **AudioLDM 2 &amp; MusicLDM** | Lightweight, ungated sound effects and music |
 | **MusicGen** (`small`, `medium`, `large`, `stereo`, `melody`) | Music generation and melody-conditioned scoring |
 | **Bark** (`small`, base) | Expressive speech and vocal cues |
+| **MLX Audio** (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`, `MiniMax Music`) | Native Apple Silicon MLX speech, voice cloning & music *(plus native MLX image/video/SeedVR2 acceleration for FLUX, Qwen-Image, Z-Image, LTX-2, Wan 2.x & Stable Audio on macOS)* |
 
 ### Local LLMs (Prompt Expansion &amp; Vision)
 
