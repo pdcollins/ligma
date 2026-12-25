@@ -960,13 +960,7 @@ impl State {
                     work_item_id: up_id,
                     ..
                 } => {
-                    if let Some(rec) = handle
-                        .project
-                        .output_history
-                        .iter()
-                        .rev()
-                        .find(|r| r.work_item_id == *up_id)
-                    {
+                    if let Some(rec) = handle.project.latest_output_for_work_item(up_id) {
                         hero_rels.push(rec.path.clone());
                     }
                 }
@@ -1103,10 +1097,7 @@ impl State {
                     ..
                 } => handle
                     .project
-                    .output_history
-                    .iter()
-                    .rev()
-                    .find(|r| r.work_item_id == *up_id)
+                    .latest_output_for_work_item(up_id)
                     .map(|r| r.path.clone()),
             }
         });
@@ -2909,6 +2900,7 @@ impl State {
                 runner_id: runner_id.clone(),
                 server_job_id: None,
                 project_root: handle.root.clone(),
+                server_conn: Some((srv.host.clone(), srv.port, srv.auth_token.clone())),
                 cancel: cancel.clone(),
                 step_ids,
                 completed_step_ids: BTreeSet::new(),
@@ -3143,6 +3135,11 @@ impl State {
                 runner_id: runner_id.clone(),
                 server_job_id: Some(pending.job_id.clone()),
                 project_root: handle.root.clone(),
+                server_conn: Some((
+                    pending.host.clone(),
+                    pending.port,
+                    pending.auth_token.clone(),
+                )),
                 cancel: cancel.clone(),
                 step_ids,
                 completed_step_ids: completed_step_ids.clone(),
@@ -3251,9 +3248,13 @@ impl State {
             return;
         };
 
-        let remote_conn = self
-            .selected_remote_server()
-            .map(|(s, _)| (s.host.clone(), s.port, s.auth_token.clone()))
+        let remote_conn = rj
+            .server_conn
+            .clone()
+            .or_else(|| {
+                self.selected_remote_server()
+                    .map(|(s, _)| (s.host.clone(), s.port, s.auth_token.clone()))
+            })
             .or_else(|| {
                 self.config
                     .remembered_servers

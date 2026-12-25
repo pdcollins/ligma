@@ -85,10 +85,13 @@ impl State {
         }
         let tx = self.event_tx.clone();
         let name = handle.project.name.clone();
+        static PROJECT_SAVE_GEN: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let save_gen = PROJECT_SAVE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = rune::task::spawn("project-save", move || {
             let res = handle
                 .project
-                .save(&handle.root)
+                .save_with_generation(&handle.root, save_gen)
                 .map(|()| name)
                 .map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::ProjectSaved {
@@ -2319,13 +2322,16 @@ impl State {
         for rid in &removed_ids {
             handle.project.outputs_tree.remove_item(rid);
             self.selected_outputs.remove(rid);
-            self.completed_queue_outputs.retain(|_, p| p != &rel_path);
+            self.completed_queue_outputs
+                .retain(|_, rec_id| rec_id != rid);
         }
         handle.project.outputs_tree.remove_item(&rel_path);
         self.selected_outputs.remove(&rel_path);
         if let Some(oid) = output_record_id.as_deref() {
             handle.project.outputs_tree.remove_item(oid);
             self.selected_outputs.remove(oid);
+            self.completed_queue_outputs
+                .retain(|_, rec_id| rec_id != oid);
             if self
                 .restore_output_modal
                 .as_ref()
@@ -4115,7 +4121,13 @@ impl State {
         tx: &mut Tx,
     ) {
         self.delete_project_confirm = None;
-        let default_name = format!("{}.ligma-bundle", slugify_folder_name(&name));
+        let slug = slugify_folder_name(&name);
+        let base = if slug.is_empty() {
+            "project-backup".to_owned()
+        } else {
+            slug
+        };
+        let default_name = format!("{base}.ligma-bundle");
         let opts = FileDialogOptions {
             title: format!("Export backup bundle before deleting \"{name}\""),
             directory: crate::config::user_home_dir(),
@@ -5624,20 +5636,15 @@ impl State {
             TreeSelection::WorkItemConfig(id)
                 if self.editor_config_mode == ConfigEditMode::Simple =>
             {
-                let needs_sync = handle
-                    .project
-                    .work_items
-                    .iter()
-                    .find(|w| w.id == *id)
-                    .is_some_and(|wi| !self.simple_tuning.matches_item(wi));
-                if needs_sync {
-                    let mut candidate = handle.project.clone();
-                    if let Some(item) = candidate.work_items.iter_mut().find(|w| w.id == *id)
-                        && self.simple_tuning.apply_to(item).is_ok()
-                        && candidate.validate().is_ok()
-                        && candidate != handle.project
+                if let Some(wi) = handle.project.work_items.iter_mut().find(|w| w.id == *id)
+                    && !self.simple_tuning.matches_item(wi)
+                {
+                    let mut candidate = wi.clone();
+                    if self.simple_tuning.apply_to(&mut candidate).is_ok()
+                        && crate::project::validate_work_item_paths(&candidate).is_ok()
+                        && candidate != *wi
                     {
-                        handle.project = candidate;
+                        *wi = candidate;
                         self.mark_project_dirty();
                         return true;
                     }

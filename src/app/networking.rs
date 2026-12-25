@@ -1227,7 +1227,22 @@ impl State {
                 };
                 tx.open_folder::<State>(dir_opts, move |s, dir_res, _tx| match dir_res {
                     Ok(Some(parent)) => {
-                        let dest = parent.join(slugify_folder_name(&stem));
+                        let raw_slug = slugify_folder_name(&stem);
+                        let base_slug = if raw_slug.is_empty() {
+                            "imported-project".to_owned()
+                        } else {
+                            raw_slug
+                        };
+                        let mut dest = parent.join(&base_slug);
+                        if dest.exists() {
+                            for n in 2..1000 {
+                                let cand = parent.join(format!("{base_slug}-{n}"));
+                                if !cand.exists() {
+                                    dest = cand;
+                                    break;
+                                }
+                            }
+                        }
                         s.spawn_import_project_bundle(bundle_path.clone(), dest);
                     }
                     Ok(None) => {}

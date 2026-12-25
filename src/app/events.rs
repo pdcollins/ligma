@@ -329,6 +329,9 @@ impl State {
                             let mut last_idx = None;
                             let mut target_is_post_process = false;
                             let mut rejected_non_video = false;
+                            let mut rejected_non_image = false;
+                            let mut attached_count = 0usize;
+                            let mut last_attached_rel: Option<String> = None;
                             if let Some(handle) = self.active_project.as_mut()
                                 && let Some(item) =
                                     handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
@@ -344,6 +347,8 @@ impl State {
                                             item.audio.inputs.push(input);
                                         }
                                         last_idx = item.audio.inputs.len().checked_sub(1);
+                                        attached_count += 1;
+                                        last_attached_rel = Some(rel.clone());
                                     } else if target_is_post_process
                                         || item.kind == crate::project::WorkItemKind::VideoConcat
                                     {
@@ -360,8 +365,11 @@ impl State {
                                             item.inputs.push(input);
                                         }
                                         last_idx = item.inputs.len().checked_sub(1);
+                                        attached_count += 1;
+                                        last_attached_rel = Some(rel.clone());
                                     } else if item.kind == crate::project::WorkItemKind::LoraTrain {
                                         if !crate::project::is_image_path(rel) {
+                                            rejected_non_image = true;
                                             continue;
                                         }
                                         let role = workspace::default_chain_role(item);
@@ -373,6 +381,8 @@ impl State {
                                             item.inputs.push(input);
                                         }
                                         last_idx = item.inputs.len().checked_sub(1);
+                                        attached_count += 1;
+                                        last_attached_rel = Some(rel.clone());
                                     } else {
                                         let role = workspace::default_chain_role(item);
                                         let input = WorkInput::AssetFile {
@@ -383,6 +393,8 @@ impl State {
                                             item.inputs.push(input);
                                         }
                                         last_idx = item.inputs.len().checked_sub(1);
+                                        attached_count += 1;
+                                        last_attached_rel = Some(rel.clone());
                                     }
                                 }
                             }
@@ -406,10 +418,23 @@ impl State {
                                         input_idx: idx,
                                     });
                                 }
+                                if let Some(rel) = last_attached_rel {
+                                    self.spawn_load_preview(rel);
+                                }
+                                self.status_text = format!(
+                                    "Imported {attached_count} reference file(s) into project"
+                                );
                             } else if rejected_non_video {
                                 self.status_text =
                                     "Video Post-Process requires a video file (.mp4, .mov, .mkv, .webm, .avi, .m4v)"
                                         .to_owned();
+                            } else if rejected_non_image {
+                                self.status_text =
+                                    "LoRA Trainer requires an image file (.png, .jpg, .jpeg, .webp)"
+                                        .to_owned();
+                            } else {
+                                self.status_text =
+                                    format!("Imported {count} reference file(s) into project");
                             }
                             self.mark_project_dirty();
                             self.spawn_save_project();
@@ -427,12 +452,12 @@ impl State {
                                 self.mark_project_dirty();
                                 self.spawn_save_project();
                             }
+                            if let Some(rel) = last_rel {
+                                self.spawn_load_preview(rel);
+                            }
+                            self.status_text =
+                                format!("Imported {count} reference file(s) into project");
                         }
-                        if let Some(rel) = last_rel {
-                            self.spawn_load_preview(rel);
-                        }
-                        self.status_text =
-                            format!("Imported {count} reference file(s) into project");
                         self.spawn_scan_project_files();
                         true
                     }

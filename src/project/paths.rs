@@ -260,7 +260,7 @@ pub fn validate_relative_path(field: &'static str, rel: &str) -> Result<(), Proj
     Ok(())
 }
 
-pub(super) fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectError> {
+pub(crate) fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectError> {
     validate_relative_path("work_item.output_path", &item.output_path)?;
     if let Some(pf) = &item.prompt_file {
         validate_relative_path("work_item.prompt_file", pf)?;

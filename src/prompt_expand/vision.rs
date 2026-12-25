@@ -796,6 +796,14 @@ where
                 cached_desc.clone(),
                 source_hash.clone(),
             );
+            if steps[s_idx].variation_of.is_none() {
+                on_event(VisionDescribeEvent::Described {
+                    work_item_id: item_id,
+                    input_idx: i_idx,
+                    description: cached_desc.clone(),
+                    source_hash: source_hash.clone(),
+                });
+            }
             continue;
         }
         if let Some(cached_failure) = failed_cache.get(&cache_key) {

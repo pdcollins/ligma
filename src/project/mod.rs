@@ -20,7 +20,9 @@ pub use character_dataset::*;
 pub use concat::*;
 pub use config::*;
 pub use lora_train::*;
-pub(crate) use paths::{FNV1A_64_OFFSET_BASIS, fnv1a_64_mix_field, fnv1a_64_update};
+pub(crate) use paths::{
+    FNV1A_64_OFFSET_BASIS, fnv1a_64_mix_field, fnv1a_64_update, validate_work_item_paths,
+};
 pub use paths::{
     allocate_retained_output_path, clear_outputs_on_disk, directory_size_bytes, import_asset_file,
     is_uuid_v4_str, list_relative_files_with_sizes, sanitize_export_filename,
@@ -31,7 +33,7 @@ pub use provenance::*;
 pub use section_tree::*;
 pub use work_item::*;
 
-use paths::{sanitize_name_for_output, validate_work_item_paths};
+use paths::sanitize_name_for_output;
 use provenance::recover_input_path_from_provenance;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
@@ -2065,6 +2067,27 @@ impl Project {
     pub fn save(&self, root: &Path) -> Result<(), ProjectError> {
         let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.save_unlocked(root)
+    }
+
+    /// Validates and atomically writes `project.json` inside `root` only if `generation` is
+    /// strictly newer than the last saved generation for `root`, preventing out-of-order
+    /// background save threads from clobbering newer edits with stale snapshots.
+    pub fn save_with_generation(&self, root: &Path, generation: u64) -> Result<(), ProjectError> {
+        static LAST_SAVED_GEN: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, u64>>> =
+            std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+        let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gens = LAST_SAVED_GEN.lock().unwrap_or_else(|e| e.into_inner());
+        if gens
+            .get(root)
+            .is_some_and(|&prev| generation != 0 && generation < prev)
+        {
+            return Ok(());
+        }
+        self.save_unlocked(root)?;
+        if generation != 0 {
+            gens.insert(root.to_path_buf(), generation);
+        }
+        Ok(())
     }
 
     /// Atomically loads `project.json` for a non-active background project, records a completed

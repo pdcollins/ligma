@@ -490,14 +490,11 @@ impl SectionTree {
         if &entry == anchor {
             return Ok(());
         }
-        let Some(parent_key) = self.parent_of_entry(anchor) else {
-            return Err("Drop target no longer exists.".to_owned());
-        };
-        let Some(anchor_idx) = self
-            .children
-            .get(&parent_key)
-            .and_then(|list| list.iter().position(|e| e == anchor))
-        else {
+        let Some((parent_key, anchor_idx)) = self.children.iter().find_map(|(pk, list)| {
+            list.iter()
+                .position(|e| e == anchor)
+                .map(|idx| (pk.clone(), idx))
+        }) else {
             return Err("Drop target no longer exists.".to_owned());
         };
         let desired_idx = if after { anchor_idx + 1 } else { anchor_idx };

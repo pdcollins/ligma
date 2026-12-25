@@ -439,10 +439,23 @@ pub fn plan_queued_items_with_history(
     }
 
     let mut steps = plan_execution_with_history(&virtual_items, output_history, &target_ids, true)?;
+    let restore_canonical_inputs = |inputs: &mut [WorkInput]| {
+        for inp in inputs.iter_mut() {
+            if let WorkInput::WorkItemOutput { work_item_id, .. } = inp
+                && let Some(canon_id) = source_by_step_id.get(work_item_id.as_str())
+            {
+                *work_item_id = canon_id.clone();
+            }
+        }
+    };
     for step in &mut steps {
         step.source_work_item_id = source_by_step_id.get(&step.item.id).cloned();
         step.variation_of = variation_by_step_id.get(&step.item.id).cloned();
         step.character_shot_id = character_shot_by_step_id.get(&step.item.id).cloned();
+        restore_canonical_inputs(&mut step.item.inputs);
+        if step.item.audio.enabled {
+            restore_canonical_inputs(&mut step.item.audio.inputs);
+        }
     }
     Ok(steps)
 }
@@ -1058,5 +1071,21 @@ mod tests {
         assert_eq!(steps[0].resolved_inputs.len(), 1);
         assert_eq!(steps[0].resolved_inputs[0].path, "outputs/base_r1.png");
         assert_eq!(steps[0].resolved_inputs[0].from_work_item, None);
+
+        // Chained queued steps in the same batch must preserve canonical `work_item_id`
+        // in `step.item.inputs` while keeping ephemeral step IDs in `resolved_inputs`,
+        // so `matches_prior_run` and `expansion_fingerprint` stay aligned.
+        let both_steps =
+            plan_queued_items_with_history(&[q_img, q_vid], &proj.output_history, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(both_steps.len(), 2);
+        assert!(matches!(
+            both_steps[1].item.inputs.first(),
+            Some(WorkInput::WorkItemOutput { work_item_id, .. }) if work_item_id == "img-1"
+        ));
+        assert_eq!(
+            both_steps[1].resolved_inputs[0].from_work_item.as_deref(),
+            Some(both_steps[0].item.id.as_str())
+        );
     }
 }

@@ -650,19 +650,22 @@ impl JobCoordinator {
 
     pub fn cleanup_remote_job(&self, job_id: &str) -> bool {
         let (lock, _) = &*self.inner;
-        let Ok(mut guard) = lock.lock() else {
-            return false;
-        };
-        if let Some(rec) = guard.records.get_mut(job_id) {
+        let dir_to_remove = {
+            let Ok(mut guard) = lock.lock() else {
+                return false;
+            };
+            let Some(rec) = guard.records.get_mut(job_id) else {
+                return false;
+            };
             if rec.summary.phase.is_active() {
                 return false;
             }
-            if let Some(dir) = rec.staging_dir.take() {
-                let _ = fs::remove_dir_all(dir);
-            }
-            return true;
+            rec.staging_dir.take()
+        };
+        if let Some(dir) = dir_to_remove {
+            let _ = fs::remove_dir_all(dir);
         }
-        false
+        true
     }
 
     fn worker_loop(

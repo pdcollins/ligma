@@ -281,9 +281,26 @@ pub fn resolve_worker_script() -> Result<PathBuf, String> {
 /// Drains a worker stderr byte stream, capturing LF (`\n`) and Windows CRLF (`\r\n`) lines into
 /// `buf` while treating standalone CR (`\r`, e.g. tqdm progress overwrites) as live status-only
 /// updates so crash logs on Windows are never lost.
+#[derive(Default)]
+struct StderrRing {
+    total: usize,
+    lines: Vec<String>,
+}
+
+impl StderrRing {
+    fn push(&mut self, line: String) {
+        self.total = self.total.saturating_add(1);
+        self.lines.push(line);
+        if self.lines.len() > 250 {
+            let drain = self.lines.len() - 250;
+            self.lines.drain(0..drain);
+        }
+    }
+}
+
 fn drain_worker_stderr(
     mut reader: impl std::io::Read,
-    buf: &Arc<Mutex<Vec<String>>>,
+    buf: &Arc<Mutex<StderrRing>>,
     status_tx: &std::sync::mpsc::Sender<String>,
 ) {
     let mut pending = Vec::<u8>::with_capacity(256);
@@ -301,10 +318,6 @@ fn drain_worker_stderr(
         }
         if is_newline && let Ok(mut guard) = buf.lock() {
             guard.push(trimmed.to_owned());
-            if guard.len() > 250 {
-                let drain = guard.len() - 250;
-                guard.drain(0..drain);
-            }
         }
     };
 
@@ -358,7 +371,7 @@ struct ManagedWorker {
     stdin: Option<ChildStdin>,
     stdout_rx: std::sync::mpsc::Receiver<String>,
     stderr_status_rx: std::sync::mpsc::Receiver<String>,
-    stderr_log: Arc<Mutex<Vec<String>>>,
+    stderr_log: Arc<Mutex<StderrRing>>,
     stderr_done: Arc<AtomicBool>,
 }
 
@@ -410,7 +423,7 @@ impl ManagedWorker {
             .take()
             .ok_or_else(|| "failed to open worker stdout pipe".to_owned())?;
 
-        let stderr_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_log = Arc::new(Mutex::new(StderrRing::default()));
         let stderr_done = Arc::new(AtomicBool::new(false));
         let (stderr_status_tx, stderr_status_rx) = std::sync::mpsc::channel::<String>();
         if let Some(stderr) = child.stderr.take() {
@@ -458,20 +471,21 @@ impl ManagedWorker {
     }
 
     fn stderr_mark(&self) -> usize {
-        self.stderr_log.lock().map(|g| g.len()).unwrap_or(0)
+        self.stderr_log.lock().map(|g| g.total).unwrap_or(0)
     }
 
     fn stderr_since(&self, mark: usize) -> String {
         let Ok(guard) = self.stderr_log.lock() else {
             return String::new();
         };
-        let start = mark.min(guard.len());
-        let slice = &guard[start..];
-        if slice.is_empty() {
-            let tail_start = guard.len().saturating_sub(40);
-            guard[tail_start..].join("\n")
+        let new_count = guard.total.saturating_sub(mark);
+        let take = new_count.min(guard.lines.len());
+        if take == 0 {
+            let tail_start = guard.lines.len().saturating_sub(40);
+            guard.lines[tail_start..].join("\n")
         } else {
-            slice.join("\n")
+            let start = guard.lines.len() - take;
+            guard.lines[start..].join("\n")
         }
     }
 
@@ -495,7 +509,22 @@ impl ManagedWorker {
     fn exit_code(&mut self) -> Option<i32> {
         let status = match self.child.try_wait() {
             Ok(Some(s)) => s,
-            Ok(None) => self.child.wait().ok()?,
+            Ok(None) => {
+                // Bound wait so a child that closed pipes without exiting never freezes the coordinator.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match self.child.try_wait() {
+                        Ok(Some(s)) => break s,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        _ => {
+                            let _ = self.child.kill();
+                            break self.child.wait().ok()?;
+                        }
+                    }
+                }
+            }
             Err(_) => return None,
         };
         if let Some(code) = status.code() {
@@ -782,7 +811,7 @@ pub fn run_queue_blocking_with_control<F>(
         Ok(s) => s,
         Err(msg) => {
             for step in &working_steps {
-                if failed_ids.contains(&step.item.id) {
+                if failed_ids.contains(&step.item.id) || cancelled_ids.contains(&step.item.id) {
                     continue;
                 }
                 failed += 1;
@@ -1039,7 +1068,8 @@ pub fn run_queue_blocking_with_control<F>(
                     });
                     // No point retrying the exact same broken binary on every remaining step.
                     for rem in &working_steps[idx + 1..] {
-                        if failed_ids.contains(&rem.item.id) {
+                        if failed_ids.contains(&rem.item.id) || cancelled_ids.contains(&rem.item.id)
+                        {
                             continue;
                         }
                         failed += 1;
@@ -1136,7 +1166,7 @@ pub fn run_queue_blocking_with_control<F>(
 
         let mut cancel_sent_at: Option<Instant> = None;
         let mut worker_crashed = false;
-        let mut last_stderr_emit = Instant::now() - Duration::from_secs(1);
+        let mut last_stderr_emit: Option<Instant> = None;
         let mut last_stderr_msg = String::new();
         let mut last_ram_check = Instant::now();
         let mut low_ram_streak: u32 = 0;
@@ -1150,10 +1180,10 @@ pub fn run_queue_blocking_with_control<F>(
             }
             if let Some(msg) = latest_stderr
                 && msg != last_stderr_msg
-                && last_stderr_emit.elapsed() >= Duration::from_millis(250)
+                && last_stderr_emit.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250))
             {
                 last_stderr_msg = msg.clone();
-                last_stderr_emit = Instant::now();
+                last_stderr_emit = Some(Instant::now());
                 on_event(QueueRunEvent::ItemStatus {
                     work_item_id: item_id.clone(),
                     message: msg,
@@ -1810,7 +1840,7 @@ mod tests {
     #[test]
     fn drain_worker_stderr_captures_windows_crlf_and_handles_tqdm_cr() {
         let input = b"Loading pipeline components...:  50%|#####     | 2/4 [00:01<00:01]\rLoading pipeline components...: 100%|##########| 4/4 [00:02<00:00]\r\nSimulated fatal worker crash on `crash`\r\n";
-        let buf = Arc::new(Mutex::new(Vec::<String>::new()));
+        let buf = Arc::new(Mutex::new(StderrRing::default()));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
 
         drain_worker_stderr(std::io::Cursor::new(&input[..]), &buf, &tx);
@@ -1823,7 +1853,7 @@ mod tests {
                 "Loading pipeline components: 100% (4/4)".to_owned(),
             ]
         );
-        let lines = buf.lock().unwrap().clone();
+        let lines = buf.lock().unwrap().lines.clone();
         assert_eq!(lines.len(), 2);
         assert!(lines[1].contains("Simulated fatal worker crash"));
     }

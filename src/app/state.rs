@@ -844,6 +844,9 @@ pub(crate) struct ActiveRemoteJob {
     pub(crate) server_job_id: Option<String>,
     /// Project directory this remote job belongs to (for project-switch dedup, state restore, and GC).
     pub(crate) project_root: PathBuf,
+    /// Target LAN server `(host, port, auth_token)` this job was submitted to, so cancellations
+    /// still reach the right server even after switching to another project.
+    pub(crate) server_conn: Option<(String, u16, Option<String>)>,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) step_ids: BTreeSet<String>,
     pub(crate) completed_step_ids: BTreeSet<String>,

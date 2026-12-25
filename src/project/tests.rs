@@ -942,13 +942,31 @@ fn section_tree_rejects_missing_anchor_and_disambiguates_moved_folders() {
 
     // Relative move against a nonexistent anchor returns an error.
     let res = tree.move_entry_relative(
-        OrganizedEntry::Folder { id: a },
+        OrganizedEntry::Folder { id: a.clone() },
         &OrganizedEntry::Folder {
             id: "missing-anchor".to_owned(),
         },
         true,
     );
     assert!(res.is_err());
+
+    // Relative move against a root-level anchor must succeed (regression for root-key None bug).
+    tree.move_entry_relative(
+        OrganizedEntry::Folder { id: a.clone() },
+        &OrganizedEntry::Folder { id: b.clone() },
+        true,
+    )
+    .unwrap();
+    let root_entries = tree.children.get("").unwrap();
+    let pos_b = root_entries
+        .iter()
+        .position(|e| e == &OrganizedEntry::Folder { id: b.clone() })
+        .unwrap();
+    let pos_a = root_entries
+        .iter()
+        .position(|e| e == &OrganizedEntry::Folder { id: a.clone() })
+        .unwrap();
+    assert_eq!(pos_a, pos_b + 1);
 
     // Validate rejects slashes in folder names.
     tree.folders[0].name = "bad/name".to_owned();
