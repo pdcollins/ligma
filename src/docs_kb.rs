@@ -150,7 +150,7 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
         id: "loras",
         category: "Models",
         title: "LoRA Adapters, Built-In LoRA Training & Troubleshooting",
-        summary: "Training custom LoRAs directly in ligma (+ LoRA for FLUX.2-klein), downloading/stacking HF LoRAs, and fixing black images or compatibility issues.",
+        summary: "Training custom LoRAs directly in ligma (+ LoRA for FLUX.2-klein, FLUX.1, Z-Image, Qwen-Image, and SDXL), downloading/stacking HF LoRAs, and fixing black images or compatibility issues.",
         sections: &[
             KbSection {
                 heading: "Built-In LoRA Training (`+ LoRA` Work Item)",
@@ -218,16 +218,17 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
 2. **Stage 2 · Diverse LoRA Dataset**: Expands into a balanced 12-, 20-, or 32-shot matrix across framing scales, camera angles, expressions, lighting moods, environments, and varied wardrobes. Multi-reference models (`FLUX.2-klein-9b-kv`, `Qwen-Image-Edit-2511`, `FLUX.2-dev`, `Ideogram 4.6`) receive `[Hero, Promoted Anchors...]` together; single-reference editors (`FLUX.1-Kontext-dev`) automatically match each shot to its closest-angle anchor.",
             },
             KbSection {
-                heading: "Anti-Bleed Prompting, Best-of-K & Identity Verification",
+                heading: "Anti-Bleed Prompting, Theme Tailoring, Best-of-K & Identity Verification",
                 body: "• **Analyze Hero (Vision LLM)**: Optional 1-click Vision pass separating *Immutable Identity Traits* (face geometry, hair, build) from *Removable Hero Traits* (hero shirt, original backdrop) so Stage 2 prompts explicitly change removable elements.\n\
-• **Keep Signature Outfit**: Leave **OFF** for photorealistic LoRAs so outfits vary and don't bake into the trigger word; turn **ON** for costumed or fictional characters.\n\
-• **Best-of-K & Automated Scoring**: Set `Candidates / Shot (K)` to `2–4` to sample multiple seeds per shot. When a batch finishes (or when you click **Score Consistency**), ligma runs fast CPU **OpenCV YuNet + SFace ONNX** (~30 ms/image, zero GPU contention) to compute face cosine similarity, detected head yaw (`Front` / `3/4` / `Profile`), face pixel size, sharpness, and perceptual dHash deduplication, automatically selecting the strongest candidate per shot with angle-adjusted thresholds (`-0.10` for profiles). For stylized, anime, or non-human characters, `Auto` falls back seamlessly to the local **Vision LLM** visual judge when configured.",
+• **Scene Theme & Tailor Shots (Local LLM)**: Enter any custom genre or world (e.g. `1920s noir detective`, `cyberpunk courier`) and click **Tailor Shots (LLM)** to rewrite Stage 2 scenes, lighting, and outfits while strictly preserving framing scales and camera yaw balance.\n\
+• **Keep Signature Outfit & IP-Adapter FaceID**: Leave **Keep Signature Outfit** **OFF** for photorealistic LoRAs so outfits vary; turn **ON** for costumed characters. When using `SDXL` or non-Kontext `FLUX.1-dev`, enable the built-in **IP-Adapter FaceID** toggle (`scale 0.55–0.75`) so poses stay free while identity locks.\n\
+• **Best-of-K, Automated Scoring & Small-Face Polish**: Set `Candidates / Shot (K)` to `2–4` to sample multiple seeds per shot. When a batch finishes (or when you click **Score Consistency**), ligma runs fast CPU **OpenCV YuNet + SFace ONNX** (~30 ms/image) — or optional 512-D **InsightFace ArcFace ONNX** (`w600k_r50.onnx` via `onnxruntime`) — to compute face similarity, head yaw (`Front` / `3/4` / `Profile`), face resolution, sharpness, and perceptual dHash deduplication, falling back seamlessly to **Vision LLM** for stylized/anime/non-human characters. Click **Polish Small Faces** to restore soft (<140 px) faces on full-body shots via CodeFormer/GFPGAN before training.",
             },
             KbSection {
                 heading: "1-Click Handoff to + LoRA & Long-Term Reuse",
                 body: "1. Start from any generated Output or imported Asset via right-click → **Build Character Dataset...** (or click **+ Character** in Work Items).\n\
-2. Review the **Dataset Coverage & Consistency** meter (aim for 12–25 kept images spanning Front, 3/4, Profile, and Full-Body) and **Re-roll** any weak shot in 1 click.\n\
-3. Click **Create / Update LoRA Trainer ->** to build a linked `+ LoRA` (`Character` preset) item pre-loaded with Hero + approved shots, anti-bleed training captions (`<trigger> <class>` describing pose/outfit/lighting while omitting immutable facial traits), and your cached `FLUX.2-klein-base` checkpoint.\n\
+2. Review the **WORKFLOW & COVERAGE** card (aim for 12–25 kept images spanning Front, 3/4, Profile, and Full-Body) and **Re-roll** any weak shot in 1 click.\n\
+3. Click **Create / Update LoRA Trainer ->** to build a linked `+ LoRA` (`Character` preset) item pre-loaded with Hero + approved shots, anti-bleed training captions, and your matching cached trainable base checkpoint (**FLUX.2-klein**, **FLUX.1**, **Z-Image**, **Qwen-Image**, or **SDXL**).\n\
 4. Once trained, right-click the `.safetensors` output → **Use LoRA in New Image...** to reuse your character reliably across any future scene. (You can also select multiple images or a folder in Outputs/Assets and right-click → **Train LoRA from Selected...**.)",
             },
         ],
