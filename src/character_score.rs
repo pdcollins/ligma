@@ -1,0 +1,331 @@
+//! Background CPU runner for Character Consistency scoring (`worker/character/cli.py`),
+//! optional Vision LLM consistency judging, and 2x2 turnaround sheet auto-splitting.
+//! Always invoke these blocking helpers off the Rune UI thread (`rune::task::spawn`).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use serde::{Deserialize, Serialize};
+
+use crate::project::{CharacterScoringEngine, VisionLlmConfig};
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CharacterScoreEntry {
+    pub output_id: String,
+    #[serde(default)]
+    pub identity_score: Option<f32>,
+    #[serde(default)]
+    pub face_detected: bool,
+    #[serde(default)]
+    pub face_px: u32,
+    #[serde(default)]
+    pub sharpness: f32,
+    #[serde(default)]
+    pub yaw_bucket: Option<String>,
+    #[serde(default)]
+    pub duplicate_of: Option<String>,
+    #[serde(default)]
+    pub vision_score: Option<f32>,
+    #[serde(default)]
+    pub vision_note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CharacterScoreReport {
+    pub engine: String,
+    pub hero_faces_detected: usize,
+    pub warnings: Vec<String>,
+    pub results: Vec<CharacterScoreEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TurnaroundSplitPanel {
+    pub shot_id: String,
+    pub rel_path: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Deserialize)]
+struct CliScoreRaw {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    hero_faces_detected: usize,
+    #[serde(default)]
+    warnings: Vec<String>,
+    #[serde(default)]
+    results: Vec<CharacterScoreEntry>,
+}
+
+#[derive(Deserialize)]
+struct CliSplitRaw {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    panels: Vec<TurnaroundSplitPanel>,
+}
+
+#[derive(Serialize)]
+struct CliScoreCand<'a> {
+    output_id: &'a str,
+    rel_path: &'a str,
+}
+
+fn resolve_character_cli_script() -> Result<PathBuf, String> {
+    let main_py = crate::worker::resolve_worker_script()?;
+    let cli = main_py
+        .parent()
+        .ok_or_else(|| "invalid worker script directory".to_owned())?
+        .join("character")
+        .join("cli.py");
+    if cli.is_file() {
+        Ok(cli)
+    } else {
+        Err(format!("could not locate {}", cli.display()))
+    }
+}
+
+fn invoke_character_cli_json(
+    python_bin: &str,
+    hf_hub_dir: Option<&Path>,
+    hf_token: Option<&str>,
+    payload: &serde_json::Value,
+) -> Result<String, String> {
+    let cli_script = resolve_character_cli_script()?;
+    let mut cmd = Command::new(python_bin);
+    cmd.arg("-u")
+        .arg(&cli_script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(hub) = hf_hub_dir
+        && let Some(hf_home) = hub.parent()
+    {
+        cmd.env("HF_HOME", hf_home);
+    }
+    if let Some(tok) = hf_token.filter(|s| !s.trim().is_empty()) {
+        cmd.env("HF_TOKEN", tok);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning `{python_bin}` for character CLI: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let req_bytes = serde_json::to_vec(payload)
+            .map_err(|e| format!("failed serializing character CLI request: {e}"))?;
+        let _ = stdin.write_all(&req_bytes);
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting on character CLI: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("character CLI exited with status {}", out.status)
+        } else {
+            format!("character CLI failed: {stderr}")
+        });
+    }
+    Ok(stdout)
+}
+
+/// Runs fast CPU OpenCV YuNet + SFace scoring (and optional Vision LLM fallback/override).
+#[allow(clippy::too_many_arguments)]
+pub fn run_character_score_blocking(
+    python_bin: &str,
+    project_root: &Path,
+    hero_rel_paths: &[String],
+    candidates: &[(String, String)],
+    engine: CharacterScoringEngine,
+    vision_cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    offline: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<CharacterScoreReport, String> {
+    if candidates.is_empty() {
+        return Ok(CharacterScoreReport {
+            engine: "none".to_owned(),
+            ..CharacterScoreReport::default()
+        });
+    }
+
+    let mut report = CharacterScoreReport::default();
+
+    // 1. Run CPU OpenCV YuNet + SFace + dHash pass unless user forced VisionLlm-only.
+    if engine != CharacterScoringEngine::VisionLlm {
+        let cand_objs: Vec<CliScoreCand<'_>> = candidates
+            .iter()
+            .map(|(oid, rel)| CliScoreCand {
+                output_id: oid.as_str(),
+                rel_path: rel.as_str(),
+            })
+            .collect();
+        let req = serde_json::json!({
+            "op": "score",
+            "project_root": project_root.to_string_lossy(),
+            "hero_paths": hero_rel_paths,
+            "candidates": cand_objs,
+            "offline": offline,
+        });
+        match invoke_character_cli_json(python_bin, Some(hf_hub_dir), hf_token, &req) {
+            Ok(stdout) => {
+                let parsed: CliScoreRaw = serde_json::from_str(&stdout)
+                    .map_err(|e| format!("invalid JSON from character scorer: {e}"))?;
+                if !parsed.ok {
+                    let msg = parsed
+                        .error
+                        .or_else(|| parsed.warnings.first().cloned())
+                        .unwrap_or_else(|| "character scoring failed".to_owned());
+                    if engine == CharacterScoringEngine::FaceEmbedding {
+                        return Err(msg);
+                    }
+                    report.warnings.push(msg);
+                } else {
+                    report.engine = parsed.engine;
+                    report.hero_faces_detected = parsed.hero_faces_detected;
+                    report.warnings.extend(parsed.warnings);
+                    report.results = parsed.results;
+                }
+            }
+            Err(err) => {
+                if engine == CharacterScoringEngine::FaceEmbedding {
+                    return Err(err);
+                }
+                report.warnings.push(err);
+            }
+        }
+    }
+
+    // Ensure every candidate has an entry before optional Vision LLM pass.
+    if report.results.is_empty() {
+        report.results = candidates
+            .iter()
+            .map(|(oid, _)| CharacterScoreEntry {
+                output_id: oid.clone(),
+                identity_score: None,
+                face_detected: false,
+                face_px: 0,
+                sharpness: 0.0,
+                yaw_bucket: None,
+                duplicate_of: None,
+                vision_score: None,
+                vision_note: None,
+            })
+            .collect();
+    }
+
+    // 2. Optional Vision LLM visual consistency judge when explicitly requested OR in Auto mode
+    // when Vision LLM is configured and candidates had no face embedding match.
+    let vision_ready = vision_cfg.enabled && !vision_cfg.model_id.trim().is_empty();
+    let needs_vision = match engine {
+        CharacterScoringEngine::VisionLlm => true,
+        CharacterScoringEngine::FaceEmbedding => false,
+        CharacterScoringEngine::Auto => {
+            vision_ready
+                && (report.hero_faces_detected == 0
+                    || report.results.iter().any(|r| r.identity_score.is_none()))
+        }
+    };
+
+    if needs_vision && let Some(first_hero) = hero_rel_paths.first() {
+        if !vision_ready {
+            if engine == CharacterScoringEngine::VisionLlm {
+                return Err(
+                    "Vision LLM scoring selected, but Vision LLM is not enabled in System Config."
+                        .to_owned(),
+                );
+            }
+        } else {
+            let rel_map: std::collections::HashMap<&str, &str> = candidates
+                .iter()
+                .map(|(oid, rel)| (oid.as_str(), rel.as_str()))
+                .collect();
+            let targets: Vec<(String, PathBuf)> = report
+                .results
+                .iter()
+                .filter(|r| {
+                    engine == CharacterScoringEngine::VisionLlm || r.identity_score.is_none()
+                })
+                .filter_map(|r| {
+                    let rel = rel_map.get(r.output_id.as_str())?;
+                    Some((r.output_id.clone(), project_root.join(rel)))
+                })
+                .collect();
+            if !targets.is_empty() {
+                match crate::prompt_expand::judge_character_consistency_batch(
+                    vision_cfg,
+                    hf_hub_dir,
+                    hf_token,
+                    &project_root.join(first_hero),
+                    &targets,
+                    cancel,
+                ) {
+                    Ok(judgments) => {
+                        if report.engine.is_empty() || report.engine == "dhash_only" {
+                            report.engine = "vision_llm".to_owned();
+                        } else if !judgments.is_empty() {
+                            report.engine = format!("{}+vision_llm", report.engine);
+                        }
+                        for j in judgments {
+                            if let Some(slot) = report
+                                .results
+                                .iter_mut()
+                                .find(|r| r.output_id == j.output_id)
+                            {
+                                slot.vision_score = Some(j.score);
+                                if !j.note.is_empty() {
+                                    slot.vision_note = Some(j.note);
+                                }
+                            }
+                        }
+                    }
+                    Err(failure) => {
+                        if engine == CharacterScoringEngine::VisionLlm {
+                            return Err(failure.summary);
+                        }
+                        report.warnings.push(failure.summary);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Splits a Stage 1 2x2 turnaround grid PNG into 4 individual aligned anchor PNGs.
+pub fn run_split_turnaround_blocking(
+    python_bin: &str,
+    project_root: &Path,
+    sheet_rel_path: &str,
+    out_dir_rel: &str,
+    stem_prefix: &str,
+) -> Result<Vec<TurnaroundSplitPanel>, String> {
+    let req = serde_json::json!({
+        "op": "split_2x2",
+        "project_root": project_root.to_string_lossy(),
+        "sheet_rel_path": sheet_rel_path,
+        "out_dir_rel": out_dir_rel,
+        "stem_prefix": stem_prefix,
+    });
+    let stdout = invoke_character_cli_json(python_bin, None, None, &req)?;
+    let parsed: CliSplitRaw = serde_json::from_str(&stdout)
+        .map_err(|e| format!("invalid JSON from turnaround splitter: {e}"))?;
+    if !parsed.ok {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| "turnaround sheet splitting failed".to_owned()));
+    }
+    Ok(parsed.panels)
+}

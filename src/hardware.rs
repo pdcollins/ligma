@@ -2590,6 +2590,7 @@ mod tests {
             skip_unchanged_backup: None,
             variation_of: None,
             source_work_item_id: None,
+            character_shot_id: None,
         };
         assert!(evaluate_queue_compatibility(&hw, &sys, &[step_ok]).is_empty());
 
@@ -2610,6 +2611,7 @@ mod tests {
                 skip_unchanged_backup: None,
                 variation_of: None,
                 source_work_item_id: None,
+                character_shot_id: None,
             }],
         );
         assert!(
@@ -2655,6 +2657,7 @@ mod tests {
                 skip_unchanged_backup: None,
                 variation_of: None,
                 source_work_item_id: None,
+                character_shot_id: None,
             }],
         );
         assert!(warnings.iter().any(|w| w.scope.contains("Audio")));
@@ -2684,6 +2687,7 @@ mod tests {
                 skip_unchanged_backup: None,
                 variation_of: None,
                 source_work_item_id: None,
+                character_shot_id: None,
             }],
         );
         assert!(warnings.iter().any(|w| w.title.contains("8n+1")));
@@ -2743,6 +2747,7 @@ mod tests {
                 skip_unchanged_backup: None,
                 variation_of: None,
                 source_work_item_id: None,
+                character_shot_id: None,
             }],
         );
         assert!(
@@ -2780,6 +2785,7 @@ mod tests {
                 skip_unchanged_backup: None,
                 variation_of: None,
                 source_work_item_id: None,
+                character_shot_id: None,
             }],
         );
         assert!(
@@ -2803,6 +2809,7 @@ mod tests {
                 skip_unchanged_backup: None,
                 variation_of: None,
                 source_work_item_id: None,
+                character_shot_id: None,
             }],
         );
         assert!(
@@ -2848,6 +2855,7 @@ mod tests {
                 skip_unchanged_backup: None,
                 variation_of: None,
                 source_work_item_id: None,
+                character_shot_id: None,
             }],
         );
         assert!(
@@ -2913,6 +2921,7 @@ mod tests {
                 skip_unchanged_backup: None,
                 variation_of: None,
                 source_work_item_id: None,
+                character_shot_id: None,
             }],
         );
         assert!(cuda_warnings.iter().any(|w| {

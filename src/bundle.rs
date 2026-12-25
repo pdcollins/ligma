@@ -626,6 +626,9 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
         if step.item.kind == crate::project::WorkItemKind::LoraTrain {
             step.item.tuning.lora_train.sanitize();
         }
+        if step.item.kind == crate::project::WorkItemKind::CharacterDataset {
+            step.item.tuning.character_dataset.sanitize();
+        }
         for lora in &step.item.tuning.loras {
             let repo = lora.repo_id.trim();
             if !repo.is_empty() {

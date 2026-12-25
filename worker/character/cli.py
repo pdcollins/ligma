@@ -1,0 +1,86 @@
+"""Lightweight standalone JSON-over-stdio CLI for Character Consistency scoring and 2x2 splitting.
+
+Invoked off the Rune UI thread by Rust (`src/character_score.rs`) so CPU-only identity scoring
+never blocks or unloads an active GPU diffusion worker pipeline.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+# Ensure repo root is importable when invoked as `python -m worker.character.cli`
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from worker.character.identity import score_candidates
+from worker.character.sheet_split import split_turnaround_2x2
+from worker.postprocess.models import resolve_safe_project_file
+
+
+def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
+    op = str(req.get("op") or "").strip().lower()
+    project_root = Path(str(req.get("project_root") or "")).resolve()
+    if not project_root.is_dir():
+        return {"ok": False, "error": f"Project root does not exist: {project_root}"}
+
+    if op == "score":
+        hero_rels = list(req.get("hero_paths") or [])
+        hero_paths = [resolve_safe_project_file(project_root, str(r)) for r in hero_rels if str(r).strip()]
+        raw_cands = list(req.get("candidates") or [])
+        cands: list[dict[str, Any]] = []
+        for entry in raw_cands:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("rel_path") or "").strip()
+            if not rel:
+                continue
+            abs_p = resolve_safe_project_file(project_root, rel)
+            cands.append({"output_id": str(entry.get("output_id") or ""), "abs_path": str(abs_p)})
+        return score_candidates(
+            hero_paths=hero_paths,
+            candidates=cands,
+            offline=bool(req.get("offline", False)),
+            dup_hamming_threshold=int(req.get("dup_hamming_threshold", 6)),
+        )
+
+    if op == "split_2x2":
+        sheet_rel = str(req.get("sheet_rel_path") or "").strip()
+        out_dir_rel = str(req.get("out_dir_rel") or "outputs").strip()
+        stem_prefix = str(req.get("stem_prefix") or "turnaround").strip()
+        sheet_abs = resolve_safe_project_file(project_root, sheet_rel)
+        out_dir_abs = resolve_safe_project_file(project_root, out_dir_rel)
+        panels = split_turnaround_2x2(sheet_abs, out_dir_abs, stem_prefix)
+        out_panels = []
+        for p in panels:
+            rel = str(Path(p["path"]).resolve().relative_to(project_root)).replace("\\", "/")
+            out_panels.append(
+                {
+                    "shot_id": p["shot_id"],
+                    "rel_path": rel,
+                    "width": p["width"],
+                    "height": p["height"],
+                }
+            )
+        return {"ok": True, "panels": out_panels}
+
+    return {"ok": False, "error": f"Unknown character CLI op: `{op}`"}
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.read()
+        req = json.loads(raw) if raw.strip() else {}
+        resp = _handle_request(req)
+    except Exception as exc:
+        resp = {"ok": False, "error": str(exc)}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

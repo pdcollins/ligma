@@ -937,6 +937,7 @@ pub fn default_chain_role(downstream: &WorkItem) -> InputRole {
         }
         WorkItemKind::VideoConcat => InputRole::VideoClip,
         WorkItemKind::LoraTrain => InputRole::TrainingSample,
+        WorkItemKind::CharacterDataset => InputRole::Reference,
     }
 }
 

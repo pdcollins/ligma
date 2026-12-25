@@ -780,9 +780,15 @@ def resolve_prompt_text(project_root: Path, item: dict[str, Any]) -> str:
 
 def inputs_by_role(project_root: Path, resolved_inputs: list[dict[str, Any]], role: str) -> list[Path]:
     paths: list[Path] = []
+    anchors: list[Path] = []
     for entry in resolved_inputs:
-        if entry.get("role") == role:
+        entry_role = entry.get("role")
+        if entry_role == role:
             paths.append(project_root / str(entry["path"]))
+        elif role == "reference" and entry_role == "anchor":
+            anchors.append(project_root / str(entry["path"]))
+    if anchors:
+        paths.extend(anchors)
     return paths
 
 

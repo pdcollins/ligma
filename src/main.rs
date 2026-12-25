@@ -8,6 +8,7 @@
 
 mod app;
 mod bundle;
+mod character_score;
 mod config;
 mod coordinator;
 mod deps;

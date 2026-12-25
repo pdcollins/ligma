@@ -49,6 +49,9 @@ CURATED_WEIGHT_MIRRORS: dict[str, list[tuple[str, str]]] = {
     "yunet": [
         ("opencv/face_detection_yunet", "face_detection_yunet_2023mar.onnx"),
     ],
+    "sface": [
+        ("opencv/face_recognition_sface", "face_recognition_sface_2021dec.onnx"),
+    ],
     # RIFE v4.x optical flow weights
     "rife_425": [
         ("anon0077/RIFE-Models", "RIFE_v4.25.zip"),

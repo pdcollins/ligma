@@ -9,10 +9,12 @@ pub mod vision;
 pub use server::{
     expand_batch_prompts, expand_single_audio_prompt, expand_single_work_item_prompt,
 };
-pub(crate) use vision::{decode_base64, encode_base64};
 pub use vision::{
-    describe_batch_references, describe_single_lora_training_image, describe_single_reference_image,
+    CharacterHeroAnalysis, analyze_character_hero_image, describe_batch_references,
+    describe_single_lora_training_image, describe_single_reference_image,
+    judge_character_consistency_batch,
 };
+pub(crate) use vision::{decode_base64, encode_base64};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpandedPromptResult {

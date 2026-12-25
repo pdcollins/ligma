@@ -2,6 +2,7 @@
 //! Separates project-level hardware/offload `SystemConfig` from per-`WorkItem` creative
 //! prompts, inputs (including output-to-input chaining), models, and tuning parameters.
 
+mod character_dataset;
 mod concat;
 mod config;
 mod lora_train;
@@ -14,6 +15,7 @@ mod work_item;
 #[cfg(test)]
 mod tests;
 
+pub use character_dataset::*;
 pub use concat::*;
 pub use config::*;
 pub use lora_train::*;
@@ -1254,6 +1256,7 @@ impl Project {
             variation_of: None,
             variation_batch_id: None,
             variation_index: None,
+            character_shot_id: None,
         };
         self.queued_items.push(entry.clone());
         Some(entry)
@@ -1280,7 +1283,7 @@ impl Project {
             .clone();
         if matches!(
             source.kind,
-            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain
+            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain | WorkItemKind::CharacterDataset
         ) {
             return None;
         }
@@ -1326,11 +1329,268 @@ impl Project {
                 variation_of: Some(source.id.clone()),
                 variation_batch_id: Some(batch_id.clone()),
                 variation_index: Some((idx + 1, total)),
+                character_shot_id: None,
             };
             self.queued_items.push(entry.clone());
             added.push(entry);
         }
         Some(added)
+    }
+
+    /// Expands a `WorkItemKind::CharacterDataset` work item's requested stage/shot subset into
+    /// standard immutable `ImageGenerate` `QueuedWorkItem` snapshots so every shot runs through
+    /// existing image adapters (CUDA/ROCm/MPS/MLX + LAN offload + PipelineManager reuse).
+    pub fn enqueue_character_shots_with_active(
+        &mut self,
+        char_work_item_id: &str,
+        mode: &CharacterRunMode,
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+    ) -> Result<Vec<QueuedWorkItem>, String> {
+        let Some(source) = self
+            .work_items
+            .iter()
+            .find(|w| w.id == char_work_item_id)
+            .cloned()
+        else {
+            return Err("Selected character work item no longer exists.".to_owned());
+        };
+        if source.kind != WorkItemKind::CharacterDataset {
+            return Err("Work item is not a Character Dataset item.".to_owned());
+        }
+        if source.model_id.trim().is_empty() {
+            return Err("Select a reference-capable image model before running shots.".to_owned());
+        }
+        let hero_inputs: Vec<WorkInput> = source
+            .inputs
+            .iter()
+            .filter(|inp| matches!(inp.role(), InputRole::Reference | InputRole::Anchor))
+            .cloned()
+            .collect();
+        if hero_inputs.is_empty() {
+            return Err(
+                "Attach a Hero character reference image before generating shots.".to_owned(),
+            );
+        }
+
+        let cfg = &source.tuning.character_dataset;
+        let promoted_anchors = cfg.promoted_anchor_outputs();
+        let ref_support =
+            crate::models::character_reference_support(source.adapter, &source.model_id);
+        let (upstream_snapshots, linked_queue_deps) =
+            self.collect_upstream_snapshots_for_enqueue(&source, active_snapshots);
+        let batch_id = new_uuid_v4();
+        let clean_char_name = if cfg.character_name.trim().is_empty() {
+            strip_auto_name_suffixes(&source.name).to_owned()
+        } else {
+            cfg.character_name.trim().to_owned()
+        };
+
+        // Special path: Stage 1 2x2 turnaround grid auto-split mode.
+        if *mode == CharacterRunMode::Stage1Anchors && cfg.use_turnaround_grid_stage1 {
+            let mut grid_item = source.clone();
+            grid_item.kind = WorkItemKind::ImageGenerate;
+            grid_item.name = format!("{clean_char_name} — Turnaround 2x2");
+            grid_item.prompt = cfg.compose_turnaround_grid_prompt(source.adapter, &source.model_id);
+            grid_item.expand_prompt = false;
+            grid_item.tuning.width = crate::models::snap_dimension_to_grid(source.adapter, 1536);
+            grid_item.tuning.height = crate::models::snap_dimension_to_grid(source.adapter, 1536);
+            grid_item.tuning.num_images_per_prompt = 1;
+            grid_item.inputs = hero_inputs
+                .iter()
+                .take(1)
+                .map(|inp| inp.with_role(InputRole::Reference))
+                .collect();
+            grid_item.output_path = format!(
+                "{}/{}.png",
+                self.output_dir.trim_end_matches('/'),
+                new_uuid_v4()
+            );
+            let entry = QueuedWorkItem {
+                id: new_uuid_v4(),
+                source_work_item_id: source.id.clone(),
+                item: grid_item,
+                upstream_snapshots,
+                linked_queue_deps,
+                variation_of: Some(source.id.clone()),
+                variation_batch_id: Some(batch_id),
+                variation_index: Some((1, 1)),
+                character_shot_id: Some("__turnaround_grid__".to_owned()),
+            };
+            self.queued_items.push(entry.clone());
+            return Ok(vec![entry]);
+        }
+
+        // Collect target shots.
+        let mut target_shots: Vec<CharacterShotSpec> = match mode {
+            CharacterRunMode::Stage1Anchors => cfg
+                .shots
+                .iter()
+                .filter(|s| s.stage == CharacterStage::Stage1Anchor && s.enabled)
+                .cloned()
+                .collect(),
+            CharacterRunMode::Stage2Dataset => cfg
+                .shots
+                .iter()
+                .filter(|s| s.stage == CharacterStage::Stage2Dataset && s.enabled)
+                .cloned()
+                .collect(),
+            CharacterRunMode::AllEnabled => {
+                cfg.shots.iter().filter(|s| s.enabled).cloned().collect()
+            }
+            CharacterRunMode::SingleShot { shot_id, .. } => cfg
+                .shots
+                .iter()
+                .filter(|s| &s.id == shot_id)
+                .cloned()
+                .collect(),
+        };
+        if target_shots.is_empty() {
+            return Err("No enabled shots match the selected stage.".to_owned());
+        }
+
+        let k_per_shot = match mode {
+            CharacterRunMode::SingleShot { .. } => 1usize,
+            CharacterRunMode::Stage1Anchors => 1usize,
+            _ => cfg.candidates_per_shot.clamp(1, 4) as usize,
+        };
+        let reroll = matches!(
+            mode,
+            CharacterRunMode::SingleShot {
+                reroll_seed: true,
+                ..
+            }
+        );
+
+        let total_jobs = target_shots.len() * k_per_shot;
+        let mut added = Vec::with_capacity(total_jobs);
+        let mut job_idx = 0usize;
+
+        for shot in &mut target_shots {
+            // Determine reference inputs for this shot:
+            // - Stage 1 always anchors strictly on the primary Hero reference(s).
+            // - Stage 2 multi-ref models get [Hero, Promoted Anchors...] (up to 4 total).
+            // - Stage 2 single-ref models pick the closest-angle promoted anchor if matching
+            //   yaw exists, otherwise the primary Hero reference.
+            let mut shot_inputs: Vec<WorkInput> = Vec::new();
+            if shot.stage == CharacterStage::Stage2Dataset && !promoted_anchors.is_empty() {
+                if ref_support == crate::models::ReferenceSupport::MultiRef {
+                    for inp in hero_inputs.iter().take(2) {
+                        shot_inputs.push(inp.with_role(InputRole::Reference));
+                    }
+                    for (anchor_out_id, _, _, _) in promoted_anchors.iter().take(3) {
+                        if shot_inputs.len() >= 4 {
+                            break;
+                        }
+                        if self.output_record_by_id(anchor_out_id).is_some() {
+                            shot_inputs.push(WorkInput::OutputRef {
+                                output_id: anchor_out_id.clone(),
+                                role: InputRole::Reference,
+                            });
+                        }
+                    }
+                } else {
+                    // Single-ref model (e.g. FLUX.1-Kontext): route to matching-angle/scale anchor if available.
+                    let matched_anchor = promoted_anchors.iter().find(|(oid, _, yaw, cat)| {
+                        self.output_record_by_id(oid).is_some()
+                            && ((shot.expected_yaw.starts_with("profile")
+                                && yaw.starts_with("profile"))
+                                || (shot.category == CharacterShotCategory::FullBody
+                                    && *cat == CharacterShotCategory::FullBody)
+                                || yaw == &shot.expected_yaw)
+                    });
+                    if let Some((oid, _, _, _)) = matched_anchor {
+                        shot_inputs.push(WorkInput::OutputRef {
+                            output_id: oid.clone(),
+                            role: InputRole::Reference,
+                        });
+                    } else if let Some(first_hero) = hero_inputs.first() {
+                        shot_inputs.push(first_hero.with_role(InputRole::Reference));
+                    }
+                }
+            } else {
+                for inp in hero_inputs.iter().take(2) {
+                    shot_inputs.push(inp.with_role(InputRole::Reference));
+                }
+            }
+
+            // Preserve any chained LoRA inputs attached to the Character item (supports Round-2 Bootstrap LoRA!).
+            for inp in &source.inputs {
+                if inp.role() == InputRole::Lora {
+                    shot_inputs.push(inp.clone());
+                }
+            }
+
+            let anchor_count = shot_inputs
+                .iter()
+                .filter(|i| i.role() == InputRole::Reference)
+                .count()
+                .max(1);
+            let composed_prompt =
+                cfg.compose_shot_prompt(source.adapter, &source.model_id, shot, anchor_count);
+            let snapped_w = crate::models::snap_dimension_to_grid(source.adapter, shot.width);
+            let snapped_h = crate::models::snap_dimension_to_grid(source.adapter, shot.height);
+
+            // Derive fresh non-colliding seeds for rerolls or K > 1 candidates.
+            let existing_seeds: HashSet<u64> = cfg
+                .candidates
+                .get(&shot.id)
+                .map(|v| v.iter().map(|c| c.seed).collect())
+                .unwrap_or_default();
+            let base_seed = if reroll || existing_seeds.contains(&shot.seed) {
+                let fresh = crate::workspace::random_unique_seeds(1, shot.seed);
+                fresh
+                    .into_iter()
+                    .next()
+                    .unwrap_or(shot.seed.wrapping_add(137))
+            } else {
+                shot.seed
+            };
+            let seeds: Vec<u64> = if k_per_shot == 1 {
+                vec![base_seed]
+            } else {
+                let mut v = vec![base_seed];
+                let extras = crate::workspace::random_unique_seeds(k_per_shot - 1, base_seed);
+                v.extend(extras);
+                v
+            };
+
+            for seed in seeds {
+                job_idx += 1;
+                let mut step_item = source.clone();
+                step_item.kind = WorkItemKind::ImageGenerate;
+                step_item.name = format!("{clean_char_name} — {}", shot.label);
+                step_item.prompt = composed_prompt.clone();
+                step_item.expand_prompt = false;
+                step_item.inputs = shot_inputs.clone();
+                step_item.input_descriptions.clear();
+                step_item.input_description_hashes.clear();
+                step_item.tuning.seed = seed;
+                step_item.tuning.width = snapped_w;
+                step_item.tuning.height = snapped_h;
+                step_item.tuning.num_images_per_prompt = 1;
+                step_item.output_path = format!(
+                    "{}/{}.png",
+                    self.output_dir.trim_end_matches('/'),
+                    new_uuid_v4()
+                );
+
+                let entry = QueuedWorkItem {
+                    id: new_uuid_v4(),
+                    source_work_item_id: source.id.clone(),
+                    item: step_item,
+                    upstream_snapshots: upstream_snapshots.clone(),
+                    linked_queue_deps: linked_queue_deps.clone(),
+                    variation_of: Some(source.id.clone()),
+                    variation_batch_id: Some(batch_id.clone()),
+                    variation_index: Some((job_idx, total_jobs)),
+                    character_shot_id: Some(shot.id.clone()),
+                };
+                self.queued_items.push(entry.clone());
+                added.push(entry);
+            }
+        }
+
+        Ok(added)
     }
 
     /// Removes a specific queued entry by its unique `QueuedWorkItem::id`.

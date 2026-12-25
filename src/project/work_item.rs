@@ -12,6 +12,7 @@ pub enum WorkItemKind {
     AudioGenerate,
     VideoConcat,
     LoraTrain,
+    CharacterDataset,
 }
 
 impl WorkItemKind {
@@ -22,12 +23,13 @@ impl WorkItemKind {
             WorkItemKind::AudioGenerate => "AUD",
             WorkItemKind::VideoConcat => "CAT",
             WorkItemKind::LoraTrain => "LORA",
+            WorkItemKind::CharacterDataset => "CHAR",
         }
     }
 
     pub fn default_output_ext(self) -> &'static str {
         match self {
-            WorkItemKind::ImageGenerate => "png",
+            WorkItemKind::ImageGenerate | WorkItemKind::CharacterDataset => "png",
             WorkItemKind::AudioGenerate => "wav",
             WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat => "mp4",
             WorkItemKind::LoraTrain => "safetensors",
@@ -166,7 +168,7 @@ impl ModelAdapter {
                     | ModelAdapter::Bark
                     | ModelAdapter::MlxAudio
             ),
-            WorkItemKind::ImageGenerate => matches!(
+            WorkItemKind::ImageGenerate | WorkItemKind::CharacterDataset => matches!(
                 self,
                 ModelAdapter::Flux2KleinKv
                     | ModelAdapter::Flux2Dev
@@ -607,6 +609,7 @@ impl PromptFormat {
 pub enum InputRole {
     #[default]
     Reference,
+    Anchor,
     FirstFrame,
     LastFrame,
     VideoClip,
@@ -619,6 +622,7 @@ impl InputRole {
     pub fn label(self) -> &'static str {
         match self {
             InputRole::Reference => "Reference",
+            InputRole::Anchor => "Anchor",
             InputRole::FirstFrame => "First Frame",
             InputRole::LastFrame => "Last Frame",
             InputRole::VideoClip => "Video Clip",
@@ -990,6 +994,23 @@ impl WorkInput {
             | WorkInput::OutputRef { role, .. } => *role,
         }
     }
+
+    pub fn with_role(&self, new_role: InputRole) -> Self {
+        match self {
+            WorkInput::AssetFile { path, .. } => WorkInput::AssetFile {
+                path: path.clone(),
+                role: new_role,
+            },
+            WorkInput::WorkItemOutput { work_item_id, .. } => WorkInput::WorkItemOutput {
+                work_item_id: work_item_id.clone(),
+                role: new_role,
+            },
+            WorkInput::OutputRef { output_id, .. } => WorkInput::OutputRef {
+                output_id: output_id.clone(),
+                role: new_role,
+            },
+        }
+    }
 }
 
 fn default_lora_scale() -> f32 {
@@ -1095,6 +1116,12 @@ pub struct ModelTuning {
     /// Generalized LoRA training configuration (`WorkItemKind::LoraTrain`).
     #[serde(default, skip_serializing_if = "super::LoraTrainConfig::is_default")]
     pub lora_train: super::LoraTrainConfig,
+    /// Character Consistency & LoRA Dataset Studio configuration (`WorkItemKind::CharacterDataset`).
+    #[serde(
+        default,
+        skip_serializing_if = "super::CharacterDatasetConfig::is_default"
+    )]
+    pub character_dataset: super::CharacterDatasetConfig,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -1169,6 +1196,7 @@ impl Default for ModelTuning {
             post_process: super::VideoPostProcessConfig::default(),
             concat: super::ConcatConfig::default(),
             lora_train: super::LoraTrainConfig::default(),
+            character_dataset: super::CharacterDatasetConfig::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -1250,9 +1278,14 @@ impl WorkItem {
         }
 
         // Start from clean defaults so no previous model's overrides leak across switches.
-        // Preserve `lora_train` parameters when switching base models on a `LoraTrain` item.
+        // Preserve `lora_train` / `character_dataset` parameters when switching models.
         let preserved_lora_train = if self.kind == WorkItemKind::LoraTrain {
             Some(self.tuning.lora_train.clone())
+        } else {
+            None
+        };
+        let preserved_character = if self.kind == WorkItemKind::CharacterDataset {
+            Some(self.tuning.character_dataset.clone())
         } else {
             None
         };
@@ -1415,6 +1448,43 @@ impl WorkItem {
                 lt.sanitize();
                 self.tuning.steps = lt.steps;
                 self.tuning.lora_train = lt;
+            }
+            WorkItemKind::CharacterDataset => {
+                self.tuning.seed = preserved_seed;
+                let mut ch = preserved_character.unwrap_or_default();
+                ch.sanitize();
+                self.tuning.character_dataset = ch;
+                match next_adapter {
+                    ModelAdapter::Flux2KleinKv => {
+                        let is_base = lower.contains("base");
+                        self.tuning.steps = if is_base { 28 } else { 4 };
+                        self.tuning.guidance_scale = is_base.then_some(4.0);
+                    }
+                    ModelAdapter::QwenImageEdit => {
+                        self.tuning.steps = 40;
+                        self.tuning.true_cfg_scale = Some(4.0);
+                    }
+                    ModelAdapter::Flux1 => {
+                        self.tuning.steps = if lower.contains("schnell") { 4 } else { 28 };
+                        self.tuning.guidance_scale = Some(if lower.contains("kontext") {
+                            2.5
+                        } else if lower.contains("schnell") {
+                            0.0
+                        } else {
+                            3.5
+                        });
+                    }
+                    ModelAdapter::Flux2Dev => {
+                        self.tuning.steps = 28;
+                        self.tuning.guidance_scale = Some(4.0);
+                    }
+                    ModelAdapter::Ideogram46 => {
+                        self.tuning.steps = 12;
+                    }
+                    _ => {
+                        self.tuning.steps = 20;
+                    }
+                }
             }
         }
 
@@ -1593,6 +1663,48 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.mp4"),
+        }
+    }
+
+    pub fn new_character_dataset(id: impl Into<String>, name: impl Into<String>) -> Self {
+        let id = id.into();
+        let name = name.into();
+        let slug = sanitize_name_for_output(&name, &id);
+        let character_dataset = super::CharacterDatasetConfig::new_with_presets(
+            name.clone(),
+            super::CharacterDomainPreset::Photorealistic,
+            super::CharacterPackSize::Standard20,
+        );
+        Self {
+            id,
+            name,
+            description: "Synthesize a consistent multi-angle character dataset for LoRA training"
+                .to_owned(),
+            kind: WorkItemKind::CharacterDataset,
+            adapter: ModelAdapter::Flux2KleinKv,
+            model_id: String::new(),
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
+            expanded_source_hash: None,
+            prompt_format: PromptFormat::Plain,
+            prompt_file: None,
+            expand_prompt: false,
+            expand_negative_prompt: false,
+            inputs: Vec::new(),
+            input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
+            tuning: ModelTuning {
+                seed: 42,
+                steps: 4,
+                width: 1024,
+                height: 1024,
+                character_dataset,
+                ..ModelTuning::default()
+            },
+            audio: VideoAudioConfig::default(),
+            output_path: format!("outputs/{slug}.png"),
         }
     }
 
@@ -1979,6 +2091,11 @@ pub struct QueuedWorkItem {
     /// Working Queue displays clean variation labels without mutating `item.name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variation_index: Option<(usize, usize)>,
+    /// When this queued entry was expanded from a `WorkItemKind::CharacterDataset` shot, holds
+    /// the target `CharacterShotSpec::id` (or `"__turnaround_grid__"` for Stage 1 2x2 sheets)
+    /// so completed outputs automatically attach back to the shot and trigger identity scoring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_shot_id: Option<String>,
 }
 
 impl WorkItem {
@@ -1999,6 +2116,17 @@ impl WorkItem {
             };
             parts.push(model_short.to_owned());
             parts.push(self.tuning.lora_train.compact_summary(self.inputs.len()));
+        } else if self.kind == WorkItemKind::CharacterDataset {
+            let model_short = if self.model_id.trim().is_empty() {
+                "no model"
+            } else {
+                self.model_id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(self.model_id.as_str())
+            };
+            parts.push(model_short.to_owned());
+            parts.push(self.tuning.character_dataset.compact_summary());
         } else if self.is_video_post_process() {
             if self.inputs.len() >= 2 {
                 parts.push(self.tuning.concat.compact_summary(self.inputs.len()));
@@ -2035,12 +2163,14 @@ impl WorkItem {
                         parts.push(format!("{dur:.1}s"));
                     }
                 }
-                WorkItemKind::VideoConcat | WorkItemKind::LoraTrain => {}
+                WorkItemKind::VideoConcat
+                | WorkItemKind::LoraTrain
+                | WorkItemKind::CharacterDataset => {}
             }
         }
         if !matches!(
             self.kind,
-            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain
+            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain | WorkItemKind::CharacterDataset
         ) && !self.is_video_post_process()
         {
             let prompt_clean: String = self.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2128,6 +2258,17 @@ impl QueuedWorkItem {
                 lt.lr_scheduler.label(),
                 lt.optimizer.label()
             ));
+        } else if self.item.kind == WorkItemKind::CharacterDataset {
+            let model = if self.item.model_id.trim().is_empty() {
+                "<none selected>"
+            } else {
+                self.item.model_id.as_str()
+            };
+            lines.push(format!("Reference Model: {model}"));
+            lines.push(format!(
+                "Character Dataset: {}",
+                self.item.tuning.character_dataset.compact_summary()
+            ));
         } else {
             let model = if self.item.model_id.trim().is_empty() {
                 "<none selected>"
@@ -2174,12 +2315,14 @@ impl QueuedWorkItem {
                         self.item.tuning.seed, self.item.tuning.steps
                     ));
                 }
-                WorkItemKind::VideoConcat | WorkItemKind::LoraTrain => {}
+                WorkItemKind::VideoConcat
+                | WorkItemKind::LoraTrain
+                | WorkItemKind::CharacterDataset => {}
             }
         }
         if !matches!(
             self.item.kind,
-            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain
+            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain | WorkItemKind::CharacterDataset
         ) && !self.item.is_video_post_process()
         {
             let prompt_clean: String = self

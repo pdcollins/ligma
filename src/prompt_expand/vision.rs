@@ -874,3 +874,334 @@ where
     server.shutdown();
     failed_ids
 }
+
+/// Structured result extracted by Vision LLM when analyzing a single Hero Character image.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CharacterHeroAnalysis {
+    pub identity_summary: String,
+    pub removable_traits: String,
+    pub suggested_class_token: String,
+    pub detected_domain: crate::project::CharacterDomainPreset,
+}
+
+/// Parses a Vision LLM JSON (or fallback prose) response for `analyze_character_hero_image`.
+pub fn parse_character_hero_analysis(raw: &str) -> CharacterHeroAnalysis {
+    let cleaned = clean_llm_output(raw);
+    let json_slice = cleaned
+        .find('{')
+        .and_then(|start| cleaned.rfind('}').map(|end| &cleaned[start..=end]))
+        .unwrap_or(cleaned.trim());
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_slice) {
+        let identity_summary = val
+            .get("identity_summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let removable_traits = val
+            .get("removable_traits")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let suggested_class_token = val
+            .get("suggested_class_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("person")
+            .trim()
+            .to_owned();
+        let dom_str = val
+            .get("domain")
+            .and_then(|v| v.as_str())
+            .unwrap_or("photorealistic")
+            .to_ascii_lowercase();
+        let detected_domain = if dom_str.contains("anime") || dom_str.contains("illustrat") {
+            crate::project::CharacterDomainPreset::Anime
+        } else if dom_str.contains("3d") || dom_str.contains("styliz") {
+            crate::project::CharacterDomainPreset::Stylized3d
+        } else if dom_str.contains("cinema") || dom_str.contains("film") {
+            crate::project::CharacterDomainPreset::Cinematic
+        } else {
+            crate::project::CharacterDomainPreset::Photorealistic
+        };
+        if !identity_summary.is_empty() {
+            return CharacterHeroAnalysis {
+                identity_summary,
+                removable_traits,
+                suggested_class_token: if suggested_class_token.is_empty() {
+                    "person".to_owned()
+                } else {
+                    suggested_class_token
+                },
+                detected_domain,
+            };
+        }
+    }
+    CharacterHeroAnalysis {
+        identity_summary: cleaned.trim().to_owned(),
+        removable_traits: String::new(),
+        suggested_class_token: "person".to_owned(),
+        detected_domain: crate::project::CharacterDomainPreset::Photorealistic,
+    }
+}
+
+/// Analyzes a single Hero character image via Vision LLM to separate immutable identity traits
+/// from removable hero-image traits (clothing/background/lighting) for anti-bleed dataset synthesis.
+pub fn analyze_character_hero_image(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    image_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<CharacterHeroAnalysis, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Vision LLM (Image-to-Text) is not enabled or no model is selected".to_owned(),
+            details: "Open System Config -> Vision LLM (Image-to-Text), enable it, and select a vision-capable GGUF model.".to_owned(),
+            exit_code: None,
+        });
+    }
+    let mmproj = resolve_cached_mmproj_path(hf_hub_dir, &cfg.model_id, cfg.mmproj_file.as_deref());
+    ensure_mmproj_for_local_vision(cfg, hf_hub_dir, mmproj.as_deref())?;
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExpansionFailure {
+            summary: "Character analysis cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+    let llm_cfg = cfg.as_local_llm_config();
+    let mut server = spawn_llama_server(
+        &llm_cfg,
+        hf_hub_dir,
+        hf_token,
+        port,
+        mmproj.as_deref(),
+        cancel,
+    )?;
+    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        server.shutdown();
+        return Err(ExpansionFailure {
+            summary: "Character analysis cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+
+    let data_uri = match image_file_to_data_uri(image_path) {
+        Ok(uri) => uri,
+        Err(err) => {
+            server.shutdown();
+            return Err(err);
+        }
+    };
+    let system_msg = "You are a character design analyst preparing a single hero reference image for consistent multi-angle synthetic LoRA dataset generation.\n\
+Return ONLY a valid compact JSON object with exactly these 4 string keys:\n\
+- \"identity_summary\": concise description of IMMUTABLE traits only (apparent age bracket, build, face shape, eyes, brows, nose, lips, skin tone, freckles/scars, natural hair color/length/texture). Max 35 words. Do NOT mention clothing or background.\n\
+- \"removable_traits\": concise list of REMOVABLE traits from this hero photo that should change in new scenes (current outfit/accessories, current background setting, current lighting). Max 25 words.\n\
+- \"suggested_class_token\": 1-2 word class noun (e.g. \"woman\", \"man\", \"person\", \"girl\", \"boy\", \"character\", \"robot\", \"cat\").\n\
+- \"domain\": one of \"photorealistic\", \"cinematic\", \"stylized_3d\", \"anime\".";
+    let body = serde_json::json!({
+        "model": if cfg.model_id.trim().is_empty() { "local-vision-llm" } else { cfg.model_id.trim() },
+        "temperature": 0.2,
+        "top_p": 0.9,
+        "max_tokens": cfg.max_tokens.max(256),
+        "chat_template_kwargs": { "enable_thinking": false },
+        "messages": [
+            { "role": "system", "content": system_msg },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Analyze this hero character image and return the 4-key JSON object." },
+                    { "type": "image_url", "image_url": { "url": data_uri } }
+                ]
+            }
+        ]
+    });
+
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let req_json = serde_json::to_string(&body).map_err(|e| ExpansionFailure {
+        summary: format!("Failed serializing Vision LLM request: {e}"),
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let resp = post_json_cancellable(url, req_json, cfg.request_timeout_secs.max(30), cancel);
+    let stderr_tail = server.stderr_tail();
+    server.shutdown();
+
+    let (status, resp_text) = resp.map_err(|e| match e {
+        PostError::Cancelled => ExpansionFailure {
+            summary: "Character analysis cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        },
+        PostError::Transport(msg) => ExpansionFailure {
+            summary: format!("Vision LLM request failed: {msg}"),
+            details: stderr_tail.clone(),
+            exit_code: None,
+        },
+    })?;
+    if !(200..300).contains(&status) {
+        return Err(ExpansionFailure {
+            summary: format!("Vision llama-server returned HTTP {status}"),
+            details: format!("{resp_text}\n\n{stderr_tail}"),
+            exit_code: None,
+        });
+    }
+    let parsed: ChatResponse = serde_json::from_str(&resp_text).map_err(|e| ExpansionFailure {
+        summary: format!("Invalid JSON response from Vision llama-server: {e}"),
+        details: stderr_tail,
+        exit_code: None,
+    })?;
+    let raw_content = parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message.content)
+        .unwrap_or_default();
+    Ok(parse_character_hero_analysis(&raw_content))
+}
+
+/// One candidate judgment returned by `judge_character_consistency_batch`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisionConsistencyJudgment {
+    pub output_id: String,
+    pub score: f32,
+    pub note: String,
+}
+
+/// Parses a Vision LLM consistency judgment JSON (`{"score": 0.85, "note": "..."}`).
+pub fn parse_vision_consistency_judgment(raw: &str) -> Option<(f32, String)> {
+    let cleaned = clean_llm_output(raw);
+    let json_slice = cleaned
+        .find('{')
+        .and_then(|start| cleaned.rfind('}').map(|end| &cleaned[start..=end]))
+        .unwrap_or(cleaned.trim());
+    let val: serde_json::Value = serde_json::from_str(json_slice).ok()?;
+    let raw_score = val.get("score")?.as_f64()? as f32;
+    let normalized = if raw_score > 1.0 && raw_score <= 10.0 {
+        raw_score / 10.0
+    } else if raw_score > 10.0 && raw_score <= 100.0 {
+        raw_score / 100.0
+    } else {
+        raw_score
+    }
+    .clamp(0.0, 1.0);
+    let note = val
+        .get("note")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Some((normalized, note))
+}
+
+/// Boots Vision LLM once and compares `hero_path` against each `(output_id, candidate_path)`
+/// to score character identity consistency (works for stylized, anime, and non-human characters).
+pub fn judge_character_consistency_batch(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    hero_path: &Path,
+    candidates: &[(String, PathBuf)],
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<VisionConsistencyJudgment>, ExpansionFailure> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Vision LLM is not enabled or no model is selected".to_owned(),
+            details: "Enable Vision LLM in System Config to use Vision visual consistency judging."
+                .to_owned(),
+            exit_code: None,
+        });
+    }
+    let mmproj = resolve_cached_mmproj_path(hf_hub_dir, &cfg.model_id, cfg.mmproj_file.as_deref());
+    ensure_mmproj_for_local_vision(cfg, hf_hub_dir, mmproj.as_deref())?;
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let hero_uri = image_file_to_data_uri(hero_path)?;
+    let llm_cfg = cfg.as_local_llm_config();
+    let mut server = spawn_llama_server(
+        &llm_cfg,
+        hf_hub_dir,
+        hf_token,
+        port,
+        mmproj.as_deref(),
+        cancel,
+    )?;
+    if let Err(err) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
+        server.shutdown();
+        return Err(err);
+    }
+
+    let system_msg = "You are a strict character consistency evaluator.\n\
+Compare Image 1 (the canonical Hero Reference) and Image 2 (a Candidate Shot).\n\
+Ignore intentional differences in pose, camera angle, expression, clothing, lighting, and background.\n\
+Rate strictly whether Image 2 depicts the EXACT SAME character identity (face geometry, eyes, nose, jawline, hair color/style, age, species/design).\n\
+Return ONLY a compact JSON object: {\"score\": <float 0.00 to 1.00>, \"note\": \"<brief <=12 word reason>\"}.";
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let mut results = Vec::with_capacity(candidates.len());
+
+    for (out_id, cand_path) in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(cand_uri) = image_file_to_data_uri(cand_path) else {
+            continue;
+        };
+        let body = serde_json::json!({
+            "model": if cfg.model_id.trim().is_empty() { "local-vision-llm" } else { cfg.model_id.trim() },
+            "temperature": 0.1,
+            "max_tokens": 128,
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [
+                { "role": "system", "content": system_msg },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Image 1 (Hero) vs Image 2 (Candidate). Score character identity match:" },
+                        { "type": "image_url", "image_url": { "url": hero_uri } },
+                        { "type": "image_url", "image_url": { "url": cand_uri } }
+                    ]
+                }
+            ]
+        });
+        let Ok(req_json) = serde_json::to_string(&body) else {
+            continue;
+        };
+        if let Ok((status, resp_text)) = post_json_cancellable(
+            url.clone(),
+            req_json,
+            cfg.request_timeout_secs.max(30),
+            cancel,
+        ) && (200..300).contains(&status)
+            && let Ok(parsed) = serde_json::from_str::<ChatResponse>(&resp_text)
+            && let Some(content) = parsed
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|c| c.message.content)
+            && let Some((score, note)) = parse_vision_consistency_judgment(&content)
+        {
+            results.push(VisionConsistencyJudgment {
+                output_id: out_id.clone(),
+                score,
+                note,
+            });
+        }
+    }
+
+    server.shutdown();
+    Ok(results)
+}

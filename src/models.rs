@@ -75,6 +75,7 @@ pub fn is_post_process_repo(lower: &str) -> bool {
         || lower.contains("codeformer")
         || lower.contains("gfpgan")
         || lower.contains("face_detection_yunet")
+        || lower.contains("face_recognition_sface")
         || lower.contains("rife-models")
         || lower.contains("practical-rife")
         || lower.contains("safetensored-upscalers")
@@ -351,7 +352,7 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
                 ModelAdapter::Wan22
             }
         }
-        WorkItemKind::ImageGenerate => {
+        WorkItemKind::ImageGenerate | WorkItemKind::CharacterDataset => {
             if lower.contains("qwen") && lower.contains("edit") {
                 ModelAdapter::QwenImageEdit
             } else if lower.contains("qwen") {
@@ -602,6 +603,78 @@ pub fn lora_train_target_adapter(model_id: &str) -> Option<ModelAdapter> {
     match detect_supported_repo_id(trimmed) {
         Some((_, ModelAdapter::Flux2KleinKv)) => Some(ModelAdapter::Flux2KleinKv),
         _ => None,
+    }
+}
+
+/// Reference-image conditioning strength of an image model for Character Consistency synthesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceSupport {
+    /// Natively accepts multiple reference images (`[Hero, Anchor1, ...]`) in joint attention.
+    MultiRef,
+    /// Purpose-built single-reference contextual editing (`FLUX.1-Kontext`).
+    SingleRef,
+    /// Generic img2img fallback (weaker identity retention across major angle/scene shifts).
+    Img2ImgOnly,
+}
+
+impl ReferenceSupport {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::MultiRef => "Multi-Ref",
+            Self::SingleRef => "Single-Ref",
+            Self::Img2ImgOnly => "Img2Img",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::MultiRef => {
+                "Natively conditions on multiple reference images (Hero + promoted Stage 1 anchors) for strongest 3D character consistency."
+            }
+            Self::SingleRef => {
+                "Contextual single-reference editor — automatically routes each Stage 2 shot to the closest-angle Stage 1 anchor."
+            }
+            Self::Img2ImgOnly => {
+                "Generic img2img model — for best character consistency across poses and scenes, prefer FLUX.2-klein, Qwen-Image-Edit, FLUX.1-Kontext, FLUX.2-dev, or Ideogram 4.6."
+            }
+        }
+    }
+}
+
+/// Classifies how well `(adapter, model_id)` supports reference-guided character consistency.
+pub fn character_reference_support(adapter: ModelAdapter, model_id: &str) -> ReferenceSupport {
+    let lower = model_id.to_ascii_lowercase();
+    match adapter {
+        ModelAdapter::Flux2KleinKv
+        | ModelAdapter::Flux2Dev
+        | ModelAdapter::QwenImageEdit
+        | ModelAdapter::Ideogram46 => ReferenceSupport::MultiRef,
+        ModelAdapter::Flux1 if lower.contains("kontext") => ReferenceSupport::SingleRef,
+        ModelAdapter::Mock => ReferenceSupport::MultiRef,
+        _ => ReferenceSupport::Img2ImgOnly,
+    }
+}
+
+/// Ranking score (lower is better) for recommending cached models inside `+ Character` (`CHAR`).
+pub fn character_model_priority(model: &cache::CachedModel) -> Option<u8> {
+    if model.incomplete || !model.supported {
+        return None;
+    }
+    let adapter = model
+        .detected_adapter
+        .or_else(|| detect_supported_repo_id(&model.repo_id).map(|(_, a)| a))?;
+    if !adapter.is_valid_for_kind(WorkItemKind::CharacterDataset) {
+        return None;
+    }
+    let lower = model.repo_id.to_ascii_lowercase();
+    match adapter {
+        ModelAdapter::Flux2KleinKv if lower.contains("kv") => Some(0),
+        ModelAdapter::QwenImageEdit => Some(1),
+        ModelAdapter::Flux2KleinKv => Some(2),
+        ModelAdapter::Flux1 if lower.contains("kontext") => Some(3),
+        ModelAdapter::Flux2Dev => Some(4),
+        ModelAdapter::Ideogram46 => Some(5),
+        _ => Some(10),
     }
 }
 

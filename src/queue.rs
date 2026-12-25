@@ -37,6 +37,10 @@ pub struct PlannedStep {
     /// `QueuedWorkItem` snapshot (where `item.id` is the unique queue entry ID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_work_item_id: Option<String>,
+    /// Target `CharacterShotSpec::id` (or `"__turnaround_grid__"`) when this step was expanded
+    /// from a `WorkItemKind::CharacterDataset` work item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_shot_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +336,7 @@ pub fn plan_execution_with_history(
             skip_unchanged_backup: None,
             variation_of: None,
             source_work_item_id: None,
+            character_shot_id: None,
         });
     }
 
@@ -396,6 +401,7 @@ pub fn plan_queued_items_with_history(
     let mut target_ids: Vec<String> = Vec::with_capacity(queued_items.len());
     let mut source_by_step_id: HashMap<String, String> = HashMap::new();
     let mut variation_by_step_id: HashMap<String, String> = HashMap::new();
+    let mut character_shot_by_step_id: HashMap<String, String> = HashMap::new();
     let mut seen_scoped_deps: HashSet<String> = HashSet::new();
 
     for q in queued_items {
@@ -425,6 +431,9 @@ pub fn plan_queued_items_with_history(
         if let Some(var_of) = &q.variation_of {
             variation_by_step_id.insert(q.id.clone(), var_of.clone());
         }
+        if let Some(shot_id) = &q.character_shot_id {
+            character_shot_by_step_id.insert(q.id.clone(), shot_id.clone());
+        }
         target_ids.push(q.id.clone());
         virtual_items.push(q_item);
     }
@@ -433,6 +442,7 @@ pub fn plan_queued_items_with_history(
     for step in &mut steps {
         step.source_work_item_id = source_by_step_id.get(&step.item.id).cloned();
         step.variation_of = variation_by_step_id.get(&step.item.id).cloned();
+        step.character_shot_id = character_shot_by_step_id.get(&step.item.id).cloned();
     }
     Ok(steps)
 }
