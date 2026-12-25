@@ -148,8 +148,6 @@ impl State {
         self.model_change_confirm = None;
         self.restore_output_modal = None;
         self.variations_modal = None;
-        self.active_character_scoring.clear();
-        self.pending_character_autoscore.clear();
         self.expanded_character_shot_id = None;
         self.project_files = ProjectFilesSnapshot::default();
         self.project_dirty = false;
@@ -195,6 +193,7 @@ impl State {
         if !self.queue_running {
             self.active_queue_source_map.clear();
             self.active_queue_snapshots.clear();
+            self.active_character_shot_map.clear();
         }
         self.failed_queue_snapshots.clear();
         self.completed_queue_outputs.clear();
@@ -367,6 +366,9 @@ impl State {
         self.open_dropdown = None;
         self.context_menu = None;
         self.cancel_active_rename();
+        if prev_sel.work_item_id() != sel.work_item_id() {
+            self.expanded_character_shot_id = None;
+        }
         self.tree_selection = sel.clone();
         self.tree_nav_focus = TreeNavNode::from_selection(&sel);
 
@@ -812,13 +814,17 @@ impl State {
         &self,
         preferred_adapter: Option<project::ModelAdapter>,
     ) -> Option<String> {
+        let normalized_pref = preferred_adapter.map(|a| match a {
+            project::ModelAdapter::QwenImageEdit => project::ModelAdapter::QwenImage,
+            other => other,
+        });
         let eff = self.effective_cached_models();
         eff.iter()
             .filter(|m| crate::models::is_lora_trainable_model(m))
             .min_by_key(|m| {
                 let target =
                     crate::models::lora_train_target_adapter(&m.repo_id).or(m.detected_adapter);
-                let family_mismatch = preferred_adapter.is_some_and(|pref| target != Some(pref));
+                let family_mismatch = normalized_pref.is_some_and(|pref| target != Some(pref));
                 let is_distilled = crate::models::is_lora_train_distilled_checkpoint(&m.repo_id);
                 let low = m.repo_id.to_ascii_lowercase();
                 (family_mismatch, is_distilled, !low.contains("9b"), low)
@@ -833,40 +839,36 @@ impl State {
         match_output_id: Option<String>,
         suggested_name: String,
     ) {
-        let id = self
-            .active_project
-            .as_ref()
-            .map(|h| h.project.next_work_item_id("char"))
-            .unwrap_or_else(project::new_uuid_v4);
+        self.flush_active_editor_into_project();
+        let best_model = self.best_cached_character_model();
+        let Some(handle) = self.active_project.as_mut() else {
+            self.status_text = "Create or open a project before adding work items".to_owned();
+            return;
+        };
+        let id = handle.project.next_work_item_id("char");
         let base_label = if suggested_name.trim().is_empty() {
             "Character".to_owned()
         } else {
             suggested_name
         };
-        let (label, out_path) = self
-            .active_project
-            .as_ref()
-            .map(|h| {
-                h.project
-                    .next_unique_work_item_name_and_path(Some(&h.root), &base_label, "png")
-            })
-            .unwrap_or_else(|| {
-                (
-                    format!("{base_label} 1"),
-                    "outputs/character-1.png".to_owned(),
-                )
-            });
+        let (label, out_path) = handle.project.next_unique_work_item_name_and_path(
+            Some(&handle.root),
+            &base_label,
+            "png",
+        );
         let mut item = WorkItem::new_character_dataset(id.clone(), label.clone());
         item.output_path = out_path;
         item.tuning.character_dataset.character_name = label.clone();
-        if let Some((repo_id, det)) = self.best_cached_character_model() {
+        if let Some((repo_id, det)) = best_model {
             item.select_model(repo_id, det);
         }
         item.inputs.push(hero_input);
+        handle.project.work_items.push(item);
         self.work_items_collapsed = false;
-        self.add_work_item(item);
         self.expanded_items.insert(id.clone());
         self.select_tree_node(TreeSelection::WorkItemConfig(id.clone()));
+        self.mark_project_dirty();
+        self.spawn_save_project();
         let match_path = match_output_id.is_none().then(|| hero_rel.clone());
         self.spawn_archive_work_item_input(id, false, hero_rel, match_path, match_output_id);
         self.status_text = format!("Created Character Dataset '{label}' from hero image");
@@ -975,8 +977,7 @@ impl State {
                 .project
                 .output_record_by_id(&cand.output_id)
                 .is_some();
-            let exists_on_disk = handle.root.join(&cand.rel_path).is_file();
-            if !has_rec && !exists_on_disk {
+            if !has_rec && !handle.root.join(&cand.rel_path).is_file() {
                 continue;
             }
             let inp = if has_rec {
@@ -1009,20 +1010,22 @@ impl State {
             .filter(|lid| handle.project.work_items.iter().any(|w| w.id == *lid))
             .map(str::to_owned);
 
-        let target_lora_id = if let Some(existing_id) = linked_id {
-            if let Some(lora_wi) = handle
-                .project
-                .work_items
-                .iter_mut()
-                .find(|w| w.id == existing_id)
-            {
-                lora_wi.inputs = new_inputs;
-                lora_wi.input_descriptions = new_descs;
-                lora_wi.input_description_hashes = vec![String::new(); total_samples];
-                lora_wi
-                    .tuning
-                    .lora_train
-                    .apply_preset(project::LoraTrainPreset::Character);
+        let populate_lora_samples =
+            |lora_wi: &mut WorkItem,
+             is_new: bool,
+             inputs: Vec<WorkInput>,
+             descs: Vec<String>,
+             best_model: Option<String>| {
+                let count = inputs.len();
+                lora_wi.inputs = inputs;
+                lora_wi.input_descriptions = descs;
+                lora_wi.input_description_hashes = vec![String::new(); count];
+                if is_new {
+                    lora_wi
+                        .tuning
+                        .lora_train
+                        .apply_preset(project::LoraTrainPreset::Character);
+                }
                 if !cfg.trigger_word.trim().is_empty() {
                     lora_wi.tuning.lora_train.trigger_word = cfg.trigger_word.trim().to_owned();
                 }
@@ -1032,10 +1035,20 @@ impl State {
                 lora_wi.tuning.lora_train.sanitize();
                 lora_wi.tuning.steps = lora_wi.tuning.lora_train.steps;
                 if lora_wi.model_id.trim().is_empty()
-                    && let Some(bm) = best_lora_model
+                    && let Some(bm) = best_model
                 {
                     lora_wi.select_model(bm, Some(project::ModelAdapter::LoraTrain));
                 }
+            };
+
+        let target_lora_id = if let Some(existing_id) = linked_id {
+            if let Some(lora_wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == existing_id)
+            {
+                populate_lora_samples(lora_wi, false, new_inputs, new_descs, best_lora_model);
             }
             existing_id
         } else {
@@ -1052,24 +1065,7 @@ impl State {
             );
             let mut lora_wi = WorkItem::new_lora_train(lora_id.clone(), label);
             lora_wi.output_path = out_path;
-            lora_wi.inputs = new_inputs;
-            lora_wi.input_descriptions = new_descs;
-            lora_wi.input_description_hashes = vec![String::new(); total_samples];
-            lora_wi
-                .tuning
-                .lora_train
-                .apply_preset(project::LoraTrainPreset::Character);
-            if !cfg.trigger_word.trim().is_empty() {
-                lora_wi.tuning.lora_train.trigger_word = cfg.trigger_word.trim().to_owned();
-            }
-            if !cfg.class_token.trim().is_empty() {
-                lora_wi.tuning.lora_train.class_token = cfg.class_token.trim().to_owned();
-            }
-            lora_wi.tuning.lora_train.sanitize();
-            lora_wi.tuning.steps = lora_wi.tuning.lora_train.steps;
-            if let Some(bm) = best_lora_model {
-                lora_wi.select_model(bm, Some(project::ModelAdapter::LoraTrain));
-            }
+            populate_lora_samples(&mut lora_wi, true, new_inputs, new_descs, best_lora_model);
             handle.project.work_items.push(lora_wi);
             if let Some(cwi) = handle
                 .project
@@ -1082,11 +1078,15 @@ impl State {
             lora_id
         };
 
+        // Sync editors before switching selection so Advanced JSON mode does not overwrite
+        // `linked_lora_work_item_id` during `select_tree_node`'s flush.
+        self.sync_simple_edits_from_selection();
+        self.sync_json_editor_from_selection();
         self.work_items_collapsed = false;
         self.expanded_items.insert(target_lora_id.clone());
         self.select_tree_node(TreeSelection::WorkItemConfig(target_lora_id));
         self.mark_project_dirty();
-        self.spawn_save_project();
+        self.spawn_save_project_inner(true);
         self.status_text = format!(
             "LoRA Trainer ready with {total_samples} curated image(s) & anti-bleed captions"
         );
@@ -4249,7 +4249,7 @@ impl State {
                 let caps = item.adapter.capabilities(&item.model_id);
                 let model_selected = item.has_model_selected();
 
-                if caps.uses_prompt {
+                if caps.uses_prompt && item.kind != WorkItemKind::CharacterDataset {
                     out.push((
                         TreeNavNode::WorkItemPrompt(item.id.clone()),
                         format!("tree-wi-{idx}-prompt"),
@@ -4286,7 +4286,7 @@ impl State {
                     }
                 }
 
-                if model_selected {
+                if model_selected || item.kind == WorkItemKind::CharacterDataset {
                     out.push((
                         TreeNavNode::WorkItemConfig(item.id.clone()),
                         format!("tree-wi-{idx}-config"),
@@ -5170,12 +5170,26 @@ impl State {
             .project
             .next_uuid_output_path(Some(&handle.root), &ext);
         let mut copy = src;
-        copy.name = copy_name;
+        copy.name = copy_name.clone();
         copy.output_path = out_path;
         copy.id = new_id.clone();
+        if copy.kind == WorkItemKind::CharacterDataset {
+            let ch = &mut copy.tuning.character_dataset;
+            ch.character_name = copy_name;
+            ch.linked_lora_work_item_id = None;
+            ch.output_folder_id = None;
+            ch.candidates.clear();
+        }
+        let select_config = !copy.adapter.capabilities(&copy.model_id).uses_prompt
+            || copy.kind == WorkItemKind::CharacterDataset;
         handle.project.work_items.insert(idx + 1, copy);
         self.expanded_items.insert(new_id.clone());
-        self.select_tree_node(TreeSelection::WorkItemPrompt(new_id));
+        let next_sel = if select_config {
+            TreeSelection::WorkItemConfig(new_id)
+        } else {
+            TreeSelection::WorkItemPrompt(new_id)
+        };
+        self.select_tree_node(next_sel);
         self.status_text = "Duplicated work item".to_owned();
         self.spawn_save_project();
     }

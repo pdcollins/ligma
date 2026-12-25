@@ -9029,6 +9029,7 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
         rt.state.apply_event(AppEvent::CharacterScoringFinished {
             project_root: dir.clone(),
             work_item_id: char_id.clone(),
+            uses_gpu: false,
             result: Ok(report),
         });
     }

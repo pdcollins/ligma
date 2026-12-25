@@ -82,6 +82,13 @@ pub(crate) struct LoraPreviewPayload {
     pub(crate) sample_image: Option<(String, PathBuf, u64, u128)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveCharacterShot {
+    pub(crate) char_work_item_id: String,
+    pub(crate) shot_id: String,
+    pub(crate) seed: u64,
+}
+
 pub(crate) enum AppEvent {
     ConfigLoaded(Result<AppConfig, String>),
     ConfigSaved(Result<(), String>),
@@ -163,6 +170,7 @@ pub(crate) enum AppEvent {
         project_root: PathBuf,
         record: Box<crate::project::OutputRecord>,
         target_folder_id: Option<String>,
+        character_shot: Option<ActiveCharacterShot>,
     },
     OnDemandReferenceDescribed {
         project_root: PathBuf,
@@ -192,6 +200,7 @@ pub(crate) enum AppEvent {
     CharacterScoringFinished {
         project_root: PathBuf,
         work_item_id: String,
+        uses_gpu: bool,
         result: Result<crate::character_score::CharacterScoreReport, String>,
     },
     CharacterHeroAnalyzed {
@@ -1015,13 +1024,13 @@ pub(crate) struct State {
     pub(crate) queue_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_variation_runs: BTreeMap<String, ActiveVariationRun>,
     /// Maps active execution step IDs (`QueuedWorkItem::id`) expanded from a `CharacterDataset`
-    /// item -> `(char_work_item_id, shot_id, seed)` so completed outputs attach back automatically.
-    pub(crate) active_character_shot_map: BTreeMap<String, (String, String, u64)>,
-    /// `CharacterDataset` work item IDs that received new candidates during the active queue run
-    /// and should auto-run CPU identity scoring when the batch finishes.
-    pub(crate) pending_character_autoscore: BTreeSet<String>,
-    /// `CharacterDataset` work item IDs currently running background CPU identity scoring.
-    pub(crate) active_character_scoring: BTreeSet<String>,
+    /// item -> `ActiveCharacterShot` so completed outputs attach back automatically.
+    pub(crate) active_character_shot_map: BTreeMap<String, ActiveCharacterShot>,
+    /// `(project_root, work_item_id)` keys for `CharacterDataset` items that received new
+    /// candidates during an active queue run and should auto-run scoring when the batch finishes.
+    pub(crate) pending_character_autoscore: BTreeSet<(PathBuf, String)>,
+    /// `(project_root, work_item_id)` keys currently running background character scoring.
+    pub(crate) active_character_scoring: BTreeSet<(PathBuf, String)>,
     /// Optional expanded shot ID in the Character Dataset Simple form for inline prompt editing.
     pub(crate) expanded_character_shot_id: Option<String>,
     /// Maps active execution step IDs (`QueuedWorkItem::id` or `::dep::`) back to their

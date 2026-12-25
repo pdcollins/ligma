@@ -10,8 +10,9 @@ use crate::project::{self, ModelAdapter, ProjectHandle, QueuedWorkItem, WorkItem
 use crate::queue::{self, PlannedStep, WorkItemRunState};
 use crate::workspace::TreeSelection;
 use crate::{
-    ActiveRemoteJob, ActiveVariationRun, AppEvent, GenerateVariationsModalState,
-    PreflightPromptState, PreflightRunTarget, State, WorkItemBadgeTone, WorkItemLiveBadge,
+    ActiveCharacterShot, ActiveRemoteJob, ActiveVariationRun, AppEvent,
+    GenerateVariationsModalState, PreflightPromptState, PreflightRunTarget, State,
+    WorkItemBadgeTone, WorkItemLiveBadge,
 };
 
 impl State {
@@ -782,51 +783,6 @@ impl State {
                 self.status_text = "Open a project first.".to_owned();
                 return;
             };
-            // Ensure a dedicated virtual Outputs folder exists for this character dataset.
-            if let Some(wi_idx) = handle
-                .project
-                .work_items
-                .iter()
-                .position(|w| w.id == work_item_id)
-            {
-                let existing_ok = handle.project.work_items[wi_idx]
-                    .tuning
-                    .character_dataset
-                    .output_folder_id
-                    .as_deref()
-                    .is_some_and(|fid| handle.project.outputs_tree.folder(fid).is_some());
-                if !existing_ok {
-                    let raw_name = handle.project.work_items[wi_idx]
-                        .tuning
-                        .character_dataset
-                        .character_name
-                        .trim()
-                        .to_owned();
-                    let folder_label = if raw_name.is_empty() {
-                        format!("Character: {}", handle.project.work_items[wi_idx].name)
-                    } else {
-                        format!("Character: {raw_name}")
-                    };
-                    let existing_by_name = handle
-                        .project
-                        .outputs_tree
-                        .folders
-                        .iter()
-                        .find(|f| f.name.eq_ignore_ascii_case(&folder_label))
-                        .map(|f| f.id.clone());
-                    let fid = existing_by_name.unwrap_or_else(|| {
-                        handle
-                            .project
-                            .outputs_tree
-                            .create_folder(None, &folder_label)
-                    });
-                    handle.project.work_items[wi_idx]
-                        .tuning
-                        .character_dataset
-                        .output_folder_id = Some(fid);
-                }
-            }
-
             let root = handle.root.clone();
             let history = handle.project.output_history.clone();
             match handle.project.enqueue_character_shots_with_active(
@@ -835,6 +791,51 @@ impl State {
                 &active_snaps,
             ) {
                 Ok(entries) => {
+                    // Create or reuse the dedicated virtual Outputs folder only after enqueue validation succeeds.
+                    if let Some(wi_idx) = handle
+                        .project
+                        .work_items
+                        .iter()
+                        .position(|w| w.id == work_item_id)
+                    {
+                        let existing_ok = handle.project.work_items[wi_idx]
+                            .tuning
+                            .character_dataset
+                            .output_folder_id
+                            .as_deref()
+                            .is_some_and(|fid| handle.project.outputs_tree.folder(fid).is_some());
+                        if !existing_ok {
+                            let raw_name = handle.project.work_items[wi_idx]
+                                .tuning
+                                .character_dataset
+                                .character_name
+                                .trim()
+                                .to_owned();
+                            let folder_label = if raw_name.is_empty() {
+                                format!("Character: {}", handle.project.work_items[wi_idx].name)
+                            } else {
+                                format!("Character: {raw_name}")
+                            };
+                            let existing_by_name = handle
+                                .project
+                                .outputs_tree
+                                .folders
+                                .iter()
+                                .find(|f| f.name.eq_ignore_ascii_case(&folder_label))
+                                .map(|f| f.id.clone());
+                            let fid = existing_by_name.unwrap_or_else(|| {
+                                handle
+                                    .project
+                                    .outputs_tree
+                                    .create_folder(None, &folder_label)
+                            });
+                            handle.project.work_items[wi_idx]
+                                .tuning
+                                .character_dataset
+                                .output_folder_id = Some(fid);
+                        }
+                    }
+
                     let start_idx = handle
                         .project
                         .queued_items
@@ -868,16 +869,15 @@ impl State {
         };
 
         let count_added = entries.len();
+        self.sync_simple_edits_from_selection();
+        self.sync_json_editor_from_selection();
         self.mark_project_dirty();
-        self.spawn_save_project();
+        self.spawn_save_project_inner(true);
 
         let should_start = run_immediately_if_idle
             || self.config.queue_behavior == crate::config::QueueBehavior::Continuous;
         if should_start {
-            if self.selected_remote_server().is_some()
-                && self.on_demand_gpu_task.is_none()
-                && self.active_local_job_id.is_none()
-            {
+            if self.can_submit_remote_batch() {
                 let blocked_upstream = entries.iter().find_map(|e| self.in_flight_upstream_name(e));
                 if let Some(up_name) = blocked_upstream {
                     for e in &entries {
@@ -892,7 +892,13 @@ impl State {
                 return;
             }
             if !self.queue_running && !self.is_gpu_busy() {
-                self.spawn_run_queue();
+                if run_immediately_if_idle
+                    && self.config.queue_behavior == crate::config::QueueBehavior::Batching
+                {
+                    self.spawn_run_queued_subset(entries);
+                } else {
+                    self.spawn_run_queue();
+                }
                 return;
             }
         }
@@ -902,15 +908,16 @@ impl State {
         );
     }
 
-    /// Runs lightweight CPU identity consistency scoring (OpenCV YuNet + SFace ONNX, with optional
-    /// Vision LLM fallback) on all generated candidates of `work_item_id`.
+    /// Runs lightweight CPU identity consistency scoring (OpenCV YuNet + SFace/ArcFace ONNX, with
+    /// optional Vision LLM fallback/override) on all generated candidates of `work_item_id`.
     pub(crate) fn spawn_score_character_dataset(&mut self, work_item_id: String) {
-        if self.active_character_scoring.contains(&work_item_id) {
-            return;
-        }
         let Some(handle) = self.active_project.as_ref() else {
             return;
         };
+        let key = (handle.root.clone(), work_item_id.clone());
+        if self.active_character_scoring.contains(&key) {
+            return;
+        }
         let Some(wi) = handle
             .project
             .work_items
@@ -922,6 +929,18 @@ impl State {
         if wi.kind != WorkItemKind::CharacterDataset {
             return;
         }
+        let engine = wi.tuning.character_dataset.scoring_engine;
+        let vision_cfg = handle.project.system.vision_llm.clone();
+        let vision_ready = vision_cfg.enabled && !vision_cfg.model_id.trim().is_empty();
+        let uses_gpu = engine == project::CharacterScoringEngine::VisionLlm
+            || (engine == project::CharacterScoringEngine::Auto && vision_ready);
+        if uses_gpu && self.is_gpu_busy() {
+            self.status_text =
+                "Wait for the active GPU task to finish before running Vision LLM scoring."
+                    .to_owned();
+            return;
+        }
+
         let mut hero_rels: Vec<String> = Vec::new();
         for inp in &wi.inputs {
             if !matches!(
@@ -953,12 +972,15 @@ impl State {
                 }
             }
         }
-        for (_, rel, _, _) in wi.tuning.character_dataset.promoted_anchor_outputs() {
-            if !hero_rels.contains(&rel) && handle.root.join(&rel).is_file() {
-                hero_rels.push(rel);
-            }
-        }
-        if hero_rels.is_empty() {
+        let anchor_rels: Vec<String> = wi
+            .tuning
+            .character_dataset
+            .promoted_anchor_outputs()
+            .into_iter()
+            .map(|(_, rel, _, _)| rel)
+            .filter(|rel| !hero_rels.contains(rel))
+            .collect();
+        if hero_rels.is_empty() && anchor_rels.is_empty() {
             self.status_text =
                 "Attach a Hero character reference image before scoring consistency.".to_owned();
             return;
@@ -967,7 +989,7 @@ impl State {
         for shot in &wi.tuning.character_dataset.shots {
             if let Some(list) = wi.tuning.character_dataset.candidates.get(&shot.id) {
                 for c in list {
-                    if handle.root.join(&c.rel_path).is_file() {
+                    if !c.rel_path.trim().is_empty() {
                         cand_pairs.push((c.output_id.clone(), c.rel_path.clone()));
                     }
                 }
@@ -983,38 +1005,59 @@ impl State {
         };
         let tx = self.event_tx.clone();
         let project_root = handle.root.clone();
-        let python_bin = crate::worker::resolve_python_bin(&handle.project.system.python_bin);
-        let engine = wi.tuning.character_dataset.scoring_engine;
-        let vision_cfg = handle.project.system.vision_llm.clone();
+        let configured_python = handle.project.system.python_bin.clone();
         let hf_home = self.config.hf_cache_dir.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let wi_id = work_item_id.clone();
 
-        self.active_character_scoring.insert(work_item_id);
+        self.active_character_scoring.insert(key);
+        if uses_gpu {
+            self.on_demand_gpu_task = Some(format!(
+                "Scoring {} character shot(s) with Vision LLM...",
+                cand_pairs.len()
+            ));
+            self.on_demand_gpu_cancel = Some(cancel.clone());
+        }
         self.status_text = format!(
             "Scoring consistency across {} character shot(s)...",
             cand_pairs.len()
         );
 
         let _ = rune::task::spawn("character-score", move || {
-            let store = rune::credentials::Credentials::system();
-            let hf_token = crate::hf::auth::resolve_token(&store).map(|(t, _)| t);
-            let hf_hub_dir = crate::hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
-            let result = crate::character_score::run_character_score_blocking(
-                &python_bin,
-                &project_root,
-                &hero_rels,
-                &cand_pairs,
-                engine,
-                &vision_cfg,
-                &hf_hub_dir,
-                hf_token.as_deref(),
-                false,
-                &cancel,
-            );
+            let python_bin = crate::worker::resolve_python_bin(&configured_python);
+            let mut all_heroes = hero_rels;
+            for rel in anchor_rels {
+                if !all_heroes.contains(&rel) && project_root.join(&rel).is_file() {
+                    all_heroes.push(rel);
+                }
+            }
+            let existing_cands: Vec<(String, String)> = cand_pairs
+                .into_iter()
+                .filter(|(_, rel)| project_root.join(rel).is_file())
+                .collect();
+            let result = if existing_cands.is_empty() {
+                Err("No generated character shot files were found on disk.".to_owned())
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = crate::hf::auth::resolve_token(&store).map(|(t, _)| t);
+                let hf_hub_dir = crate::hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::character_score::run_character_score_blocking(
+                    &python_bin,
+                    &project_root,
+                    &all_heroes,
+                    &existing_cands,
+                    engine,
+                    &vision_cfg,
+                    &hf_hub_dir,
+                    hf_token.as_deref(),
+                    false,
+                    &cancel,
+                )
+            };
             let _ = tx.send(AppEvent::CharacterScoringFinished {
                 project_root,
                 work_item_id: wi_id,
+                uses_gpu,
                 result,
             });
             waker();
@@ -1024,6 +1067,7 @@ impl State {
     /// Runs Vision LLM once on the Hero character image to extract immutable identity traits and
     /// removable hero traits (clothing/background) for anti-bleed Stage 2 prompt generation.
     pub(crate) fn spawn_analyze_character_hero(&mut self, work_item_id: String) {
+        self.flush_active_editor_into_project();
         if self.is_gpu_busy() {
             self.status_text =
                 "Wait for the active GPU task to finish before running Vision hero analysis."
@@ -1041,22 +1085,30 @@ impl State {
         else {
             return;
         };
-        let hero_rel = wi.inputs.iter().find_map(|inp| match inp {
-            project::WorkInput::AssetFile { path, .. } => Some(path.clone()),
-            project::WorkInput::OutputRef { output_id, .. } => handle
-                .project
-                .output_record_by_id(output_id)
-                .map(|r| r.path.clone()),
-            project::WorkInput::WorkItemOutput {
-                work_item_id: up_id,
-                ..
-            } => handle
-                .project
-                .output_history
-                .iter()
-                .rev()
-                .find(|r| r.work_item_id == *up_id)
-                .map(|r| r.path.clone()),
+        let hero_rel = wi.inputs.iter().find_map(|inp| {
+            if !matches!(
+                inp.role(),
+                project::InputRole::Reference | project::InputRole::Anchor
+            ) {
+                return None;
+            }
+            match inp {
+                project::WorkInput::AssetFile { path, .. } => Some(path.clone()),
+                project::WorkInput::OutputRef { output_id, .. } => handle
+                    .project
+                    .output_record_by_id(output_id)
+                    .map(|r| r.path.clone()),
+                project::WorkInput::WorkItemOutput {
+                    work_item_id: up_id,
+                    ..
+                } => handle
+                    .project
+                    .output_history
+                    .iter()
+                    .rev()
+                    .find(|r| r.work_item_id == *up_id)
+                    .map(|r| r.path.clone()),
+            }
         });
         let Some(hero_rel) = hero_rel else {
             self.status_text = "Attach a Hero character reference image first.".to_owned();
@@ -1110,7 +1162,7 @@ impl State {
         };
         let tx = self.event_tx.clone();
         let project_root = handle.root.clone();
-        let python_bin = crate::worker::resolve_python_bin(&handle.project.system.python_bin);
+        let configured_python = handle.project.system.python_bin.clone();
         let out_dir_rel = handle.project.output_dir.clone();
         let stem_prefix = format!(
             "turnaround_{}",
@@ -1119,6 +1171,7 @@ impl State {
         self.status_text = "Splitting 2x2 turnaround sheet into 4 canonical anchors...".to_owned();
 
         let _ = rune::task::spawn("character-split-2x2", move || {
+            let python_bin = crate::worker::resolve_python_bin(&configured_python);
             let result = crate::character_score::run_split_turnaround_blocking(
                 &python_bin,
                 &project_root,
@@ -1236,10 +1289,11 @@ impl State {
         let mut cands: Vec<(String, String, u32)> = Vec::new();
         for list in wi.tuning.character_dataset.candidates.values() {
             for c in list {
-                if c.selected
-                    && handle.root.join(&c.rel_path).is_file()
-                    && (c.face_px == 0 || c.face_px < 140)
-                {
+                let eligible = c.selected
+                    && !c.rel_path.trim().is_empty()
+                    && ((c.face_detected && c.face_px >= 24 && c.face_px < 140)
+                        || (!c.face_detected && c.identity_score.is_none() && c.face_px == 0));
+                if eligible {
                     cands.push((c.output_id.clone(), c.rel_path.clone(), c.face_px));
                 }
             }
@@ -1254,7 +1308,7 @@ impl State {
         };
         let tx = self.event_tx.clone();
         let project_root = handle.root.clone();
-        let python_bin = crate::worker::resolve_python_bin(&handle.project.system.python_bin);
+        let configured_python = handle.project.system.python_bin.clone();
         let system = handle.project.system.clone();
         let hf_home = self.config.hf_cache_dir.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1269,19 +1323,28 @@ impl State {
         );
 
         let _ = rune::task::spawn("character-polish-faces", move || {
-            let store = rune::credentials::Credentials::system();
-            let hf_token = crate::hf::auth::resolve_token(&store).map(|(t, _)| t);
-            let hf_hub_dir = crate::hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
-            let result = crate::character_score::run_polish_character_faces_blocking(
-                &python_bin,
-                &project_root,
-                &cands,
-                &system,
-                &hf_hub_dir,
-                hf_token.as_deref(),
-                140,
-                &cancel,
-            );
+            let python_bin = crate::worker::resolve_python_bin(&configured_python);
+            let existing: Vec<(String, String, u32)> = cands
+                .into_iter()
+                .filter(|(_, rel, _)| project_root.join(rel).is_file())
+                .collect();
+            let result = if existing.is_empty() {
+                Err("No candidate files found on disk for small-face polish.".to_owned())
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = crate::hf::auth::resolve_token(&store).map(|(t, _)| t);
+                let hf_hub_dir = crate::hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::character_score::run_polish_character_faces_blocking(
+                    &python_bin,
+                    &project_root,
+                    &existing,
+                    &system,
+                    &hf_hub_dir,
+                    hf_token.as_deref(),
+                    140,
+                    &cancel,
+                )
+            };
             let _ = tx.send(AppEvent::CharacterFacesPolished {
                 project_root,
                 work_item_id,
@@ -1880,6 +1943,15 @@ impl State {
                         variation_index: None,
                         character_shot_id: step.character_shot_id.clone(),
                     });
+                if let Some(shot_id) = &step.character_shot_id {
+                    self.active_character_shot_map
+                        .entry(step.item.id.clone())
+                        .or_insert_with(|| ActiveCharacterShot {
+                            char_work_item_id: source_id.clone(),
+                            shot_id: shot_id.clone(),
+                            seed: step.item.tuning.seed,
+                        });
+                }
                 if !live_ids.contains(&source_id) {
                     continue;
                 }
@@ -2713,6 +2785,7 @@ impl State {
         if !self.queue_running {
             self.active_queue_source_map.clear();
             self.active_queue_snapshots.clear();
+            self.active_character_shot_map.clear();
         }
         for q in items {
             self.failed_queue_snapshots.remove(&q.id);
@@ -2776,6 +2849,7 @@ impl State {
 
         self.active_queue_source_map.clear();
         self.active_queue_snapshots.clear();
+        self.active_character_shot_map.clear();
         for step in &steps {
             self.work_item_states
                 .insert(step.item.id.clone(), WorkItemRunState::Queued);
@@ -2799,7 +2873,11 @@ impl State {
                     .unwrap_or_else(|| step.item.id.clone());
                 self.active_character_shot_map.insert(
                     step.item.id.clone(),
-                    (char_id, shot_id.clone(), step.item.tuning.seed),
+                    ActiveCharacterShot {
+                        char_work_item_id: char_id,
+                        shot_id: shot_id.clone(),
+                        seed: step.item.tuning.seed,
+                    },
                 );
             }
         }
@@ -3027,6 +3105,16 @@ impl State {
                         character_shot_id: step.character_shot_id.clone(),
                     },
                 );
+                if let Some(shot_id) = &step.character_shot_id {
+                    self.active_character_shot_map.insert(
+                        step.item.id.clone(),
+                        ActiveCharacterShot {
+                            char_work_item_id: source_id.clone(),
+                            shot_id: shot_id.clone(),
+                            seed: step.item.tuning.seed,
+                        },
+                    );
+                }
                 if !completed_step_ids.contains(&step.item.id)
                     && handle.project.work_items.iter().any(|w| w.id == source_id)
                 {

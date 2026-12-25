@@ -143,6 +143,7 @@ impl State {
                     finished_sources.insert(step_id.clone());
                 }
                 self.active_queue_snapshots.remove(step_id);
+                self.active_character_shot_map.remove(step_id);
             }
             var_runs
         } else {
@@ -575,6 +576,7 @@ impl State {
                 } => {
                     let is_queued_snapshot =
                         self.active_queue_source_map.contains_key(&work_item_id);
+                    let char_shot_meta = self.active_character_shot_map.get(&work_item_id).cloned();
                     let var_base_id = self
                         .variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
                         .map(|run| {
@@ -601,7 +603,8 @@ impl State {
                         let clean_base =
                             crate::project::strip_auto_name_suffixes(&produced_item.name)
                                 .to_owned();
-                        let display_override = if var_base_id.is_some() {
+                        let display_override = if char_shot_meta.is_some() || var_base_id.is_some()
+                        {
                             Some(format!("{clean_base} · seed {}", produced_item.tuning.seed))
                         } else {
                             None
@@ -619,8 +622,11 @@ impl State {
                         if let Some(waker) = self.waker.clone() {
                             let tx = self.event_tx.clone();
                             let _ = rune::task::spawn("bg-project-record-output", move || {
-                                if let Ok(rec) =
-                                    crate::project::Project::record_background_output_on_disk(
+                                let shot_arg = char_shot_meta.as_ref().map(|cs| {
+                                    (cs.char_work_item_id.as_str(), cs.shot_id.as_str(), cs.seed)
+                                });
+                                if let Ok((rec, resolved_folder)) =
+                                    crate::project::Project::record_background_output_with_character_on_disk(
                                         &bg_root,
                                         output_path,
                                         size_bytes,
@@ -629,18 +635,23 @@ impl State {
                                         provenance_blobs,
                                         display_override,
                                         bg_target_folder_id.as_deref(),
+                                        shot_arg,
                                     )
                                 {
                                     let _ = tx.send(AppEvent::BackgroundOutputRecorded {
                                         project_root: bg_root,
                                         record: Box::new(rec),
-                                        target_folder_id: bg_target_folder_id,
+                                        target_folder_id: resolved_folder,
+                                        character_shot: char_shot_meta,
                                     });
                                     waker();
                                 }
                             });
                         } else if bg_root.join(crate::project::PROJECT_FILE).is_file() {
-                            let _ = crate::project::Project::record_background_output_on_disk(
+                            let shot_arg = char_shot_meta.as_ref().map(|cs| {
+                                (cs.char_work_item_id.as_str(), cs.shot_id.as_str(), cs.seed)
+                            });
+                            let _ = crate::project::Project::record_background_output_with_character_on_disk(
                                 &bg_root,
                                 output_path,
                                 size_bytes,
@@ -649,6 +660,7 @@ impl State {
                                 provenance_blobs,
                                 display_override,
                                 bg_target_folder_id.as_deref(),
+                                shot_arg,
                             );
                         }
                     }
@@ -1111,12 +1123,12 @@ impl State {
                         } else {
                             None
                         };
-                        let char_folder_id = char_shot_meta.as_ref().and_then(|(cid, _, _)| {
+                        let char_folder_id = char_shot_meta.as_ref().and_then(|cs| {
                             handle
                                 .project
                                 .work_items
                                 .iter()
-                                .find(|w| w.id == *cid)
+                                .find(|w| w.id == cs.char_work_item_id)
                                 .and_then(|w| w.tuning.character_dataset.output_folder_id.clone())
                                 .filter(|fid| handle.project.outputs_tree.folder(fid).is_some())
                         });
@@ -1139,23 +1151,27 @@ impl State {
                             display_override,
                             target_folder_id.as_deref(),
                         );
-                        if let Some((char_id, shot_id, seed)) = char_shot_meta {
-                            if shot_id == "__turnaround_grid__" {
-                                turnaround_split_req = Some((char_id, output_path.clone(), seed));
+                        let mut char_mutated = false;
+                        if let Some(cs) = char_shot_meta {
+                            if cs.shot_id == "__turnaround_grid__" {
+                                turnaround_split_req =
+                                    Some((cs.char_work_item_id, output_path.clone(), cs.seed));
                             } else if let Some(char_wi) = handle
                                 .project
                                 .work_items
                                 .iter_mut()
-                                .find(|w| w.id == char_id)
+                                .find(|w| w.id == cs.char_work_item_id)
                             {
                                 char_wi.tuning.character_dataset.record_candidate(
-                                    &shot_id,
+                                    &cs.shot_id,
                                     rec.id.clone(),
                                     output_path.clone(),
-                                    seed,
+                                    cs.seed,
                                 );
+                                char_mutated = true;
                                 if char_wi.tuning.character_dataset.auto_score_after_run {
-                                    self.pending_character_autoscore.insert(char_id);
+                                    self.pending_character_autoscore
+                                        .insert((project_root.clone(), cs.char_work_item_id));
                                 }
                             }
                         }
@@ -1163,6 +1179,10 @@ impl State {
                             self.completed_queue_outputs
                                 .entry(work_item_id.clone())
                                 .or_insert(rec.id);
+                        }
+                        if char_mutated {
+                            self.sync_simple_edits_from_selection();
+                            self.sync_json_editor_from_selection();
                         }
                         self.mark_project_dirty();
                         self.spawn_save_project_inner(true);
@@ -1410,13 +1430,18 @@ impl State {
                 if !self.queue_running {
                     self.reset_active_work_item_states();
                 }
-                // Auto-score any CharacterDataset work items that received new candidates in this run.
-                let autoscore_ids: Vec<String> =
-                    std::mem::take(&mut self.pending_character_autoscore)
-                        .into_iter()
-                        .collect();
-                for char_id in autoscore_ids {
-                    self.spawn_score_character_dataset(char_id);
+                // Auto-score CharacterDataset items in this project whose active jobs have completed.
+                let candidate_autoscore: Vec<(PathBuf, String)> = self
+                    .pending_character_autoscore
+                    .iter()
+                    .filter(|(root, cid)| root == &project_root && finished_sources.contains(cid))
+                    .cloned()
+                    .collect();
+                for key in candidate_autoscore {
+                    if !self.sync_work_item_state_from_active_jobs(&key.1) {
+                        self.pending_character_autoscore.remove(&key);
+                        self.spawn_score_character_dataset(key.1);
+                    }
                 }
                 // Stream any deferred LAN chained items unblocked by this completed job.
                 self.try_stream_unblocked_deferred_lan_items();
@@ -1435,6 +1460,7 @@ impl State {
                     })
                     .unwrap_or(0);
                 if !self.queue_running
+                    && !self.is_gpu_busy()
                     && pending_count > 0
                     && self.config.queue_behavior == QueueBehavior::Continuous
                 {
@@ -1468,7 +1494,11 @@ impl State {
                 true
             }
             QueueRunEvent::QueueCancelled => {
-                let (finished_vars, _) = self.finish_runner_bookkeeping(runner_id.as_deref(), true);
+                let (finished_vars, finished_sources) =
+                    self.finish_runner_bookkeeping(runner_id.as_deref(), true);
+                self.pending_character_autoscore.retain(|(root, cid)| {
+                    !(root == &project_root && finished_sources.contains(cid))
+                });
                 for run in finished_vars.values() {
                     for step_id in run.step_indices.keys() {
                         self.work_item_states.remove(step_id);

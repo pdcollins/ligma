@@ -171,7 +171,9 @@ pub(super) fn simple_character_dataset_view(
     let local_llm_ready = handle.project.system.local_llm.enabled
         && !handle.project.system.local_llm.model_id.trim().is_empty();
     let gpu_busy = s.is_gpu_busy();
-    let is_scoring = s.active_character_scoring.contains(&item.id);
+    let is_scoring = s
+        .active_character_scoring
+        .contains(&(handle.root.clone(), item.id.clone()));
     let supports_ip_adapter = matches!(item.adapter, crate::project::ModelAdapter::Sdxl)
         || (item.adapter == crate::project::ModelAdapter::Flux1
             && !item.model_id.to_ascii_lowercase().contains("kontext"));

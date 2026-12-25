@@ -701,6 +701,7 @@ impl State {
                 project_root,
                 record,
                 target_folder_id,
+                character_shot,
             } => {
                 let mut changed = false;
                 if let Some(handle) = self.active_project.as_mut()
@@ -712,20 +713,38 @@ impl State {
                         .any(|r| r.id == record.id)
                 {
                     let rec_id = record.id.clone();
+                    let rec_path = record.path.clone();
                     handle.project.output_history.insert(0, *record);
                     let resolved_target = target_folder_id
                         .as_deref()
                         .filter(|fid| handle.project.outputs_tree.folder(fid).is_some());
                     if resolved_target.is_some() || !handle.project.outputs_tree.is_empty() {
                         handle.project.outputs_tree.insert_item_in_folder_quiet(
-                            rec_id,
+                            rec_id.clone(),
                             resolved_target,
                             true,
+                        );
+                    }
+                    if let Some(cs) = character_shot
+                        && cs.shot_id != "__turnaround_grid__"
+                        && let Some(char_wi) = handle
+                            .project
+                            .work_items
+                            .iter_mut()
+                            .find(|w| w.id == cs.char_work_item_id)
+                    {
+                        char_wi.tuning.character_dataset.record_candidate(
+                            &cs.shot_id,
+                            rec_id,
+                            rec_path,
+                            cs.seed,
                         );
                     }
                     changed = true;
                 }
                 if changed {
+                    self.sync_simple_edits_from_selection();
+                    self.sync_json_editor_from_selection();
                     self.spawn_scan_project_files();
                 }
                 changed
@@ -894,20 +913,28 @@ impl State {
             AppEvent::CharacterScoringFinished {
                 project_root,
                 work_item_id,
+                uses_gpu,
                 result,
             } => {
-                self.active_character_scoring.remove(&work_item_id);
+                let removed = self
+                    .active_character_scoring
+                    .remove(&(project_root.clone(), work_item_id.clone()));
+                if uses_gpu {
+                    self.on_demand_gpu_task = None;
+                    self.on_demand_gpu_cancel = None;
+                }
                 let is_active = self
                     .active_project
                     .as_ref()
                     .is_some_and(|h| h.root == project_root);
                 if !is_active {
-                    return false;
+                    return uses_gpu;
                 }
                 match result {
                     Ok(report) => {
                         let mut scored_count = 0usize;
                         let mut kept_count = 0usize;
+                        let mut mutated = false;
                         if let Some(handle) = self.active_project.as_mut()
                             && let Some(wi) = handle
                                 .project
@@ -948,6 +975,11 @@ impl State {
                                 .character_dataset
                                 .coverage_summary()
                                 .selected_count;
+                            mutated = true;
+                        }
+                        if mutated {
+                            self.sync_simple_edits_from_selection();
+                            self.sync_json_editor_from_selection();
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
@@ -966,7 +998,19 @@ impl State {
                         self.status_text = format!("Character consistency scoring failed: {err}");
                     }
                 }
-                true
+                // In Continuous mode, resume any pending queue items that waited for GPU scoring.
+                if uses_gpu
+                    && !self.queue_running
+                    && !self.is_gpu_busy()
+                    && self.config.queue_behavior == crate::config::QueueBehavior::Continuous
+                    && self
+                        .active_project
+                        .as_ref()
+                        .is_some_and(|h| !h.project.queued_items.is_empty())
+                {
+                    self.spawn_run_queue();
+                }
+                removed || uses_gpu || is_active
             }
             AppEvent::CharacterHeroAnalyzed {
                 project_root,
@@ -980,10 +1024,14 @@ impl State {
                     .as_ref()
                     .is_some_and(|h| h.root == project_root);
                 if !is_active {
-                    return false;
+                    return true;
                 }
                 match result {
                     Ok(analysis) => {
+                        // Flush any in-progress user edits BEFORE applying Vision results so
+                        // `spawn_save_project_inner` does not overwrite the new analysis.
+                        self.flush_active_editor_into_project();
+                        let mut mutated = false;
                         if let Some(handle) = self.active_project.as_mut()
                             && let Some(wi) = handle
                                 .project
@@ -1001,10 +1049,14 @@ impl State {
                                 ch.class_token = analysis.suggested_class_token;
                             }
                             ch.apply_domain_preset(analysis.detected_domain);
-                            self.mark_project_dirty();
-                            self.spawn_save_project();
+                            mutated = true;
                         }
-                        self.sync_simple_edits_from_selection();
+                        if mutated {
+                            self.sync_simple_edits_from_selection();
+                            self.sync_json_editor_from_selection();
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                        }
                         self.status_text =
                             "Hero character traits analyzed via Vision LLM".to_owned();
                     }
@@ -1059,11 +1111,10 @@ impl State {
                                 .auto_score_after_run;
                             let snap_base = handle.project.work_items[wi_idx].clone();
                             for panel in panels {
-                                let abs = handle.root.join(&panel.rel_path);
-                                let size_bytes =
-                                    std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
                                 let mut panel_item = snap_base.clone();
                                 panel_item.kind = crate::project::WorkItemKind::ImageGenerate;
+                                panel_item.tuning.character_dataset =
+                                    crate::project::CharacterDatasetConfig::default();
                                 panel_item.tuning.width = panel.width;
                                 panel_item.tuning.height = panel.height;
                                 panel_item.tuning.seed = seed;
@@ -1078,7 +1129,7 @@ impl State {
                                 let disp = Some(format!("{char_name} — {shot_label}"));
                                 let rec = handle.project.record_output_into_folder(
                                     panel.rel_path.clone(),
-                                    size_bytes,
+                                    panel.size_bytes,
                                     panel_item,
                                     Vec::new(),
                                     Vec::new(),
@@ -1091,6 +1142,10 @@ impl State {
                                     .record_candidate(&panel.shot_id, rec.id, panel.rel_path, seed);
                                 recorded += 1;
                             }
+                        }
+                        if recorded > 0 {
+                            self.sync_simple_edits_from_selection();
+                            self.sync_json_editor_from_selection();
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
@@ -1099,7 +1154,12 @@ impl State {
                             "Auto-split 2x2 turnaround sheet into {recorded} Stage 1 anchor image(s)"
                         );
                         if auto_score && recorded > 0 {
-                            self.spawn_score_character_dataset(work_item_id);
+                            if self.queue_running {
+                                self.pending_character_autoscore
+                                    .insert((project_root, work_item_id));
+                            } else {
+                                self.spawn_score_character_dataset(work_item_id);
+                            }
                         }
                     }
                     Err(err) => {
@@ -1120,10 +1180,11 @@ impl State {
                     .as_ref()
                     .is_some_and(|h| h.root == project_root);
                 if !is_active {
-                    return false;
+                    return true;
                 }
                 match result {
                     Ok(patches) => {
+                        self.flush_active_editor_into_project();
                         let mut applied = 0usize;
                         if let Some(handle) = self.active_project.as_mut()
                             && let Some(wi) = handle
@@ -1153,9 +1214,13 @@ impl State {
                             if applied > 0 {
                                 wi.tuning.character_dataset.pack_size =
                                     crate::project::CharacterPackSize::Custom;
-                                self.mark_project_dirty();
-                                self.spawn_save_project();
                             }
+                        }
+                        if applied > 0 {
+                            self.sync_simple_edits_from_selection();
+                            self.sync_json_editor_from_selection();
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
                         }
                         self.status_text =
                             format!("Tailored {applied} Stage 2 character shot(s) via Local LLM");
@@ -1183,7 +1248,7 @@ impl State {
                     .as_ref()
                     .is_some_and(|h| h.root == project_root);
                 if !is_active {
-                    return false;
+                    return true;
                 }
                 match result {
                     Ok(report) => {
@@ -1207,18 +1272,17 @@ impl State {
                                 .clone();
                             let base_snap = handle.project.work_items[wi_idx].clone();
                             for entry in &report.polished {
-                                let abs = handle.root.join(&entry.new_rel_path);
-                                let size_bytes =
-                                    std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
                                 let mut snap = base_snap.clone();
                                 snap.kind = crate::project::WorkItemKind::ImageGenerate;
+                                snap.tuning.character_dataset =
+                                    crate::project::CharacterDatasetConfig::default();
                                 let disp = Some(format!(
                                     "{} · polished ({}px)",
                                     base_snap.name, entry.face_px
                                 ));
                                 let rec = handle.project.record_output_into_folder(
                                     entry.new_rel_path.clone(),
-                                    size_bytes,
+                                    entry.size_bytes,
                                     snap,
                                     Vec::new(),
                                     Vec::new(),
@@ -1239,10 +1303,12 @@ impl State {
                                     }
                                 }
                             }
-                            if polished_count > 0 {
-                                self.mark_project_dirty();
-                                self.spawn_save_project_inner(true);
-                            }
+                        }
+                        if polished_count > 0 {
+                            self.sync_simple_edits_from_selection();
+                            self.sync_json_editor_from_selection();
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
                         }
                         self.spawn_scan_project_files();
                         self.status_text = if polished_count > 0 {
@@ -1259,7 +1325,12 @@ impl State {
                             )
                         };
                         if auto_score && polished_count > 0 {
-                            self.spawn_score_character_dataset(work_item_id);
+                            if self.queue_running {
+                                self.pending_character_autoscore
+                                    .insert((project_root, work_item_id));
+                            } else {
+                                self.spawn_score_character_dataset(work_item_id);
+                            }
                         }
                     }
                     Err(err) => {

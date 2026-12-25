@@ -2053,11 +2053,11 @@ impl Project {
     }
 
     /// Atomically loads `project.json` for a non-active background project, records a completed
-    /// `OutputRecord` (with full provenance, display name, and optional output folder), and writes
-    /// the updated manifest back under `PROJECT_DISK_LOCK` so concurrent completions or project
-    /// switches never race.
+    /// `OutputRecord` (with full provenance, display name, optional output folder, and optional
+    /// Character Studio candidate attachment), and writes the updated manifest back under
+    /// `PROJECT_DISK_LOCK` so concurrent completions or project switches never race.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_background_output_on_disk(
+    pub fn record_background_output_with_character_on_disk(
         root: &Path,
         output_path: String,
         size_bytes: u64,
@@ -2066,20 +2066,49 @@ impl Project {
         provenance_blobs: Vec<ProvenanceBlob>,
         display_name_override: Option<String>,
         target_folder_id: Option<&str>,
-    ) -> Result<OutputRecord, ProjectError> {
+        character_shot: Option<(&str, &str, u64)>,
+    ) -> Result<(OutputRecord, Option<String>), ProjectError> {
         let _guard = PROJECT_DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut handle = Self::load_unlocked(root)?;
+        let char_folder_id = character_shot.and_then(|(cid, _, _)| {
+            handle
+                .project
+                .work_items
+                .iter()
+                .find(|w| w.id == cid)
+                .and_then(|w| w.tuning.character_dataset.output_folder_id.clone())
+                .filter(|fid| handle.project.outputs_tree.folder(fid).is_some())
+        });
+        let effective_folder = char_folder_id
+            .as_deref()
+            .or(target_folder_id)
+            .map(str::to_owned);
         let rec = handle.project.record_output_into_folder(
-            output_path,
+            output_path.clone(),
             size_bytes,
             produced_item,
             upstream_items,
             provenance_blobs,
             display_name_override,
-            target_folder_id,
+            effective_folder.as_deref(),
         );
+        if let Some((char_id, shot_id, seed)) = character_shot
+            && shot_id != "__turnaround_grid__"
+            && let Some(char_wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == char_id)
+        {
+            char_wi.tuning.character_dataset.record_candidate(
+                shot_id,
+                rec.id.clone(),
+                output_path,
+                seed,
+            );
+        }
         handle.project.save_unlocked(root)?;
-        Ok(rec)
+        Ok((rec, effective_folder))
     }
 
     /// Serializes a validated portable JSON manifest suitable for export.
