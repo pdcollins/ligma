@@ -1404,4 +1404,111 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.system_usage = demo_usage(34.0, 18_200, 32_768, Some((92.0, 14_800, 24_576)));
         s.workspace_editor_split_frac = 0.30;
     }),
+    ("character-studio", |s| {
+        let mut proj = demo_orange_cat_project();
+        let mut ch = WorkItem::new_character_dataset("char-001", "Milo Character Studio");
+        ch.select_model(
+            "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+            Some(crate::project::ModelAdapter::Flux2KleinKv),
+        );
+        ch.inputs.push(WorkInput::WorkItemOutput {
+            work_item_id: "img-001".to_owned(),
+            role: InputRole::Reference,
+        });
+        let cfg = &mut ch.tuning.character_dataset;
+        cfg.character_name = "Milo".to_owned();
+        cfg.trigger_word = "milo9k".to_owned();
+        cfg.class_token = "orange tabby cat".to_owned();
+        cfg.identity_summary =
+            "amber eyes, distinct forehead M-mark, striped ginger tabby coat, soft white chin"
+                .to_owned();
+        cfg.removable_traits = "woven hearth rug, stone fireplace background".to_owned();
+        cfg.candidates_per_shot = 2;
+        cfg.record_candidate(
+            "s1-front",
+            "out-s1-front".to_owned(),
+            "outputs/orange-cat.png".to_owned(),
+            101,
+        );
+        cfg.record_candidate(
+            "s1-3q-left",
+            "out-s1-3q".to_owned(),
+            "outputs/orange-cat.png".to_owned(),
+            102,
+        );
+        cfg.record_candidate(
+            "s1-profile",
+            "out-s1-prof".to_owned(),
+            "outputs/orange-cat.png".to_owned(),
+            103,
+        );
+        cfg.record_candidate(
+            "s1-fullbody",
+            "out-s1-fb".to_owned(),
+            "outputs/orange-cat.png".to_owned(),
+            104,
+        );
+        cfg.toggle_anchor_promotion("s1-front", "out-s1-front");
+        cfg.toggle_anchor_promotion("s1-3q-left", "out-s1-3q");
+        for (sid, sc, yaw) in [
+            ("s1-front", 0.89_f32, "front"),
+            ("s1-3q-left", 0.82_f32, "three_quarter_left"),
+            ("s1-profile", 0.64_f32, "profile_left"),
+            ("s1-fullbody", 0.78_f32, "front"),
+        ] {
+            if let Some(c) = cfg.candidates.get_mut(sid).and_then(|v| v.first_mut()) {
+                c.identity_score = Some(sc);
+                c.face_detected = true;
+                c.face_px = 310;
+                c.yaw_bucket = Some(yaw.to_owned());
+            }
+        }
+        for (idx, (sid, sc1, sc2, yaw)) in [
+            ("s2-01", 0.86_f32, 0.71_f32, "front"),
+            ("s2-02", 0.79_f32, 0.58_f32, "three_quarter_right"),
+            ("s2-03", 0.81_f32, 0.74_f32, "three_quarter_left"),
+            ("s2-04", 0.61_f32, 0.44_f32, "profile_right"),
+            ("s2-05", 0.75_f32, 0.52_f32, "three_quarter_left"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let oid1 = format!("out-{sid}-a");
+            let oid2 = format!("out-{sid}-b");
+            cfg.record_candidate(
+                sid,
+                oid1,
+                "outputs/orange-cat.png".to_owned(),
+                201 + idx as u64,
+            );
+            cfg.record_candidate(
+                sid,
+                oid2,
+                "outputs/orange-cat.png".to_owned(),
+                401 + idx as u64,
+            );
+            if let Some(list) = cfg.candidates.get_mut(sid) {
+                list[0].identity_score = Some(sc1);
+                list[0].face_detected = true;
+                list[0].face_px = 260;
+                list[0].yaw_bucket = Some(yaw.to_owned());
+                list[1].identity_score = Some(sc2);
+                list[1].face_detected = true;
+                list[1].face_px = 240;
+                list[1].yaw_bucket = Some(yaw.to_owned());
+            }
+        }
+        cfg.apply_best_of_k_selection();
+        proj.work_items.insert(0, ch);
+        proj.system.vision_llm.enabled = true;
+        proj.system.vision_llm.model_id = "Qwen/Qwen2.5-VL-7B-Instruct-GGUF".to_owned();
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.select_tree_node(TreeSelection::WorkItemConfig("char-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(22.0, 12_400, 32_768, Some((18.0, 4_200, 24_576)));
+        s.workspace_editor_split_frac = 0.24;
+    }),
 ];

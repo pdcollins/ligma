@@ -196,12 +196,42 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
             },
         ],
         related: &[
+            "character-studio",
             "models",
             "system-config",
             "work-items",
             "local-llm",
             "hardware",
         ],
+    },
+    KbArticle {
+        id: "character-studio",
+        category: "Workflows",
+        title: "Character Consistency & LoRA Dataset Studio (+ Character)",
+        summary: "Turn a single generated character image into a consistent 12–32 photo LoRA training dataset using 2-stage anchors, automated face/yaw scoring, and 1-click + LoRA handoff.",
+        sections: &[
+            KbSection {
+                heading: "Why 2-Stage Progressive Anchoring Works",
+                body: "Training a character LoRA directly on 1–3 photos overfits the pose, lighting, and outfit. Conversely, generating 20 scenes directly from one front portrait often hallucinates inconsistent side-profile geometry.\n\
+`+ Character` (`CHAR`) solves both problems in two stages:\n\
+1. **Stage 1 · Canonical Anchors**: Generates 4 clean neutral studio views (*Front Neutral*, *3/4 Left*, *Side Profile*, *Full-Body Neutral*) — or an optional single-pass **2×2 Turnaround Sheet (Auto-Split)** — from your single Hero image. Inspect and click **Anchor** on your best 1–3 views.\n\
+2. **Stage 2 · Diverse LoRA Dataset**: Expands into a balanced 12-, 20-, or 32-shot matrix across framing scales, camera angles, expressions, lighting moods, environments, and varied wardrobes. Multi-reference models (`FLUX.2-klein-9b-kv`, `Qwen-Image-Edit-2511`, `FLUX.2-dev`, `Ideogram 4.6`) receive `[Hero, Promoted Anchors...]` together; single-reference editors (`FLUX.1-Kontext-dev`) automatically match each shot to its closest-angle anchor.",
+            },
+            KbSection {
+                heading: "Anti-Bleed Prompting, Best-of-K & Identity Verification",
+                body: "• **Analyze Hero (Vision LLM)**: Optional 1-click Vision pass separating *Immutable Identity Traits* (face geometry, hair, build) from *Removable Hero Traits* (hero shirt, original backdrop) so Stage 2 prompts explicitly change removable elements.\n\
+• **Keep Signature Outfit**: Leave **OFF** for photorealistic LoRAs so outfits vary and don't bake into the trigger word; turn **ON** for costumed or fictional characters.\n\
+• **Best-of-K & Automated Scoring**: Set `Candidates / Shot (K)` to `2–4` to sample multiple seeds per shot. When a batch finishes (or when you click **Score Consistency**), ligma runs fast CPU **OpenCV YuNet + SFace ONNX** (~30 ms/image, zero GPU contention) to compute face cosine similarity, detected head yaw (`Front` / `3/4` / `Profile`), face pixel size, sharpness, and perceptual dHash deduplication, automatically selecting the strongest candidate per shot with angle-adjusted thresholds (`-0.10` for profiles). For stylized, anime, or non-human characters, `Auto` falls back seamlessly to the local **Vision LLM** visual judge when configured.",
+            },
+            KbSection {
+                heading: "1-Click Handoff to + LoRA & Long-Term Reuse",
+                body: "1. Start from any generated Output or imported Asset via right-click → **Build Character Dataset...** (or click **+ Character** in Work Items).\n\
+2. Review the **Dataset Coverage & Consistency** meter (aim for 12–25 kept images spanning Front, 3/4, Profile, and Full-Body) and **Re-roll** any weak shot in 1 click.\n\
+3. Click **Create / Update LoRA Trainer ->** to build a linked `+ LoRA` (`Character` preset) item pre-loaded with Hero + approved shots, anti-bleed training captions (`<trigger> <class>` describing pose/outfit/lighting while omitting immutable facial traits), and your cached `FLUX.2-klein-base` checkpoint.\n\
+4. Once trained, right-click the `.safetensors` output → **Use LoRA in New Image...** to reuse your character reliably across any future scene. (You can also select multiple images or a folder in Outputs/Assets and right-click → **Train LoRA from Selected...**.)",
+            },
+        ],
+        related: &["loras", "models", "local-llm", "work-items"],
     },
     KbArticle {
         id: "audio",
