@@ -18,6 +18,7 @@ from ..common import (
     opt_int,
     pick_device,
     pick_dtype,
+    resolve_bnb_nf4,
     resolve_gguf_source,
     resolve_prompt_text,
     save_generated_images,
@@ -33,7 +34,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     dtype = pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
-    quant = str(system.get("quantization", "none")).lower()
+    use_bnb_nf4 = resolve_bnb_nf4(system, device, model_id)
     load_kwargs: dict[str, Any] = {"torch_dtype": dtype}
 
     default_base = (
@@ -58,7 +59,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         )
         load_kwargs["transformer"] = transformer
         model_id = base_repo
-    elif quant == "bnb_nf4":
+    elif use_bnb_nf4:
         from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
         from diffusers import SD3Transformer2DModel
 
@@ -82,7 +83,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         )
 
     maybe_load_lora(pipe, tuning, system)
-    if quant == "bnb_nf4" and is_cuda_device(device):
+    if use_bnb_nf4 and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)

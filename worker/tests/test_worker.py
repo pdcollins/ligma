@@ -1311,6 +1311,42 @@ class WorkerProtocolTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stderr:\n{proc.stderr}")
 
+    def test_apple_silicon_mps_fallback_env_and_bnb_nf4_guards(self) -> None:
+        import os
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import configure_cuda_env, resolve_bnb_nf4
+
+        prev = os.environ.pop("PYTORCH_ENABLE_MPS_FALLBACK", None)
+        try:
+            configure_cuda_env({"device": "mps"})
+            self.assertEqual(os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK"), "1")
+            # Respect explicit user override
+            os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "0"
+            configure_cuda_env({"device": "mps"})
+            self.assertEqual(os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK"), "0")
+        finally:
+            if prev is None:
+                os.environ.pop("PYTORCH_ENABLE_MPS_FALLBACK", None)
+            else:
+                os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = prev
+
+        # CUDA allows bnb_nf4; MPS gracefully skips bnb_nf4 on standard checkpoints.
+        self.assertTrue(resolve_bnb_nf4({"quantization": "bnb_nf4"}, "cuda", "black-forest-labs/FLUX.2-dev"))
+        self.assertFalse(resolve_bnb_nf4({"quantization": "bnb_nf4"}, "mps", "black-forest-labs/FLUX.2-dev"))
+        self.assertFalse(resolve_bnb_nf4({"quantization": "none"}, "cuda", "black-forest-labs/FLUX.2-dev"))
+
+        # Pre-quantized BnB repos fail fast with a clear error on MPS.
+        with self.assertRaises(RuntimeError) as ctx:
+            resolve_bnb_nf4(
+                {"quantization": "none"},
+                "mps",
+                "diffusers/FLUX.2-dev-bnb-4bit",
+                pre_4bit=True,
+            )
+        self.assertIn("bitsandbytes", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

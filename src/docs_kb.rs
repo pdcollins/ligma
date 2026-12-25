@@ -73,7 +73,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
                 body: "• NVIDIA Turing (RTX 2060–2080 Ti, sm_75): Supports FP16 tensor cores, NO native bfloat16 — use Precision = float16.\n\
 • NVIDIA Ampere (RTX 3060–3090, RTX 3080 Ti 12 GB, sm_86): Native bfloat16 + TF32. No native FP8 — prefer BF16 + offload or 4-bit NF4.\n\
 • NVIDIA Ada Lovelace (RTX 4060–4090, sm_89) & Blackwell (RTX 5070–5090, sm_120): Native BF16, TF32, and FP8.\n\
-• Apple Silicon (M1–M4 Pro/Max/Ultra): Uses Metal (MPS) unified memory (~75% of RAM usable by GPU). M2+ supports BF16; M1 works best in FP16.\n\
+• Apple Silicon (M1–M5+ Pro/Max/Ultra): Uses Metal (MPS) unified memory (~75% of RAM usable by GPU) with automatic `PYTORCH_ENABLE_MPS_FALLBACK=1`. M2+ supports native BF16; M1 works best in FP16. Keep Quantization = None (full BF16) or GGUF (`bitsandbytes` NF4 and FP8 are NVIDIA CUDA-only).\n\
 • AMD ROCm (RX 7800/7900 XT/XTX, 9070 XT): Supported on Linux with ROCm PyTorch wheels.",
             },
             KbSection {

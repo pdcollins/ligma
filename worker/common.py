@@ -66,10 +66,46 @@ def configure_cuda_env(system: dict[str, Any]) -> None:
     alloc_conf = system.get("cuda_alloc_conf")
     if alloc_conf:
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", str(alloc_conf))
+    requested_device = str(system.get("device", "auto")).lower()
+    if sys.platform == "darwin" or requested_device == "mps":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 
 def is_cuda_device(device: str) -> bool:
     return device.lower().startswith("cuda")
+
+
+def resolve_bnb_nf4(
+    system: dict[str, Any],
+    device: str,
+    model_id: str = "",
+    *,
+    pre_4bit: bool = False,
+) -> bool:
+    """Returns True when 4-bit bitsandbytes NF4 quantization should be applied on `device`.
+
+    Pre-quantized bitsandbytes repos raise a clear RuntimeError on non-CUDA devices (e.g. Apple
+    Silicon MPS), while a configured `quantization='bnb_nf4'` flag logs a warning and falls back
+    to unquantized `dtype` loading so macOS projects stay runnable without crashing on import.
+    """
+    lower = model_id.lower()
+    is_pre_bnb = pre_4bit or "-bnb" in lower or "_bnb" in lower or "bitsandbytes" in lower
+    if is_pre_bnb and not is_cuda_device(device):
+        raise RuntimeError(
+            f"Model `{model_id}` is pre-quantized with bitsandbytes (NVIDIA CUDA only) "
+            f"and cannot run on `{device}`. Select the standard BF16/FP16 Diffusers checkpoint "
+            f"(or a GGUF variant where supported) instead."
+        )
+    quant = str(system.get("quantization", "none")).lower()
+    if quant != "bnb_nf4":
+        return False
+    if not is_cuda_device(device):
+        sys.stderr.write(
+            f"[ligma-worker] note: 4-bit NF4 (bitsandbytes) is CUDA-only; ignoring on `{device}` "
+            f"and loading `{model_id or 'model'}` in {system.get('dtype', 'bfloat16')}.\n"
+        )
+        return False
+    return True
 
 
 def cuda_device_index(device: str) -> int:

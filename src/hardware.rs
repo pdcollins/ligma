@@ -542,6 +542,12 @@ pub struct PreflightWarning {
     pub suggestion: String,
 }
 
+fn is_prequantized_bnb_repo(lower_model: &str) -> bool {
+    lower_model.contains("-bnb")
+        || lower_model.contains("_bnb")
+        || lower_model.contains("bitsandbytes")
+}
+
 /// Evaluates whether the planned work items and `SystemConfig` are likely to succeed on `hw`.
 /// Returns an empty vector when settings look healthy for the detected hardware.
 pub fn evaluate_queue_compatibility(
@@ -796,6 +802,17 @@ pub fn evaluate_queue_compatibility(
             suggestion: "Switch Precision to float16 in System Config to avoid slow software fallback or NaN artifacts.".to_owned(),
         });
     }
+    if hw.backend == GpuBackend::Mps && system.quantization == QuantizationMode::BnbNf4 {
+        warnings.push(PreflightWarning {
+            severity: WarningSeverity::Critical,
+            scope: "System Config".to_owned(),
+            title:
+                "4-bit NF4 (bitsandbytes) is NVIDIA CUDA-only and unsupported on Apple Silicon MPS"
+                    .to_owned(),
+            suggestion: "Switch Quantization to None (full BF16/FP16) or GGUF in System Config."
+                .to_owned(),
+        });
+    }
 
     // Local LLM / Vision LLM configuration checks.
     // Note: when `local_llm.enabled` is false, Phase 1 expansion is cleanly bypassed at runtime
@@ -867,8 +884,21 @@ pub fn evaluate_queue_compatibility(
         let scope = item.name.clone();
         let lower_model = item.model_id.to_ascii_lowercase();
         let is_gguf = lower_model.contains("gguf") || system.quantization == QuantizationMode::Gguf;
-        let is_nf4 = system.quantization == QuantizationMode::BnbNf4;
+        let is_nf4 =
+            system.quantization == QuantizationMode::BnbNf4 && hw.backend != GpuBackend::Mps;
         let pixels = (item.tuning.width as u64) * (item.tuning.height as u64);
+
+        if hw.backend == GpuBackend::Mps && is_prequantized_bnb_repo(&lower_model) {
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Critical,
+                scope: scope.clone(),
+                title: format!(
+                    "`{}` is pre-quantized with bitsandbytes (CUDA-only) and cannot run on Apple Silicon MPS",
+                    item.model_id
+                ),
+                suggestion: "Select the standard BF16/FP16 Diffusers checkpoint (or a GGUF variant where supported) instead.".to_owned(),
+            });
+        }
 
         match item.adapter {
             ModelAdapter::Flux2KleinKv => {
@@ -1971,6 +2001,10 @@ fn auto_adjust_system_and_items(
         system.dtype = DTypeMode::Float16;
         changes.push("Precision: bfloat16 -> float16".to_owned());
     }
+    if hw.backend == GpuBackend::Mps && system.quantization == QuantizationMode::BnbNf4 {
+        system.quantization = QuantizationMode::None;
+        changes.push("Quantization: 4-bit NF4 (bitsandbytes) -> None (CUDA-only)".to_owned());
+    }
 
     let any_expand = items
         .iter()
@@ -2248,6 +2282,7 @@ fn auto_adjust_system_and_items(
     }
 
     if need_offload_upgrade
+        && hw.backend != GpuBackend::Mps
         && matches!(
             system.offload_mode,
             OffloadMode::None | OffloadMode::ModelCpu
@@ -2696,5 +2731,85 @@ mod tests {
             }),
             "expected critical warning for Last Frame without First Frame, got: {w_missing_first:?}"
         );
+    }
+
+    #[test]
+    fn preflight_and_auto_adjust_guard_bitsandbytes_and_offload_on_apple_silicon_mps() {
+        let m5_max_128 = HardwareProfile {
+            backend: GpuBackend::Mps,
+            gpu_name: Some("Apple M5 Max".to_owned()),
+            vram_mb: 98_304,
+            system_ram_mb: 131_072,
+            compute_cap: None,
+            supports_bf16: true,
+            supports_fp8: false,
+            unified_memory: true,
+            tier: HardwareTier::Workstation,
+        };
+
+        let mut project = crate::project::Project::new("Apple MPS Test");
+        project.system.offload_mode = OffloadMode::None;
+        project.system.quantization = QuantizationMode::BnbNf4;
+
+        let mut flux2_bnb = WorkItem::new_image("img-bnb", "FLUX.2 BnB");
+        flux2_bnb.adapter = ModelAdapter::Flux2Dev;
+        flux2_bnb.model_id = "diffusers/FLUX.2-dev-bnb-4bit".to_owned();
+        project.work_items.push(flux2_bnb.clone());
+
+        let warnings = evaluate_queue_compatibility(
+            &m5_max_128,
+            &project.system,
+            &[PlannedStep {
+                item: flux2_bnb,
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+            }],
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w.severity == WarningSeverity::Critical && w.title.contains("bitsandbytes")
+            }),
+            "expected Critical bitsandbytes warning on MPS, got: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w.severity == WarningSeverity::Critical
+                    && w.title.contains("diffusers/FLUX.2-dev-bnb-4bit")
+            }),
+            "expected Critical pre-quantized BnB repo warning on MPS, got: {warnings:?}"
+        );
+
+        let changes = auto_adjust_project_for_preflight(&m5_max_128, &mut project, &[]);
+        assert_eq!(project.system.quantization, QuantizationMode::None);
+        assert!(
+            changes.iter().any(|c| c.contains("bitsandbytes")),
+            "expected Quantization auto-fix log, got: {changes:?}"
+        );
+
+        // Even on a smaller 24 GB Mac, Auto-Fix should NOT flip OffloadMode to GroupLeaf
+        // (CUDA-only CPU offload is ignored on MPS unified memory).
+        let m4_24 = HardwareProfile {
+            backend: GpuBackend::Mps,
+            gpu_name: Some("Apple M4".to_owned()),
+            vram_mb: 18_432,
+            system_ram_mb: 24_576,
+            compute_cap: None,
+            supports_bf16: true,
+            supports_fp8: false,
+            unified_memory: true,
+            tier: HardwareTier::MidVram,
+        };
+        let mut small_proj = crate::project::Project::new("Small Mac");
+        small_proj.system.offload_mode = OffloadMode::None;
+        let mut wan = WorkItem::new_video("vid-wan", "Wan 5B");
+        wan.adapter = ModelAdapter::Wan22;
+        wan.model_id = "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned();
+        small_proj.work_items.push(wan);
+        let _ = auto_adjust_project_for_preflight(&m4_24, &mut small_proj, &[]);
+        assert_eq!(small_proj.system.offload_mode, OffloadMode::None);
     }
 }

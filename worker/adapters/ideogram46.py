@@ -20,6 +20,7 @@ from ..common import (
     opt_int,
     pick_device,
     pick_dtype,
+    resolve_bnb_nf4,
     resolve_prompt_text,
     save_generated_images,
 )
@@ -33,9 +34,9 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     dtype = pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
-    quant = str(system.get("quantization", "none")).lower()
+    use_bnb_nf4 = resolve_bnb_nf4(system, device, model_id)
     load_kwargs: dict[str, Any] = {"torch_dtype": dtype}
-    if quant == "bnb_nf4":
+    if use_bnb_nf4:
         from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
         from transformers import BitsAndBytesConfig as TransformersBnBConfig
 
@@ -56,7 +57,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     pipe = Ideogram46Pipeline.from_pretrained(model_id, **load_kwargs)
     maybe_load_lora(pipe, tuning, system, fuse_if_unquantized=True)
-    if quant == "bnb_nf4" and is_cuda_device(device):
+    if use_bnb_nf4 and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)

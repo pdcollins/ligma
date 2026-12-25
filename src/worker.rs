@@ -380,6 +380,11 @@ impl ManagedWorker {
         if !system.cuda_alloc_conf.trim().is_empty() {
             cmd.env("PYTORCH_CUDA_ALLOC_CONF", system.cuda_alloc_conf.trim());
         }
+        if (cfg!(target_os = "macos") || system.device == project::DeviceMode::Mps)
+            && std::env::var_os("PYTORCH_ENABLE_MPS_FALLBACK").is_none()
+        {
+            cmd.env("PYTORCH_ENABLE_MPS_FALLBACK", "1");
+        }
         if let Some(tok) = hf_token {
             cmd.env("HF_TOKEN", tok);
         }

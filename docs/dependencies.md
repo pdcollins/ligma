@@ -170,6 +170,7 @@ Keep weights outside Git (default `~/.cache/huggingface` or custom `HF_HOME`).
 | `HF_OAUTH_CLIENT_ID` / `LIGMA_HF_OAUTH_CLIENT_ID` | Optional (HF OAuth) | Override the Hugging Face OAuth 2.0 PKCE application client ID used by browser sign-in |
 | `LLAMA_SERVER_BIN` | Optional | Override path to `llama-server` binary if not on `PATH` |
 | `PYTORCH_CUDA_ALLOC_CONF` | Optional (CUDA) | Set `expandable_segments:True` (default in `SystemConfig`) to reduce VRAM fragmentation across changing resolutions/ref counts |
+| `PYTORCH_ENABLE_MPS_FALLBACK` | Optional (macOS MPS) | Automatically defaulted to `1` on macOS / MPS so PyTorch ops lacking Metal kernels fall back cleanly to CPU instead of raising `NotImplementedError` (override with `0` to debug) |
 
 ---
 

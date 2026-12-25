@@ -17,6 +17,7 @@ from ..common import (
     opt_int,
     pick_device,
     pick_dtype,
+    resolve_bnb_nf4,
     resolve_prompt_text,
     switch_pipeline_class,
     to_uint8_pil,
@@ -39,10 +40,10 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     lower = model_id.lower()
     is_15 = _is_hunyuan15(model_id)
     is_i2v_repo = "i2v" in lower
-    quant = str(system.get("quantization", "none")).lower()
+    use_bnb_nf4 = resolve_bnb_nf4(system, device, model_id)
     load_kwargs: dict[str, Any] = {"torch_dtype": dtype}
 
-    if quant == "bnb_nf4" and not is_15:
+    if use_bnb_nf4 and not is_15:
         from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
         from diffusers import HunyuanVideoTransformer3DModel
 
@@ -82,7 +83,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     if not is_15:
         maybe_load_lora(pipe, tuning, system)
-    if quant == "bnb_nf4" and not is_15 and is_cuda_device(device):
+    if use_bnb_nf4 and not is_15 and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)

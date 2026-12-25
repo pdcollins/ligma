@@ -18,6 +18,7 @@ from ..common import (
     opt_int,
     pick_device,
     pick_dtype,
+    resolve_bnb_nf4,
     resolve_prompt_text,
     save_generated_images,
 )
@@ -33,10 +34,10 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     lower = model_id.lower()
     pre_4bit = "4bit" in lower or "bnb" in lower
-    quant = str(system.get("quantization", "none")).lower()
+    use_bnb_nf4 = resolve_bnb_nf4(system, device, model_id, pre_4bit=pre_4bit)
     load_kwargs: dict[str, Any] = {"torch_dtype": dtype}
 
-    if quant == "bnb_nf4" and not pre_4bit:
+    if use_bnb_nf4 and not pre_4bit:
         from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
         from transformers import BitsAndBytesConfig as TransformersBnBConfig
 
@@ -55,7 +56,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     pipe = Flux2Pipeline.from_pretrained(model_id, **load_kwargs)
     maybe_load_lora(pipe, tuning, system)
-    if (quant == "bnb_nf4" or pre_4bit) and is_cuda_device(device):
+    if (use_bnb_nf4 or pre_4bit) and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)

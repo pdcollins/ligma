@@ -33,7 +33,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
         (
             "Mps".to_owned(),
             DeviceMode::Mps.label().to_owned(),
-            "Force Apple Silicon Metal Performance Shaders (M1/M2/M3/M4 Macs with unified memory).".to_owned(),
+            "Force Apple Silicon Metal Performance Shaders (Apple Silicon M-series Macs with unified memory).".to_owned(),
         ),
         (
             "Cpu".to_owned(),
@@ -89,7 +89,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
         (
             "BnbNf4".to_owned(),
             QuantizationMode::BnbNf4.label().to_owned(),
-            "4-bit NormalFloat quantization via bitsandbytes (~4x smaller VRAM, fits Ideogram 4.6 & FLUX.2 in 12 GB VRAM with Model Offload). Skips adaln_modulation to prevent color drift.".to_owned(),
+            "4-bit NormalFloat quantization via bitsandbytes (~4x smaller VRAM, fits Ideogram 4.6 & FLUX.2 in 12 GB VRAM with Model Offload). NVIDIA CUDA only (not supported on Apple Silicon MPS); skips adaln_modulation to prevent color drift.".to_owned(),
         ),
         (
             "Gguf".to_owned(),
