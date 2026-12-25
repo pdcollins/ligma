@@ -154,10 +154,10 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
         sections: &[
             KbSection {
                 heading: "Built-In LoRA Training (`+ LoRA` Work Item)",
-                body: "• Click **+ LoRA** in the Work Items header to train a custom `.safetensors` LoRA adapter directly inside your project — starting with **`FLUX.2-klein`** (`black-forest-labs/FLUX.2-klein-base-9B` or `base-4B` recommended; trained LoRAs load cleanly on fast 4-step `FLUX.2-klein-9b-kv`).\n\
+                body: "• Click **+ LoRA** in the Work Items header to train a custom `.safetensors` LoRA adapter directly inside your project across **FLUX.2-klein** (`base-9B` / `base-4B`, loads cleanly on fast 4-step `FLUX.2-klein-9b-kv`), **FLUX.1** (`dev` / `schnell` / `Kontext`), **Z-Image**, **Qwen-Image**, and **SDXL**.\n\
 • **Generalized Presets**: Pick a **Training Goal** preset — **Character / Person**, **Art Style / Aesthetic**, **Object / Product**, **Clothing / Outfit**, **Concept / Lighting / Pose**, or **Custom** — to apply recommended rank, steps, learning rate, aspect bucketing, and optional **Face-Aware Crop** (OpenCV YuNet/Haar) without losing your trigger word.\n\
 • **Dataset & Vision Auto-Captioning**: Drag-and-drop training images (including multi-select from `ASSETS`/`OUTPUTS` or OS files) or chain upstream `Image` work items (ideal for bootstrapping a synthetic multi-angle character sheet in one DAG!). When **Vision Auto-Caption** is enabled with a Vision LLM in System Config, Phase 0 automatically captions uncaptioned training images using preset-specific rules (e.g. Character omits immutable facial traits so identity binds cleanly to your trigger word; Style omits brushwork/medium words). Sibling `.txt` sidecar caption files are also picked up automatically.\n\
-• **Memory-Efficient 3-Phase Training & Live Previews**: ligma caches VAE latents and Qwen3 caption embeddings to CPU first and unloads both encoders before loading the transformer (with Gradient Checkpointing and optional 4-bit NF4 QLoRA on CUDA). Enable **Validation Preview** to render periodic sample PNGs during training so you can visually check likeness and stop before overfitting.\n\
+• **Memory-Efficient 3-Phase Training & Live Previews**: ligma caches VAE latents and text-encoder caption embeddings (Qwen3, CLIP+T5, Qwen2.5-VL, or dual-CLIP depending on architecture) to CPU first and unloads both encoders before loading the transformer/UNet (with Gradient Checkpointing and optional 4-bit NF4 QLoRA on CUDA). Enable **Validation Preview** to render periodic sample PNGs during training so you can visually check likeness and stop before overfitting.\n\
 • **Using Trained LoRAs**: Trained `.safetensors` files embed standard Diffusers + `modelspec` + trigger metadata. Click **Use in New Image...** from the LoRA preview card or output context menu, select your project-trained LoRA directly from the **LORAS** dropdown on any compatible Image work item, or drag the `+ LoRA` work item onto a downstream Image work item to chain training → inference in one queue run.",
             },
             KbSection {
@@ -366,7 +366,7 @@ Because duration, FPS, and resolution are inferred automatically from the video,
         sections: &[
             KbSection {
                 heading: "Work Item Types & Chaining (DAG)",
-                body: "Projects hold any number of Image (`IMG`), Video (`VID`), Audio (`AUD`), and Concat (`CAT`) work items. You can attach project files from `assets/` OR chain an upstream work item's output directly into a downstream item:\n\
+                body: "Projects hold any number of Image (`IMG`), Video (`VID`), Audio (`AUD`), Concat (`CAT`), LoRA Trainer (`LORA`), and Character Consistency Studio (`CHAR`) work items. You can attach project files from `assets/` OR chain an upstream work item's output directly into a downstream item:\n\
 • **Reference**: Character, wardrobe, style, or multi-reference conditioning (`FLUX.2`, `FLUX.1-Kontext`, `Ideogram 4.6`, `Qwen-Image-Edit`, `Qwen-Image-2.1`, `Z-Image`, `SDXL`/`SD 3.5`/`SD 1.5`, `MiniMax-H3 ref2va`).\n\
 • **First Frame / Last Frame**: Start and optional end keyframes for `Wan 2.2`, `MiniMax-H3 fl2va`, `LTX-2`/`LTX-Video`, `HunyuanVideo`, and `CogVideoX`. Chaining an upstream `.mp4` into a downstream video's First Frame automatically extracts the final RGB frame for seamless multi-clip continuity.\n\
 • **Video Clip**: Ordered video segments fed into a lossless FFmpeg Concat step (reorderable with `^` / `v` buttons in Tuning), or attached to a standalone V2A Foley Audio item.\n\
@@ -394,6 +394,7 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
         related: &[
             "models",
             "loras",
+            "character-studio",
             "audio",
             "diffusion",
             "system-config",

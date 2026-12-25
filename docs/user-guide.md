@@ -128,7 +128,7 @@ When the batch finishes (if **Auto-Score After Run** is ON) — or whenever you 
    - **Training Dataset:** Your Hero image + every `Kept` shot, each pre-filled with an **anti-bleed caption** (`mira9k woman, medium three-quarter right portrait, wearing an olive jacket, golden hour rim light...` — describing variable scene/outfit/lighting traits while omitting immutable facial traits).
    - **Base Model:** Automatically selects your best cached trainable base checkpoint matching your model family (`FLUX.2-klein-base-9B`/`4B`, `FLUX.1-dev`, `Z-Image`, `Qwen-Image`, or `SDXL`).
 3. *(Optional)* Review captions or keep **Vision Auto-Caption** enabled if you want Vision LLM to caption any manually added images.
-4. Click **`+`** on the `+ LoRA` work item (or right-click → **`Run This Item`**) and click **`Run Queue`**. Watch live loss, LR, and periodic validation preview samples!
+4. Click **`+`** on the `+ LoRA` work item and click **`Run Queue`** (or right-click the item → **`Run This Item`** to start immediately). Watch live loss, LR, and periodic validation preview samples!
 
 #### Step 7 — Reuse Your Character Permanently in Any Scene
 1. When training finishes, click the `.safetensors` output in **Outputs** to inspect its metadata card and validation preview.
@@ -145,7 +145,7 @@ When the batch finishes (if **Auto-Score After Run** is ON) — or whenever you 
 | Side profiles look like a different person | Run Stage 1 first, re-roll **Anchor: Side Profile** until faithful, click **`Anchor`** on it, then run Stage 2. |
 | "No human face was detected" during scoring | Normal for anime, creatures, robots, or heavily stylized 3D characters. Switch **Scoring Engine** to **`Auto (SFace + VLM)`** or **`Vision LLM`** with a Vision GGUF configured in System Config. |
 | Full-body shots have soft/blurry faces | Click **`Polish Small Faces`** in the Stage 2 toolbar before clicking **`-> LoRA`**. |
-| Using `SDXL` or `FLUX.1-dev` and poses stay stuck to the hero crop | Ensure **IP-Adapter FaceID** is toggled **ON** (scale `0.55–0.70`) inside the `CHAR` panel so the reference transfers identity via cross-attention instead of img2img. |
+| Using `SDXL` or `FLUX.1-dev` and poses stay stuck to the hero crop | Ensure **IP-Adapter FaceID** is toggled **ON** (scale `0.55–0.75`) inside the `CHAR` panel so the reference transfers identity via cross-attention instead of img2img. |
 
 ---
 
@@ -153,12 +153,12 @@ When the batch finishes (if **Auto-Score After Run** is ON) — or whenever you 
 
 ### Installing Runtime Dependencies
 1. Open **Settings** (gear icon on the left rail) → **Runtime Dependencies**.
-2. Click **Install / Update Dependencies**. ligma automatically creates an isolated Python `.venv`, detects your GPU backend (NVIDIA CUDA, AMD ROCm, or Apple Silicon MPS + native MLX), and installs PyTorch, Diffusers, Transformers, PEFT, OpenCV, Spandrel, and audio/video tools.
+2. Click **Install Required Dependencies** (or **Install Optional & Update Deps** for optional packages). ligma automatically creates an isolated Python `.venv`, detects your GPU backend (NVIDIA CUDA, AMD ROCm, or Apple Silicon MPS + native MLX), and installs PyTorch, Diffusers, Transformers, PEFT, OpenCV, Spandrel, and audio/video tools.
 3. For local LLM prompt expansion and Vision I2T, install `llama.cpp` (`llama-server`) — see [docs/dependencies.md](dependencies.md) for one-line OS commands (`brew install llama.cpp`, `pacman`, etc.).
 
 ### Signing into Hugging Face & Downloading Models
 1. Click **`HF`** on the left rail to open the **Hugging Face** drawer.
-2. Sign in with **OAuth (Browser)** or paste a Hugging Face access token (stored securely in your OS keychain — required for gated checkpoints like FLUX and Ideogram).
+2. Click **Sign in with Hugging Face** (OAuth in your browser) or expand **Or paste token** to save a Hugging Face access token in your OS keychain (required for gated checkpoints like FLUX and Ideogram).
 3. Browse **Suggested Models** (filtered automatically for your detected hardware tier), search **Models**, or switch to the **LoRAs** tab.
 4. Click any repository to open the **Variant Inspector**: inspect exact byte sizes, pick specific GGUF quantizations (`Q4_K_M`, `Q6_K`, `Q8_0`) or Diffusers profiles, toggle Vision `*mmproj*.gguf` projectors, and download with live progress and cancellation.
 
@@ -251,8 +251,8 @@ On macOS Apple Silicon (M1–M4), ligma provides first-class unified-memory opti
 
 ## 10. LAN Client / Server Offloading & Portable Bundles
 
-- **Running a LAN GPU Server:** On your desktop GPU machine, open **Settings → Networking**, switch to **Server Mode**, note the address and Bearer Token (or enable UDP auto-discovery), and click **Start Server**.
-- **Connecting from a Laptop:** Open **Settings → Networking**, select your discovered server (or add manually with Host/Port/Token), and connect. Your laptop automatically sees the server's GPU telemetry and cached models, offloads **Run Queue**, **Expand Now**, **Generate** (Vision I2T), and **`+ Character`** batches transparently via `.ligma-bundle`, and downloads outputs straight back into your local project (with automatic reconnect after laptop sleep/restart!).
+- **Running a LAN GPU Server:** On your desktop GPU machine, open **Settings → Client / Server Networking**, toggle **Enable LAN Server** ON, and note the advertised address and **Access Token** (or rely on UDP auto-discovery).
+- **Connecting from a Laptop:** Open **Settings → Client / Server Networking**, select your discovered server (or add manually with Host/Port/Access Token), and connect. Your laptop automatically sees the server's GPU telemetry and cached models, offloads **Run Queue**, **Expand Now**, **Generate** (Vision I2T), and **`+ Character`** batches transparently via `.ligma-bundle`, and downloads outputs straight back into your local project (with automatic reconnect after laptop sleep/restart!).
 - **Portable `.ligma-bundle` Archives:** Export or import complete projects with all assets, references, and local LoRAs from the **Projects** drawer.
 
 ---

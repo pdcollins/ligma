@@ -9173,5 +9173,152 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
         .clone();
     assert_eq!(updated_rel, "outputs/s2_01_b_polished.png");
 
+    // 7. Regression: CharacterHeroAnalyzed in Simple mode must NOT wipe its own Vision LLM
+    //    results on save, and must survive Advanced JSON mode too.
+    rt.state
+        .select_tree_node(TreeSelection::WorkItemConfig(char_id.clone()));
+    rt.state.set_editor_config_mode(ConfigEditMode::Simple);
+    assert!(
+        !rt.state.sync_live_editor_state(),
+        "CharacterDataset Simple form should remain idle-quiet"
+    );
+    rt.state.apply_event(AppEvent::CharacterHeroAnalyzed {
+        project_root: dir.clone(),
+        work_item_id: char_id.clone(),
+        result: Ok(crate::prompt_expand::CharacterHeroAnalysis {
+            identity_summary: "green eyes, auburn wavy hair, freckles".to_owned(),
+            removable_traits: "red hoodie, park bench".to_owned(),
+            suggested_class_token: "woman".to_owned(),
+            detected_domain: project::CharacterDomainPreset::Photorealistic,
+        }),
+    });
+    let ch_after_vlm = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == char_id)
+        .unwrap()
+        .tuning
+        .character_dataset
+        .clone();
+    assert_eq!(
+        ch_after_vlm.identity_summary,
+        "green eyes, auburn wavy hair, freckles"
+    );
+    assert_eq!(ch_after_vlm.removable_traits, "red hoodie, park bench");
+    assert_eq!(
+        rt.state.simple_tuning.char_identity_summary.text,
+        "green eyes, auburn wavy hair, freckles"
+    );
+
+    // Switch to Advanced JSON mode and ensure async CharacterShotsTailored survives autosave!
+    rt.state.set_editor_config_mode(ConfigEditMode::Advanced);
+    rt.state.apply_event(AppEvent::CharacterShotsTailored {
+        project_root: dir.clone(),
+        work_item_id: char_id.clone(),
+        result: Ok(vec![crate::prompt_expand::TailoredShotPatch {
+            id: "s2-01".to_owned(),
+            prompt_body: "Rainy noir alley close-up, {outfit}.".to_owned(),
+            caption_template: "{trigger}, rainy noir alley close-up, {outfit}".to_owned(),
+            outfit_hint: "wearing a belted trench coat".to_owned(),
+        }]),
+    });
+    let tailored_body = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == char_id)
+        .unwrap()
+        .tuning
+        .character_dataset
+        .shots
+        .iter()
+        .find(|s| s.id == "s2-01")
+        .unwrap()
+        .prompt_body
+        .clone();
+    assert!(tailored_body.contains("Rainy noir alley"));
+
+    // 8. Updating an existing linked LoRA preserves custom rank/steps instead of clobbering them.
+    {
+        let h = rt.state.active_project.as_mut().unwrap();
+        let lora_wi = h
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.kind == project::WorkItemKind::LoraTrain)
+            .unwrap();
+        lora_wi.tuning.lora_train.rank = 32;
+        lora_wi.tuning.lora_train.steps = 1500;
+    }
+    rt.state
+        .create_or_update_lora_from_character(char_id.clone());
+    let lora_after = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.kind == project::WorkItemKind::LoraTrain)
+        .unwrap();
+    assert_eq!(lora_after.tuning.lora_train.rank, 32);
+    assert_eq!(lora_after.tuning.lora_train.steps, 1500);
+
+    // 9. Duplicating a CHAR item selects WorkItemConfig and resets linked LoRA / candidates.
+    let char_idx = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .position(|w| w.id == char_id)
+        .unwrap();
+    rt.state.duplicate_work_item(char_idx);
+    let dup_id = match &rt.state.tree_selection {
+        TreeSelection::WorkItemConfig(id) => id.clone(),
+        other => panic!("expected WorkItemConfig after duplicating CHAR, got {other:?}"),
+    };
+    let dup_wi = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == dup_id)
+        .unwrap();
+    assert!(
+        dup_wi
+            .tuning
+            .character_dataset
+            .linked_lora_work_item_id
+            .is_none()
+    );
+    assert!(dup_wi.tuning.character_dataset.candidates.is_empty());
+
+    // 10. visible_tree_nodes excludes hidden prompt sub-nodes on CHAR and includes Tuning.
+    let vis = rt.state.visible_tree_nodes();
+    assert!(!vis.iter().any(|(n, _)| matches!(
+        n,
+        crate::workspace::TreeNavNode::WorkItemPrompt(id) if id == &char_id
+    )));
+    assert!(vis.iter().any(|(n, _)| matches!(
+        n,
+        crate::workspace::TreeNavNode::WorkItemConfig(id) if id == &char_id
+    )));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

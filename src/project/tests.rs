@@ -1707,11 +1707,189 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
         Some(&serde_json::Value::Bool(true))
     );
 
-    // Local LLM shot-list tailoring JSON parser handles fenced arrays and wrapped objects.
-    let raw_tailored = "```json\n[{\"id\":\"s2-01\",\"prompt_body\":\"Close-up in neon alley, {outfit}.\",\"caption_template\":\"{trigger}, close-up in neon alley, {outfit}\",\"outfit_hint\":\"wearing a reflective cyber jacket\"}]\n```";
+    // Local LLM shot-list tailoring JSON parser handles fenced arrays, wrapped objects,
+    // inverted delimiters (no panic), and enforces `{trigger}` on captions.
+    let raw_tailored = "```json\n[{\"id\":\"s2-01\",\"prompt_body\":\"Close-up in neon alley, {outfit}.\",\"caption_template\":\"close-up in neon alley, {outfit}\",\"outfit_hint\":\"wearing a reflective cyber jacket\"}]\n```";
     let parsed = crate::prompt_expand::server::parse_tailored_shots_json(raw_tailored)
         .expect("should parse tailored shot JSON");
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].id, "s2-01");
     assert!(parsed[0].prompt_body.contains("neon alley"));
+    assert!(parsed[0].caption_template.contains("{trigger}"));
+
+    // Inverted delimiter strings must never panic in any character LLM/VLM JSON parser.
+    assert!(crate::prompt_expand::server::parse_tailored_shots_json("] [").is_err());
+    let _ = crate::prompt_expand::vision::parse_character_hero_analysis("} {");
+    assert!(crate::prompt_expand::vision::parse_vision_consistency_judgment("} {").is_none());
+    // Vision consistency parser accepts stringified scores and rejects non-finite values.
+    let (str_score, note) = crate::prompt_expand::vision::parse_vision_consistency_judgment(
+        r#"{"score":"0.84","note":"same face"}"#,
+    )
+    .expect("should parse stringified score");
+    assert!((str_score - 0.84).abs() < 1e-4);
+    assert_eq!(note, "same face");
+    assert!(
+        crate::prompt_expand::vision::parse_vision_consistency_judgment(r#"{"score":"NaN"}"#)
+            .is_none()
+    );
+
+    // Expanded shots must clear `tuning.character_dataset` (preventing O(N^2) JSON/bundle bloat).
+    assert!(sdxl_q[0].item.tuning.character_dataset.is_default());
+
+    // Direct enqueue_work_item_with_active rejects unexpanded CharacterDataset items.
+    assert!(
+        p2.enqueue_work_item_with_active("char-sdxl", &BTreeMap::new())
+            .is_none()
+    );
+
+    // Threshold relaxation stays monotonic even at lower bound min_identity_score = 0.15.
+    let mut low_cfg = CharacterDatasetConfig {
+        min_identity_score: 0.15,
+        ..CharacterDatasetConfig::default()
+    };
+    low_cfg.sanitize();
+    let prof_shot = low_cfg
+        .shots
+        .iter()
+        .find(|s| s.category == CharacterShotCategory::Profile)
+        .unwrap();
+    assert!(low_cfg.effective_threshold_for_shot(prof_shot) <= low_cfg.min_identity_score);
+
+    // Whole-word trigger phrase matching must not swallow class_token on partial substring match.
+    low_cfg.trigger_word = "roman".to_owned();
+    low_cfg.class_token = "man".to_owned();
+    assert_eq!(low_cfg.effective_trigger_phrase(), "roman man");
+
+    // Switching Dataset Pack while Keep Signature Outfit is ON retains outfit hints when toggled OFF later.
+    low_cfg.keep_signature_outfit = true;
+    low_cfg.apply_pack_preset(CharacterPackSize::Compact12);
+    low_cfg.keep_signature_outfit = false;
+    let s2_01 = low_cfg.shots.iter().find(|s| s.id == "s2-01").unwrap();
+    assert!(!s2_01.outfit_hint.trim().is_empty());
+
+    // FLUX.1-dev propagates IP-Adapter while FLUX.1-Kontext does not, and Kontext exact-yaw
+    // routing prefers `profile_right` over `profile_left`.
+    let mut f1_dev = WorkItem::new_character_dataset("char-f1", "FLUX1 Dev");
+    f1_dev.select_model(
+        "black-forest-labs/FLUX.1-dev".to_owned(),
+        Some(ModelAdapter::Flux1),
+    );
+    f1_dev.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    f1_dev.tuning.character_dataset.use_ip_adapter = true;
+    f1_dev.tuning.character_dataset.candidates_per_shot = 2;
+    let mut p_f1 = Project::new("FLUX1 Test");
+    p_f1.work_items.push(f1_dev);
+    let all_q = p_f1
+        .enqueue_character_shots_with_active(
+            "char-f1",
+            &CharacterRunMode::AllEnabled,
+            &BTreeMap::new(),
+        )
+        .expect("AllEnabled should enqueue");
+    // Stage 1 anchors stay K=1 (4 shots), Stage 2 uses K=2 (20*2 = 40) -> 44 total.
+    assert_eq!(all_q.len(), 44);
+    assert_eq!(
+        all_q[0].item.tuning.extra.get("ip_adapter_enabled"),
+        Some(&serde_json::Value::Bool(true))
+    );
+
+    let mut kontext = WorkItem::new_character_dataset("char-k", "Kontext Char");
+    kontext.select_model(
+        "black-forest-labs/FLUX.1-Kontext-dev".to_owned(),
+        Some(ModelAdapter::Flux1),
+    );
+    kontext.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    kontext.tuning.character_dataset.use_ip_adapter = true;
+    let mut p_k = Project::new("Kontext Test");
+    let rec_pl = p_k.record_output(
+        "outputs/pl.png".to_owned(),
+        10,
+        WorkItem::new_image("w1", "PL"),
+        vec![],
+    );
+    let rec_pr = p_k.record_output(
+        "outputs/pr.png".to_owned(),
+        10,
+        WorkItem::new_image("w2", "PR"),
+        vec![],
+    );
+    kontext.tuning.character_dataset.record_candidate(
+        "s1-profile",
+        rec_pl.id.clone(),
+        "outputs/pl.png".to_owned(),
+        1,
+    );
+    kontext
+        .tuning
+        .character_dataset
+        .toggle_anchor_promotion("s1-profile", &rec_pl.id);
+    if let Some(c) = kontext
+        .tuning
+        .character_dataset
+        .candidates
+        .get_mut("s1-profile")
+        .and_then(|v| v.first_mut())
+    {
+        c.yaw_bucket = Some("profile_left".to_owned());
+    }
+    kontext.tuning.character_dataset.record_candidate(
+        "s1-3q-left",
+        rec_pr.id.clone(),
+        "outputs/pr.png".to_owned(),
+        2,
+    );
+    kontext
+        .tuning
+        .character_dataset
+        .toggle_anchor_promotion("s1-3q-left", &rec_pr.id);
+    if let Some(c) = kontext
+        .tuning
+        .character_dataset
+        .candidates
+        .get_mut("s1-3q-left")
+        .and_then(|v| v.first_mut())
+    {
+        c.yaw_bucket = Some("profile_right".to_owned());
+    }
+    p_k.work_items.push(kontext);
+    let k_q = p_k
+        .enqueue_character_shots_with_active(
+            "char-k",
+            &CharacterRunMode::SingleShot {
+                shot_id: "s2-04".to_owned(), // expected_yaw = profile_right
+                reroll_seed: true,
+            },
+            &BTreeMap::new(),
+        )
+        .expect("Kontext single shot should enqueue");
+    assert!(!k_q[0].item.tuning.extra.contains_key("ip_adapter_enabled"));
+    assert!(matches!(
+        &k_q[0].item.inputs[0],
+        WorkInput::OutputRef { output_id, .. } if output_id == &rec_pr.id
+    ));
+
+    // Path traversal in character_dataset.candidates.rel_path is rejected by validate().
+    let mut bad_proj = Project::new("Traversal Test");
+    let mut bad_ch = WorkItem::new_character_dataset("char-bad", "Bad");
+    bad_ch.tuning.character_dataset.record_candidate(
+        "s1-front",
+        "out-bad".to_owned(),
+        "../outside.png".to_owned(),
+        1,
+    );
+    bad_proj.work_items.push(bad_ch);
+    assert!(bad_proj.validate().is_err());
+
+    // Qwen-Image-2.1 is MultiRef for Character Studio but not supported by Qwen-Image v1 LoRA trainer.
+    assert_eq!(
+        crate::models::character_reference_support(ModelAdapter::QwenImage, "Qwen/Qwen-Image-2.1"),
+        crate::models::ReferenceSupport::MultiRef
+    );
+    assert!(crate::models::lora_train_target_adapter("Qwen/Qwen-Image-2.1").is_none());
 }
