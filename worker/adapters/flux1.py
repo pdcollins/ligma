@@ -95,6 +95,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             tuning,
             default_repo="XLabs-AI/flux-ip-adapter",
             default_weight_name="ip_adapter.safetensors",
+            default_image_encoder="openai/clip-vit-large-patch14",
         )
     if use_bnb_nf4 and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
@@ -164,8 +165,10 @@ def run_item(
             call_kwargs["image"] = load_reference_image(ref_paths[0], max_dim=max_dim, align=16)
     elif ref_paths and ip_adapter_active:
         extra = tuning.get("extra") if isinstance(tuning.get("extra"), dict) else {}
-        if extra.get("ip_adapter_scale") is not None and hasattr(pipe, "set_ip_adapter_scale"):
-            pipe.set_ip_adapter_scale(max(0.0, min(1.5, float(extra["ip_adapter_scale"]))))
+        if hasattr(pipe, "set_ip_adapter_scale"):
+            raw_scale = extra.get("ip_adapter_scale")
+            scale = max(0.0, min(1.5, float(0.65 if raw_scale is None else raw_scale)))
+            pipe.set_ip_adapter_scale(scale)
         call_kwargs["ip_adapter_image"] = load_reference_image(ref_paths[0], max_dim=max_dim, align=16)
     elif ref_paths:
         from diffusers import FluxImg2ImgPipeline
@@ -175,6 +178,8 @@ def run_item(
         call_kwargs["strength"] = float(
             0.75 if tuning.get("strength") is None else tuning["strength"]
         )
+    elif ip_adapter_active and hasattr(pipe, "set_ip_adapter_scale"):
+        pipe.set_ip_adapter_scale(0.0)
 
     with torch.inference_mode():
         result = active_pipe(**call_kwargs)

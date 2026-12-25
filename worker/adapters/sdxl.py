@@ -52,6 +52,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         default_repo="h94/IP-Adapter",
         default_subfolder="sdxl_models",
         default_weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors",
+        default_image_encoder="models/image_encoder",
     )
     apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)
@@ -110,8 +111,10 @@ def run_item(
     ip_adapter_active = bool(getattr(pipe, "_ligma_ip_adapter_active", False))
     if ref_paths and ip_adapter_active:
         extra = tuning.get("extra") if isinstance(tuning.get("extra"), dict) else {}
-        if extra.get("ip_adapter_scale") is not None and hasattr(pipe, "set_ip_adapter_scale"):
-            pipe.set_ip_adapter_scale(max(0.0, min(1.5, float(extra["ip_adapter_scale"]))))
+        if hasattr(pipe, "set_ip_adapter_scale"):
+            raw_scale = extra.get("ip_adapter_scale")
+            scale = max(0.0, min(1.5, float(0.65 if raw_scale is None else raw_scale)))
+            pipe.set_ip_adapter_scale(scale)
         call_kwargs["ip_adapter_image"] = load_reference_image(ref_paths[0], max_dim=max_dim, align=16)
         call_kwargs["width"] = width
         call_kwargs["height"] = height
@@ -124,6 +127,14 @@ def run_item(
             0.75 if tuning.get("strength") is None else tuning["strength"]
         )
     else:
+        if ip_adapter_active:
+            # UNet2DConditionModel with IP-Adapter attached requires `ip_adapter_image` even for
+            # reference-less prompts (e.g. Stage 0 Hero); zeroing scale neutralizes its influence.
+            from PIL import Image
+
+            if hasattr(pipe, "set_ip_adapter_scale"):
+                pipe.set_ip_adapter_scale(0.0)
+            call_kwargs["ip_adapter_image"] = Image.new("RGB", (224, 224), (128, 128, 128))
         call_kwargs["width"] = width
         call_kwargs["height"] = height
 

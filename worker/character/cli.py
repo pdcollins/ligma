@@ -19,6 +19,7 @@ if str(_REPO_ROOT) not in sys.path:
 from worker.character.face_polish import polish_small_faces
 from worker.character.identity import score_candidates
 from worker.character.sheet_split import split_turnaround_2x2
+from worker.common import configure_cuda_env, emit_event, init_protocol_stdout, opt_float, opt_int
 from worker.postprocess.models import resolve_safe_project_file
 
 
@@ -50,6 +51,8 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
         )
 
     if op == "polish_faces":
+        sys_cfg = dict(req.get("system") or {})
+        configure_cuda_env(sys_cfg)
         raw_cands = list(req.get("candidates") or [])
         cands: list[dict[str, Any]] = []
         for entry in raw_cands:
@@ -63,16 +66,16 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
                 {
                     "output_id": str(entry.get("output_id") or ""),
                     "abs_path": str(abs_p),
-                    "face_px": int(entry.get("face_px") or 0),
+                    "face_px": opt_int(entry, "face_px", 0),
                 }
             )
         return polish_small_faces(
             project_root=project_root,
             candidates=cands,
-            system=dict(req.get("system") or {}),
-            max_face_px=int(req.get("max_face_px") or 140),
+            system=sys_cfg,
+            max_face_px=opt_int(req, "max_face_px", 140),
             engine=str(req.get("engine") or "codeformer"),
-            fidelity=float(req.get("fidelity") or 0.78),
+            fidelity=opt_float(req, "fidelity", 0.78),
         )
 
     if op == "split_2x2":
@@ -99,14 +102,16 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
+    # Isolate fd 1 / sys.stdout -> stderr so third-party prints, tqdm bars, or C++ logs
+    # from OpenCV/ONNXRuntime/torch/HF never corrupt the JSON response read by Rust.
+    init_protocol_stdout()
     try:
         raw = sys.stdin.read()
         req = json.loads(raw) if raw.strip() else {}
         resp = _handle_request(req)
     except Exception as exc:
         resp = {"ok": False, "error": str(exc)}
-    sys.stdout.write(json.dumps(resp) + "\n")
-    sys.stdout.flush()
+    emit_event(resp)
     return 0
 
 

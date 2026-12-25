@@ -32,12 +32,25 @@ class LoraTrainDatasetTests(unittest.TestCase):
         self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.2-klein-base-4B"), "flux2_klein")
         self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.2-klein-9b-kv"), "flux2_klein")
         self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.1-dev"), "flux1")
+        self.assertIsNone(detect_trainer_family("org/flux-2-dev"))
         self.assertEqual(detect_trainer_family("Tongyi-MAI/Z-Image"), "z_image")
         self.assertEqual(detect_trainer_family("Qwen/Qwen-Image"), "qwen_image")
+        self.assertIsNone(detect_trainer_family("Qwen/Qwen-Image-2.1"))
         self.assertEqual(detect_trainer_family("stabilityai/stable-diffusion-xl-base-1.0"), "sdxl")
+        self.assertEqual(detect_trainer_family("AstraliteHeart/pony-diffusion-v6-xl"), "sdxl")
+        self.assertEqual(detect_trainer_family("stabilityai/sdxl-turbo"), "sdxl")
         self.assertEqual(detect_trainer_family("mock/flux2-klein"), "mock")
         self.assertIsNone(detect_trainer_family("some/flux2-klein-gguf"))
         self.assertIsNone(detect_trainer_family("Wan-AI/Wan2.2-TI2V-5B-Diffusers"))
+        # Verify explicit 0 / 0.0 hyperparameters are never clobbered by truthiness defaults.
+        from worker.lora_train.common import parse_training_hyperparams
+
+        hp = parse_training_hyperparams(
+            {"steps": 100, "warmup_steps": 0, "caption_dropout": 0.0, "max_grad_norm": 0.0}
+        )
+        self.assertEqual(hp["warmup_steps"], 0)
+        self.assertEqual(hp["caption_dropout"], 0.0)
+        self.assertEqual(hp["max_grad_norm"], 0.0)
         self.assertIsNotNone(get_trainer_module("black-forest-labs/FLUX.2-klein-base-9B"))
         self.assertIsNotNone(get_trainer_module("black-forest-labs/FLUX.1-dev"))
         self.assertIsNotNone(get_trainer_module("Tongyi-MAI/Z-Image"))
@@ -237,8 +250,10 @@ class LoraTrainDatasetTests(unittest.TestCase):
             parsed_adapter_meta = json.loads(hdr["lora_adapter_metadata"])
             self.assertEqual(parsed_adapter_meta["transformer.r"], 4)
             self.assertEqual(parsed_adapter_meta["transformer.lora_alpha"], 8)
+            self.assertIn("transformer.target_modules", parsed_adapter_meta)
 
-            # Reload into a brand-new Flux2Transformer2DModel via Flux2KleinPipeline.lora_state_dict!
+            # Reload into a brand-new Flux2Transformer2DModel via Flux2KleinPipeline.lora_state_dict
+            # WITH return_lora_metadata=True + load_lora_into_transformer (matches real pipe.load_lora_weights)!
             fresh = Flux2Transformer2DModel(
                 patch_size=1,
                 in_channels=16,
@@ -251,10 +266,18 @@ class LoraTrainDatasetTests(unittest.TestCase):
                 axes_dims_rope=(4, 4, 4, 4),
                 guidance_embeds=False,
             )
-            sd = Flux2KleinPipeline.lora_state_dict(td, weight_name="trained.safetensors")
-            t_sd = {k.removeprefix("transformer."): v for k, v in sd.items() if k.startswith("transformer.")}
-            fresh.load_lora_adapter(t_sd, adapter_name="ligma_lora_0", prefix=None)
+            sd, lmeta = Flux2KleinPipeline.lora_state_dict(
+                td, weight_name="trained.safetensors", return_lora_metadata=True
+            )
+            Flux2KleinPipeline.load_lora_into_transformer(
+                sd,
+                transformer=fresh,
+                adapter_name="ligma_lora_0",
+                metadata=lmeta,
+            )
             self.assertIn("ligma_lora_0", fresh.peft_config)
+            self.assertEqual(fresh.peft_config["ligma_lora_0"].r, 4)
+            self.assertEqual(fresh.peft_config["ligma_lora_0"].lora_alpha, 8)
 
 
 if __name__ == "__main__":

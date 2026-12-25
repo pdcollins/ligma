@@ -7,8 +7,6 @@ Supports `stabilityai/stable-diffusion-xl-base-1.0` and SDXL fine-tunes with a m
 
 from __future__ import annotations
 
-import json
-import os
 import random
 from pathlib import Path
 from typing import Any, Callable
@@ -20,10 +18,16 @@ from ..common import (
     pick_device,
     pick_dtype,
 )
+from .common import (
+    build_prefixed_lora_metadata,
+    collect_fp32_trainable_params,
+    ensure_safetensors_path,
+    parse_training_hyperparams,
+    save_prefixed_lora_atomic,
+)
 from .dataset import (
     collect_training_samples,
     crop_and_resize_for_bucket,
-    effective_trigger_phrase,
 )
 from .flux2_klein import (
     _build_optimizer,
@@ -47,53 +51,26 @@ def build_sdxl_lora_metadata(
     lora_cfg: dict[str, Any],
     steps_completed: int,
     final_loss: float,
+    target_modules: Any = None,
 ) -> dict[str, str]:
-    rank = int(lora_cfg.get("rank") or 16)
-    alpha = int(lora_cfg.get("alpha") or rank)
-    phrase = effective_trigger_phrase(lora_cfg)
-    meta: dict[str, str] = {
-        "format": "pt",
-        "lora_adapter_metadata": json.dumps(
-            {"unet.lora_alpha": alpha, "unet.r": rank},
-            indent=2,
-            sort_keys=True,
-        ),
-        "base_model": model_id,
-        "ss_base_model_version": model_id,
-        "modelspec.architecture": "sdxl",
-        "ss_network_dim": str(rank),
-        "ss_network_alpha": str(alpha),
-        "ligma.preset": str(lora_cfg.get("preset") or "character"),
-        "ligma.steps": str(steps_completed),
-        "ligma.final_loss": f"{final_loss:.5f}",
-    }
-    if phrase:
-        meta["trigger_word"] = phrase
-        meta["modelspec.trigger_phrase"] = phrase
-        meta["ss_trigger_word"] = phrase
-    return meta
+    tm = (
+        target_modules
+        if target_modules is not None
+        else sdxl_target_modules(str(lora_cfg.get("target_preset") or "attention_and_mlp"))
+    )
+    return build_prefixed_lora_metadata(
+        prefix="unet",
+        arch_tag="sdxl",
+        model_id=model_id,
+        lora_cfg=lora_cfg,
+        steps_completed=steps_completed,
+        final_loss=final_loss,
+        target_modules=tm,
+    )
 
 
 def _save_unet_lora_atomic(unet: Any, out_path: Path, metadata: dict[str, str]) -> Path:
-    from peft.utils import get_peft_model_state_dict
-    from safetensors.torch import save_file
-
-    peft_sd = get_peft_model_state_dict(unet)
-    prefixed_sd = {
-        f"unet.{k}": v.detach().to(device="cpu").contiguous() for k, v in peft_sd.items()
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
-    try:
-        save_file(prefixed_sd, str(tmp_path), metadata=metadata)
-        os.replace(str(tmp_path), str(out_path))
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-    return out_path
+    return save_prefixed_lora_atomic(unet, "unet", out_path, metadata)
 
 
 def train_lora(
@@ -120,7 +97,7 @@ def train_lora(
     tuning = dict(item.get("tuning") or {})
     lora_cfg = dict(tuning.get("lora_train") or {})
     seed = int(tuning.get("seed") if tuning.get("seed") is not None else 42)
-    out_path = project_root / str(item["output_path"])
+    out_path = ensure_safetensors_path(project_root / str(item["output_path"]))
 
     device = pick_device(torch, system)
     dtype = pick_dtype(torch, system, device)
@@ -162,7 +139,7 @@ def train_lora(
                 variants = [img, ImageOps.mirror(img)] if random_flip else [img]
                 for var_img in variants:
                     pv = _pil_to_normalized_tensor(torch, var_img).to(device=device, dtype=vae_dtype)
-                    lat = vae.encode(pv).latent_dist.sample(generator=torch_gen.manual_seed(seed + idx))
+                    lat = vae.encode(pv).latent_dist.mode()
                     lat = (lat * scale).squeeze(0).to(device="cpu", dtype=dtype).contiguous()
                     time_ids = torch.tensor(
                         [spec.height, spec.width, 0, 0, spec.height, spec.width],
@@ -219,7 +196,8 @@ def train_lora(
     bucket_keys = list(buckets.keys())
 
     # Phase 3: Load UNet2DConditionModel + PEFT LoRA.
-    total_steps = max(10, int(lora_cfg.get("steps") or 1000))
+    hp = parse_training_hyperparams(lora_cfg)
+    total_steps = hp["total_steps"]
     on_progress(0, total_steps, f"Phase 3/3: Loading {model_id} SDXL UNet for LoRA training...")
     noise_scheduler = DDPMScheduler.from_pretrained(model_id, subfolder="scheduler")
     unet = UNet2DConditionModel.from_pretrained(model_id, subfolder="unet", torch_dtype=dtype)
@@ -230,32 +208,26 @@ def train_lora(
     ):
         unet.enable_gradient_checkpointing()
 
-    rank = max(4, min(128, int(lora_cfg.get("rank") or 16)))
-    alpha = max(1, min(256, int(lora_cfg.get("alpha") or rank)))
+    rank = hp["rank"]
+    alpha = hp["alpha"]
     peft_cfg = LoraConfig(
         r=rank,
         lora_alpha=alpha,
         init_lora_weights="gaussian",
-        target_modules=sdxl_target_modules(str(lora_cfg.get("target_preset") or "attention_and_mlp")),
+        target_modules=sdxl_target_modules(hp["target_preset"]),
     )
     unet.add_adapter(peft_cfg)
 
-    trainable_params = []
-    for p in unet.parameters():
-        if p.requires_grad:
-            p.data = p.data.to(dtype=torch.float32)
-            trainable_params.append(p)
-    if not trainable_params:
-        raise RuntimeError("No trainable LoRA parameters were injected into SDXL UNet.")
+    trainable_params = collect_fp32_trainable_params(torch, unet, "SDXL UNet")
 
-    base_lr = float(lora_cfg.get("learning_rate") or 1e-4)
-    warmup_steps = min(total_steps // 2, max(0, int(lora_cfg.get("warmup_steps") or 50)))
-    lr_sched_mode = str(lora_cfg.get("lr_scheduler") or "cosine")
-    batch_size = max(1, min(8, int(lora_cfg.get("batch_size") or 1)))
-    grad_accum = max(1, min(16, int(lora_cfg.get("gradient_accumulation_steps") or 1)))
-    caption_dropout = max(0.0, min(0.5, float(lora_cfg.get("caption_dropout") or 0.05)))
-    max_grad_norm = max(0.0, float(lora_cfg.get("max_grad_norm") or 1.0))
-    save_every = max(0, int(lora_cfg.get("save_every_steps") or 0))
+    base_lr = hp["base_lr"]
+    warmup_steps = hp["warmup_steps"]
+    lr_sched_mode = hp["lr_sched_mode"]
+    batch_size = hp["batch_size"]
+    grad_accum = hp["grad_accum"]
+    caption_dropout = hp["caption_dropout"]
+    max_grad_norm = hp["max_grad_norm"]
+    save_every = hp["save_every"]
     pred_type = str(getattr(noise_scheduler.config, "prediction_type", "epsilon") or "epsilon")
     num_train_ts = int(noise_scheduler.config.num_train_timesteps)
 
@@ -274,6 +246,8 @@ def train_lora(
             step_loss = 0.0
 
             for _ in range(grad_accum):
+                if is_cancelled():
+                    raise CancelledError(f"cancelled during SDXL grad accum at step {step}")
                 pool = buckets[rng.choice(bucket_keys)]
                 chosen = [rng.choice(pool) for _ in range(batch_size)]
                 latents = torch.stack([c["latents"] for c in chosen], dim=0).to(

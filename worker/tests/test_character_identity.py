@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from worker.character.cli import _handle_request
 from worker.character.identity import (
@@ -20,10 +24,16 @@ from worker.character.sheet_split import split_turnaround_2x2
 
 class CharacterIdentityTests(unittest.TestCase):
     def test_cosine_similarity_bounds_and_exactness(self) -> None:
+        try:
+            import numpy as _np  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed")
         self.assertAlmostEqual(cosine_similarity([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]), 1.0, places=5)
         self.assertAlmostEqual(cosine_similarity([1.0, 0.0], [0.0, 1.0]), 0.0, places=5)
         self.assertAlmostEqual(cosine_similarity([1.0, 0.0], [-1.0, 0.0]), 0.0, places=5)
         self.assertAlmostEqual(cosine_similarity([0.0, 0.0], [1.0, 0.0]), 0.0, places=5)
+        self.assertEqual(cosine_similarity([math.nan, 1.0], [1.0, 1.0]), 0.0)
+        self.assertEqual(cosine_similarity([math.inf, 0.0], [1.0, 0.0]), 0.0)
 
     def test_yaw_bucket_estimation(self) -> None:
         # Centered nose between eyes -> front
@@ -40,9 +50,15 @@ class CharacterIdentityTests(unittest.TestCase):
         self.assertEqual(bucket, "profile_left")
         bucket, _ = estimate_yaw_bucket(180.0, 190.0, 205.0, bbox_x=80.0, bbox_w=140.0)
         self.assertEqual(bucket, "profile_right")
+        # bbox_x == 0.0 edge case must not fall back to left_x
+        bucket, _ = estimate_yaw_bucket(40.0, 50.0, 60.0, bbox_x=0.0, bbox_w=100.0)
+        self.assertEqual(bucket, "profile_right")
 
     def test_dhash_identical_vs_distinct(self) -> None:
-        from PIL import Image, ImageDraw
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow not installed")
 
         im1 = Image.new("RGB", (128, 128), (40, 40, 40))
         d1 = ImageDraw.Draw(im1)
@@ -61,7 +77,11 @@ class CharacterIdentityTests(unittest.TestCase):
         self.assertGreater(hamming_distance(h1, h3), 10)
 
     def test_split_turnaround_2x2_trims_dividers_and_aligns_16px(self) -> None:
-        from PIL import Image, ImageDraw
+        try:
+            import numpy as _np  # noqa: F401
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow/numpy not installed")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -79,14 +99,16 @@ class CharacterIdentityTests(unittest.TestCase):
             im.save(sheet)
 
             out_dir = root / "outputs"
-            panels = split_turnaround_2x2(sheet, out_dir, "hero_s1")
+            # Verify traversal characters in stem_prefix are safely sanitized inside out_dir.
+            panels = split_turnaround_2x2(sheet, out_dir, "../hero/s1")
             self.assertEqual(len(panels), 4)
             self.assertEqual(
                 [p["shot_id"] for p in panels],
                 ["s1-front", "s1-3q-left", "s1-profile", "s1-fullbody"],
             )
             for p in panels:
-                out_p = Path(p["path"])
+                out_p = Path(p["path"]).resolve()
+                self.assertEqual(out_p.parent, out_dir.resolve())
                 self.assertTrue(out_p.is_file())
                 self.assertEqual(p["width"] % 16, 0)
                 self.assertEqual(p["height"] % 16, 0)
@@ -96,7 +118,11 @@ class CharacterIdentityTests(unittest.TestCase):
                     self.assertNotEqual(px_center, (0, 0, 0))
 
     def test_cli_score_and_split_offline_graceful(self) -> None:
-        from PIL import Image, ImageDraw
+        try:
+            import numpy as _np  # noqa: F401
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow/numpy not installed")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -152,24 +178,52 @@ class CharacterIdentityTests(unittest.TestCase):
         from worker.lora_train.sdxl import build_sdxl_lora_metadata, sdxl_target_modules
 
         # ArcFace offline graceful fallback
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            resp = score_candidates([], [], offline=True, prefer_arcface=True)
-            self.assertIn("ok", resp)
+        resp = score_candidates([], [], offline=True, prefer_arcface=True)
+        self.assertIn("ok", resp)
 
-        # IP-Adapter helper sets active flag + scale cleanly on mock pipeline
-        class _FakePipe:
+        # IP-Adapter helper sets active flag + scale + encoder kwargs cleanly for SDXL & FLUX.1
+        class _FakeSdxlPipe:
             def __init__(self) -> None:
                 self.loaded: tuple[Any, ...] | None = None
                 self.scale: float | None = None
 
-            def load_ip_adapter(self, repo: str, **kwargs: Any) -> None:
-                self.loaded = (repo, kwargs)
+            def load_ip_adapter(
+                self,
+                repo: str,
+                subfolder: str | None = None,
+                weight_name: str | None = None,
+                image_encoder_folder: str | None = None,
+            ) -> None:
+                self.loaded = (repo, subfolder, weight_name, image_encoder_folder)
 
             def set_ip_adapter_scale(self, scale: float) -> None:
                 self.scale = scale
 
-        pipe = _FakePipe()
+        class _FakeFluxPipe:
+            dtype = "bf16"
+
+            def __init__(self) -> None:
+                self.loaded: tuple[Any, ...] | None = None
+                self.scale: float | None = None
+
+            def load_ip_adapter(
+                self,
+                repo: str,
+                weight_name: str | None = None,
+                image_encoder_pretrained_model_name_or_path: str | None = None,
+                image_encoder_dtype: Any = None,
+            ) -> None:
+                self.loaded = (
+                    repo,
+                    weight_name,
+                    image_encoder_pretrained_model_name_or_path,
+                    image_encoder_dtype,
+                )
+
+            def set_ip_adapter_scale(self, scale: float) -> None:
+                self.scale = scale
+
+        pipe = _FakeSdxlPipe()
         self.assertFalse(
             maybe_load_ip_adapter(pipe, {}, default_repo="h94/IP-Adapter", default_weight_name="w.safetensors")
         )
@@ -182,11 +236,44 @@ class CharacterIdentityTests(unittest.TestCase):
                 default_repo="h94/IP-Adapter",
                 default_subfolder="sdxl_models",
                 default_weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors",
+                default_image_encoder="models/image_encoder",
             )
         )
         self.assertTrue(getattr(pipe, "_ligma_ip_adapter_active", False))
         self.assertAlmostEqual(pipe.scale or 0.0, 0.72, places=3)
-        self.assertEqual(pipe.loaded[0], "h94/IP-Adapter")
+        self.assertEqual(
+            pipe.loaded,
+            ("h94/IP-Adapter", "sdxl_models", "ip-adapter-plus-face_sdxl_vit-h.safetensors", "models/image_encoder"),
+        )
+
+        # Custom repo must not inherit default subfolder/weight_name/image_encoder.
+        self.assertTrue(
+            maybe_load_ip_adapter(
+                pipe,
+                {"extra": {"ip_adapter_repo": "custom/ip-adapter"}},
+                default_repo="h94/IP-Adapter",
+                default_subfolder="sdxl_models",
+                default_weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors",
+                default_image_encoder="models/image_encoder",
+            )
+        )
+        self.assertEqual(pipe.loaded, ("custom/ip-adapter", None, None, None))
+
+        # FLUX.1 pipeline routes image_encoder via image_encoder_pretrained_model_name_or_path + dtype.
+        flux_pipe = _FakeFluxPipe()
+        self.assertTrue(
+            maybe_load_ip_adapter(
+                flux_pipe,
+                {"extra": {"ip_adapter_enabled": True, "ip_adapter_scale": 0.6}},
+                default_repo="XLabs-AI/flux-ip-adapter",
+                default_weight_name="ip_adapter.safetensors",
+                default_image_encoder="openai/clip-vit-large-patch14",
+            )
+        )
+        self.assertEqual(
+            flux_pipe.loaded,
+            ("XLabs-AI/flux-ip-adapter", "ip_adapter.safetensors", "openai/clip-vit-large-patch14", "bf16"),
+        )
 
         # Multi-architecture LoRA trainer metadata & target module helpers
         self.assertIn("proj_mlp", flux1_target_modules_regex("attention_and_mlp"))
@@ -194,14 +281,16 @@ class CharacterIdentityTests(unittest.TestCase):
         self.assertIn("ff.net.2", sdxl_target_modules("attention_and_mlp"))
         self.assertNotIn("ff.net.2", sdxl_target_modules("attention_only"))
         self.assertIn("w1", dit_target_modules("attention_and_mlp"))
+        self.assertIn("txt_mlp.net.2", dit_target_modules("attention_and_mlp"))
         f1_meta = build_flux1_lora_metadata(
-            model_id="black-forest-labs/FLUX.1-dev",
+            model_id="black-forest-labs/FLUX.1-schnell",
             lora_cfg={"rank": 16, "alpha": 16, "trigger_word": "mira9k", "class_token": "woman"},
             steps_completed=500,
             final_loss=0.031,
         )
-        self.assertEqual(f1_meta["modelspec.architecture"], "flux1-dev")
+        self.assertEqual(f1_meta["modelspec.architecture"], "flux1-schnell")
         self.assertEqual(f1_meta["trigger_word"], "mira9k woman")
+        self.assertIn("transformer.target_modules", json.loads(f1_meta["lora_adapter_metadata"]))
         sdxl_meta = build_sdxl_lora_metadata(
             model_id="stabilityai/stable-diffusion-xl-base-1.0",
             lora_cfg={"rank": 32, "alpha": 16, "trigger_word": "kairo7", "class_token": "man"},
@@ -209,7 +298,80 @@ class CharacterIdentityTests(unittest.TestCase):
             final_loss=0.025,
         )
         self.assertEqual(sdxl_meta["modelspec.architecture"], "sdxl")
-        self.assertIn("unet.lora_alpha", sdxl_meta["lora_adapter_metadata"])
+        sdxl_adapter_meta = json.loads(sdxl_meta["lora_adapter_metadata"])
+        self.assertIn("unet.lora_alpha", sdxl_adapter_meta)
+        self.assertIn("unet.target_modules", sdxl_adapter_meta)
+
+    def test_polish_small_faces_unpacks_spandrel_tuple_and_skips_unmodified(self) -> None:
+        try:
+            import numpy as np
+            import torch
+            from PIL import Image
+        except ImportError:
+            self.skipTest("torch/numpy/Pillow not installed")
+
+        from worker.character.face_polish import polish_small_faces
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "outputs").mkdir()
+            img_p = root / "outputs" / "shot_01.png"
+            img_unchanged = root / "outputs" / "shot_02.png"
+            Image.new("RGB", (128, 128), (50, 60, 70)).save(img_p)
+            Image.new("RGB", (128, 128), (80, 90, 100)).save(img_unchanged)
+
+            class _FakeRestorer:
+                def __init__(self, model_desc: Any, yunet_path: Path, **kwargs: Any) -> None:
+                    self.model_desc = model_desc
+                    self.kwargs = kwargs
+
+                def restore_frame(self, rgb_arr: Any) -> Any:
+                    if int(rgb_arr[0, 0, 0]) == 80:
+                        return rgb_arr  # Unmodified -> must be skipped
+                    out = rgb_arr.copy()
+                    out[0, 0, 0] = 255
+                    return out
+
+            with (
+                mock.patch("worker.postprocess.models.resolve_weight_file", return_value=root / "w.pth"),
+                mock.patch(
+                    "worker.postprocess.models.load_spandrel_model",
+                    return_value=(object(), torch.float32),
+                ) as mock_load,
+                mock.patch("worker.postprocess.face_restore.FaceRestorer", _FakeRestorer),
+            ):
+                res = polish_small_faces(
+                    root,
+                    [
+                        {"output_id": "o1", "abs_path": str(img_p), "face_px": 72},
+                        {"output_id": "o2", "abs_path": str(img_unchanged), "face_px": 72},
+                        {"output_id": "o3", "abs_path": str(img_p), "face_px": 18},  # < 24px skipped
+                    ],
+                    system={"device": "cpu"},
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["polished"]), 1)
+            self.assertEqual(res["polished"][0]["output_id"], "o1")
+            self.assertTrue((root / res["polished"][0]["new_rel_path"]).is_file())
+            self.assertEqual(res["skipped"], 2)
+            # Verify `half_precision=` was passed (not invalid `dtype=`).
+            _, call_kwargs = mock_load.call_args
+            self.assertIn("half_precision", call_kwargs)
+            self.assertNotIn("dtype", call_kwargs)
+
+    def test_cli_main_isolates_stdout_pollution(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            payload = json.dumps({"op": "unknown_op", "project_root": td})
+            proc = subprocess.run(
+                [sys.executable, "-m", "worker.character.cli"],
+                input=payload,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            parsed = json.loads(proc.stdout.strip())
+            self.assertFalse(parsed["ok"])
 
 
 if __name__ == "__main__":

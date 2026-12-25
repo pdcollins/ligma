@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,8 @@ def _trim_panel_borders(panel: Any, max_trim_frac: float = 0.035) -> Any:
     interior_mean = float(interior.mean())
 
     def _is_border_strip(strip: Any) -> bool:
-        strip_std = float(strip.std())
+        # Check per-channel std so solid colored divider lines (e.g. bright red/blue) are detected too.
+        strip_std = float(strip.std(axis=0).max())
         strip_mean = float(strip.mean())
         return strip_std < 8.0 and abs(strip_mean - interior_mean) > 28.0
 
@@ -63,6 +65,12 @@ def _trim_panel_borders(panel: Any, max_trim_frac: float = 0.035) -> Any:
     return cropped
 
 
+def _sanitize_stem_prefix(stem_prefix: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (stem_prefix or "").strip())
+    cleaned = cleaned.replace("..", "_").strip("._-")
+    return cleaned or "turnaround"
+
+
 def split_turnaround_2x2(
     sheet_path: Path,
     out_dir: Path,
@@ -70,6 +78,8 @@ def split_turnaround_2x2(
 ) -> list[dict[str, Any]]:
     """Splits a 2x2 turnaround image into 4 PNGs and writes them atomically into `out_dir`."""
     from PIL import Image, ImageOps
+
+    safe_prefix = _sanitize_stem_prefix(stem_prefix)
 
     if not sheet_path.is_file():
         raise FileNotFoundError(f"Turnaround sheet not found: `{sheet_path}`")
@@ -95,7 +105,7 @@ def split_turnaround_2x2(
     saved: list[dict[str, Any]] = []
     for (shot_id, suffix), box in zip(TURNAROUND_QUADRANT_SHOT_IDS, boxes):
         panel = _trim_panel_borders(img.crop(box))
-        dest = out_dir / f"{stem_prefix}_{suffix}.png"
+        dest = out_dir / f"{safe_prefix}_{suffix}.png"
         tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
         try:
             panel.save(tmp, format="PNG")

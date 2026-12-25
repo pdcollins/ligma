@@ -39,9 +39,11 @@ def cosine_similarity(vec_a: Any, vec_b: Any) -> float:
     if a.size == 0 or b.size == 0 or a.size != b.size:
         return 0.0
     denom = float(np.linalg.norm(a) * np.linalg.norm(b))
-    if denom <= 1e-8:
+    if not math.isfinite(denom) or denom <= 1e-8:
         return 0.0
     sim = float(np.dot(a, b) / denom)
+    if not math.isfinite(sim):
+        return 0.0
     return max(0.0, min(1.0, sim))
 
 
@@ -70,7 +72,7 @@ def estimate_yaw_bucket(
 
     # When head turns far enough that eyes overlap closely relative to bbox width, treat as profile.
     if bbox_w is not None and bbox_w > 8.0 and (eye_span / float(bbox_w)) < 0.22:
-        center = float(bbox_x or left_x) + float(bbox_w) * 0.5
+        center = float(bbox_x if bbox_x is not None else left_x) + float(bbox_w) * 0.5
         return ("profile_left" if float(nose_x) < center else "profile_right", ratio)
 
     if ratio < 0.14:
@@ -100,8 +102,11 @@ def _compute_face_sharpness(bgr: Any, bbox: tuple[int, int, int, int]) -> float:
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     # Normalize ROI size so sharpness is comparable across close-ups and full-body shots.
     if gray.shape[0] != 128 or gray.shape[1] != 128:
-        gray = cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA)
+        interp = cv2.INTER_AREA if (gray.shape[0] > 128 or gray.shape[1] > 128) else cv2.INTER_LINEAR
+        gray = cv2.resize(gray, (128, 128), interpolation=interp)
     var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    if not math.isfinite(var):
+        return 0.0
     # Map typical photographic Laplacian variance (~20..500) smoothly to [0, 1].
     return max(0.0, min(1.0, math.log1p(max(0.0, var)) / math.log1p(500.0)))
 
@@ -131,43 +136,49 @@ def _load_bgr(path: Path) -> tuple[Any, Any]:
     return rgb_pil, bgr
 
 
+def _find_cached_curated_weight(key: str) -> Path | None:
+    from ..postprocess.models import CURATED_WEIGHT_MIRRORS, _find_cached_snapshot_file
+
+    for repo, filename in CURATED_WEIGHT_MIRRORS.get(key, []):
+        found = _find_cached_snapshot_file(repo, filename)
+        if found is not None:
+            return found
+    return None
+
+
+def _resolve_single_weight(key: str, *, offline: bool) -> tuple[Path | None, str | None]:
+    from ..postprocess.models import resolve_weight_file
+
+    if offline:
+        return _find_cached_curated_weight(key), None
+    try:
+        return resolve_weight_file(key), None
+    except Exception as exc:
+        return None, str(exc)
+
+
 def _resolve_face_models(
     offline: bool = False,
     prefer_arcface: bool = False,
 ) -> tuple[Path | None, Path | None, Path | None, list[str]]:
-    """Resolves cached (or downloaded) YuNet, SFace, and optional ArcFace ONNX weights cleanly."""
-    from ..postprocess.models import _find_cached_snapshot_file, resolve_weight_file
-
+    """Resolves cached (or downloaded) YuNet and optional ArcFace ONNX weights.
+    SFace is resolved lazily only if ArcFace is not selected or fails to initialize."""
     warnings: list[str] = []
-    yunet_path: Path | None = None
-    sface_path: Path | None = None
-    arcface_path: Path | None = None
+    yunet_path, yunet_err = _resolve_single_weight("yunet", offline=offline)
+    if yunet_err:
+        warnings.append(f"YuNet face detector unavailable: {yunet_err}")
 
-    if offline:
-        yunet_path = _find_cached_snapshot_file(
-            "opencv/face_detection_yunet", "face_detection_yunet_2023mar.onnx"
-        )
-        sface_path = _find_cached_snapshot_file(
-            "opencv/face_recognition_sface", "face_recognition_sface_2021dec.onnx"
-        )
-        if prefer_arcface:
-            arcface_path = _find_cached_snapshot_file(
-                "public-data/insightface", "models/buffalo_l/w600k_r50.onnx"
-            ) or _find_cached_snapshot_file("MonsterMMORPG/tools", "w600k_r50.onnx")
-    else:
-        try:
-            yunet_path = resolve_weight_file("yunet")
-        except Exception as exc:
-            warnings.append(f"YuNet face detector unavailable: {exc}")
-        if prefer_arcface:
-            try:
-                arcface_path = resolve_weight_file("arcface_r50")
-            except Exception as exc:
-                warnings.append(f"ArcFace R50 unavailable (falling back to OpenCV SFace): {exc}")
-        try:
-            sface_path = resolve_weight_file("sface")
-        except Exception as exc:
-            warnings.append(f"SFace identity model unavailable: {exc}")
+    arcface_path: Path | None = None
+    if prefer_arcface:
+        arcface_path, arc_err = _resolve_single_weight("arcface_r50", offline=offline)
+        if arc_err:
+            warnings.append(f"ArcFace R50 unavailable (falling back to OpenCV SFace): {arc_err}")
+
+    sface_path: Path | None = None
+    if not prefer_arcface or arcface_path is None:
+        sface_path, sface_err = _resolve_single_weight("sface", offline=offline)
+        if sface_err:
+            warnings.append(f"SFace identity model unavailable: {sface_err}")
 
     return yunet_path, sface_path, arcface_path, warnings
 
@@ -224,7 +235,7 @@ class _ArcFaceOnnxEmbedder:
         if aligned is None:
             return None
         rgb = cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB).astype(np.float32)
-        blob = ((rgb - 127.5) / 127.5).transpose(2, 0, 1)[None, :, :, :]
+        blob = np.ascontiguousarray(((rgb - 127.5) / 127.5).transpose(2, 0, 1)[None, :, :, :])
         out = self._sess.run(None, {self._input_name: blob})[0]
         vec = np.asarray(out, dtype=np.float32).reshape(-1)
         norm = float(np.linalg.norm(vec))
@@ -296,6 +307,10 @@ def score_candidates(
             engine = "arcface_r50"
         except Exception as exc:
             warnings.append(f"ArcFace ONNX init failed (falling back to OpenCV SFace): {exc}")
+            if sface_path is None:
+                sface_path, sface_err = _resolve_single_weight("sface", offline=offline)
+                if sface_err:
+                    warnings.append(f"SFace identity model unavailable: {sface_err}")
 
     if (
         detector is not None

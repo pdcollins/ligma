@@ -61,6 +61,20 @@ class PipelineManager:
             else entry
             for entry in raw_loras
         ]
+        extra = tuning.get("extra") if isinstance(tuning.get("extra"), dict) else {}
+        ip_enabled = bool(extra.get("ip_adapter_enabled", False))
+        ip_repo = str(extra.get("ip_adapter_repo") or "").strip()
+        ip_sig = (
+            {
+                "ip_adapter_enabled": ip_enabled,
+                "ip_adapter_repo": ip_repo or None,
+                "ip_adapter_subfolder": extra.get("ip_adapter_subfolder"),
+                "ip_adapter_weight_name": extra.get("ip_adapter_weight_name"),
+                "ip_adapter_image_encoder": extra.get("ip_adapter_image_encoder"),
+            }
+            if (ip_enabled or ip_repo)
+            else None
+        )
         relevant = {
             "device": system.get("device"),
             "dtype": system.get("dtype"),
@@ -80,12 +94,7 @@ class PipelineManager:
             "loras": norm_loras,
             "scheduler": tuning.get("scheduler"),
             "flow_shift": tuning.get("flow_shift"),
-            "ip_adapter": {
-                k: (tuning.get("extra") or {}).get(k)
-                for k in ("ip_adapter_enabled", "ip_adapter_repo", "ip_adapter_subfolder", "ip_adapter_weight_name")
-            }
-            if isinstance(tuning.get("extra"), dict)
-            else None,
+            "ip_adapter": ip_sig,
         }
         return json.dumps(relevant, sort_keys=True)
 

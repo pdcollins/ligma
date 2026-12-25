@@ -26,6 +26,14 @@ from ..common import (
     pick_device,
     pick_dtype,
 )
+from .common import (
+    build_prefixed_lora_metadata,
+    build_qlora_load_kwargs,
+    collect_fp32_trainable_params,
+    ensure_safetensors_path,
+    parse_training_hyperparams,
+    save_prefixed_lora_atomic,
+)
 from .dataset import (
     TrainingSampleSpec,
     collect_training_samples,
@@ -67,36 +75,23 @@ def build_lora_metadata(
     steps_completed: int,
     final_loss: float,
     preview_rel: str | None = None,
+    target_modules: Any = None,
 ) -> dict[str, str]:
-    rank = int(lora_cfg.get("rank") or 16)
-    alpha = int(lora_cfg.get("alpha") or rank)
-    phrase = effective_trigger_phrase(lora_cfg)
-    arch_tag = detect_flux2_arch_tag(model_id)
-    meta: dict[str, str] = {
-        "format": "pt",
-        # Exact Diffusers `Flux2LoraLoaderMixin` metadata preserving `alpha != r` on reload:
-        "lora_adapter_metadata": json.dumps(
-            {"transformer.lora_alpha": alpha, "transformer.r": rank},
-            indent=2,
-            sort_keys=True,
-        ),
-        # Standard ecosystem & ligma HF/Project scanner metadata:
-        "base_model": model_id,
-        "ss_base_model_version": model_id,
-        "modelspec.architecture": arch_tag,
-        "ss_network_dim": str(rank),
-        "ss_network_alpha": str(alpha),
-        "ligma.preset": str(lora_cfg.get("preset") or "character"),
-        "ligma.steps": str(steps_completed),
-        "ligma.final_loss": f"{final_loss:.5f}",
-    }
-    if phrase:
-        meta["trigger_word"] = phrase
-        meta["modelspec.trigger_phrase"] = phrase
-        meta["ss_trigger_word"] = phrase
-    if preview_rel:
-        meta["ligma.preview_image"] = preview_rel
-    return meta
+    tm = (
+        target_modules
+        if target_modules is not None
+        else flux2_target_modules_regex(str(lora_cfg.get("target_preset") or "attention_and_mlp"))
+    )
+    return build_prefixed_lora_metadata(
+        prefix="transformer",
+        arch_tag=detect_flux2_arch_tag(model_id),
+        model_id=model_id,
+        lora_cfg=lora_cfg,
+        steps_completed=steps_completed,
+        final_loss=final_loss,
+        target_modules=tm,
+        preview_rel=preview_rel,
+    )
 
 
 def save_flux2_lora_atomic(
@@ -105,26 +100,7 @@ def save_flux2_lora_atomic(
     metadata: dict[str, str],
 ) -> Path:
     """Extracts PEFT LoRA tensors with `transformer.` prefix and writes `.safetensors` atomically."""
-    from peft.utils import get_peft_model_state_dict
-    from safetensors.torch import save_file
-
-    peft_sd = get_peft_model_state_dict(transformer)
-    prefixed_sd = {
-        f"transformer.{k}": v.detach().to(device="cpu").contiguous()
-        for k, v in peft_sd.items()
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
-    try:
-        save_file(prefixed_sd, str(tmp_path), metadata=metadata)
-        os.replace(str(tmp_path), str(out_path))
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-    return out_path
+    return save_prefixed_lora_atomic(transformer, "transformer", out_path, metadata)
 
 
 def sample_flow_sigmas(
@@ -508,15 +484,13 @@ def train_lora(
     model_id = str(item["model_id"])
     tuning = dict(item.get("tuning") or {})
     lora_cfg = dict(tuning.get("lora_train") or {})
-    out_path = project_root / str(item["output_path"])
-    if out_path.suffix.lower() != ".safetensors":
-        out_path = out_path.with_suffix(".safetensors")
+    out_path = ensure_safetensors_path(project_root / str(item["output_path"]))
 
     device = pick_device(torch, system)
     dtype = pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
-    seed = int(tuning.get("seed") or 42)
+    seed = int(tuning.get("seed") if tuning.get("seed") is not None else 42)
     rng = random.Random(seed)
     torch_gen = torch.Generator("cpu").manual_seed(seed)
 
@@ -548,26 +522,11 @@ def train_lora(
         buckets.setdefault(rec["bucket"], []).append(rec)
     bucket_keys = list(buckets.keys())
 
-    # 3. Phase 3: Load Flux2Transformer2DModel + inject PEFT LoRA.
-    total_steps = max(10, int(lora_cfg.get("steps") or 1000))
+    hp = parse_training_hyperparams(lora_cfg)
+    total_steps = hp["total_steps"]
     on_progress(0, total_steps, f"Phase 3/3: Loading {model_id} transformer for LoRA training...")
 
-    quant_mode = str(system.get("quantization") or "none").lower()
-    tr_kwargs: dict[str, Any] = {"torch_dtype": dtype}
-    loaded_qlora = False
-    if quant_mode == "bnb_nf4" and is_cuda_device(device):
-        try:
-            from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
-
-            tr_kwargs["quantization_config"] = DiffusersBnBConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=dtype,
-            )
-            tr_kwargs["device_map"] = {"": device}
-            loaded_qlora = True
-        except Exception as exc:
-            sys.stderr.write(f"[ligma-lora] QLoRA NF4 load failed ({exc}); loading {dtype}\n")
+    tr_kwargs, loaded_qlora = build_qlora_load_kwargs(system, device, dtype, "FLUX.2-klein")
 
     transformer = Flux2Transformer2DModel.from_pretrained(
         model_id, subfolder="transformer", **tr_kwargs
@@ -581,9 +540,9 @@ def train_lora(
     ):
         transformer.enable_gradient_checkpointing()
 
-    rank = max(4, min(128, int(lora_cfg.get("rank") or 16)))
-    alpha = max(1, min(256, int(lora_cfg.get("alpha") or rank)))
-    target_regex = flux2_target_modules_regex(str(lora_cfg.get("target_preset") or "attention_and_mlp"))
+    rank = hp["rank"]
+    alpha = hp["alpha"]
+    target_regex = flux2_target_modules_regex(hp["target_preset"])
     peft_cfg = LoraConfig(
         r=rank,
         lora_alpha=alpha,
@@ -592,23 +551,17 @@ def train_lora(
     )
     transformer.add_adapter(peft_cfg)
 
-    trainable_params: list[Any] = []
-    for param in transformer.parameters():
-        if param.requires_grad:
-            param.data = param.data.to(dtype=torch.float32)
-            trainable_params.append(param)
-    if not trainable_params:
-        raise RuntimeError("No trainable LoRA parameters were injected into Flux2Transformer2DModel.")
+    trainable_params = collect_fp32_trainable_params(torch, transformer, "Flux2Transformer2DModel")
 
-    base_lr = float(lora_cfg.get("learning_rate") or 1e-4)
-    warmup_steps = min(total_steps // 2, max(0, int(lora_cfg.get("warmup_steps") or 50)))
-    lr_sched_mode = str(lora_cfg.get("lr_scheduler") or "cosine")
-    batch_size = max(1, min(8, int(lora_cfg.get("batch_size") or 1)))
-    grad_accum = max(1, min(16, int(lora_cfg.get("gradient_accumulation_steps") or 1)))
-    caption_dropout = max(0.0, min(0.5, float(lora_cfg.get("caption_dropout") or 0.05)))
-    max_grad_norm = max(0.0, float(lora_cfg.get("max_grad_norm") or 1.0))
-    timestep_mode = str(lora_cfg.get("timestep_sampling") or "logit_normal")
-    save_every = max(0, int(lora_cfg.get("save_every_steps") or 0))
+    base_lr = hp["base_lr"]
+    warmup_steps = hp["warmup_steps"]
+    lr_sched_mode = hp["lr_sched_mode"]
+    batch_size = hp["batch_size"]
+    grad_accum = hp["grad_accum"]
+    caption_dropout = hp["caption_dropout"]
+    max_grad_norm = hp["max_grad_norm"]
+    timestep_mode = hp["timestep_mode"]
+    save_every = hp["save_every"]
     sample_steps = max(1, int(lora_cfg.get("sample_steps") or 20))
     is_distilled = "base" not in model_id.lower()
 

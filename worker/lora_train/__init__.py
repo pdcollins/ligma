@@ -23,16 +23,26 @@ def detect_trainer_family(model_id: str) -> str | None:
     if ("flux.2" in lower or "flux2" in lower or "flux-2" in lower) and "klein" in lower:
         return "flux2_klein"
     if (
-        "flux.1" in lower
-        or "flux1" in lower
-        or "flux-1" in lower
-        or "kontext" in lower
-        or "/flux-" in lower
+        "flux.2" not in lower
+        and "flux2" not in lower
+        and "flux-2" not in lower
+        and (
+            "flux.1" in lower
+            or "flux1" in lower
+            or "flux-1" in lower
+            or "kontext" in lower
+            or "/flux-" in lower
+        )
     ):
         return "flux1"
     if "z-image" in lower or "z_image" in lower or "zimage" in lower:
         return "z_image"
-    if ("qwen-image" in lower or "qwen_image" in lower) and "edit" not in lower:
+    if (
+        ("qwen-image" in lower or "qwen_image" in lower)
+        and "edit" not in lower
+        and "2.1" not in lower
+        and "2_1" not in lower
+    ):
         return "qwen_image"
     if (
         "sdxl" in lower
@@ -41,7 +51,10 @@ def detect_trainer_family(model_id: str) -> str | None:
         or "juggernaut-xl" in lower
         or "juggernautxl" in lower
         or "animagine-xl" in lower
+        or "pony" in lower
         or "xl-base" in lower
+        or "xl-turbo" in lower
+        or "xl_v" in lower
     ):
         return "sdxl"
     return None

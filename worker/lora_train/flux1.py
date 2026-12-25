@@ -7,8 +7,6 @@ rectified flow-matching training -> atomic Diffusers `.safetensors` save).
 
 from __future__ import annotations
 
-import json
-import os
 import random
 import sys
 from pathlib import Path
@@ -22,10 +20,17 @@ from ..common import (
     pick_device,
     pick_dtype,
 )
+from .common import (
+    build_prefixed_lora_metadata,
+    build_qlora_load_kwargs,
+    collect_fp32_trainable_params,
+    ensure_safetensors_path,
+    parse_training_hyperparams,
+    save_prefixed_lora_atomic,
+)
 from .dataset import (
     collect_training_samples,
     crop_and_resize_for_bucket,
-    effective_trigger_phrase,
 )
 from .flux2_klein import (
     _build_optimizer,
@@ -51,62 +56,40 @@ def flux1_target_modules_regex(target_preset: str) -> str:
     return FLUX1_ATTN_MLP_REGEX
 
 
+def detect_flux1_arch_tag(model_id: str) -> str:
+    lower = (model_id or "").lower()
+    if "kontext" in lower:
+        return "flux1-kontext"
+    if "schnell" in lower:
+        return "flux1-schnell"
+    return "flux1-dev"
+
+
 def build_flux1_lora_metadata(
     *,
     model_id: str,
     lora_cfg: dict[str, Any],
     steps_completed: int,
     final_loss: float,
+    target_modules: Any = None,
 ) -> dict[str, str]:
-    rank = int(lora_cfg.get("rank") or 16)
-    alpha = int(lora_cfg.get("alpha") or rank)
-    phrase = effective_trigger_phrase(lora_cfg)
-    meta: dict[str, str] = {
-        "format": "pt",
-        "lora_adapter_metadata": json.dumps(
-            {"transformer.lora_alpha": alpha, "transformer.r": rank},
-            indent=2,
-            sort_keys=True,
-        ),
-        "base_model": model_id,
-        "ss_base_model_version": model_id,
-        "modelspec.architecture": "flux1-dev",
-        "ss_network_dim": str(rank),
-        "ss_network_alpha": str(alpha),
-        "ligma.preset": str(lora_cfg.get("preset") or "character"),
-        "ligma.steps": str(steps_completed),
-        "ligma.final_loss": f"{final_loss:.5f}",
-    }
-    if phrase:
-        meta["trigger_word"] = phrase
-        meta["modelspec.trigger_phrase"] = phrase
-        meta["ss_trigger_word"] = phrase
-    return meta
+    tm = (
+        target_modules
+        if target_modules is not None
+        else flux1_target_modules_regex(str(lora_cfg.get("target_preset") or "attention_and_mlp"))
+    )
+    return build_prefixed_lora_metadata(
+        prefix="transformer",
+        arch_tag=detect_flux1_arch_tag(model_id),
+        model_id=model_id,
+        lora_cfg=lora_cfg,
+        steps_completed=steps_completed,
+        final_loss=final_loss,
+        target_modules=tm,
+    )
 
 
-def _save_prefixed_lora_atomic(
-    module: Any, prefix: str, out_path: Path, metadata: dict[str, str]
-) -> Path:
-    from peft.utils import get_peft_model_state_dict
-    from safetensors.torch import save_file
-
-    peft_sd = get_peft_model_state_dict(module)
-    prefixed_sd = {
-        f"{prefix}.{k}": v.detach().to(device="cpu").contiguous()
-        for k, v in peft_sd.items()
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
-    try:
-        save_file(prefixed_sd, str(tmp_path), metadata=metadata)
-        os.replace(str(tmp_path), str(out_path))
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-    return out_path
+_save_prefixed_lora_atomic = save_prefixed_lora_atomic
 
 
 def train_lora(
@@ -128,7 +111,7 @@ def train_lora(
     tuning = dict(item.get("tuning") or {})
     lora_cfg = dict(tuning.get("lora_train") or {})
     seed = int(tuning.get("seed") if tuning.get("seed") is not None else 42)
-    out_path = project_root / str(item["output_path"])
+    out_path = ensure_safetensors_path(project_root / str(item["output_path"]))
 
     device = pick_device(torch, system)
     dtype = pick_dtype(torch, system, device)
@@ -173,7 +156,7 @@ def train_lora(
                 variants = [img, ImageOps.mirror(img)] if random_flip else [img]
                 for var_img in variants:
                     pv = _pil_to_normalized_tensor(torch, var_img).to(device=device, dtype=dtype)
-                    lat = vae.encode(pv).latent_dist.sample(generator=torch_gen.manual_seed(seed + idx))
+                    lat = vae.encode(pv).latent_dist.mode()
                     lat = (lat - shift_factor) * scaling_factor
                     b, c, lh, lw = lat.shape
                     packed = FluxPipeline._pack_latents(lat, b, c, lh, lw)
@@ -193,13 +176,34 @@ def train_lora(
     # Phase 2: Cache CLIP-L + T5-XXL prompt embeddings via FluxPipeline (without transformer/vae).
     unique_captions = list(dict.fromkeys([s.caption for s in samples] + [""]))
     on_progress(0, len(unique_captions), "Phase 2/3: Loading FLUX.1 text encoders (CLIP + T5)...")
-    te_pipe = FluxPipeline.from_pretrained(
-        model_id,
-        transformer=None,
-        vae=None,
-        torch_dtype=dtype,
-    )
-    te_pipe.to(device)
+    te_kwargs: dict[str, Any] = {"transformer": None, "vae": None, "torch_dtype": dtype}
+    quant_mode = str(system.get("quantization") or "none").lower()
+    te2_quantized = False
+    if quant_mode == "bnb_nf4" and is_cuda_device(device):
+        try:
+            from transformers import BitsAndBytesConfig as TfBnBConfig
+            from transformers import T5EncoderModel
+
+            te_kwargs["text_encoder_2"] = T5EncoderModel.from_pretrained(
+                model_id,
+                subfolder="text_encoder_2",
+                quantization_config=TfBnBConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=dtype,
+                ),
+                device_map={"": device},
+                torch_dtype=dtype,
+            )
+            te2_quantized = True
+        except Exception as exc:
+            sys.stderr.write(f"[ligma-lora] FLUX.1 T5-XXL NF4 fallback to {dtype}: {exc}\n")
+    te_pipe = FluxPipeline.from_pretrained(model_id, **te_kwargs)
+    if te2_quantized:
+        if getattr(te_pipe, "text_encoder", None) is not None:
+            te_pipe.text_encoder.to(device)
+    else:
+        te_pipe.to(device)
     embed_cache: dict[str, tuple[Any, Any, Any]] = {}
     try:
         with torch.inference_mode():
@@ -232,24 +236,10 @@ def train_lora(
     bucket_keys = list(buckets.keys())
 
     # Phase 3: Load FluxTransformer2DModel + PEFT LoRA.
-    total_steps = max(10, int(lora_cfg.get("steps") or 1000))
+    hp = parse_training_hyperparams(lora_cfg)
+    total_steps = hp["total_steps"]
     on_progress(0, total_steps, f"Phase 3/3: Loading {model_id} transformer for LoRA training...")
-    quant_mode = str(system.get("quantization") or "none").lower()
-    tr_kwargs: dict[str, Any] = {"torch_dtype": dtype}
-    loaded_qlora = False
-    if quant_mode == "bnb_nf4" and is_cuda_device(device):
-        try:
-            from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
-
-            tr_kwargs["quantization_config"] = DiffusersBnBConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=dtype,
-            )
-            tr_kwargs["device_map"] = {"": device}
-            loaded_qlora = True
-        except Exception as exc:
-            sys.stderr.write(f"[ligma-lora] FLUX.1 QLoRA NF4 fallback to {dtype}: {exc}\n")
+    tr_kwargs, loaded_qlora = build_qlora_load_kwargs(system, device, dtype, "FLUX.1")
 
     transformer = FluxTransformer2DModel.from_pretrained(model_id, subfolder="transformer", **tr_kwargs)
     transformer.requires_grad_(False)
@@ -260,33 +250,28 @@ def train_lora(
     ):
         transformer.enable_gradient_checkpointing()
 
-    rank = max(4, min(128, int(lora_cfg.get("rank") or 16)))
-    alpha = max(1, min(256, int(lora_cfg.get("alpha") or rank)))
+    rank = hp["rank"]
+    alpha = hp["alpha"]
+    target_regex = flux1_target_modules_regex(hp["target_preset"])
     peft_cfg = LoraConfig(
         r=rank,
         lora_alpha=alpha,
         init_lora_weights="gaussian",
-        target_modules=flux1_target_modules_regex(str(lora_cfg.get("target_preset") or "attention_and_mlp")),
+        target_modules=target_regex,
     )
     transformer.add_adapter(peft_cfg)
 
-    trainable_params = []
-    for p in transformer.parameters():
-        if p.requires_grad:
-            p.data = p.data.to(dtype=torch.float32)
-            trainable_params.append(p)
-    if not trainable_params:
-        raise RuntimeError("No trainable LoRA parameters were injected into FluxTransformer2DModel.")
+    trainable_params = collect_fp32_trainable_params(torch, transformer, "FluxTransformer2DModel")
 
-    base_lr = float(lora_cfg.get("learning_rate") or 1e-4)
-    warmup_steps = min(total_steps // 2, max(0, int(lora_cfg.get("warmup_steps") or 50)))
-    lr_sched_mode = str(lora_cfg.get("lr_scheduler") or "cosine")
-    batch_size = max(1, min(8, int(lora_cfg.get("batch_size") or 1)))
-    grad_accum = max(1, min(16, int(lora_cfg.get("gradient_accumulation_steps") or 1)))
-    caption_dropout = max(0.0, min(0.5, float(lora_cfg.get("caption_dropout") or 0.05)))
-    max_grad_norm = max(0.0, float(lora_cfg.get("max_grad_norm") or 1.0))
-    timestep_mode = str(lora_cfg.get("timestep_sampling") or "logit_normal")
-    save_every = max(0, int(lora_cfg.get("save_every_steps") or 0))
+    base_lr = hp["base_lr"]
+    warmup_steps = hp["warmup_steps"]
+    lr_sched_mode = hp["lr_sched_mode"]
+    batch_size = hp["batch_size"]
+    grad_accum = hp["grad_accum"]
+    caption_dropout = hp["caption_dropout"]
+    max_grad_norm = hp["max_grad_norm"]
+    timestep_mode = hp["timestep_mode"]
+    save_every = hp["save_every"]
     uses_guidance = bool(getattr(transformer.config, "guidance_embeds", False))
 
     optimizer = _build_optimizer(torch, trainable_params, lora_cfg, device)
@@ -304,6 +289,8 @@ def train_lora(
             step_loss = 0.0
 
             for _ in range(grad_accum):
+                if is_cancelled():
+                    raise CancelledError(f"cancelled during FLUX.1 grad accum at step {step}")
                 pool = buckets[rng.choice(bucket_keys)]
                 chosen = [rng.choice(pool) for _ in range(batch_size)]
                 x0 = torch.stack([c["latents"] for c in chosen], dim=0).to(device=device, dtype=dtype)

@@ -798,16 +798,22 @@ def maybe_load_ip_adapter(
         return False
 
     repo = custom_repo or default_repo
-    subfolder = (
-        str(extra.get("ip_adapter_subfolder")).strip()
-        if extra.get("ip_adapter_subfolder") is not None
-        else default_subfolder
-    )
-    weight_name = (
-        str(extra.get("ip_adapter_weight_name") or "").strip() or default_weight_name
-    )
-    scale = float(extra.get("ip_adapter_scale") if extra.get("ip_adapter_scale") is not None else 0.65)
-    scale = max(0.0, min(1.5, scale))
+    if custom_repo:
+        subfolder = (
+            str(extra.get("ip_adapter_subfolder")).strip()
+            if extra.get("ip_adapter_subfolder") is not None
+            else None
+        )
+        weight_name = str(extra.get("ip_adapter_weight_name") or "").strip() or None
+    else:
+        subfolder = (
+            str(extra.get("ip_adapter_subfolder")).strip()
+            if extra.get("ip_adapter_subfolder") is not None
+            else default_subfolder
+        )
+        weight_name = str(extra.get("ip_adapter_weight_name") or "").strip() or default_weight_name
+    custom_image_encoder = str(extra.get("ip_adapter_image_encoder") or "").strip()
+    image_encoder = custom_image_encoder or (None if custom_repo else default_image_encoder)
 
     if not hasattr(pipe, "load_ip_adapter"):
         sys.stderr.write(
@@ -817,13 +823,33 @@ def maybe_load_ip_adapter(
         return False
 
     try:
+        import inspect
+
+        raw_scale = extra.get("ip_adapter_scale")
+        scale = float(0.65 if raw_scale is None else raw_scale)
+        scale = max(0.0, min(1.5, scale))
+
         kwargs: dict[str, Any] = {}
         if subfolder:
             kwargs["subfolder"] = subfolder
         if weight_name:
             kwargs["weight_name"] = weight_name
-        if default_image_encoder and not custom_repo:
-            kwargs["image_encoder_folder"] = default_image_encoder
+
+        # FLUX.1 `FluxPipeline.load_ip_adapter` uses `image_encoder_pretrained_model_name_or_path`
+        # + `image_encoder_dtype`, whereas SDXL/SD1.5 `IPAdapterMixin` uses `image_encoder_folder`.
+        try:
+            sig_params = set(inspect.signature(pipe.load_ip_adapter).parameters.keys())
+        except (TypeError, ValueError):
+            sig_params = set()
+        if image_encoder:
+            if "image_encoder_pretrained_model_name_or_path" in sig_params:
+                kwargs["image_encoder_pretrained_model_name_or_path"] = image_encoder
+                pipe_dtype = getattr(pipe, "dtype", None)
+                if "image_encoder_dtype" in sig_params and pipe_dtype is not None:
+                    kwargs["image_encoder_dtype"] = pipe_dtype
+            else:
+                kwargs["image_encoder_folder"] = image_encoder
+
         pipe.load_ip_adapter(repo, **kwargs)
         if hasattr(pipe, "set_ip_adapter_scale"):
             pipe.set_ip_adapter_scale(scale)

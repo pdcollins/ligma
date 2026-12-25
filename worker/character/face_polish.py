@@ -64,22 +64,24 @@ def polish_small_faces(
             "warnings": warnings,
         }
 
-    model_desc = load_spandrel_model(weight_path, device=device, dtype=dtype)
-    restorer = FaceRestorer(
-        model_desc,
-        yunet_path,
-        device=device,
-        dtype=dtype,
-        engine=chosen_engine,
-        fidelity=fidelity,
-        blend_strength=0.80,
-        temporal_smoothing=False,
-        min_face_px=24,
+    model_desc, effective_dtype = load_spandrel_model(
+        weight_path, device=device, half_precision=(dtype != torch.float32)
     )
-
+    restorer = None
     polished: list[dict[str, Any]] = []
     skipped = 0
     try:
+        restorer = FaceRestorer(
+            model_desc,
+            yunet_path,
+            device=device,
+            dtype=effective_dtype,
+            engine=chosen_engine,
+            fidelity=fidelity,
+            blend_strength=0.80,
+            temporal_smoothing=False,
+            min_face_px=24,
+        )
         for entry in candidates:
             out_id = str(entry.get("output_id") or "")
             abs_path = Path(str(entry.get("abs_path") or ""))
@@ -87,7 +89,7 @@ def polish_small_faces(
             if not abs_path.is_file():
                 skipped += 1
                 continue
-            if known_px >= max_face_px:
+            if known_px >= max_face_px or (0 < known_px < 24):
                 skipped += 1
                 continue
 
@@ -108,13 +110,19 @@ def polish_small_faces(
                     continue
                 best = max(faces, key=lambda f: float(f[2]) * float(f[3]))
                 known_px = int(min(float(best[2]), float(best[3])))
-                if known_px >= max_face_px:
+                if known_px >= max_face_px or known_px < 24:
                     skipped += 1
                     continue
 
             restored_arr = restorer.restore_frame(rgb_arr)
+            # Skip writing a duplicate file if the restorer left the image unmodified (e.g.
+            # detector score below FaceRestorer's confidence threshold).
+            if restored_arr is rgb_arr or np.array_equal(restored_arr, rgb_arr):
+                skipped += 1
+                continue
+
             if abs_path.stem.endswith("_polished"):
-                dest = abs_path
+                dest = abs_path.with_suffix(".png")
             else:
                 dest = abs_path.with_name(f"{abs_path.stem}_polished.png")
             tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
