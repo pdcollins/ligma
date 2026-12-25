@@ -91,6 +91,8 @@ pub(super) fn render_work_items_section(
         )
         .child(
             row()
+                .flex_wrap()
+                .max_w_full()
                 .items_center()
                 .gap(4.0)
                 .child(tip(
@@ -1141,7 +1143,9 @@ pub(super) fn render_work_items_section(
                         }
                     }
 
-                    let tuning_row = if model_selected {
+                    let tuning_row = if model_selected
+                        || item.kind == WorkItemKind::CharacterDataset
+                    {
                         tip(
                             tree_row_owned(
                                 format!("tree-wi-{idx}-config"),

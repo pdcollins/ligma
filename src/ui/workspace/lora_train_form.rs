@@ -10,8 +10,8 @@ use crate::project::{
     LoraTrainConfig, LoraTrainPreset, WorkInput, WorkItemKind, is_image_path,
 };
 use crate::ui::widgets::{
-    secondary_button_tx, section_header_with_help, simple_field_row, simple_slider_row,
-    simple_toggle_row, tip,
+    pill_row as shared_pill_row, radio_pill, secondary_button_tx, section_header_with_help,
+    simple_field_row, simple_slider_row, simple_toggle_row, tip,
 };
 use crate::workspace::TreeSelection;
 use crate::{DragHoverTarget, LigmaDragItem, State};
@@ -33,62 +33,7 @@ fn pill_row(
     tips: bool,
     t: Theme,
 ) -> El {
-    let mut strip = row()
-        .shrink()
-        .min_w(0.0)
-        .max_w_full()
-        .items_center()
-        .flex_wrap()
-        .gap(5.0);
-    for p in pills {
-        strip = strip.child(p);
-    }
-    tip(
-        row()
-            .w_full()
-            .flex_wrap()
-            .justify_between()
-            .items_center()
-            .gap(8.0)
-            .child(text(label).w(LABEL_W).font(type_::LABEL).color(t.text))
-            .child(strip),
-        tips,
-        tooltip,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn radio_pill(
-    key: String,
-    label: String,
-    tooltip: String,
-    active: bool,
-    tips: bool,
-    t: Theme,
-    accent: Color,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    tip(
-        el().key(key)
-            .role("radio")
-            .checked(active)
-            .label(label.clone())
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .px(8.0)
-            .py(3.0)
-            .radius(4.0)
-            .fill(if active { accent } else { t.control_track })
-            .hover_fill(if active { accent } else { t.hover })
-            .on_press(on_press)
-            .child(text(label).font(type_::MONO_CAPTION).color(if active {
-                Color::WHITE
-            } else {
-                t.text
-            })),
-        tips,
-        tooltip,
-    )
+    shared_pill_row(label, LABEL_W, tooltip, pills, tips, t)
 }
 
 pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
@@ -771,7 +716,7 @@ pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent:
         radio_pill(
             format!("lt-lr-{lbl}"),
             lbl.to_owned(),
-            format!("Peak learning rate {lbl} (1e-4 is the standard FLUX.2-klein starting point; lower to 5e-5/8e-5 for subtle styles)"),
+            format!("Peak learning rate {lbl} (1e-4 is the standard starting point across supported LoRA architectures; lower to 5e-5/8e-5 for subtle styles)"),
             (lt.learning_rate - lr).abs() < 5e-6,
             tips,
             t,
@@ -881,7 +826,7 @@ pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent:
         .child(pill_row("Learning Rate", "Peak optimizer learning rate", lr_pills, tips, t))
         .child(pill_row("LR Schedule", "Learning rate decay schedule", sched_pills, tips, t))
         .child(pill_row("Optimizer", "Optimizer backend for LoRA parameter updates", opt_pills, tips, t))
-        .child(pill_row("Timestep Sampling", "Flow-matching noise level distribution", ts_pills, tips, t))
+        .child(pill_row("Timestep Sampling", "Noise level distribution for flow-matching models (FLUX.2-klein, FLUX.1, Z-Image, Qwen-Image); SDXL uses DDPM", ts_pills, tips, t))
         .child(pill_row("Grad Accum", "Gradient accumulation steps per update", accum_pills, tips, t))
         .child(pill_row("Caption Dropout", "Random empty-caption regularization rate", drop_pills, tips, t))
         .child(simple_toggle_row(

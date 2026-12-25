@@ -943,3 +943,90 @@ where
         effective_tip,
     )
 }
+
+/// Shared labeled wrapping pill-selector row used across LoRA Training & Character Studio forms.
+pub(crate) fn pill_row(
+    label: &'static str,
+    label_w: f32,
+    tooltip: &'static str,
+    pills: Vec<El>,
+    tips: bool,
+    t: Theme,
+) -> El {
+    let mut strip = row()
+        .shrink()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(5.0);
+    for p in pills {
+        strip = strip.child(p);
+    }
+    tip(
+        row()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(label)
+                    .w(label_w)
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .truncate(),
+            )
+            .child(strip),
+        tips,
+        tooltip,
+    )
+}
+
+/// Shared selectable radio pill control for compact form option strips.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn radio_pill(
+    key: String,
+    label: String,
+    tooltip: String,
+    active: bool,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    tip(
+        el().key(key)
+            .role("radio")
+            .checked(active)
+            .label(label.clone())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .px(8.0)
+            .py(3.0)
+            .radius(4.0)
+            .fill(if active { accent } else { t.control_track })
+            .hover_fill(if active {
+                accent.mix(Color::WHITE, 0.10)
+            } else {
+                t.hover
+            })
+            .on_press(on_press)
+            .child(text(label).font(type_::MONO_CAPTION).color(if active {
+                t.knob
+            } else {
+                t.text
+            })),
+        tips,
+        tooltip,
+    )
+}
+
+/// Compact monospace badge chip with translucent background tint.
+pub(crate) fn status_badge(label: impl Into<String>, fg: Color, bg: Color) -> El {
+    el().px(5.0)
+        .py(1.0)
+        .radius(3.0)
+        .fill(bg)
+        .child(text(label.into()).font(type_::MONO_CAPTION).color(fg))
+}

@@ -16,17 +16,17 @@ pub(crate) fn context_menu_overlay(
     let menu_w = 216.0;
     let est_rows: usize = match &menu.target {
         ContextMenuTarget::WorkItem { .. } => 10,
-        ContextMenuTarget::Output { .. } => 7,
+        ContextMenuTarget::Output { .. } => 11,
         ContextMenuTarget::ReferenceInput { .. } => 4,
         ContextMenuTarget::PreviewArea => 2,
-        ContextMenuTarget::Asset { .. } => 6,
-        ContextMenuTarget::Folder { .. } => 5,
+        ContextMenuTarget::Asset { .. } => 11,
+        ContextMenuTarget::Folder { .. } => 10,
         ContextMenuTarget::SectionHeader { .. } => 3,
         ContextMenuTarget::HfModel { .. } => 5,
         ContextMenuTarget::ErrorReport { .. } => 3,
         ContextMenuTarget::MultiSelection { .. } => 5,
     };
-    let menu_h = (est_rows as f32 * 30.0 + 18.0).clamp(64.0, 360.0);
+    let menu_h = (est_rows as f32 * 30.0 + 18.0).clamp(64.0, 400.0);
     let left = menu.x.clamp(8.0, (s.window_size.0 - menu_w - 8.0).max(8.0));
     let top = menu.y.clamp(8.0, (s.window_size.1 - menu_h - 8.0).max(8.0));
     let danger = tok::accent(2, s.config.dark_mode);

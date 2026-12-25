@@ -1506,6 +1506,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             root: PathBuf::from("/projects/orange-cat-fireplace"),
             project: proj,
         });
+        s.expanded_items.insert("char-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemConfig("char-001".to_owned()));
         demo_cat_preview(s, "outputs/orange-cat.png");
         s.system_usage = demo_usage(22.0, 12_400, 32_768, Some((18.0, 4_200, 24_576)));
