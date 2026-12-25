@@ -891,6 +891,223 @@ impl State {
                 }
                 true
             }
+            AppEvent::CharacterScoringFinished {
+                project_root,
+                work_item_id,
+                result,
+            } => {
+                self.active_character_scoring.remove(&work_item_id);
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return false;
+                }
+                match result {
+                    Ok(report) => {
+                        let mut scored_count = 0usize;
+                        let mut kept_count = 0usize;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(wi) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                        {
+                            let by_id: std::collections::HashMap<
+                                &str,
+                                &crate::character_score::CharacterScoreEntry,
+                            > = report
+                                .results
+                                .iter()
+                                .map(|r| (r.output_id.as_str(), r))
+                                .collect();
+                            for cands in wi.tuning.character_dataset.candidates.values_mut() {
+                                for cand in cands.iter_mut() {
+                                    if let Some(entry) = by_id.get(cand.output_id.as_str()) {
+                                        cand.identity_score = entry.identity_score;
+                                        cand.face_detected = entry.face_detected;
+                                        cand.face_px = entry.face_px;
+                                        cand.sharpness = entry.sharpness;
+                                        cand.yaw_bucket = entry.yaw_bucket.clone();
+                                        cand.duplicate_of = entry.duplicate_of.clone();
+                                        if entry.vision_score.is_some() {
+                                            cand.vision_score = entry.vision_score;
+                                        }
+                                        if entry.vision_note.is_some() {
+                                            cand.vision_note = entry.vision_note.clone();
+                                        }
+                                        scored_count += 1;
+                                    }
+                                }
+                            }
+                            wi.tuning.character_dataset.apply_best_of_k_selection();
+                            kept_count = wi
+                                .tuning
+                                .character_dataset
+                                .coverage_summary()
+                                .selected_count;
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                        }
+                        if let Some(warn) = report.warnings.first()
+                            && scored_count == 0
+                        {
+                            self.status_text = format!("Character scoring note: {warn}");
+                        } else {
+                            self.status_text = format!(
+                                "Scored {scored_count} character shot(s) via {} — {kept_count} selected for LoRA",
+                                report.engine
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Character consistency scoring failed: {err}");
+                    }
+                }
+                true
+            }
+            AppEvent::CharacterHeroAnalyzed {
+                project_root,
+                work_item_id,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return false;
+                }
+                match result {
+                    Ok(analysis) => {
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(wi) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                        {
+                            let ch = &mut wi.tuning.character_dataset;
+                            ch.identity_summary = analysis.identity_summary;
+                            ch.removable_traits = analysis.removable_traits;
+                            if !analysis.suggested_class_token.trim().is_empty()
+                                && (ch.class_token.trim().is_empty()
+                                    || ch.class_token.eq_ignore_ascii_case("person"))
+                            {
+                                ch.class_token = analysis.suggested_class_token;
+                            }
+                            ch.apply_domain_preset(analysis.detected_domain);
+                            self.mark_project_dirty();
+                            self.spawn_save_project();
+                        }
+                        self.sync_simple_edits_from_selection();
+                        self.status_text =
+                            "Hero character traits analyzed via Vision LLM".to_owned();
+                    }
+                    Err(failure) => {
+                        self.status_text =
+                            format!("Hero character analysis failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Vision LLM Character Analysis Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
+            AppEvent::CharacterTurnaroundSplitFinished {
+                project_root,
+                work_item_id,
+                seed,
+                result,
+            } => {
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return false;
+                }
+                match result {
+                    Ok(panels) => {
+                        let mut recorded = 0usize;
+                        let mut auto_score = false;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(wi_idx) = handle
+                                .project
+                                .work_items
+                                .iter()
+                                .position(|w| w.id == work_item_id)
+                        {
+                            let folder_id = handle.project.work_items[wi_idx]
+                                .tuning
+                                .character_dataset
+                                .output_folder_id
+                                .clone();
+                            let char_name = handle.project.work_items[wi_idx]
+                                .tuning
+                                .character_dataset
+                                .character_name
+                                .clone();
+                            auto_score = handle.project.work_items[wi_idx]
+                                .tuning
+                                .character_dataset
+                                .auto_score_after_run;
+                            let snap_base = handle.project.work_items[wi_idx].clone();
+                            for panel in panels {
+                                let abs = handle.root.join(&panel.rel_path);
+                                let size_bytes =
+                                    std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+                                let mut panel_item = snap_base.clone();
+                                panel_item.kind = crate::project::WorkItemKind::ImageGenerate;
+                                panel_item.tuning.width = panel.width;
+                                panel_item.tuning.height = panel.height;
+                                panel_item.tuning.seed = seed;
+                                let shot_label = handle.project.work_items[wi_idx]
+                                    .tuning
+                                    .character_dataset
+                                    .shots
+                                    .iter()
+                                    .find(|s| s.id == panel.shot_id)
+                                    .map(|s| s.label.clone())
+                                    .unwrap_or_else(|| panel.shot_id.clone());
+                                let disp = Some(format!("{char_name} — {shot_label}"));
+                                let rec = handle.project.record_output_into_folder(
+                                    panel.rel_path.clone(),
+                                    size_bytes,
+                                    panel_item,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    disp,
+                                    folder_id.as_deref(),
+                                );
+                                handle.project.work_items[wi_idx]
+                                    .tuning
+                                    .character_dataset
+                                    .record_candidate(&panel.shot_id, rec.id, panel.rel_path, seed);
+                                recorded += 1;
+                            }
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                        }
+                        self.spawn_scan_project_files();
+                        self.status_text = format!(
+                            "Auto-split 2x2 turnaround sheet into {recorded} Stage 1 anchor image(s)"
+                        );
+                        if auto_score && recorded > 0 {
+                            self.spawn_score_character_dataset(work_item_id);
+                        }
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Turnaround 2x2 auto-split failed: {err}");
+                    }
+                }
+                true
+            }
             AppEvent::HfAuthUpdated(next) => {
                 match &next {
                     HfAuthState::SignedIn { username, .. } => {

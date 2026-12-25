@@ -49,7 +49,9 @@ pub(crate) fn context_menu_overlay(
             let has_report = report_key.is_some();
             let supports_variations = !matches!(
                 item.kind,
-                project::WorkItemKind::VideoConcat | project::WorkItemKind::LoraTrain
+                project::WorkItemKind::VideoConcat
+                    | project::WorkItemKind::LoraTrain
+                    | project::WorkItemKind::CharacterDataset
             ) && !item.is_video_post_process();
             let id_rename = item.id.clone();
             let id_run = item.id.clone();
@@ -224,6 +226,7 @@ pub(crate) fn context_menu_overlay(
                 Some("mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v")
             );
             let is_lora_file = project::is_safetensors_path(rel_path);
+            let is_image_file = project::is_image_path(rel_path);
             c = c.child(context_menu_item_tx(
                 "ctx-output-rename",
                 "Rename...",
@@ -233,6 +236,19 @@ pub(crate) fn context_menu_overlay(
                     s.begin_rename_output_from_tx(rel_rename.clone(), rename_src.clone(), tx)
                 },
             ));
+            if is_image_file {
+                let ch_rel = rel_path.clone();
+                let ch_rec_id = output_record_id.clone();
+                c = c.child(context_menu_item(
+                    "ctx-output-build-character",
+                    "Build Character Dataset...",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s| {
+                        s.create_character_dataset_from_output(ch_rel.clone(), ch_rec_id.clone())
+                    },
+                ));
+            }
             if is_video_file {
                 let pp_rel = rel_path.clone();
                 let pp_rec_id = output_record_id.clone();
@@ -527,6 +543,16 @@ pub(crate) fn context_menu_overlay(
                     move |s| s.create_post_process_work_item_for_asset(pp_rel.clone()),
                 ));
             }
+            if project::is_image_path(rel_path) {
+                let ch_rel = rel_path.clone();
+                c = c.child(context_menu_item(
+                    "ctx-asset-build-character",
+                    "Build Character Dataset...",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s| s.create_character_dataset_from_asset(ch_rel.clone()),
+                ));
+            }
             c = c
                 .child(context_menu_item(
                     "ctx-asset-reveal",
@@ -673,6 +699,14 @@ pub(crate) fn context_menu_overlay(
                     move |s, tx| s.open_add_asset_file_dialog_in_folder(Some(fid_add.clone()), tx),
                 ));
             }
+            let fid_lora = folder_id.clone();
+            c = c.child(context_menu_item(
+                "ctx-folder-train-lora",
+                "Train LoRA from Folder...",
+                accent,
+                accent.alpha(0.16),
+                move |s| s.create_lora_from_folder(sec, fid_lora.clone()),
+            ));
             let entry_up = folder_entry.clone();
             let entry_dn = folder_entry.clone();
             let entry_root = folder_entry.clone();
@@ -932,6 +966,7 @@ pub(crate) fn context_menu_overlay(
             let sec = *section;
             let count = keys.len();
             let keys_new = keys.clone();
+            let keys_lora = keys.clone();
             let keys_root = keys.clone();
             let any_nested = s.active_project.as_ref().is_some_and(|h| {
                 let tree = h.project.section_tree(sec);
@@ -958,6 +993,15 @@ pub(crate) fn context_menu_overlay(
                     accent.alpha(0.16),
                     move |s, tx| {
                         s.create_folder_with_selected_tx(sec, keys_new.clone(), tx);
+                    },
+                ))
+                .child(context_menu_item(
+                    "ctx-multi-train-lora",
+                    "Train LoRA from Selected...",
+                    accent,
+                    accent.alpha(0.16),
+                    move |s| {
+                        s.create_lora_from_selection(sec, keys_lora.clone());
                     },
                 ));
             if any_nested {

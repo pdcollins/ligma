@@ -166,10 +166,12 @@ impl State {
             if self.active_remote_jobs.is_empty() {
                 self.active_queue_source_map.clear();
                 self.active_queue_snapshots.clear();
+                self.active_character_shot_map.clear();
             } else {
                 for step_id in &local_step_ids {
                     self.active_queue_source_map.remove(step_id);
                     self.active_queue_snapshots.remove(step_id);
+                    self.active_character_shot_map.remove(step_id);
                 }
             }
             var_runs
@@ -1082,6 +1084,8 @@ impl State {
                         },
                     );
                 }
+                let char_shot_meta = self.active_character_shot_map.get(&work_item_id).cloned();
+                let mut turnaround_split_req: Option<(String, String, u64)> = None;
                 if let Some(handle) = self.active_project.as_mut() {
                     if !skipped {
                         if is_queued_snapshot || var_base_id.is_some() {
@@ -1101,19 +1105,31 @@ impl State {
                         let clean_base =
                             crate::project::strip_auto_name_suffixes(&produced_item.name)
                                 .to_owned();
-                        let display_override = if var_base_id.is_some() {
+                        let display_override = if char_shot_meta.is_some() || var_base_id.is_some()
+                        {
                             Some(format!("{clean_base} · seed {}", produced_item.tuning.seed))
                         } else {
                             None
                         };
-                        let target_folder_id = if let Some(rid) = runner_id.as_deref() {
-                            self.active_remote_jobs
+                        let char_folder_id = char_shot_meta.as_ref().and_then(|(cid, _, _)| {
+                            handle
+                                .project
+                                .work_items
                                 .iter()
-                                .find(|j| j.runner_id == rid)
-                                .and_then(|j| j.target_output_folder_id.clone())
-                        } else {
-                            self.active_local_output_folder_id.clone()
-                        };
+                                .find(|w| w.id == *cid)
+                                .and_then(|w| w.tuning.character_dataset.output_folder_id.clone())
+                                .filter(|fid| handle.project.outputs_tree.folder(fid).is_some())
+                        });
+                        let target_folder_id = char_folder_id.or_else(|| {
+                            if let Some(rid) = runner_id.as_deref() {
+                                self.active_remote_jobs
+                                    .iter()
+                                    .find(|j| j.runner_id == rid)
+                                    .and_then(|j| j.target_output_folder_id.clone())
+                            } else {
+                                self.active_local_output_folder_id.clone()
+                            }
+                        });
                         let rec = handle.project.record_output_into_folder(
                             output_path.clone(),
                             size_bytes,
@@ -1123,6 +1139,26 @@ impl State {
                             display_override,
                             target_folder_id.as_deref(),
                         );
+                        if let Some((char_id, shot_id, seed)) = char_shot_meta {
+                            if shot_id == "__turnaround_grid__" {
+                                turnaround_split_req = Some((char_id, output_path.clone(), seed));
+                            } else if let Some(char_wi) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == char_id)
+                            {
+                                char_wi.tuning.character_dataset.record_candidate(
+                                    &shot_id,
+                                    rec.id.clone(),
+                                    output_path.clone(),
+                                    seed,
+                                );
+                                if char_wi.tuning.character_dataset.auto_score_after_run {
+                                    self.pending_character_autoscore.insert(char_id);
+                                }
+                            }
+                        }
                         if is_queued_snapshot {
                             self.completed_queue_outputs
                                 .entry(work_item_id.clone())
@@ -1138,6 +1174,9 @@ impl State {
                             .entry(work_item_id.clone())
                             .or_insert_with(|| existing_rec.id.clone());
                     }
+                }
+                if let Some((char_id, sheet_rel, seed)) = turnaround_split_req {
+                    self.spawn_split_turnaround_sheet(char_id, sheet_rel, seed);
                 }
                 let var_done_status = self
                     .variation_run_for_step_mut(runner_id.as_deref(), &work_item_id)
@@ -1370,6 +1409,14 @@ impl State {
                 }
                 if !self.queue_running {
                     self.reset_active_work_item_states();
+                }
+                // Auto-score any CharacterDataset work items that received new candidates in this run.
+                let autoscore_ids: Vec<String> =
+                    std::mem::take(&mut self.pending_character_autoscore)
+                        .into_iter()
+                        .collect();
+                for char_id in autoscore_ids {
+                    self.spawn_score_character_dataset(char_id);
                 }
                 // Stream any deferred LAN chained items unblocked by this completed job.
                 self.try_stream_unblocked_deferred_lan_items();

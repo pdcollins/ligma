@@ -148,6 +148,9 @@ impl State {
         self.model_change_confirm = None;
         self.restore_output_modal = None;
         self.variations_modal = None;
+        self.active_character_scoring.clear();
+        self.pending_character_autoscore.clear();
+        self.expanded_character_shot_id = None;
         self.project_files = ProjectFilesSnapshot::default();
         self.project_dirty = false;
     }
@@ -787,6 +790,372 @@ impl State {
         self.work_items_collapsed = false;
         self.add_work_item(item);
         self.status_text = "Created Image work item with trained LoRA attached".to_owned();
+    }
+
+    /// Picks the highest-priority cached reference-capable image model for a `CharacterDataset`.
+    pub(crate) fn best_cached_character_model(
+        &self,
+    ) -> Option<(String, Option<project::ModelAdapter>)> {
+        let eff = self.effective_cached_models();
+        eff.iter()
+            .filter_map(|m| {
+                let prio = crate::models::character_model_priority(m)?;
+                Some((prio, m.repo_id.clone(), m.detected_adapter))
+            })
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, repo, det)| (repo, det))
+    }
+
+    /// Picks the highest-priority cached LoRA-trainable base model (preferring undistilled base).
+    pub(crate) fn best_cached_lora_train_model(&self) -> Option<String> {
+        let eff = self.effective_cached_models();
+        eff.iter()
+            .filter(|m| crate::models::is_lora_trainable_model(m))
+            .min_by_key(|m| {
+                let is_distilled = crate::models::is_lora_train_distilled_checkpoint(&m.repo_id);
+                let low = m.repo_id.to_ascii_lowercase();
+                (is_distilled, !low.contains("9b"), low)
+            })
+            .map(|m| m.repo_id.clone())
+    }
+
+    fn create_character_dataset_with_hero(
+        &mut self,
+        hero_input: WorkInput,
+        hero_rel: String,
+        match_output_id: Option<String>,
+        suggested_name: String,
+    ) {
+        let id = self
+            .active_project
+            .as_ref()
+            .map(|h| h.project.next_work_item_id("char"))
+            .unwrap_or_else(project::new_uuid_v4);
+        let base_label = if suggested_name.trim().is_empty() {
+            "Character".to_owned()
+        } else {
+            suggested_name
+        };
+        let (label, out_path) = self
+            .active_project
+            .as_ref()
+            .map(|h| {
+                h.project
+                    .next_unique_work_item_name_and_path(Some(&h.root), &base_label, "png")
+            })
+            .unwrap_or_else(|| {
+                (
+                    format!("{base_label} 1"),
+                    "outputs/character-1.png".to_owned(),
+                )
+            });
+        let mut item = WorkItem::new_character_dataset(id.clone(), label.clone());
+        item.output_path = out_path;
+        item.tuning.character_dataset.character_name = label.clone();
+        if let Some((repo_id, det)) = self.best_cached_character_model() {
+            item.select_model(repo_id, det);
+        }
+        item.inputs.push(hero_input);
+        self.work_items_collapsed = false;
+        self.add_work_item(item);
+        self.expanded_items.insert(id.clone());
+        self.select_tree_node(TreeSelection::WorkItemConfig(id.clone()));
+        let match_path = match_output_id.is_none().then(|| hero_rel.clone());
+        self.spawn_archive_work_item_input(id, false, hero_rel, match_path, match_output_id);
+        self.status_text = format!("Created Character Dataset '{label}' from hero image");
+    }
+
+    /// Creates a new `WorkItemKind::CharacterDataset` seeded with a generated Output image as Hero.
+    pub(crate) fn create_character_dataset_from_output(
+        &mut self,
+        rel_path: String,
+        output_record_id: Option<String>,
+    ) {
+        self.context_menu = None;
+        let suggested = self
+            .active_project
+            .as_ref()
+            .and_then(|h| {
+                output_record_id
+                    .as_deref()
+                    .and_then(|oid| h.project.output_record_by_id(oid))
+                    .map(|r| {
+                        project::strip_auto_name_suffixes(&h.project.output_display_name(r))
+                            .to_owned()
+                    })
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Character".to_owned());
+        let input = if let Some(oid) = output_record_id.clone() {
+            WorkInput::OutputRef {
+                output_id: oid,
+                role: InputRole::Reference,
+            }
+        } else {
+            WorkInput::AssetFile {
+                path: rel_path.clone(),
+                role: InputRole::Reference,
+            }
+        };
+        self.create_character_dataset_with_hero(input, rel_path, output_record_id, suggested);
+    }
+
+    /// Creates a new `WorkItemKind::CharacterDataset` seeded with a project Asset image as Hero.
+    pub(crate) fn create_character_dataset_from_asset(&mut self, rel_path: String) {
+        self.context_menu = None;
+        let suggested = Path::new(&rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Character".to_owned());
+        let input = WorkInput::AssetFile {
+            path: rel_path.clone(),
+            role: InputRole::Reference,
+        };
+        self.create_character_dataset_with_hero(input, rel_path, None, suggested);
+    }
+
+    /// Creates or updates a linked `WorkItemKind::LoraTrain` item populated with the Hero image,
+    /// all selected Character Dataset candidates, anti-bleed captions, trigger word, and Character preset.
+    pub(crate) fn create_or_update_lora_from_character(&mut self, char_work_item_id: String) {
+        self.flush_active_editor_into_project();
+        let best_lora_model = self.best_cached_lora_train_model();
+
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let Some(char_wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == char_work_item_id)
+            .cloned()
+        else {
+            return;
+        };
+        let cfg = &char_wi.tuning.character_dataset;
+        let selected_pairs = cfg.selected_training_pairs();
+
+        let mut new_inputs: Vec<WorkInput> = Vec::new();
+        let mut new_descs: Vec<String> = Vec::new();
+
+        // Include Hero reference(s) first so the original character identity is always anchored.
+        let trigger_phrase = cfg.effective_trigger_phrase();
+        let hero_caption = if trigger_phrase.is_empty() {
+            "reference portrait of the character".to_owned()
+        } else {
+            format!(
+                "{} {trigger_phrase}, portrait",
+                cfg.domain.medium_caption_prefix()
+            )
+        };
+        for inp in &char_wi.inputs {
+            if matches!(inp.role(), InputRole::Reference | InputRole::Anchor) {
+                new_inputs.push(inp.with_role(InputRole::TrainingSample));
+                new_descs.push(hero_caption.clone());
+            }
+        }
+
+        for (shot, cand) in &selected_pairs {
+            let has_rec = handle
+                .project
+                .output_record_by_id(&cand.output_id)
+                .is_some();
+            let exists_on_disk = handle.root.join(&cand.rel_path).is_file();
+            if !has_rec && !exists_on_disk {
+                continue;
+            }
+            let inp = if has_rec {
+                WorkInput::OutputRef {
+                    output_id: cand.output_id.clone(),
+                    role: InputRole::TrainingSample,
+                }
+            } else {
+                WorkInput::AssetFile {
+                    path: cand.rel_path.clone(),
+                    role: InputRole::TrainingSample,
+                }
+            };
+            if !new_inputs.contains(&inp) {
+                new_inputs.push(inp);
+                new_descs.push(cfg.build_anti_bleed_caption(shot));
+            }
+        }
+
+        if new_inputs.is_empty() {
+            self.status_text =
+                "Attach a hero image and select at least one generated shot first.".to_owned();
+            return;
+        }
+
+        let total_samples = new_inputs.len();
+        let linked_id = cfg
+            .linked_lora_work_item_id
+            .as_deref()
+            .filter(|lid| handle.project.work_items.iter().any(|w| w.id == *lid))
+            .map(str::to_owned);
+
+        let target_lora_id = if let Some(existing_id) = linked_id {
+            if let Some(lora_wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == existing_id)
+            {
+                lora_wi.inputs = new_inputs;
+                lora_wi.input_descriptions = new_descs;
+                lora_wi.input_description_hashes = vec![String::new(); total_samples];
+                lora_wi
+                    .tuning
+                    .lora_train
+                    .apply_preset(project::LoraTrainPreset::Character);
+                if !cfg.trigger_word.trim().is_empty() {
+                    lora_wi.tuning.lora_train.trigger_word = cfg.trigger_word.trim().to_owned();
+                }
+                if !cfg.class_token.trim().is_empty() {
+                    lora_wi.tuning.lora_train.class_token = cfg.class_token.trim().to_owned();
+                }
+                lora_wi.tuning.lora_train.sanitize();
+                lora_wi.tuning.steps = lora_wi.tuning.lora_train.steps;
+                if lora_wi.model_id.trim().is_empty()
+                    && let Some(bm) = best_lora_model
+                {
+                    lora_wi.select_model(bm, Some(project::ModelAdapter::LoraTrain));
+                }
+            }
+            existing_id
+        } else {
+            let lora_id = handle.project.next_work_item_id("lora");
+            let base_name = if cfg.character_name.trim().is_empty() {
+                format!("{} LoRA", char_wi.name)
+            } else {
+                format!("{} LoRA", cfg.character_name.trim())
+            };
+            let (label, out_path) = handle.project.next_unique_work_item_name_and_path(
+                Some(&handle.root),
+                &base_name,
+                "safetensors",
+            );
+            let mut lora_wi = WorkItem::new_lora_train(lora_id.clone(), label);
+            lora_wi.output_path = out_path;
+            lora_wi.inputs = new_inputs;
+            lora_wi.input_descriptions = new_descs;
+            lora_wi.input_description_hashes = vec![String::new(); total_samples];
+            lora_wi
+                .tuning
+                .lora_train
+                .apply_preset(project::LoraTrainPreset::Character);
+            if !cfg.trigger_word.trim().is_empty() {
+                lora_wi.tuning.lora_train.trigger_word = cfg.trigger_word.trim().to_owned();
+            }
+            if !cfg.class_token.trim().is_empty() {
+                lora_wi.tuning.lora_train.class_token = cfg.class_token.trim().to_owned();
+            }
+            lora_wi.tuning.lora_train.sanitize();
+            lora_wi.tuning.steps = lora_wi.tuning.lora_train.steps;
+            if let Some(bm) = best_lora_model {
+                lora_wi.select_model(bm, Some(project::ModelAdapter::LoraTrain));
+            }
+            handle.project.work_items.push(lora_wi);
+            if let Some(cwi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == char_work_item_id)
+            {
+                cwi.tuning.character_dataset.linked_lora_work_item_id = Some(lora_id.clone());
+            }
+            lora_id
+        };
+
+        self.work_items_collapsed = false;
+        self.expanded_items.insert(target_lora_id.clone());
+        self.select_tree_node(TreeSelection::WorkItemConfig(target_lora_id));
+        self.mark_project_dirty();
+        self.spawn_save_project();
+        self.status_text = format!(
+            "LoRA Trainer ready with {total_samples} curated image(s) & anti-bleed captions"
+        );
+    }
+
+    /// Creates a new `WorkItemKind::LoraTrain` pre-loaded with multi-selected image Assets/Outputs.
+    pub(crate) fn create_lora_from_selection(
+        &mut self,
+        section: TreeSectionKind,
+        keys: Vec<String>,
+    ) {
+        self.context_menu = None;
+        let best_lora_model = self.best_cached_lora_train_model();
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let mut inputs: Vec<WorkInput> = Vec::new();
+        for key in keys {
+            match section {
+                TreeSectionKind::Assets => {
+                    if project::is_image_path(&key) {
+                        inputs.push(WorkInput::AssetFile {
+                            path: key,
+                            role: InputRole::TrainingSample,
+                        });
+                    }
+                }
+                TreeSectionKind::Outputs => {
+                    if let Some(rec) = handle.project.output_record_by_id(&key) {
+                        if project::is_image_path(&rec.path) {
+                            inputs.push(WorkInput::OutputRef {
+                                output_id: rec.id.clone(),
+                                role: InputRole::TrainingSample,
+                            });
+                        }
+                    } else if project::is_image_path(&key) {
+                        inputs.push(WorkInput::AssetFile {
+                            path: key,
+                            role: InputRole::TrainingSample,
+                        });
+                    }
+                }
+            }
+        }
+        if inputs.is_empty() {
+            self.status_text =
+                "No image files found in the selection for LoRA training.".to_owned();
+            return;
+        }
+        let count = inputs.len();
+        let lora_id = handle.project.next_work_item_id("lora");
+        let (label, out_path) = handle.project.next_unique_work_item_name_and_path(
+            Some(&handle.root),
+            "Character LoRA",
+            "safetensors",
+        );
+        let mut lora_wi = WorkItem::new_lora_train(lora_id.clone(), label.clone());
+        lora_wi.output_path = out_path;
+        lora_wi.inputs = inputs;
+        if let Some(bm) = best_lora_model {
+            lora_wi.select_model(bm, Some(project::ModelAdapter::LoraTrain));
+        }
+        handle.project.work_items.push(lora_wi);
+        self.work_items_collapsed = false;
+        self.expanded_items.insert(lora_id.clone());
+        self.select_tree_node(TreeSelection::WorkItemConfig(lora_id));
+        self.mark_project_dirty();
+        self.spawn_save_project();
+        self.status_text = format!("Created '{label}' with {count} training image(s)");
+    }
+
+    /// Creates a new `WorkItemKind::LoraTrain` pre-loaded with all image items inside a folder.
+    pub(crate) fn create_lora_from_folder(&mut self, section: TreeSectionKind, folder_id: String) {
+        let keys: Vec<String> = self
+            .active_project
+            .as_ref()
+            .map(|h| {
+                h.project
+                    .section_tree(section)
+                    .collect_descendant_items(&folder_id)
+            })
+            .unwrap_or_default();
+        self.create_lora_from_selection(section, keys);
     }
 
     fn create_post_process_work_item_with_input(
@@ -4930,6 +5299,15 @@ impl State {
     pub(crate) fn enqueue_work_item(&mut self, idx: usize) {
         // Flush any unapplied prompt or tuning edits so the frozen snapshot matches what the user sees.
         self.flush_active_editor_into_project();
+        if let Some((char_id, true)) = self
+            .active_project
+            .as_ref()
+            .and_then(|h| h.project.work_items.get(idx))
+            .map(|w| (w.id.clone(), w.kind == WorkItemKind::CharacterDataset))
+        {
+            self.enqueue_character_shots(char_id, project::CharacterRunMode::AllEnabled, false);
+            return;
+        }
         let active_snaps = self.active_queue_snapshots.clone();
         let added = {
             let Some(handle) = self.active_project.as_mut() else {

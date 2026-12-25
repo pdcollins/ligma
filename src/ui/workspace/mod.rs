@@ -2,6 +2,7 @@
 //! Simple/Advanced System Config & Tuning forms, and multi-line text editor.
 
 mod audio_form;
+mod character_form;
 mod concat_form;
 mod editor;
 mod lora_train_form;

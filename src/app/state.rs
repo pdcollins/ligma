@@ -189,6 +189,25 @@ pub(crate) enum AppEvent {
             crate::prompt_expand::ExpansionFailure,
         >,
     },
+    CharacterScoringFinished {
+        project_root: PathBuf,
+        work_item_id: String,
+        result: Result<crate::character_score::CharacterScoreReport, String>,
+    },
+    CharacterHeroAnalyzed {
+        project_root: PathBuf,
+        work_item_id: String,
+        result: Result<
+            crate::prompt_expand::CharacterHeroAnalysis,
+            crate::prompt_expand::ExpansionFailure,
+        >,
+    },
+    CharacterTurnaroundSplitFinished {
+        project_root: PathBuf,
+        work_item_id: String,
+        seed: u64,
+        result: Result<Vec<crate::character_score::TurnaroundSplitPanel>, String>,
+    },
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
     HfCacheScanned(Result<Vec<CachedModel>, String>),
@@ -320,6 +339,11 @@ pub(crate) struct SimpleTuningEdits {
     pub(crate) lora_class_token: TextEdit,
     pub(crate) lora_default_caption: TextEdit,
     pub(crate) lora_sample_prompt: TextEdit,
+    pub(crate) char_name: TextEdit,
+    pub(crate) char_trigger_word: TextEdit,
+    pub(crate) char_class_token: TextEdit,
+    pub(crate) char_identity_summary: TextEdit,
+    pub(crate) char_removable_traits: TextEdit,
 }
 
 impl SimpleTuningEdits {
@@ -356,6 +380,11 @@ impl SimpleTuningEdits {
             lora_class_token: TextEdit::new(&item.tuning.lora_train.class_token),
             lora_default_caption: TextEdit::new(&item.tuning.lora_train.default_caption),
             lora_sample_prompt: TextEdit::new(&item.tuning.lora_train.sample_prompt),
+            char_name: TextEdit::new(&item.tuning.character_dataset.character_name),
+            char_trigger_word: TextEdit::new(&item.tuning.character_dataset.trigger_word),
+            char_class_token: TextEdit::new(&item.tuning.character_dataset.class_token),
+            char_identity_summary: TextEdit::new(&item.tuning.character_dataset.identity_summary),
+            char_removable_traits: TextEdit::new(&item.tuning.character_dataset.removable_traits),
         }
     }
 
@@ -443,6 +472,17 @@ impl SimpleTuningEdits {
                 || self.lora_class_token.text.trim() != lt.class_token.trim()
                 || self.lora_default_caption.text.trim() != lt.default_caption.trim()
                 || self.lora_sample_prompt.text.trim() != lt.sample_prompt.trim()
+            {
+                return false;
+            }
+        }
+        if item.kind == crate::project::WorkItemKind::CharacterDataset {
+            let ch = &item.tuning.character_dataset;
+            if self.char_name.text.trim() != ch.character_name.trim()
+                || self.char_trigger_word.text.trim() != ch.trigger_word.trim()
+                || self.char_class_token.text.trim() != ch.class_token.trim()
+                || self.char_identity_summary.text.trim() != ch.identity_summary.trim()
+                || self.char_removable_traits.text.trim() != ch.removable_traits.trim()
             {
                 return false;
             }
@@ -540,6 +580,18 @@ impl SimpleTuningEdits {
             item.tuning.lora_train.sample_prompt = self.lora_sample_prompt.text.trim().to_owned();
             item.tuning.lora_train.sanitize();
             item.tuning.steps = item.tuning.lora_train.steps;
+        }
+        if item.kind == crate::project::WorkItemKind::CharacterDataset {
+            item.tuning.character_dataset.character_name = self.char_name.text.trim().to_owned();
+            item.tuning.character_dataset.trigger_word =
+                self.char_trigger_word.text.trim().to_owned();
+            item.tuning.character_dataset.class_token =
+                self.char_class_token.text.trim().to_owned();
+            item.tuning.character_dataset.identity_summary =
+                self.char_identity_summary.text.trim().to_owned();
+            item.tuning.character_dataset.removable_traits =
+                self.char_removable_traits.text.trim().to_owned();
+            item.tuning.character_dataset.sanitize();
         }
         Ok(())
     }
@@ -945,6 +997,16 @@ pub(crate) struct State {
     pub(crate) queue_running: bool,
     pub(crate) queue_cancel: Option<Arc<AtomicBool>>,
     pub(crate) active_variation_runs: BTreeMap<String, ActiveVariationRun>,
+    /// Maps active execution step IDs (`QueuedWorkItem::id`) expanded from a `CharacterDataset`
+    /// item -> `(char_work_item_id, shot_id, seed)` so completed outputs attach back automatically.
+    pub(crate) active_character_shot_map: BTreeMap<String, (String, String, u64)>,
+    /// `CharacterDataset` work item IDs that received new candidates during the active queue run
+    /// and should auto-run CPU identity scoring when the batch finishes.
+    pub(crate) pending_character_autoscore: BTreeSet<String>,
+    /// `CharacterDataset` work item IDs currently running background CPU identity scoring.
+    pub(crate) active_character_scoring: BTreeSet<String>,
+    /// Optional expanded shot ID in the Character Dataset Simple form for inline prompt editing.
+    pub(crate) expanded_character_shot_id: Option<String>,
     /// Maps active execution step IDs (`QueuedWorkItem::id` or `::dep::`) back to their
     /// original project `WorkItem::id` for output history attribution and tree status badges.
     pub(crate) active_queue_source_map: BTreeMap<String, String>,
@@ -1155,6 +1217,10 @@ impl Default for State {
             queue_running: false,
             queue_cancel: None,
             active_variation_runs: BTreeMap::new(),
+            active_character_shot_map: BTreeMap::new(),
+            pending_character_autoscore: BTreeSet::new(),
+            active_character_scoring: BTreeSet::new(),
+            expanded_character_shot_id: None,
             active_queue_source_map: BTreeMap::new(),
             active_queue_snapshots: BTreeMap::new(),
             failed_queue_snapshots: BTreeMap::new(),

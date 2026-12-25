@@ -1386,6 +1386,7 @@ fn video_post_process_queue_summary_omits_unused_prompt_and_uses_post_badge() {
         skip_unchanged_backup: None,
         variation_of: None,
         source_work_item_id: None,
+        character_shot_id: None,
     };
     let summaries = crate::network::QueuedJobItemSummary::from_planned_steps(&[step]);
     assert_eq!(summaries.len(), 1);
@@ -1460,6 +1461,7 @@ fn lora_train_config_presets_sanitize_and_preflight_validation() {
         skip_unchanged_backup: None,
         variation_of: None,
         source_work_item_id: None,
+        character_shot_id: None,
     };
     let warns = crate::hardware::evaluate_queue_compatibility(&hw, &sys, &[step]);
     assert!(
@@ -1475,5 +1477,181 @@ fn lora_train_config_presets_sanitize_and_preflight_validation() {
             .any(|w| w.severity == crate::hardware::WarningSeverity::Warning
                 && w.title.contains("step-distilled")),
         "expected distilled base warning: {warns:?}"
+    );
+}
+
+#[test]
+fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
+    let mut wi = WorkItem::new_character_dataset("char-1", "Mira Studio");
+    assert_eq!(wi.kind, WorkItemKind::CharacterDataset);
+    assert_eq!(wi.badge(), "CHAR");
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 24); // 4 Stage 1 + 20 Stage 2
+
+    wi.select_model(
+        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        Some(ModelAdapter::Flux2KleinKv),
+    );
+    assert_eq!(wi.tuning.steps, 4);
+    assert_eq!(
+        crate::models::character_reference_support(wi.adapter, &wi.model_id),
+        crate::models::ReferenceSupport::MultiRef
+    );
+
+    // Pack switching updates Stage 2 shot counts cleanly while keeping Stage 1 anchors.
+    wi.tuning
+        .character_dataset
+        .apply_pack_preset(CharacterPackSize::Compact12);
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 16); // 4 + 12
+    wi.tuning
+        .character_dataset
+        .apply_pack_preset(CharacterPackSize::Comprehensive32);
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 36); // 4 + 32
+
+    // Adapter-aware prompt composition & anti-bleed captions.
+    wi.tuning.character_dataset.trigger_word = "mira9k".to_owned();
+    wi.tuning.character_dataset.class_token = "woman".to_owned();
+    wi.tuning.character_dataset.identity_summary =
+        "late 20s, wavy dark auburn hair, green eyes, light freckles".to_owned();
+    wi.tuning.character_dataset.removable_traits = "blue studio hoodie, gray backdrop".to_owned();
+    let s2 = wi
+        .tuning
+        .character_dataset
+        .shots
+        .iter()
+        .find(|s| s.id == "s2-01")
+        .unwrap()
+        .clone();
+    let qwen_prompt = wi.tuning.character_dataset.compose_shot_prompt(
+        ModelAdapter::QwenImageEdit,
+        "Qwen/Qwen-Image-Edit-2511",
+        &s2,
+        2,
+    );
+    assert!(qwen_prompt.contains("Picture 1"));
+    assert!(qwen_prompt.contains("Picture 2"));
+    assert!(qwen_prompt.contains("blue studio hoodie"));
+    let flux_prompt = wi.tuning.character_dataset.compose_shot_prompt(
+        ModelAdapter::Flux2KleinKv,
+        "black-forest-labs/FLUX.2-klein-9b-kv",
+        &s2,
+        1,
+    );
+    assert!(flux_prompt.contains("reference image"));
+    let caption = wi.tuning.character_dataset.build_anti_bleed_caption(&s2);
+    assert!(caption.starts_with("mira9k woman"));
+    assert!(!caption.contains("green eyes"));
+
+    // Best-of-K selection with angle-aware thresholding & duplicate filtering.
+    wi.tuning.character_dataset.min_identity_score = 0.50;
+    wi.tuning.character_dataset.record_candidate(
+        "s2-01",
+        "out-a".to_owned(),
+        "outputs/a.png".to_owned(),
+        11,
+    );
+    wi.tuning.character_dataset.record_candidate(
+        "s2-01",
+        "out-b".to_owned(),
+        "outputs/b.png".to_owned(),
+        12,
+    );
+    wi.tuning.character_dataset.record_candidate(
+        "s2-04",
+        "out-prof".to_owned(),
+        "outputs/p.png".to_owned(),
+        13,
+    );
+    if let Some(cands) = wi.tuning.character_dataset.candidates.get_mut("s2-01") {
+        cands[0].identity_score = Some(0.61);
+        cands[1].identity_score = Some(0.82);
+        cands[1].yaw_bucket = Some("front".to_owned());
+    }
+    if let Some(cands) = wi.tuning.character_dataset.candidates.get_mut("s2-04") {
+        // Profile threshold relaxes by 0.10 -> 0.40, so 0.44 passes!
+        cands[0].identity_score = Some(0.44);
+        cands[0].yaw_bucket = Some("profile_right".to_owned());
+    }
+    wi.tuning.character_dataset.apply_best_of_k_selection();
+    let cands_01 = &wi.tuning.character_dataset.candidates["s2-01"];
+    assert!(!cands_01[0].selected);
+    assert!(cands_01[1].selected);
+    assert!(wi.tuning.character_dataset.candidates["s2-04"][0].selected);
+
+    // Queue expansion for Stage 1 (4 shots) and Stage 2 (with promoted anchor attached).
+    let mut proj = Project::new("Char Project");
+    wi.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    let anchor_rec = proj.record_output(
+        "outputs/s1_front.png".to_owned(),
+        1024,
+        WorkItem::new_image("s1-img", "Anchor"),
+        Vec::new(),
+    );
+    wi.tuning
+        .character_dataset
+        .apply_pack_preset(CharacterPackSize::Compact12);
+    wi.tuning.character_dataset.record_candidate(
+        "s1-front",
+        anchor_rec.id.clone(),
+        anchor_rec.path.clone(),
+        101,
+    );
+    assert!(
+        wi.tuning
+            .character_dataset
+            .toggle_anchor_promotion("s1-front", &anchor_rec.id)
+    );
+    proj.work_items.push(wi);
+
+    let s1_entries = proj
+        .enqueue_character_shots_with_active(
+            "char-1",
+            &CharacterRunMode::Stage1Anchors,
+            &BTreeMap::new(),
+        )
+        .expect("stage 1 should enqueue 4 canonical anchors");
+    assert_eq!(s1_entries.len(), 4);
+    assert_eq!(s1_entries[0].character_shot_id.as_deref(), Some("s1-front"));
+    assert_eq!(s1_entries[0].item.kind, WorkItemKind::ImageGenerate);
+
+    let s2_entries = proj
+        .enqueue_character_shots_with_active(
+            "char-1",
+            &CharacterRunMode::Stage2Dataset,
+            &BTreeMap::new(),
+        )
+        .expect("stage 2 should enqueue 12 shots");
+    assert_eq!(s2_entries.len(), 12);
+    // Multi-ref FLUX.2-klein receives [Hero, Promoted Anchor] = 2 Reference inputs!
+    assert_eq!(s2_entries[0].item.inputs.len(), 2);
+
+    // Stage 1 2x2 turnaround grid mode queues 1 single 1536x1536 grid job tagged `__turnaround_grid__`.
+    proj.work_items[0]
+        .tuning
+        .character_dataset
+        .use_turnaround_grid_stage1 = true;
+    let grid_entries = proj
+        .enqueue_character_shots_with_active(
+            "char-1",
+            &CharacterRunMode::Stage1Anchors,
+            &BTreeMap::new(),
+        )
+        .expect("2x2 turnaround should enqueue 1 grid shot");
+    assert_eq!(grid_entries.len(), 1);
+    assert_eq!(
+        grid_entries[0].character_shot_id.as_deref(),
+        Some("__turnaround_grid__")
+    );
+    assert_eq!(grid_entries[0].item.tuning.width, 1536);
+
+    // JSON round-trip preserves full character_dataset state cleanly.
+    let json = serde_json::to_string_pretty(&proj).expect("serialize project");
+    let decoded: Project = serde_json::from_str(&json).expect("deserialize project");
+    assert_eq!(decoded.work_items[0].kind, WorkItemKind::CharacterDataset);
+    assert_eq!(
+        decoded.work_items[0].tuning.character_dataset.trigger_word,
+        "mira9k"
     );
 }

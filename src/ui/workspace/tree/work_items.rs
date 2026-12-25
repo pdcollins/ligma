@@ -236,6 +236,43 @@ pub(super) fn render_work_items_section(
                     }),
                     tips,
                     "Add a LoRA training work item to train a custom .safetensors LoRA adapter (Character, Style, Object, Clothing, Concept) for FLUX.2-klein",
+                ))
+                .child(tip(
+                    compact_button("wi-add-character", "+ Character", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("char"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Character",
+                                    "png",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    "Character 1".to_owned(),
+                                    "outputs/character-1.png".to_owned(),
+                                )
+                            });
+                        let mut item = WorkItem::new_character_dataset(id.clone(), label.clone());
+                        item.output_path = out_path;
+                        item.tuning.character_dataset.character_name = label;
+                        if let Some((repo_id, det)) = s.best_cached_character_model() {
+                            item.select_model(repo_id, det);
+                        }
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                        s.expanded_items.insert(id.clone());
+                        s.select_tree_node(TreeSelection::WorkItemConfig(id));
+                    }),
+                    tips,
+                    "Add a Character Consistency Studio item to expand a single hero character image into a curated multi-angle LoRA dataset",
                 )),
         );
 
@@ -256,7 +293,7 @@ pub(super) fn render_work_items_section(
         if handle.project.work_items.is_empty() {
             wi_section = wi_section.child(
                 text(
-                    "Use + Image, + Video, + Audio, + Concat, or + LoRA above to add a work item.",
+                    "Use + Image, + Video, + Audio, + Concat, + LoRA, or + Character above to add a work item.",
                 )
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
@@ -396,11 +433,12 @@ pub(super) fn render_work_items_section(
                         |s| s.cancel_rename_work_item(),
                     )
                 } else {
-                    let default_sel = if caps.uses_prompt {
-                        TreeSelection::WorkItemPrompt(item_id_select.clone())
-                    } else {
-                        TreeSelection::WorkItemConfig(item_id_select.clone())
-                    };
+                    let default_sel =
+                        if caps.uses_prompt && item.kind != WorkItemKind::CharacterDataset {
+                            TreeSelection::WorkItemPrompt(item_id_select.clone())
+                        } else {
+                            TreeSelection::WorkItemConfig(item_id_select.clone())
+                        };
                     tip(
                         el().key(format!("tree-wi-select-{idx}"))
                             .role("button")
@@ -645,6 +683,12 @@ pub(super) fn render_work_items_section(
                         } else {
                             "select base model".to_owned()
                         }
+                    } else if item.kind == WorkItemKind::CharacterDataset {
+                        if model_selected {
+                            item.tuning.character_dataset.compact_summary()
+                        } else {
+                            "select reference model".to_owned()
+                        }
                     } else if model_selected {
                         format!("{} in · {}", item.inputs.len(), item.adapter.label())
                     } else {
@@ -669,6 +713,10 @@ pub(super) fn render_work_items_section(
                             WorkItemKind::LoraTrain => (
                                 ModelCategory::ImageGeneration,
                                 "No cached FLUX.2-klein models found (download FLUX.2-klein-base-9B or base-4B in Hugging Face)",
+                            ),
+                            WorkItemKind::CharacterDataset => (
+                                ModelCategory::ImageGeneration,
+                                "No cached reference image models found (download FLUX.2-klein-9b-kv, Qwen-Image-Edit, or FLUX.1-Kontext in Hugging Face)",
                             ),
                             WorkItemKind::VideoConcat => unreachable!(),
                         };
@@ -713,6 +761,43 @@ pub(super) fn render_work_items_section(
                                     ),
                                     model_option_tooltip(&m.repo_id, m.size_bytes),
                                     Some(ModelAdapter::LoraTrain),
+                                )
+                            }));
+                        } else if item.kind == WorkItemKind::CharacterDataset {
+                            let mut ref_models: Vec<_> = s
+                                .effective_cached_models()
+                                .iter()
+                                .filter_map(|m| {
+                                    let prio = crate::models::character_model_priority(m)?;
+                                    Some((prio, m))
+                                })
+                                .collect();
+                            ref_models.sort_by(|a, b| {
+                                a.0.cmp(&b.0).then_with(|| {
+                                    a.1.repo_id
+                                        .to_ascii_lowercase()
+                                        .cmp(&b.1.repo_id.to_ascii_lowercase())
+                                })
+                            });
+                            cached_opts.extend(ref_models.into_iter().map(|(_, m)| {
+                                let adapter = m.detected_adapter.unwrap_or_else(|| {
+                                    ModelAdapter::infer_for_model(
+                                        WorkItemKind::CharacterDataset,
+                                        &m.repo_id,
+                                    )
+                                });
+                                let sup =
+                                    crate::models::character_reference_support(adapter, &m.repo_id);
+                                (
+                                    m.repo_id.clone(),
+                                    format!(
+                                        "{} ({} · {})",
+                                        m.repo_id,
+                                        cache::format_bytes(m.size_bytes),
+                                        sup.badge()
+                                    ),
+                                    model_option_tooltip(&m.repo_id, m.size_bytes),
+                                    m.detected_adapter,
                                 )
                             }));
                         } else {
@@ -772,7 +857,7 @@ pub(super) fn render_work_items_section(
                         ));
                     }
 
-                    if caps.uses_prompt {
+                    if caps.uses_prompt && item.kind != WorkItemKind::CharacterDataset {
                         let id_exp_neg = item.id.clone();
                         // 1. User-authored Prompt (#26)
                         wi_section = wi_section.child(tip(
@@ -1157,6 +1242,8 @@ pub(super) fn render_work_items_section(
                                 format!("Input Video ({})", item.inputs.len())
                             } else if item.kind == WorkItemKind::LoraTrain {
                                 format!("Training Images ({})", item.inputs.len())
+                            } else if item.kind == WorkItemKind::CharacterDataset {
+                                format!("Hero Reference ({})", item.inputs.len())
                             } else {
                                 format!("References ({})", item.inputs.len())
                             })

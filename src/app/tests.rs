@@ -3305,6 +3305,9 @@ fn tuning_default_buttons_selected_for_all_models_and_ux_cleanup() {
             project::WorkItemKind::AudioGenerate => WorkItem::new_audio("wi-1", "Item"),
             project::WorkItemKind::VideoConcat => WorkItem::new_concat("wi-1", "Item"),
             project::WorkItemKind::LoraTrain => WorkItem::new_lora_train("wi-1", "Item"),
+            project::WorkItemKind::CharacterDataset => {
+                WorkItem::new_character_dataset("wi-1", "Item")
+            }
         };
         wi.model_id.clear();
         wi.select_model(model_id.to_owned(), None);
@@ -5526,6 +5529,7 @@ fn provenance_gc_guards_stale_epochs_tmp_files_failed_retries_and_preflight() {
             variation_of: None,
             variation_batch_id: None,
             variation_index: None,
+            character_shot_id: None,
         },
     );
     state.spawn_prune_provenance_and_rescan();
@@ -6978,6 +6982,7 @@ fn clear_deferred_dependents_is_transitive_across_chains() {
             variation_of: None,
             variation_batch_id: None,
             variation_index: None,
+            character_shot_id: None,
         }
     };
     p.queued_items.push(mk("1", None));
@@ -8848,6 +8853,238 @@ fn lora_train_work_item_ui_workflow_and_downstream_chaining() {
         created.tuning.loras[0].repo_id,
         "outputs/lora-1.safetensors"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
+    let dir =
+        std::env::temp_dir().join(format!("ligma_char_studio_test_{}", project::new_uuid_v4()));
+    let _ = std::fs::create_dir_all(dir.join("assets"));
+    let _ = std::fs::create_dir_all(dir.join("outputs"));
+    std::fs::write(dir.join("assets/hero.png"), b"hero").unwrap();
+    std::fs::write(dir.join("outputs/s2_01_a.png"), b"a").unwrap();
+    std::fs::write(dir.join("outputs/s2_01_b.png"), b"b").unwrap();
+
+    let mut proj = Project::new("Character Studio Test");
+    let img = WorkItem::new_image("img-hero", "Hero Portrait");
+    proj.work_items.push(img);
+
+    let state = State {
+        hf_cached_models: vec![
+            crate::hf::cache::CachedModel {
+                repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+                category: crate::hf::cache::ModelCategory::ImageGeneration,
+                size_bytes: 18_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux2-klein-kv"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![crate::hf::cache::ModelCategory::ImageGeneration],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            crate::hf::cache::CachedModel {
+                repo_id: "black-forest-labs/FLUX.2-klein-base-9B".to_owned(),
+                category: crate::hf::cache::ModelCategory::ImageGeneration,
+                size_bytes: 18_000_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux2-klein-base"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(project::ModelAdapter::Flux2KleinKv),
+                supported_categories: vec![crate::hf::cache::ModelCategory::ImageGeneration],
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+        ],
+        active_project: Some(ProjectHandle {
+            root: dir.clone(),
+            project: proj,
+        }),
+        ..State::default()
+    };
+
+    // 1. Click "+ Character" in Work Items header -> auto-selects FLUX.2-klein-9b-kv and opens form.
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1280.0, 960.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    let (bx, by) = rt
+        .find("wi-add-character")
+        .expect("+ Character button should render");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+
+    let char_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.kind == project::WorkItemKind::CharacterDataset)
+        .expect("CharacterDataset work item should be added")
+        .id
+        .clone();
+
+    assert!(rt.find("simple-character-dataset-config").is_some());
+    assert!(rt.find("char-run-stage1").is_some());
+    assert!(rt.find("char-run-stage2").is_some());
+    assert!(rt.find("char-create-lora").is_some());
+
+    // 2. Attach hero asset, add two candidate outputs for s2-01, and apply CharacterScoringFinished.
+    rt.state.attach_dropped_item_to_work_item(
+        &char_id,
+        &LigmaDragItem::Asset {
+            rel_path: "assets/hero.png".to_owned(),
+        },
+    );
+    {
+        let h = rt.state.active_project.as_mut().unwrap();
+        let rec_a = h.project.record_output(
+            "outputs/s2_01_a.png".to_owned(),
+            100,
+            WorkItem::new_image("tmp-a", "Shot A"),
+            Vec::new(),
+        );
+        let rec_b = h.project.record_output(
+            "outputs/s2_01_b.png".to_owned(),
+            100,
+            WorkItem::new_image("tmp-b", "Shot B"),
+            Vec::new(),
+        );
+        let char_wi = h
+            .project
+            .work_items
+            .iter_mut()
+            .find(|w| w.id == char_id)
+            .unwrap();
+        char_wi.tuning.character_dataset.trigger_word = "mira9k".to_owned();
+        char_wi.tuning.character_dataset.class_token = "woman".to_owned();
+        char_wi.tuning.character_dataset.record_candidate(
+            "s2-01",
+            rec_a.id.clone(),
+            rec_a.path.clone(),
+            1001,
+        );
+        char_wi.tuning.character_dataset.record_candidate(
+            "s2-01",
+            rec_b.id.clone(),
+            rec_b.path.clone(),
+            1002,
+        );
+        rt.state.sync_simple_edits_from_selection();
+        let report = crate::character_score::CharacterScoreReport {
+            engine: "opencv_sface".to_owned(),
+            hero_faces_detected: 1,
+            warnings: Vec::new(),
+            results: vec![
+                crate::character_score::CharacterScoreEntry {
+                    output_id: rec_a.id.clone(),
+                    identity_score: Some(0.55),
+                    face_detected: true,
+                    face_px: 240,
+                    sharpness: 0.72,
+                    yaw_bucket: Some("front".to_owned()),
+                    duplicate_of: None,
+                    vision_score: None,
+                    vision_note: None,
+                },
+                crate::character_score::CharacterScoreEntry {
+                    output_id: rec_b.id.clone(),
+                    identity_score: Some(0.84),
+                    face_detected: true,
+                    face_px: 260,
+                    sharpness: 0.85,
+                    yaw_bucket: Some("front".to_owned()),
+                    duplicate_of: None,
+                    vision_score: None,
+                    vision_note: None,
+                },
+            ],
+        };
+        rt.state.apply_event(AppEvent::CharacterScoringFinished {
+            project_root: dir.clone(),
+            work_item_id: char_id.clone(),
+            result: Ok(report),
+        });
+    }
+
+    // Best-of-K picked candidate B (0.84 > 0.55).
+    {
+        let char_wi = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == char_id)
+            .unwrap();
+        let cands = &char_wi.tuning.character_dataset.candidates["s2-01"];
+        assert!(!cands[0].selected);
+        assert!(cands[1].selected);
+    }
+
+    // 3. One-click LoRA handoff creates a linked Character-preset LoraTrain item with base-9B + captions.
+    rt.state
+        .create_or_update_lora_from_character(char_id.clone());
+    let lora_wi = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.kind == project::WorkItemKind::LoraTrain)
+        .expect("LoraTrain item should be created by handoff");
+    assert_eq!(lora_wi.model_id, "black-forest-labs/FLUX.2-klein-base-9B");
+    assert_eq!(lora_wi.tuning.lora_train.trigger_word, "mira9k");
+    assert_eq!(lora_wi.tuning.lora_train.class_token, "woman");
+    assert_eq!(lora_wi.inputs.len(), 2); // Hero + 1 selected shot
+    assert!(lora_wi.input_descriptions[1].starts_with("mira9k woman"));
+
+    // 4. Multi-select "Train LoRA from Selected..." also creates a LoraTrain item cleanly.
+    rt.state.create_lora_from_selection(
+        project::TreeSectionKind::Assets,
+        vec!["assets/hero.png".to_owned()],
+    );
+    let lora_count = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .filter(|w| w.kind == project::WorkItemKind::LoraTrain)
+        .count();
+    assert_eq!(lora_count, 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
