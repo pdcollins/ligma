@@ -436,8 +436,14 @@ pub fn unpack_project_bundle(
         .project
         .ok_or(BundleError::MissingPayload("project"))?;
 
-    // Sanitize untrusted external binary overrides before saving or executing.
+    // Sanitize untrusted external binary overrides and character/post-process settings before saving.
     project.system.sanitize_untrusted_binaries();
+    for item in &mut project.work_items {
+        item.tuning.post_process.sanitize();
+        if item.kind == crate::project::WorkItemKind::CharacterDataset {
+            item.tuning.character_dataset.sanitize();
+        }
+    }
     // Validate relative directories and paths BEFORE creating any subdirectories on disk.
     project
         .validate()
@@ -628,6 +634,50 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
         }
         if step.item.kind == crate::project::WorkItemKind::CharacterDataset {
             step.item.tuning.character_dataset.sanitize();
+        }
+        // Validate optional IP-Adapter overrides from untrusted LAN clients.
+        if let Some(repo) = step
+            .item
+            .tuning
+            .extra
+            .get("ip_adapter_repo")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if crate::project::is_local_weight_file_path(repo) {
+                validate_bundle_rel_path(repo)?;
+            } else {
+                validate_untrusted_model_id(repo)?;
+            }
+        }
+        if let Some(enc) = step
+            .item
+            .tuning
+            .extra
+            .get("ip_adapter_image_encoder")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if crate::project::is_local_weight_file_path(enc) {
+                validate_bundle_rel_path(enc)?;
+            } else {
+                validate_untrusted_model_id(enc)?;
+            }
+        }
+        for key in ["ip_adapter_subfolder", "ip_adapter_weight_name"] {
+            if let Some(val) = step
+                .item
+                .tuning
+                .extra
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_bundle_rel_path(val)?;
+            }
         }
         for lora in &step.item.tuning.loras {
             let repo = lora.repo_id.trim();

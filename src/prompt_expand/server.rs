@@ -1100,7 +1100,12 @@ pub fn parse_tailored_shots_json(raw: &str) -> Result<Vec<TailoredShotPatch>, St
     let trimmed = cleaned.trim();
     let slice = trimmed
         .find('[')
-        .and_then(|start| trimmed.rfind(']').map(|end| &trimmed[start..=end]))
+        .and_then(|start| {
+            trimmed
+                .rfind(']')
+                .filter(|&end| end >= start)
+                .map(|end| &trimmed[start..=end])
+        })
         .unwrap_or(trimmed);
     let val: serde_json::Value = serde_json::from_str(slice)
         .map_err(|e| format!("Invalid JSON array from Local LLM: {e}"))?;
@@ -1122,12 +1127,18 @@ pub fn parse_tailored_shots_json(raw: &str) -> Result<Vec<TailoredShotPatch>, St
             .unwrap_or("")
             .trim()
             .to_owned();
-        let caption_template = entry
+        let raw_caption = entry
             .get("caption_template")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim()
-            .to_owned();
+            .trim();
+        let caption_template = if raw_caption.is_empty() {
+            String::new()
+        } else if raw_caption.contains("{trigger}") {
+            raw_caption.to_owned()
+        } else {
+            format!("{{trigger}}, {raw_caption}")
+        };
         let outfit_hint = entry
             .get("outfit_hint")
             .and_then(|v| v.as_str())

@@ -1262,7 +1262,7 @@ impl State {
             "Polishing small faces across {} character shot(s)...",
             cands.len()
         ));
-        self.on_demand_gpu_cancel = Some(cancel);
+        self.on_demand_gpu_cancel = Some(cancel.clone());
         self.status_text = format!(
             "Polishing small (<140 px) faces across {} character shot(s)...",
             cands.len()
@@ -1280,6 +1280,7 @@ impl State {
                 &hf_hub_dir,
                 hf_token.as_deref(),
                 140,
+                &cancel,
             );
             let _ = tx.send(AppEvent::CharacterFacesPolished {
                 project_root,

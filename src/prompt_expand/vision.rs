@@ -615,7 +615,10 @@ where
 
     let mut targets: Vec<(usize, usize, PathBuf, String, String)> = Vec::new();
     for (s_idx, step) in steps.iter().enumerate() {
-        if step.skip_unchanged_output.is_some() {
+        if step.skip_unchanged_output.is_some()
+            || step.character_shot_id.is_some()
+            || step.item.kind == crate::project::WorkItemKind::CharacterDataset
+        {
             continue;
         }
         if step.item.kind == crate::project::WorkItemKind::LoraTrain
@@ -889,7 +892,12 @@ pub fn parse_character_hero_analysis(raw: &str) -> CharacterHeroAnalysis {
     let cleaned = clean_llm_output(raw);
     let json_slice = cleaned
         .find('{')
-        .and_then(|start| cleaned.rfind('}').map(|end| &cleaned[start..=end]))
+        .and_then(|start| {
+            cleaned
+                .rfind('}')
+                .filter(|&end| end >= start)
+                .map(|end| &cleaned[start..=end])
+        })
         .unwrap_or(cleaned.trim());
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_slice) {
         let identity_summary = val
@@ -945,15 +953,13 @@ pub fn parse_character_hero_analysis(raw: &str) -> CharacterHeroAnalysis {
     }
 }
 
-/// Analyzes a single Hero character image via Vision LLM to separate immutable identity traits
-/// from removable hero-image traits (clothing/background/lighting) for anti-bleed dataset synthesis.
-pub fn analyze_character_hero_image(
+fn boot_vision_server(
     cfg: &VisionLlmConfig,
     hf_hub_dir: &Path,
     hf_token: Option<&str>,
-    image_path: &Path,
     cancel: &Arc<AtomicBool>,
-) -> Result<CharacterHeroAnalysis, ExpansionFailure> {
+    cancel_label: &str,
+) -> Result<(u16, ManagedServer), ExpansionFailure> {
     if !cfg.enabled || cfg.model_id.trim().is_empty() {
         return Err(ExpansionFailure {
             summary: "Vision LLM (Image-to-Text) is not enabled or no model is selected".to_owned(),
@@ -970,7 +976,7 @@ pub fn analyze_character_hero_image(
     })?;
     if cancel.load(Ordering::Relaxed) {
         return Err(ExpansionFailure {
-            summary: "Character analysis cancelled".to_owned(),
+            summary: format!("{cancel_label} cancelled"),
             details: String::new(),
             exit_code: None,
         });
@@ -984,23 +990,33 @@ pub fn analyze_character_hero_image(
         mmproj.as_deref(),
         cancel,
     )?;
-    wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel)?;
+    if let Err(err) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
+        server.shutdown();
+        return Err(err);
+    }
     if cancel.load(Ordering::Relaxed) {
         server.shutdown();
         return Err(ExpansionFailure {
-            summary: "Character analysis cancelled".to_owned(),
+            summary: format!("{cancel_label} cancelled"),
             details: String::new(),
             exit_code: None,
         });
     }
+    Ok((port, server))
+}
 
-    let data_uri = match image_file_to_data_uri(image_path) {
-        Ok(uri) => uri,
-        Err(err) => {
-            server.shutdown();
-            return Err(err);
-        }
-    };
+/// Analyzes a single Hero character image via Vision LLM to separate immutable identity traits
+/// from removable hero-image traits (clothing/background/lighting) for anti-bleed dataset synthesis.
+pub fn analyze_character_hero_image(
+    cfg: &VisionLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    image_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<CharacterHeroAnalysis, ExpansionFailure> {
+    let data_uri = image_file_to_data_uri(image_path)?;
+    let (port, mut server) =
+        boot_vision_server(cfg, hf_hub_dir, hf_token, cancel, "Character analysis")?;
     let system_msg = "You are a character design analyst preparing a single hero reference image for consistent multi-angle synthetic LoRA dataset generation.\n\
 Return ONLY a valid compact JSON object with exactly these 4 string keys:\n\
 - \"identity_summary\": concise description of IMMUTABLE traits only (apparent age bracket, build, face shape, eyes, brows, nose, lips, skin tone, freckles/scars, natural hair color/length/texture). Max 35 words. Do NOT mention clothing or background.\n\
@@ -1026,10 +1042,13 @@ Return ONLY a valid compact JSON object with exactly these 4 string keys:\n\
     });
 
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let req_json = serde_json::to_string(&body).map_err(|e| ExpansionFailure {
-        summary: format!("Failed serializing Vision LLM request: {e}"),
-        details: String::new(),
-        exit_code: None,
+    let req_json = serde_json::to_string(&body).map_err(|e| {
+        server.shutdown();
+        ExpansionFailure {
+            summary: format!("Failed serializing Vision LLM request: {e}"),
+            details: String::new(),
+            exit_code: None,
+        }
     })?;
     let resp = post_json_cancellable(url, req_json, cfg.request_timeout_secs.max(30), cancel);
     let stderr_tail = server.stderr_tail();
@@ -1056,16 +1075,31 @@ Return ONLY a valid compact JSON object with exactly these 4 string keys:\n\
     }
     let parsed: ChatResponse = serde_json::from_str(&resp_text).map_err(|e| ExpansionFailure {
         summary: format!("Invalid JSON response from Vision llama-server: {e}"),
-        details: stderr_tail,
+        details: stderr_tail.clone(),
         exit_code: None,
     })?;
-    let raw_content = parsed
-        .choices
-        .into_iter()
-        .next()
+    let first_choice = parsed.choices.into_iter().next();
+    let finish_reason = first_choice
+        .as_ref()
+        .and_then(|c| c.finish_reason.clone())
+        .unwrap_or_default();
+    let raw_content = first_choice
         .and_then(|c| c.message.content)
         .unwrap_or_default();
-    Ok(parse_character_hero_analysis(&raw_content))
+    let analysis = parse_character_hero_analysis(&raw_content);
+    if analysis.identity_summary.trim().is_empty() {
+        let hint = if finish_reason.eq_ignore_ascii_case("length") {
+            "Vision model hit max_tokens before emitting JSON (try raising Vision LLM Max Tokens)."
+        } else {
+            "Vision model returned an empty character analysis."
+        };
+        return Err(ExpansionFailure {
+            summary: hint.to_owned(),
+            details: stderr_tail,
+            exit_code: None,
+        });
+    }
+    Ok(analysis)
 }
 
 /// One candidate judgment returned by `judge_character_consistency_batch`.
@@ -1081,10 +1115,27 @@ pub fn parse_vision_consistency_judgment(raw: &str) -> Option<(f32, String)> {
     let cleaned = clean_llm_output(raw);
     let json_slice = cleaned
         .find('{')
-        .and_then(|start| cleaned.rfind('}').map(|end| &cleaned[start..=end]))
+        .and_then(|start| {
+            cleaned
+                .rfind('}')
+                .filter(|&end| end >= start)
+                .map(|end| &cleaned[start..=end])
+        })
         .unwrap_or(cleaned.trim());
     let val: serde_json::Value = serde_json::from_str(json_slice).ok()?;
-    let raw_score = val.get("score")?.as_f64()? as f32;
+    let score_val = val.get("score")?;
+    let raw_score_f64 = score_val.as_f64().or_else(|| {
+        score_val
+            .as_str()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+    })?;
+    if !raw_score_f64.is_finite() {
+        return None;
+    }
+    let raw_score = raw_score_f64 as f32;
+    if !raw_score.is_finite() {
+        return None;
+    }
     let normalized = if raw_score > 1.0 && raw_score <= 10.0 {
         raw_score / 10.0
     } else if raw_score > 10.0 && raw_score <= 100.0 {
@@ -1115,35 +1166,14 @@ pub fn judge_character_consistency_batch(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    if !cfg.enabled || cfg.model_id.trim().is_empty() {
-        return Err(ExpansionFailure {
-            summary: "Vision LLM is not enabled or no model is selected".to_owned(),
-            details: "Enable Vision LLM in System Config to use Vision visual consistency judging."
-                .to_owned(),
-            exit_code: None,
-        });
-    }
-    let mmproj = resolve_cached_mmproj_path(hf_hub_dir, &cfg.model_id, cfg.mmproj_file.as_deref());
-    ensure_mmproj_for_local_vision(cfg, hf_hub_dir, mmproj.as_deref())?;
-    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
-        summary: msg,
-        details: String::new(),
-        exit_code: None,
-    })?;
     let hero_uri = image_file_to_data_uri(hero_path)?;
-    let llm_cfg = cfg.as_local_llm_config();
-    let mut server = spawn_llama_server(
-        &llm_cfg,
+    let (port, mut server) = boot_vision_server(
+        cfg,
         hf_hub_dir,
         hf_token,
-        port,
-        mmproj.as_deref(),
         cancel,
+        "Vision consistency scoring",
     )?;
-    if let Err(err) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
-        server.shutdown();
-        return Err(err);
-    }
 
     let system_msg = "You are a strict character consistency evaluator.\n\
 Compare Image 1 (the canonical Hero Reference) and Image 2 (a Candidate Shot).\n\
@@ -1152,18 +1182,28 @@ Rate strictly whether Image 2 depicts the EXACT SAME character identity (face ge
 Return ONLY a compact JSON object: {\"score\": <float 0.00 to 1.00>, \"note\": \"<brief <=12 word reason>\"}.";
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let mut results = Vec::with_capacity(candidates.len());
+    let mut last_error: Option<String> = None;
 
     for (out_id, cand_path) in candidates {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            server.shutdown();
+            return Err(ExpansionFailure {
+                summary: "Vision consistency scoring cancelled".to_owned(),
+                details: String::new(),
+                exit_code: None,
+            });
         }
-        let Ok(cand_uri) = image_file_to_data_uri(cand_path) else {
-            continue;
+        let cand_uri = match image_file_to_data_uri(cand_path) {
+            Ok(uri) => uri,
+            Err(err) => {
+                last_error = Some(err.summary);
+                continue;
+            }
         };
         let body = serde_json::json!({
             "model": if cfg.model_id.trim().is_empty() { "local-vision-llm" } else { cfg.model_id.trim() },
             "temperature": 0.1,
-            "max_tokens": 128,
+            "max_tokens": cfg.max_tokens.max(128),
             "chat_template_kwargs": { "enable_thinking": false },
             "messages": [
                 { "role": "system", "content": system_msg },
@@ -1180,28 +1220,73 @@ Return ONLY a compact JSON object: {\"score\": <float 0.00 to 1.00>, \"note\": \
         let Ok(req_json) = serde_json::to_string(&body) else {
             continue;
         };
-        if let Ok((status, resp_text)) = post_json_cancellable(
+        match post_json_cancellable(
             url.clone(),
             req_json,
             cfg.request_timeout_secs.max(30),
             cancel,
-        ) && (200..300).contains(&status)
-            && let Ok(parsed) = serde_json::from_str::<ChatResponse>(&resp_text)
-            && let Some(content) = parsed
-                .choices
-                .into_iter()
-                .next()
-                .and_then(|c| c.message.content)
-            && let Some((score, note)) = parse_vision_consistency_judgment(&content)
-        {
-            results.push(VisionConsistencyJudgment {
-                output_id: out_id.clone(),
-                score,
-                note,
-            });
+        ) {
+            Ok((status, resp_text)) => {
+                if !(200..300).contains(&status) {
+                    last_error = Some(format!(
+                        "Vision llama-server returned HTTP {status}: {resp_text}"
+                    ));
+                    continue;
+                }
+                match serde_json::from_str::<ChatResponse>(&resp_text) {
+                    Ok(parsed) => {
+                        if let Some(content) = parsed
+                            .choices
+                            .into_iter()
+                            .next()
+                            .and_then(|c| c.message.content)
+                        {
+                            if let Some((score, note)) = parse_vision_consistency_judgment(&content)
+                            {
+                                results.push(VisionConsistencyJudgment {
+                                    output_id: out_id.clone(),
+                                    score,
+                                    note,
+                                });
+                            } else {
+                                last_error = Some(
+                                    "Vision model response did not contain a valid JSON score"
+                                        .to_owned(),
+                                );
+                            }
+                        } else {
+                            last_error = Some("Vision model returned empty content".to_owned());
+                        }
+                    }
+                    Err(e) => {
+                        last_error = Some(format!("Invalid JSON from Vision llama-server: {e}"));
+                    }
+                }
+            }
+            Err(PostError::Cancelled) => {
+                server.shutdown();
+                return Err(ExpansionFailure {
+                    summary: "Vision consistency scoring cancelled".to_owned(),
+                    details: String::new(),
+                    exit_code: None,
+                });
+            }
+            Err(PostError::Transport(msg)) => {
+                last_error = Some(format!("Vision LLM transport error: {msg}"));
+            }
         }
     }
 
+    let stderr_tail = server.stderr_tail();
     server.shutdown();
+    if results.is_empty()
+        && let Some(err) = last_error
+    {
+        return Err(ExpansionFailure {
+            summary: err,
+            details: stderr_tail,
+            exit_code: None,
+        });
+    }
     Ok(results)
 }

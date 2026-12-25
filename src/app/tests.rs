@@ -9149,6 +9149,7 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
                 output_id: cand_b_id,
                 new_rel_path: "outputs/s2_01_b_polished.png".to_owned(),
                 face_px: 96,
+                size_bytes: 0,
             }],
             skipped: 0,
             warnings: Vec::new(),

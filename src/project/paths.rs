@@ -295,6 +295,16 @@ pub(super) fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectErr
             )?;
         }
     }
+    for list in item.tuning.character_dataset.candidates.values() {
+        for cand in list {
+            if !cand.rel_path.trim().is_empty() {
+                validate_relative_path(
+                    "work_item.tuning.character_dataset.candidates.rel_path",
+                    &cand.rel_path,
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 

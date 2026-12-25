@@ -1482,7 +1482,8 @@ impl WorkItem {
                         self.tuning.steps = 12;
                     }
                     _ => {
-                        self.tuning.steps = 20;
+                        self.tuning.steps =
+                            crate::workspace::steps_range_for_model(next_adapter, &self.model_id).2;
                     }
                 }
             }

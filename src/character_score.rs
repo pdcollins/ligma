@@ -2,11 +2,12 @@
 //! optional Vision LLM consistency judging, and 2x2 turnaround sheet auto-splitting.
 //! Always invoke these blocking helpers off the Rune UI thread (`rune::task::spawn`).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +48,8 @@ pub struct TurnaroundSplitPanel {
     pub rel_path: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -55,6 +58,8 @@ pub struct PolishedFaceEntry {
     pub new_rel_path: String,
     #[serde(default)]
     pub face_px: u32,
+    #[serde(default)]
+    pub size_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -132,7 +137,13 @@ fn invoke_character_cli_json(
     hf_hub_dir: Option<&Path>,
     hf_token: Option<&str>,
     payload: &serde_json::Value,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<String, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("character task cancelled".to_owned());
+    }
+    let req_bytes = serde_json::to_vec(payload)
+        .map_err(|e| format!("failed serializing character CLI request: {e}"))?;
     let cli_script = resolve_character_cli_script()?;
     let mut cmd = Command::new(python_bin);
     cmd.arg("-u")
@@ -151,24 +162,70 @@ fn invoke_character_cli_json(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed spawning `{python_bin}` for character CLI: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let req_bytes = serde_json::to_vec(payload)
-            .map_err(|e| format!("failed serializing character CLI request: {e}"))?;
-        let _ = stdin.write_all(&req_bytes);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(&req_bytes)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+        return Err(format!("failed writing character CLI stdin: {e}"));
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting on character CLI: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if stdout.is_empty() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err("character task cancelled".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("failed waiting on character CLI: {e}"));
+            }
+        }
+    };
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    let stdout_raw = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    let json_line = stdout_raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with('{') && line.ends_with('}'))
+        .unwrap_or_else(|| stdout_raw.trim())
+        .to_owned();
+    if json_line.is_empty() {
         return Err(if stderr.is_empty() {
-            format!("character CLI exited with status {}", out.status)
+            format!("character CLI exited with status {status}")
         } else {
             format!("character CLI failed: {stderr}")
         });
     }
-    Ok(stdout)
+    Ok(json_line)
 }
 
 /// Runs fast CPU OpenCV YuNet + SFace scoring (and optional Vision LLM fallback/override).
@@ -196,6 +253,9 @@ pub fn run_character_score_blocking(
 
     // 1. Run CPU OpenCV YuNet + SFace + dHash pass unless user forced VisionLlm-only.
     if engine != CharacterScoringEngine::VisionLlm {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Character scoring cancelled.".to_owned());
+        }
         let cand_objs: Vec<CliScoreCand<'_>> = candidates
             .iter()
             .map(|(oid, rel)| CliScoreCand {
@@ -211,7 +271,8 @@ pub fn run_character_score_blocking(
             "offline": offline,
             "prefer_arcface": engine == CharacterScoringEngine::ArcFace,
         });
-        match invoke_character_cli_json(python_bin, Some(hf_hub_dir), hf_token, &req) {
+        match invoke_character_cli_json(python_bin, Some(hf_hub_dir), hf_token, &req, Some(cancel))
+        {
             Ok(stdout) => {
                 let parsed: CliScoreRaw = serde_json::from_str(&stdout)
                     .map_err(|e| format!("invalid JSON from character scorer: {e}"))?;
@@ -235,6 +296,9 @@ pub fn run_character_score_blocking(
                 }
             }
             Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Character scoring cancelled.".to_owned());
+                }
                 if matches!(
                     engine,
                     CharacterScoringEngine::FaceEmbedding | CharacterScoringEngine::ArcFace
@@ -244,6 +308,10 @@ pub fn run_character_score_blocking(
                 report.warnings.push(err);
             }
         }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Character scoring cancelled.".to_owned());
     }
 
     // Ensure every candidate has an entry before optional Vision LLM pass.
@@ -277,7 +345,16 @@ pub fn run_character_score_blocking(
         }
     };
 
-    if needs_vision && let Some(first_hero) = hero_rel_paths.first() {
+    if needs_vision {
+        let Some(first_hero) = hero_rel_paths.first() else {
+            if engine == CharacterScoringEngine::VisionLlm {
+                return Err(
+                    "Attach a Hero character reference image before running Vision LLM scoring."
+                        .to_owned(),
+                );
+            }
+            return Ok(report);
+        };
         if !vision_ready {
             if engine == CharacterScoringEngine::VisionLlm {
                 return Err(
@@ -286,6 +363,8 @@ pub fn run_character_score_blocking(
                 );
             }
         } else {
+            crate::bundle::validate_bundle_rel_path(first_hero)
+                .map_err(|e| format!("Invalid hero reference path `{first_hero}`: {e}"))?;
             let rel_map: std::collections::HashMap<&str, &str> = candidates
                 .iter()
                 .map(|(oid, rel)| (oid.as_str(), rel.as_str()))
@@ -298,6 +377,9 @@ pub fn run_character_score_blocking(
                 })
                 .filter_map(|r| {
                     let rel = rel_map.get(r.output_id.as_str())?;
+                    if crate::bundle::validate_bundle_rel_path(rel).is_err() {
+                        return None;
+                    }
                     Some((r.output_id.clone(), project_root.join(rel)))
                 })
                 .collect();
@@ -330,7 +412,9 @@ pub fn run_character_score_blocking(
                         }
                     }
                     Err(failure) => {
-                        if engine == CharacterScoringEngine::VisionLlm {
+                        if engine == CharacterScoringEngine::VisionLlm
+                            || cancel.load(Ordering::Relaxed)
+                        {
                             return Err(failure.summary);
                         }
                         report.warnings.push(failure.summary);
@@ -358,7 +442,7 @@ pub fn run_split_turnaround_blocking(
         "out_dir_rel": out_dir_rel,
         "stem_prefix": stem_prefix,
     });
-    let stdout = invoke_character_cli_json(python_bin, None, None, &req)?;
+    let stdout = invoke_character_cli_json(python_bin, None, None, &req, None)?;
     let parsed: CliSplitRaw = serde_json::from_str(&stdout)
         .map_err(|e| format!("invalid JSON from turnaround splitter: {e}"))?;
     if !parsed.ok {
@@ -366,7 +450,15 @@ pub fn run_split_turnaround_blocking(
             .error
             .unwrap_or_else(|| "turnaround sheet splitting failed".to_owned()));
     }
-    Ok(parsed.panels)
+    let mut panels = parsed.panels;
+    for p in &mut panels {
+        if crate::bundle::validate_bundle_rel_path(&p.rel_path).is_ok() {
+            p.size_bytes = std::fs::metadata(project_root.join(&p.rel_path))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        }
+    }
+    Ok(panels)
 }
 
 /// Runs small-face (< `max_face_px`) CodeFormer / GFPGAN detail polish on full-body / wide
@@ -380,6 +472,7 @@ pub fn run_polish_character_faces_blocking(
     hf_hub_dir: &Path,
     hf_token: Option<&str>,
     max_face_px: u32,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<PolishFacesReport, String> {
     if candidates.is_empty() {
         return Ok(PolishFacesReport::default());
@@ -403,7 +496,8 @@ pub fn run_polish_character_faces_blocking(
         "engine": "codeformer",
         "fidelity": 0.78,
     });
-    let stdout = invoke_character_cli_json(python_bin, Some(hf_hub_dir), hf_token, &req)?;
+    let stdout =
+        invoke_character_cli_json(python_bin, Some(hf_hub_dir), hf_token, &req, Some(cancel))?;
     let parsed: CliPolishRaw = serde_json::from_str(&stdout)
         .map_err(|e| format!("invalid JSON from small-face polisher: {e}"))?;
     if !parsed.ok {
@@ -411,9 +505,17 @@ pub fn run_polish_character_faces_blocking(
             .error
             .unwrap_or_else(|| "small-face polish failed".to_owned()));
     }
+    let mut polished = parsed.polished;
+    for entry in &mut polished {
+        if crate::bundle::validate_bundle_rel_path(&entry.new_rel_path).is_ok() {
+            entry.size_bytes = std::fs::metadata(project_root.join(&entry.new_rel_path))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        }
+    }
     Ok(PolishFacesReport {
         engine: parsed.engine,
-        polished: parsed.polished,
+        polished,
         skipped: parsed.skipped,
         warnings: parsed.warnings,
     })

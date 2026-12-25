@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ModelAdapter;
+use super::character_presets::build_default_shots;
 
 /// Visual domain preset governing prompt phrasing and default consistency scoring behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,7 +469,9 @@ impl CharacterDatasetConfig {
     }
 
     pub fn is_default(&self) -> bool {
-        *self == Self::default()
+        static DEFAULT: std::sync::LazyLock<CharacterDatasetConfig> =
+            std::sync::LazyLock::new(CharacterDatasetConfig::default);
+        *self == *DEFAULT
     }
 
     /// Combines `trigger_word` and `class_token` into the canonical trigger phrase (e.g. `"mira9k woman"`).
@@ -480,7 +483,7 @@ impl CharacterDatasetConfig {
             (false, true) => tw.to_owned(),
             (true, false) => ct.to_owned(),
             (false, false) => {
-                if tw.to_ascii_lowercase().contains(&ct.to_ascii_lowercase()) {
+                if tw.split_whitespace().any(|w| w.eq_ignore_ascii_case(ct)) {
                     tw.to_owned()
                 } else {
                     format!("{tw} {ct}")
@@ -542,9 +545,9 @@ impl CharacterDatasetConfig {
         let is_profile = shot.category == CharacterShotCategory::Profile
             || shot.expected_yaw.starts_with("profile");
         if is_profile {
-            (self.min_identity_score - 0.10).clamp(0.20, 0.85)
+            (self.min_identity_score - 0.10).clamp(0.05, self.min_identity_score)
         } else if shot.category == CharacterShotCategory::FullBody {
-            (self.min_identity_score - 0.05).clamp(0.20, 0.85)
+            (self.min_identity_score - 0.05).clamp(0.10, self.min_identity_score)
         } else {
             self.min_identity_score
         }
@@ -659,10 +662,20 @@ impl CharacterDatasetConfig {
         } else {
             "wearing a plain fitted dark gray t-shirt and simple dark pants"
         };
+        let grid_style = match self.domain {
+            CharacterDomainPreset::Anime => {
+                "anime illustration character turnaround reference grid"
+            }
+            CharacterDomainPreset::Stylized3d => "stylized 3D character turnaround reference grid",
+            CharacterDomainPreset::Cinematic => "cinematic photographic character reference grid",
+            CharacterDomainPreset::Photorealistic | CharacterDomainPreset::Custom => {
+                "photographic character reference grid"
+            }
+        };
         let mut parts = vec![
             anchor_lead.to_owned(),
             format!(
-                "A clean 2x2 photographic character reference grid on a uniform neutral light-gray studio seamless backdrop, even softbox lighting, four equal square panels separated only by razor-thin borders with zero text or labels: top-left is a straight-on front close-up portrait with neutral expression; top-right is a 3/4 left portrait; bottom-left is a clean left side profile portrait; bottom-right is a full-body neutral standing view {outfit}."
+                "A clean 2x2 {grid_style} on a uniform neutral light-gray studio seamless backdrop, even softbox lighting, four equal square panels separated only by razor-thin borders with zero text or labels: top-left is a straight-on front close-up portrait with neutral expression; top-right is a 3/4 left portrait; bottom-left is a clean left side profile portrait; bottom-right is a full-body neutral standing view {outfit}."
             ),
         ];
         if !self.identity_summary.trim().is_empty() {
@@ -957,542 +970,4 @@ impl CharacterDatasetConfig {
         }
         parts.join(" · ")
     }
-}
-
-struct ShotBlueprint {
-    id: &'static str,
-    stage: CharacterStage,
-    category: CharacterShotCategory,
-    label: &'static str,
-    prompt_body: &'static str,
-    caption_template: &'static str,
-    outfit_hint: &'static str,
-    width: u32,
-    height: u32,
-    seed: u64,
-    expected_yaw: &'static str,
-}
-
-const STAGE1_ANCHORS: &[ShotBlueprint] = &[
-    ShotBlueprint {
-        id: "s1-front",
-        stage: CharacterStage::Stage1Anchor,
-        category: CharacterShotCategory::Anchor,
-        label: "Anchor: Front Neutral",
-        prompt_body: "Clean straight-on front head-and-shoulders studio portrait facing directly toward the camera with a calm neutral expression, {outfit}, even softbox studio lighting against a clean light-gray seamless backdrop, sharp 85mm lens focus.",
-        caption_template: "{trigger}, straight-on front head-and-shoulders studio portrait, neutral expression, {outfit}, even softbox lighting, neutral light-gray studio backdrop",
-        outfit_hint: "wearing a plain fitted dark gray crewneck t-shirt",
-        width: 1024,
-        height: 1024,
-        seed: 101,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s1-3q-left",
-        stage: CharacterStage::Stage1Anchor,
-        category: CharacterShotCategory::Anchor,
-        label: "Anchor: 3/4 Left Studio",
-        prompt_body: "Clean three-quarter left studio portrait with head and shoulders turned 35 degrees to the left, calm relaxed expression, {outfit}, soft balanced studio lighting against a clean neutral gray seamless backdrop, 85mm lens.",
-        caption_template: "{trigger}, three-quarter left studio portrait, relaxed expression, {outfit}, soft studio lighting, neutral gray backdrop",
-        outfit_hint: "wearing a plain fitted dark gray crewneck t-shirt",
-        width: 896,
-        height: 1152,
-        seed: 102,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s1-profile",
-        stage: CharacterStage::Stage1Anchor,
-        category: CharacterShotCategory::Profile,
-        label: "Anchor: Side Profile",
-        prompt_body: "Clean left side-profile head-and-shoulders studio portrait turned 90 degrees showing exact nose bridge, brow, chin, and jawline silhouette, neutral expression, {outfit}, soft directional studio light on a clean neutral gray backdrop.",
-        caption_template: "{trigger}, left side profile portrait, neutral expression, {outfit}, soft studio lighting, neutral gray backdrop",
-        outfit_hint: "wearing a plain fitted dark gray crewneck t-shirt",
-        width: 896,
-        height: 1152,
-        seed: 103,
-        expected_yaw: "profile_left",
-    },
-    ShotBlueprint {
-        id: "s1-fullbody",
-        stage: CharacterStage::Stage1Anchor,
-        category: CharacterShotCategory::FullBody,
-        label: "Anchor: Full-Body Neutral",
-        prompt_body: "Full-body head-to-toe studio standing shot facing forward in a relaxed natural stance showing accurate body proportions and posture, {outfit}, even soft studio lighting on a clean neutral gray seamless floor and backdrop.",
-        caption_template: "{trigger}, full-body standing studio shot, relaxed forward stance, {outfit}, even studio lighting, neutral gray studio backdrop",
-        outfit_hint: "wearing a plain dark t-shirt, fitted straight-leg jeans, and clean sneakers",
-        width: 768,
-        height: 1280,
-        seed: 104,
-        expected_yaw: "front",
-    },
-];
-
-/// Ordered 32-shot Stage 2 matrix structured so the first 12 form a balanced `Compact12` pack,
-/// the first 20 form a balanced `Standard20` pack, and all 32 form `Comprehensive32`.
-const STAGE2_BLUEPRINTS: &[ShotBlueprint] = &[
-    // --- 1..12: Core Compact12 coverage (close-ups, 3/4s, profile, expressions, lighting, full-body) ---
-    ShotBlueprint {
-        id: "s2-01",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::CloseUp,
-        label: "Window Light Close-Up",
-        prompt_body: "Tight head-and-shoulders close-up portrait looking toward camera with a gentle authentic smile, {outfit}, soft directional natural window light from the side, softly blurred warm apartment interior background, 85mm shallow depth of field.",
-        caption_template: "{trigger}, tight close-up portrait, gentle smile, {outfit}, soft side window light, warm blurred indoor background",
-        outfit_hint: "wearing a ribbed oatmeal knit sweater",
-        width: 1024,
-        height: 1024,
-        seed: 201,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-02",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::MediumPortrait,
-        label: "Golden Hour 3/4 Right",
-        prompt_body: "Medium portrait turned three-quarters to the right looking slightly off-camera, relaxed calm expression, {outfit}, warm golden hour sunset rim light along hair and shoulders, sunlit city street bokeh background.",
-        caption_template: "{trigger}, medium three-quarter right portrait, looking off-camera, {outfit}, golden hour sunlight rim light, sunlit street background",
-        outfit_hint: "wearing an olive canvas field jacket over a white tee",
-        width: 896,
-        height: 1152,
-        seed: 202,
-        expected_yaw: "three_quarter_right",
-    },
-    ShotBlueprint {
-        id: "s2-03",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Expression,
-        label: "Candid Laugh Cafe",
-        prompt_body: "Waist-up candid shot seated at a wooden coffee shop table mid-laugh with natural crinkled eyes and relaxed posture, {outfit}, warm indoor pendant lamps and daylight through café window.",
-        caption_template: "{trigger}, waist-up candid shot seated at cafe table, laughing warmly, {outfit}, warm cafe interior lighting",
-        outfit_hint: "wearing a faded indigo denim overshirt",
-        width: 1024,
-        height: 1024,
-        seed: 203,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-04",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Profile,
-        label: "Right Profile Overcast",
-        prompt_body: "Medium close-up right side profile looking toward the right edge of frame, thoughtful calm expression, {outfit}, soft overcast outdoor daylight along a quiet brick walkway with soft background blur.",
-        caption_template: "{trigger}, right side profile portrait, thoughtful expression, {outfit}, soft overcast daylight, brick street background",
-        outfit_hint: "wearing a charcoal wool coat with upturned collar",
-        width: 896,
-        height: 1152,
-        seed: 204,
-        expected_yaw: "profile_right",
-    },
-    ShotBlueprint {
-        id: "s2-05",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::FullBody,
-        label: "Full-Body Walking Street",
-        prompt_body: "Full-body candid shot walking naturally along a tree-lined urban sidewalk toward camera at a slight angle, relaxed confident stride, {outfit}, crisp afternoon daylight with dappled tree shadows.",
-        caption_template: "{trigger}, full-body walking candid shot on city sidewalk, relaxed stride, {outfit}, crisp afternoon sunlight, dappled tree shadows",
-        outfit_hint: "wearing a tan trench coat over black trousers and leather boots",
-        width: 768,
-        height: 1280,
-        seed: 205,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-06",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Lighting,
-        label: "Evening Neon Moody",
-        prompt_body: "Medium portrait at dusk on a rainy downtown sidewalk, serious composed expression looking toward camera, {outfit}, subtle cool cyan and warm amber storefront neon reflections lighting the face.",
-        caption_template: "{trigger}, medium portrait at dusk on rainy street, serious expression, {outfit}, cool cyan and warm amber neon lighting",
-        outfit_hint: "wearing a matte black zip-up bomber jacket",
-        width: 896,
-        height: 1152,
-        seed: 206,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-07",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::WaistUp,
-        label: "High-Angle Desk Portrait",
-        prompt_body: "Waist-up shot captured from a slight high angle looking up toward camera with a focused attentive expression, leaning lightly on a minimalist desk, {outfit}, soft cool daylight in a bright modern studio.",
-        caption_template: "{trigger}, slight high-angle waist-up portrait leaning on desk, focused expression, {outfit}, bright minimalist studio daylight",
-        outfit_hint: "wearing a crisp light-blue button-down shirt with rolled sleeves",
-        width: 1024,
-        height: 1024,
-        seed: 207,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-08",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::FullBody,
-        label: "Full-Body Park Seated",
-        prompt_body: "Full-body wide environmental shot seated casually on a wooden park bench angled slightly to the left, relaxed posture looking toward camera, {outfit}, soft late-afternoon park greenery and warm sun.",
-        caption_template: "{trigger}, full-body shot seated casually on wooden park bench, relaxed posture, {outfit}, late-afternoon park sunlight",
-        outfit_hint: "wearing a forest green hoodie, khaki chinos, and white canvas sneakers",
-        width: 1152,
-        height: 896,
-        seed: 208,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-09",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::CloseUp,
-        label: "Low-Angle Dramatic Rim",
-        prompt_body: "Close-up portrait photographed from a subtle low angle with determined calm gaze, {outfit}, moody warm key light on one side and crisp rim light separating hair from a dark textured backdrop.",
-        caption_template: "{trigger}, subtle low-angle close-up portrait, determined gaze, {outfit}, dramatic side key light and rim light, dark studio background",
-        outfit_hint: "wearing a tailored navy blazer over a dark turtleneck",
-        width: 896,
-        height: 1152,
-        seed: 209,
-        expected_yaw: "three_quarter_right",
-    },
-    ShotBlueprint {
-        id: "s2-10",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::WaistUp,
-        label: "Over-Shoulder Look Back",
-        prompt_body: "Waist-up shot from behind at a three-quarter rear angle as the character glances back over their shoulder toward camera with a soft subtle smile, {outfit}, sunlit stone terrace and coastal haze behind.",
-        caption_template: "{trigger}, waist-up over-the-shoulder glance back toward camera, subtle smile, {outfit}, bright coastal terrace sunlight",
-        outfit_hint: "wearing a relaxed cream linen shirt",
-        width: 896,
-        height: 1152,
-        seed: 210,
-        expected_yaw: "three_quarter_right",
-    },
-    ShotBlueprint {
-        id: "s2-11",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::MediumPortrait,
-        label: "Overcast Outdoor Front",
-        prompt_body: "Medium chest-up portrait facing camera with a natural relaxed neutral expression, {outfit}, even diffused overcast daylight outdoors in front of weathered concrete architecture.",
-        caption_template: "{trigger}, medium front portrait, neutral expression, {outfit}, diffused overcast daylight, concrete architectural background",
-        outfit_hint: "wearing a burgundy crewneck sweatshirt",
-        width: 1024,
-        height: 1024,
-        seed: 211,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-12",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Action,
-        label: "Full-Body Waterfront Stride",
-        prompt_body: "Full-body horizontal lifestyle shot walking along a breezy wooden boardwalk beside calm water, mid-step turned three-quarters right, natural expression, {outfit}, clear morning coastal sunlight.",
-        caption_template: "{trigger}, full-body horizontal shot walking along wooden waterfront boardwalk, {outfit}, bright morning coastal sunlight",
-        outfit_hint: "wearing a lightweight slate windbreaker, dark joggers, and running shoes",
-        width: 1280,
-        height: 768,
-        seed: 212,
-        expected_yaw: "three_quarter_right",
-    },
-    // --- 13..20: Standard20 expansion ---
-    ShotBlueprint {
-        id: "s2-13",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::CloseUp,
-        label: "Thoughtful 3/4 Left Close-Up",
-        prompt_body: "Tight close-up turned three-quarters left looking thoughtfully downward and slightly off-frame, relaxed lips, {outfit}, soft warm tungsten lamp light in a quiet wooden library.",
-        caption_template: "{trigger}, tight three-quarter left close-up looking down thoughtfully, {outfit}, warm tungsten lamp light, wooden library background",
-        outfit_hint: "wearing a textured brown herringbone jacket",
-        width: 1024,
-        height: 1024,
-        seed: 213,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-14",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Expression,
-        label: "Curious Raised-Brow Front",
-        prompt_body: "Head-and-shoulders front portrait with a slightly inquisitive expression and subtle half-smile, {outfit}, bright airy daylight inside a glass conservatory with soft green foliage behind.",
-        caption_template: "{trigger}, head-and-shoulders front portrait, inquisitive half-smile, {outfit}, airy greenhouse daylight, soft foliage background",
-        outfit_hint: "wearing a soft sage green cotton polo",
-        width: 896,
-        height: 1152,
-        seed: 214,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-15",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Profile,
-        label: "Left Profile Golden Backlight",
-        prompt_body: "Medium close-up pure left side profile silhouetted gently against warm golden afternoon backlight with soft fill on the cheek, calm serene expression, {outfit}, open sunlit meadow backdrop.",
-        caption_template: "{trigger}, left side profile portrait, serene expression, {outfit}, warm golden afternoon backlight, sunlit meadow background",
-        outfit_hint: "wearing a charcoal knitted cardigan",
-        width: 1024,
-        height: 1024,
-        seed: 215,
-        expected_yaw: "profile_left",
-    },
-    ShotBlueprint {
-        id: "s2-16",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::WaistUp,
-        label: "Arms Folded Studio Editorial",
-        prompt_body: "Waist-up three-quarter right editorial portrait standing relaxed with arms lightly folded, confident poised expression facing camera, {outfit}, crisp softbox key light against a warm beige plaster wall.",
-        caption_template: "{trigger}, waist-up editorial portrait with arms lightly folded, confident expression, {outfit}, softbox key light, warm plaster wall",
-        outfit_hint: "wearing a minimalist black tailored vest over a white shirt",
-        width: 896,
-        height: 1152,
-        seed: 216,
-        expected_yaw: "three_quarter_right",
-    },
-    ShotBlueprint {
-        id: "s2-17",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Lighting,
-        label: "Hard Sun Architectural Shadow",
-        prompt_body: "Medium portrait outdoors in crisp direct mid-afternoon sunlight casting clean geometric architectural shadows across the wall behind, slight squint and relaxed expression, {outfit}.",
-        caption_template: "{trigger}, medium portrait in crisp direct afternoon sunlight, clean architectural shadows, {outfit}, concrete wall background",
-        outfit_hint: "wearing a white heavy cotton tee and subtle silver chain",
-        width: 896,
-        height: 1152,
-        seed: 217,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-18",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::FullBody,
-        label: "Full-Body Leaning Wall",
-        prompt_body: "Full-body standing portrait leaning casually with one shoulder against a textured brick courtyard wall, hands relaxed in pockets, looking toward camera, {outfit}, soft late-morning outdoor light.",
-        caption_template: "{trigger}, full-body portrait leaning casually against brick courtyard wall, hands in pockets, {outfit}, soft morning outdoor light",
-        outfit_hint: "wearing a washed black denim jacket, grey tee, dark jeans, and suede boots",
-        width: 768,
-        height: 1280,
-        seed: 218,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-19",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Action,
-        label: "Waist-Up Coffee Cup Stroll",
-        prompt_body: "Candid waist-up mid-motion shot holding a paper coffee cup while walking past shop windows, looking slightly left with a natural relaxed expression, {outfit}, cool morning city light.",
-        caption_template: "{trigger}, candid waist-up shot holding coffee cup walking past shop windows, {outfit}, cool morning street light",
-        outfit_hint: "wearing a camel wool overcoat and knit scarf",
-        width: 1152,
-        height: 896,
-        seed: 219,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-20",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::MediumPortrait,
-        label: "Warm Fireplace Evening",
-        prompt_body: "Medium portrait seated indoors in cozy warm low-key evening light from a nearby hearth and table lamp, calm gentle smile facing three-quarters right, {outfit}, soft dark living room background.",
-        caption_template: "{trigger}, medium portrait seated indoors in warm low-key evening light, gentle smile, {outfit}, cozy dark living room background",
-        outfit_hint: "wearing a rust-colored chunky knit sweater",
-        width: 1024,
-        height: 1024,
-        seed: 220,
-        expected_yaw: "three_quarter_right",
-    },
-    // --- 21..32: Comprehensive32 expansion ---
-    ShotBlueprint {
-        id: "s2-21",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::CloseUp,
-        label: "Blue Hour Twilight Close-Up",
-        prompt_body: "Close-up portrait outdoors during cool blue-hour twilight with distant warm streetlights glowing softly behind, calm reflective expression, {outfit}, crisp shallow depth of field.",
-        caption_template: "{trigger}, close-up outdoor portrait during blue-hour twilight, distant warm streetlights, calm expression, {outfit}",
-        outfit_hint: "wearing a dark navy quilted puffer vest over a grey long-sleeve",
-        width: 896,
-        height: 1152,
-        seed: 221,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-22",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Expression,
-        label: "Focused Reading Profile-3/4",
-        prompt_body: "Medium waist-up candid shot angled three-quarters left while reading a hardcover book at a sunlit window seat, absorbed calm expression, {outfit}, soft natural morning daylight.",
-        caption_template: "{trigger}, waist-up candid three-quarter left shot reading a book at a sunlit window seat, {outfit}, soft morning daylight",
-        outfit_hint: "wearing a soft heather-grey fleece pullover",
-        width: 1152,
-        height: 896,
-        seed: 222,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-23",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::FullBody,
-        label: "Full-Body Staircase Ascent",
-        prompt_body: "Full-body environmental shot captured from a slight low angle walking up wide stone museum steps turned three-quarters right, natural poised stride, {outfit}, bright diffused daylight.",
-        caption_template: "{trigger}, full-body low-angle shot walking up wide stone steps, {outfit}, bright diffused outdoor daylight",
-        outfit_hint: "wearing a structured charcoal blazer, white tee, tailored trousers, and loafers",
-        width: 768,
-        height: 1280,
-        seed: 223,
-        expected_yaw: "three_quarter_right",
-    },
-    ShotBlueprint {
-        id: "s2-24",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Lighting,
-        label: "Overhead Subway Fluorescent",
-        prompt_body: "Medium portrait standing inside a clean tiled transit station under cool overhead fluorescent lighting, candid unposed expression looking slightly off-camera, {outfit}, shallow background blur.",
-        caption_template: "{trigger}, medium candid portrait in tiled transit station, cool overhead fluorescent light, {outfit}",
-        outfit_hint: "wearing a dark olive parka with hood down",
-        width: 896,
-        height: 1152,
-        seed: 224,
-        expected_yaw: "three_quarter_right",
-    },
-    ShotBlueprint {
-        id: "s2-25",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Profile,
-        label: "Right Profile Studio Rim",
-        prompt_body: "Clean right side-profile head-and-shoulders portrait illuminated by crisp side key light and subtle rim light on a dark slate studio background, composed expression, {outfit}.",
-        caption_template: "{trigger}, right side profile studio portrait, crisp side key light and rim light, dark slate background, {outfit}",
-        outfit_hint: "wearing a simple black mock-neck sweater",
-        width: 1024,
-        height: 1024,
-        seed: 225,
-        expected_yaw: "profile_right",
-    },
-    ShotBlueprint {
-        id: "s2-26",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Action,
-        label: "Waist-Up Adjusting Jacket",
-        prompt_body: "Dynamic waist-up candid shot adjusting jacket collar while stepping out of a doorway into bright morning sunlight, slight natural smile, {outfit}, crisp urban street bokeh.",
-        caption_template: "{trigger}, candid waist-up shot adjusting jacket collar in doorway, slight smile, {outfit}, bright morning sunlight",
-        outfit_hint: "wearing a cognac leather jacket over a dark grey tee",
-        width: 896,
-        height: 1152,
-        seed: 226,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-27",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::CloseUp,
-        label: "Warm Smile 3/4 Right Close-Up",
-        prompt_body: "Tight head-and-shoulders close-up turned three-quarters right with a bright genuine smile and sparkling eyes, {outfit}, soft outdoor shaded porch light with warm sunlit garden behind.",
-        caption_template: "{trigger}, tight three-quarter right close-up with bright genuine smile, {outfit}, shaded porch light, sunlit garden bokeh",
-        outfit_hint: "wearing a soft terracotta cotton crewneck",
-        width: 1024,
-        height: 1024,
-        seed: 227,
-        expected_yaw: "three_quarter_right",
-    },
-    ShotBlueprint {
-        id: "s2-28",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::FullBody,
-        label: "Full-Body Rooftop Horizon",
-        prompt_body: "Full-body wide cinematic shot standing near a concrete rooftop parapet overlooking a sunlit city skyline at golden hour, turned three-quarters left looking out over the view, {outfit}.",
-        caption_template: "{trigger}, full-body wide shot standing on concrete rooftop at golden hour, city skyline behind, {outfit}",
-        outfit_hint: "wearing an oversized sand hoodie, dark utility pants, and trail sneakers",
-        width: 1280,
-        height: 768,
-        seed: 228,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-29",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::WaistUp,
-        label: "Kitchen Morning Candid",
-        prompt_body: "Waist-up candid indoor portrait leaning against a sunlit minimalist kitchen counter holding a ceramic mug, relaxed warm expression facing camera, {outfit}, airy morning window light.",
-        caption_template: "{trigger}, waist-up candid indoor portrait leaning on kitchen counter with ceramic mug, {outfit}, bright morning window light",
-        outfit_hint: "wearing a relaxed striped cotton long-sleeve shirt",
-        width: 1024,
-        height: 1024,
-        seed: 229,
-        expected_yaw: "front",
-    },
-    ShotBlueprint {
-        id: "s2-30",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Expression,
-        label: "Serious Low-Key 3/4 Left",
-        prompt_body: "Medium close-up turned three-quarters left with intense calm focus and brows slightly knitted, {outfit}, classic Rembrandt triangle studio lighting on a muted dark charcoal backdrop.",
-        caption_template: "{trigger}, medium three-quarter left portrait, serious focused expression, {outfit}, Rembrandt studio lighting, dark charcoal backdrop",
-        outfit_hint: "wearing a dark slate collared overshirt",
-        width: 896,
-        height: 1152,
-        seed: 230,
-        expected_yaw: "three_quarter_left",
-    },
-    ShotBlueprint {
-        id: "s2-31",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::Action,
-        label: "Full-Body Alleyway Back-Turn",
-        prompt_body: "Full-body shot walking away along a quiet cobblestone lane and turning head three-quarters back toward camera with a relaxed expression, {outfit}, warm late-afternoon side light.",
-        caption_template: "{trigger}, full-body shot on cobblestone lane turning back toward camera, {outfit}, warm late-afternoon side light",
-        outfit_hint: "wearing a dark waxed canvas chore coat, raw denim jeans, and work boots",
-        width: 768,
-        height: 1280,
-        seed: 231,
-        expected_yaw: "three_quarter_right",
-    },
-    ShotBlueprint {
-        id: "s2-32",
-        stage: CharacterStage::Stage2Dataset,
-        category: CharacterShotCategory::MediumPortrait,
-        label: "Bright High-Key Studio Front",
-        prompt_body: "Medium head-and-shoulders high-key studio portrait facing directly forward with an approachable open expression, {outfit}, bright wraparound white studio softbox lighting on clean off-white background.",
-        caption_template: "{trigger}, high-key front studio portrait, approachable expression, {outfit}, bright wraparound softbox lighting, off-white background",
-        outfit_hint: "wearing a soft powder-blue crewneck knit sweater",
-        width: 1024,
-        height: 1024,
-        seed: 232,
-        expected_yaw: "front",
-    },
-];
-
-fn blueprint_to_spec(bp: &ShotBlueprint, keep_signature_outfit: bool) -> CharacterShotSpec {
-    CharacterShotSpec {
-        id: bp.id.to_owned(),
-        stage: bp.stage,
-        category: bp.category,
-        label: bp.label.to_owned(),
-        enabled: true,
-        prompt_body: bp.prompt_body.to_owned(),
-        caption_template: bp.caption_template.to_owned(),
-        outfit_hint: if keep_signature_outfit {
-            String::new()
-        } else {
-            bp.outfit_hint.to_owned()
-        },
-        width: bp.width,
-        height: bp.height,
-        seed: bp.seed,
-        expected_yaw: bp.expected_yaw.to_owned(),
-    }
-}
-
-/// Builds the default 2-stage shot matrix (Stage 1 canonical studio anchors + Stage 2 diverse pack).
-pub fn build_default_shots(
-    _domain: CharacterDomainPreset,
-    pack_size: CharacterPackSize,
-    keep_signature_outfit: bool,
-) -> Vec<CharacterShotSpec> {
-    let mut shots: Vec<CharacterShotSpec> = STAGE1_ANCHORS
-        .iter()
-        .map(|bp| blueprint_to_spec(bp, keep_signature_outfit))
-        .collect();
-    let count = match pack_size {
-        CharacterPackSize::Compact12 => 12,
-        CharacterPackSize::Standard20 | CharacterPackSize::Custom => 20,
-        CharacterPackSize::Comprehensive32 => STAGE2_BLUEPRINTS.len(),
-    };
-    shots.extend(
-        STAGE2_BLUEPRINTS
-            .iter()
-            .take(count)
-            .map(|bp| blueprint_to_spec(bp, keep_signature_outfit)),
-    );
-    shots
 }

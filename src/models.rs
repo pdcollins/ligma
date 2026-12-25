@@ -76,6 +76,7 @@ pub fn is_post_process_repo(lower: &str) -> bool {
         || lower.contains("gfpgan")
         || lower.contains("face_detection_yunet")
         || lower.contains("face_recognition_sface")
+        || lower.contains("insightface")
         || lower.contains("rife-models")
         || lower.contains("practical-rife")
         || lower.contains("safetensored-upscalers")
@@ -601,6 +602,9 @@ pub fn lora_train_target_adapter(model_id: &str) -> Option<ModelAdapter> {
         return None;
     }
     match detect_supported_repo_id(trimmed) {
+        Some((_, ModelAdapter::QwenImage)) if lower.contains("2.1") || lower.contains("2_1") => {
+            None
+        }
         Some((
             _,
             adapter @ (ModelAdapter::Flux2KleinKv
@@ -669,6 +673,9 @@ pub fn character_reference_support(adapter: ModelAdapter, model_id: &str) -> Ref
         | ModelAdapter::Flux2Dev
         | ModelAdapter::QwenImageEdit
         | ModelAdapter::Ideogram46 => ReferenceSupport::MultiRef,
+        ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => {
+            ReferenceSupport::MultiRef
+        }
         ModelAdapter::Flux1 if lower.contains("kontext") => ReferenceSupport::SingleRef,
         ModelAdapter::Mock => ReferenceSupport::MultiRef,
         _ => ReferenceSupport::Img2ImgOnly,
@@ -691,9 +698,10 @@ pub fn character_model_priority(model: &cache::CachedModel) -> Option<u8> {
         ModelAdapter::Flux2KleinKv if lower.contains("kv") => Some(0),
         ModelAdapter::QwenImageEdit => Some(1),
         ModelAdapter::Flux2KleinKv => Some(2),
-        ModelAdapter::Flux1 if lower.contains("kontext") => Some(3),
-        ModelAdapter::Flux2Dev => Some(4),
-        ModelAdapter::Ideogram46 => Some(5),
+        ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => Some(3),
+        ModelAdapter::Flux1 if lower.contains("kontext") => Some(4),
+        ModelAdapter::Flux2Dev => Some(5),
+        ModelAdapter::Ideogram46 => Some(6),
         _ => Some(10),
     }
 }
@@ -708,16 +716,7 @@ pub fn is_lora_trainable_model(model: &cache::CachedModel) -> bool {
     {
         return false;
     }
-    matches!(
-        model.detected_adapter,
-        Some(
-            ModelAdapter::Flux2KleinKv
-                | ModelAdapter::Flux1
-                | ModelAdapter::ZImage
-                | ModelAdapter::QwenImage
-                | ModelAdapter::Sdxl
-        )
-    ) || lora_train_target_adapter(&model.repo_id).is_some()
+    lora_train_target_adapter(&model.repo_id).is_some()
 }
 
 /// Returns true when `model_id` appears to be a step-distilled checkpoint rather than an

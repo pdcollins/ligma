@@ -3,6 +3,7 @@
 //! prompts, inputs (including output-to-input chaining), models, and tuning parameters.
 
 mod character_dataset;
+mod character_presets;
 mod concat;
 mod config;
 mod lora_train;
@@ -1244,6 +1245,9 @@ impl Project {
             .iter()
             .find(|w| w.id == work_item_id)?
             .clone();
+        if source.kind == WorkItemKind::CharacterDataset {
+            return None;
+        }
         let (upstream_snapshots, linked_queue_deps) =
             self.collect_upstream_snapshots_for_enqueue(&source, active_snapshots);
 
@@ -1391,15 +1395,42 @@ impl Project {
             grid_item.kind = WorkItemKind::ImageGenerate;
             grid_item.name = format!("{clean_char_name} — Turnaround 2x2");
             grid_item.prompt = cfg.compose_turnaround_grid_prompt(source.adapter, &source.model_id);
+            grid_item.prompt_file = None;
+            grid_item.expanded_prompt = None;
+            grid_item.expanded_negative_prompt = None;
+            grid_item.expanded_source_hash = None;
             grid_item.expand_prompt = false;
+            grid_item.input_descriptions.clear();
+            grid_item.input_description_hashes.clear();
+            grid_item.tuning.character_dataset = CharacterDatasetConfig::default();
             grid_item.tuning.width = crate::models::snap_dimension_to_grid(source.adapter, 1536);
             grid_item.tuning.height = crate::models::snap_dimension_to_grid(source.adapter, 1536);
             grid_item.tuning.num_images_per_prompt = 1;
-            grid_item.inputs = hero_inputs
+            let mut grid_inputs: Vec<WorkInput> = hero_inputs
                 .iter()
                 .take(1)
                 .map(|inp| inp.with_role(InputRole::Reference))
                 .collect();
+            for inp in &source.inputs {
+                if inp.role() == InputRole::Lora {
+                    grid_inputs.push(inp.clone());
+                }
+            }
+            let grid_has_ref = grid_inputs.iter().any(|i| i.role() == InputRole::Reference);
+            grid_item.inputs = grid_inputs;
+            let supports_ip_adapter = matches!(source.adapter, ModelAdapter::Sdxl)
+                || (source.adapter == ModelAdapter::Flux1
+                    && !source.model_id.to_ascii_lowercase().contains("kontext"));
+            if cfg.use_ip_adapter && supports_ip_adapter && grid_has_ref {
+                grid_item.tuning.extra.insert(
+                    "ip_adapter_enabled".to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+                grid_item.tuning.extra.insert(
+                    "ip_adapter_scale".to_owned(),
+                    serde_json::json!(cfg.ip_adapter_scale.clamp(0.10, 1.20)),
+                );
+            }
             grid_item.output_path = format!(
                 "{}/{}.png",
                 self.output_dir.trim_end_matches('/'),
@@ -1448,9 +1479,8 @@ impl Project {
             return Err("No enabled shots match the selected stage.".to_owned());
         }
 
-        let k_per_shot = match mode {
-            CharacterRunMode::SingleShot { .. } => 1usize,
-            CharacterRunMode::Stage1Anchors => 1usize,
+        let stage2_k = match mode {
+            CharacterRunMode::SingleShot { .. } | CharacterRunMode::Stage1Anchors => 1usize,
             _ => cfg.candidates_per_shot.clamp(1, 4) as usize,
         };
         let reroll = matches!(
@@ -1461,23 +1491,36 @@ impl Project {
             }
         );
 
-        let total_jobs = target_shots.len() * k_per_shot;
+        let k_for_shot = |shot: &CharacterShotSpec| -> usize {
+            if shot.stage == CharacterStage::Stage1Anchor {
+                1
+            } else {
+                stage2_k
+            }
+        };
+        let total_jobs: usize = target_shots.iter().map(k_for_shot).sum();
         let mut added = Vec::with_capacity(total_jobs);
         let mut job_idx = 0usize;
 
         for shot in &mut target_shots {
+            let shot_k = k_for_shot(shot);
             // Determine reference inputs for this shot:
             // - Stage 1 always anchors strictly on the primary Hero reference(s).
             // - Stage 2 multi-ref models get [Hero, Promoted Anchors...] (up to 4 total).
             // - Stage 2 single-ref models pick the closest-angle promoted anchor if matching
             //   yaw exists, otherwise the primary Hero reference.
             let mut shot_inputs: Vec<WorkInput> = Vec::new();
+            let max_hero_refs = if ref_support == crate::models::ReferenceSupport::MultiRef {
+                2
+            } else {
+                1
+            };
             if shot.stage == CharacterStage::Stage2Dataset && !promoted_anchors.is_empty() {
                 if ref_support == crate::models::ReferenceSupport::MultiRef {
-                    for inp in hero_inputs.iter().take(2) {
+                    for inp in hero_inputs.iter().take(max_hero_refs) {
                         shot_inputs.push(inp.with_role(InputRole::Reference));
                     }
-                    for (anchor_out_id, _, _, _) in promoted_anchors.iter().take(3) {
+                    for (anchor_out_id, _, _, _) in &promoted_anchors {
                         if shot_inputs.len() >= 4 {
                             break;
                         }
@@ -1489,15 +1532,22 @@ impl Project {
                         }
                     }
                 } else {
-                    // Single-ref model (e.g. FLUX.1-Kontext): route to matching-angle/scale anchor if available.
-                    let matched_anchor = promoted_anchors.iter().find(|(oid, _, yaw, cat)| {
-                        self.output_record_by_id(oid).is_some()
-                            && ((shot.expected_yaw.starts_with("profile")
-                                && yaw.starts_with("profile"))
-                                || (shot.category == CharacterShotCategory::FullBody
-                                    && *cat == CharacterShotCategory::FullBody)
-                                || yaw == &shot.expected_yaw)
-                    });
+                    // Single-ref model (e.g. FLUX.1-Kontext): prefer exact yaw match first, then
+                    // fall back to broad profile / full-body scale match, then primary Hero.
+                    let matched_anchor = promoted_anchors
+                        .iter()
+                        .find(|(oid, _, yaw, _)| {
+                            self.output_record_by_id(oid).is_some() && yaw == &shot.expected_yaw
+                        })
+                        .or_else(|| {
+                            promoted_anchors.iter().find(|(oid, _, yaw, cat)| {
+                                self.output_record_by_id(oid).is_some()
+                                    && ((shot.expected_yaw.starts_with("profile")
+                                        && yaw.starts_with("profile"))
+                                        || (shot.category == CharacterShotCategory::FullBody
+                                            && *cat == CharacterShotCategory::FullBody))
+                            })
+                        });
                     if let Some((oid, _, _, _)) = matched_anchor {
                         shot_inputs.push(WorkInput::OutputRef {
                             output_id: oid.clone(),
@@ -1508,7 +1558,7 @@ impl Project {
                     }
                 }
             } else {
-                for inp in hero_inputs.iter().take(2) {
+                for inp in hero_inputs.iter().take(max_hero_refs) {
                     shot_inputs.push(inp.with_role(InputRole::Reference));
                 }
             }
@@ -1520,11 +1570,11 @@ impl Project {
                 }
             }
 
-            let anchor_count = shot_inputs
+            let ref_count = shot_inputs
                 .iter()
                 .filter(|i| i.role() == InputRole::Reference)
-                .count()
-                .max(1);
+                .count();
+            let anchor_count = ref_count.max(1);
             let composed_prompt =
                 cfg.compose_shot_prompt(source.adapter, &source.model_id, shot, anchor_count);
             let snapped_w = crate::models::snap_dimension_to_grid(source.adapter, shot.width);
@@ -1545,11 +1595,11 @@ impl Project {
             } else {
                 shot.seed
             };
-            let seeds: Vec<u64> = if k_per_shot == 1 {
+            let seeds: Vec<u64> = if shot_k == 1 {
                 vec![base_seed]
             } else {
                 let mut v = vec![base_seed];
-                let extras = crate::workspace::random_unique_seeds(k_per_shot - 1, base_seed);
+                let extras = crate::workspace::random_unique_seeds(shot_k - 1, base_seed);
                 v.extend(extras);
                 v
             };
@@ -1560,10 +1610,15 @@ impl Project {
                 step_item.kind = WorkItemKind::ImageGenerate;
                 step_item.name = format!("{clean_char_name} — {}", shot.label);
                 step_item.prompt = composed_prompt.clone();
+                step_item.prompt_file = None;
+                step_item.expanded_prompt = None;
+                step_item.expanded_negative_prompt = None;
+                step_item.expanded_source_hash = None;
                 step_item.expand_prompt = false;
                 step_item.inputs = shot_inputs.clone();
                 step_item.input_descriptions.clear();
                 step_item.input_description_hashes.clear();
+                step_item.tuning.character_dataset = CharacterDatasetConfig::default();
                 step_item.tuning.seed = seed;
                 step_item.tuning.width = snapped_w;
                 step_item.tuning.height = snapped_h;
@@ -1571,7 +1626,7 @@ impl Project {
                 let supports_ip_adapter = matches!(source.adapter, ModelAdapter::Sdxl)
                     || (source.adapter == ModelAdapter::Flux1
                         && !source.model_id.to_ascii_lowercase().contains("kontext"));
-                if cfg.use_ip_adapter && supports_ip_adapter {
+                if cfg.use_ip_adapter && supports_ip_adapter && ref_count > 0 {
                     step_item.tuning.extra.insert(
                         "ip_adapter_enabled".to_owned(),
                         serde_json::Value::Bool(true),
@@ -1952,11 +2007,20 @@ impl Project {
         project.migrate_legacy_display_names();
         for item in &mut project.work_items {
             item.tuning.post_process.sanitize();
+            if item.kind == WorkItemKind::CharacterDataset {
+                item.tuning.character_dataset.sanitize();
+            }
         }
         for q in &mut project.queued_items {
             q.item.tuning.post_process.sanitize();
+            if q.item.kind == WorkItemKind::CharacterDataset {
+                q.item.tuning.character_dataset.sanitize();
+            }
             for snap in &mut q.upstream_snapshots {
                 snap.tuning.post_process.sanitize();
+                if snap.kind == WorkItemKind::CharacterDataset {
+                    snap.tuning.character_dataset.sanitize();
+                }
             }
         }
         project.validate()?;

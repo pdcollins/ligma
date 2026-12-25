@@ -886,11 +886,13 @@ pub fn evaluate_queue_compatibility(
     let any_vision_needed = system.vision_llm.enabled
         && steps.iter().any(|s| {
             !s.resolved_inputs.is_empty()
+                && s.character_shot_id.is_none()
                 && !s.item.is_video_post_process()
                 && !matches!(
                     s.item.kind,
                     crate::project::WorkItemKind::VideoConcat
                         | crate::project::WorkItemKind::AudioGenerate
+                        | crate::project::WorkItemKind::CharacterDataset
                 )
         });
     if any_vision_needed && system.vision_llm.model_id.trim().is_empty() {
@@ -1829,24 +1831,52 @@ pub fn evaluate_queue_compatibility(
                 }
             }
             ModelAdapter::LoraTrain => {
-                let is_4b = lower_model.contains("4b");
                 let lt = &item.tuning.lora_train;
                 if hw.backend != GpuBackend::CpuOnly && vram_gb > 0.0 {
-                    let est_min_gb = match (is_4b, is_nf4) {
-                        (true, true) => 7.0,
-                        (true, false) => 11.0,
-                        (false, true) => 11.0,
-                        (false, false) => 20.0,
+                    let target_arch = crate::models::lora_train_target_adapter(&item.model_id);
+                    let family = crate::models::lora_train_family_label(&item.model_id);
+                    let est_min_gb: f32 = match target_arch {
+                        Some(ModelAdapter::Sdxl) => 8.0,
+                        Some(ModelAdapter::ZImage) => {
+                            if is_nf4 {
+                                8.0
+                            } else {
+                                15.0
+                            }
+                        }
+                        Some(ModelAdapter::Flux1) => {
+                            if is_nf4 {
+                                12.0
+                            } else {
+                                24.0
+                            }
+                        }
+                        Some(ModelAdapter::QwenImage) => {
+                            if is_nf4 {
+                                16.0
+                            } else {
+                                32.0
+                            }
+                        }
+                        _ => {
+                            let is_4b = lower_model.contains("4b");
+                            match (is_4b, is_nf4) {
+                                (true, true) => 7.0,
+                                (true, false) => 11.0,
+                                (false, true) => 11.0,
+                                (false, false) => 20.0,
+                            }
+                        }
                     };
                     if vram_gb < est_min_gb {
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Warning,
                             scope: scope.clone(),
                             title: format!(
-                                "FLUX.2-klein LoRA training on {:.1} GB VRAM may be tight (est. ~{:.0} GB)",
+                                "{family} LoRA training on {:.1} GB VRAM may be tight (est. ~{:.0} GB)",
                                 vram_gb, est_min_gb
                             ),
-                            suggestion: if !is_nf4 && hw.backend == GpuBackend::Cuda {
+                            suggestion: if !is_nf4 && hw.backend == GpuBackend::Cuda && target_arch != Some(ModelAdapter::Sdxl) {
                                 "Enable 4-bit NF4 Quantization in System Config (QLoRA), keep Gradient Checkpointing on, and use 512–768 px resolution with Attention Only targets.".to_owned()
                             } else {
                                 "Keep Gradient Checkpointing enabled, use 512–768 px resolution, batch size 1, and Attention Only target layers to minimize memory usage.".to_owned()
