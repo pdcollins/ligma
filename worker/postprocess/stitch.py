@@ -516,11 +516,10 @@ def _synthesize_rife_morph_bridges(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
-            assert enc.stdin is not None
-            for bf in bridge_frames:
-                enc.stdin.write(np.ascontiguousarray(bf, dtype=np.uint8).tobytes())
-            enc.stdin.close()
-            _, err_b = enc.communicate(timeout=30)
+            raw_payload = b"".join(
+                np.ascontiguousarray(bf, dtype=np.uint8).tobytes() for bf in bridge_frames
+            )
+            _, err_b = enc.communicate(input=raw_payload, timeout=60)
             if enc.returncode != 0:
                 raise RuntimeError(
                     f"RIFE morph bridge encode failed: {err_b.decode('utf-8', errors='replace')[-800:]}"

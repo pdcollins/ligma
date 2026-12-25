@@ -293,6 +293,30 @@ class VideoConcatAndStitchTests(unittest.TestCase):
             self.assertTrue(out_pp.is_file())
             self.assertGreater(out_pp.stat().st_size, 500)
 
+            # 6. RIFE Morph active synthesis path exercises real `RifeInterpolator.unload()` cleanly.
+            from worker.postprocess.rife import RifeInterpolator
+
+            fake_rife = object.__new__(RifeInterpolator)
+            fake_rife.model = object()
+            fake_rife.interpolate = lambda a, b, t: (
+                (a.astype("float32") * (1.0 - t) + b.astype("float32") * t).astype("uint8")
+            )
+            out_rife = root / "out_rife_active.mp4"
+            with (
+                mock.patch("worker.postprocess.models.resolve_weight_file", return_value=root / "fake.pkl"),
+                mock.patch("worker.postprocess.rife.RifeInterpolator", return_value=fake_rife),
+            ):
+                stitch_video_clips(
+                    [c1, c3],
+                    out_rife,
+                    {"transition": "rife_morph", "morph_frames": 4},
+                    is_cancelled=lambda: False,
+                    on_progress=lambda *_a: None,
+                )
+            self.assertIsNone(fake_rife.model)
+            self.assertTrue(out_rife.is_file())
+            self.assertGreater(out_rife.stat().st_size, 500)
+
 
 if __name__ == "__main__":
     unittest.main()

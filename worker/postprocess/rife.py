@@ -350,3 +350,7 @@ class RifeInterpolator:
                 mid = (mid + mid_rev) * 0.5
         mid = mid[:, :, :h, :w].squeeze(0).clamp(0.0, 1.0).permute(1, 2, 0).float().cpu().numpy()
         return np.clip(np.round(mid * 255.0), 0, 255).astype(np.uint8)
+
+    def unload(self) -> None:
+        """Releases model weights so GPU VRAM can be reclaimed immediately after interpolation."""
+        self.model = None
