@@ -31,12 +31,20 @@ class LoraTrainDatasetTests(unittest.TestCase):
         self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.2-klein-base-9B"), "flux2_klein")
         self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.2-klein-base-4B"), "flux2_klein")
         self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.2-klein-9b-kv"), "flux2_klein")
+        self.assertEqual(detect_trainer_family("black-forest-labs/FLUX.1-dev"), "flux1")
+        self.assertEqual(detect_trainer_family("Tongyi-MAI/Z-Image"), "z_image")
+        self.assertEqual(detect_trainer_family("Qwen/Qwen-Image"), "qwen_image")
+        self.assertEqual(detect_trainer_family("stabilityai/stable-diffusion-xl-base-1.0"), "sdxl")
         self.assertEqual(detect_trainer_family("mock/flux2-klein"), "mock")
         self.assertIsNone(detect_trainer_family("some/flux2-klein-gguf"))
-        self.assertIsNone(detect_trainer_family("stabilityai/stable-diffusion-xl-base-1.0"))
+        self.assertIsNone(detect_trainer_family("Wan-AI/Wan2.2-TI2V-5B-Diffusers"))
         self.assertIsNotNone(get_trainer_module("black-forest-labs/FLUX.2-klein-base-9B"))
+        self.assertIsNotNone(get_trainer_module("black-forest-labs/FLUX.1-dev"))
+        self.assertIsNotNone(get_trainer_module("Tongyi-MAI/Z-Image"))
+        self.assertIsNotNone(get_trainer_module("Qwen/Qwen-Image"))
+        self.assertIsNotNone(get_trainer_module("stabilityai/stable-diffusion-xl-base-1.0"))
         with self.assertRaises(ValueError):
-            get_trainer_module("stabilityai/stable-diffusion-xl-base-1.0")
+            get_trainer_module("Wan-AI/Wan2.2-TI2V-5B-Diffusers")
 
     def test_choose_bucket_alignment_and_aspect(self) -> None:
         # Portrait 2:3 -> tall bucket, both multiples of 16

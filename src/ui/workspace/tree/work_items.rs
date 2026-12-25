@@ -235,7 +235,7 @@ pub(super) fn render_work_items_section(
                         s.add_work_item(item);
                     }),
                     tips,
-                    "Add a LoRA training work item to train a custom .safetensors LoRA adapter (Character, Style, Object, Clothing, Concept) for FLUX.2-klein",
+                    "Add a LoRA training work item to train a custom .safetensors LoRA adapter (Character, Style, Object, Clothing, Concept) for FLUX.2-klein, FLUX.1, Z-Image, Qwen-Image, or SDXL",
                 ))
                 .child(tip(
                     compact_button("wi-add-character", "+ Character", t, accent, |s| {
@@ -712,7 +712,7 @@ pub(super) fn render_work_items_section(
                             ),
                             WorkItemKind::LoraTrain => (
                                 ModelCategory::ImageGeneration,
-                                "No cached FLUX.2-klein models found (download FLUX.2-klein-base-9B or base-4B in Hugging Face)",
+                                "No cached trainable base models found (download FLUX.2-klein-base, FLUX.1-dev, Z-Image, Qwen-Image, or SDXL in Hugging Face)",
                             ),
                             WorkItemKind::CharacterDataset => (
                                 ModelCategory::ImageGeneration,

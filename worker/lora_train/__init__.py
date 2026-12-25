@@ -1,14 +1,15 @@
 """Modular LoRA training backends for ligma's `+LoRA` work item.
 
-Each architecture backend implements `train_lora(...) -> Path` so new base models
-(FLUX.1, SDXL, Qwen-Image, Z-Image, Wan 2.2, etc.) plug cleanly into `TRAINERS`.
+Supports `FLUX.2-klein`, `FLUX.1` (`dev`/`schnell`/`Kontext`), `Z-Image`, `Qwen-Image`, and `SDXL`
+(plus `mock/*` for CI/integration tests).
 """
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
-from . import flux2_klein
+from . import dit_extra, flux1, flux2_klein, sdxl
 
 
 def detect_trainer_family(model_id: str) -> str | None:
@@ -21,6 +22,28 @@ def detect_trainer_family(model_id: str) -> str | None:
         return None
     if ("flux.2" in lower or "flux2" in lower or "flux-2" in lower) and "klein" in lower:
         return "flux2_klein"
+    if (
+        "flux.1" in lower
+        or "flux1" in lower
+        or "flux-1" in lower
+        or "kontext" in lower
+        or "/flux-" in lower
+    ):
+        return "flux1"
+    if "z-image" in lower or "z_image" in lower or "zimage" in lower:
+        return "z_image"
+    if ("qwen-image" in lower or "qwen_image" in lower) and "edit" not in lower:
+        return "qwen_image"
+    if (
+        "sdxl" in lower
+        or "stable-diffusion-xl" in lower
+        or "realvisxl" in lower
+        or "juggernaut-xl" in lower
+        or "juggernautxl" in lower
+        or "animagine-xl" in lower
+        or "xl-base" in lower
+    ):
+        return "sdxl"
     return None
 
 
@@ -28,10 +51,17 @@ def get_trainer_module(model_id: str) -> Any:
     family = detect_trainer_family(model_id)
     if family == "flux2_klein":
         return flux2_klein
+    if family == "flux1":
+        return flux1
+    if family == "sdxl":
+        return sdxl
+    if family == "z_image":
+        return SimpleNamespace(train_lora=dit_extra.train_z_image_lora)
+    if family == "qwen_image":
+        return SimpleNamespace(train_lora=dit_extra.train_qwen_image_lora)
     if family == "mock":
         return None
     raise ValueError(
         f"Base model `{model_id}` is not yet supported for built-in LoRA training. "
-        "Currently supported: FLUX.2-klein checkpoints (recommended: "
-        "black-forest-labs/FLUX.2-klein-base-9B or black-forest-labs/FLUX.2-klein-base-4B)."
+        "Supported families: FLUX.2-klein, FLUX.1 (dev/schnell/Kontext), Z-Image, Qwen-Image, and SDXL."
     )

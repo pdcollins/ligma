@@ -159,7 +159,7 @@ pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent:
                                 .truncate(),
                         )
                         .child(
-                            text("FLUX.2-klein")
+                            text(crate::models::lora_train_family_label(&item.model_id))
                                 .shrink()
                                 .min_w(0.0)
                                 .font(type_::MONO_CAPTION)
@@ -168,7 +168,7 @@ pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent:
                         ),
                 ),
             tips,
-            "Target base model for LoRA training. Switch checkpoints from the work item's Model dropdown above (FLUX.2-klein-base-9B or base-4B recommended).",
+            "Target base model for LoRA training. Switch checkpoints from the work item's Model dropdown above (supports FLUX.2-klein, FLUX.1, Z-Image, Qwen-Image, and SDXL).",
         ));
 
     if is_distilled {
@@ -181,7 +181,7 @@ pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent:
                 .fill(warn.alpha(0.12))
                 .border(1.0, warn.alpha(0.45))
                 .child(
-                    text("Tip: This checkpoint is step-distilled. For strongest likeness and stability, train on `FLUX.2-klein-base-9B` (or `base-4B`) — the trained LoRA loads cleanly onto `FLUX.2-klein-9b-kv` at 4 steps.")
+                    text("Tip: This checkpoint is step-distilled. For strongest likeness and stability, train on an undistilled base checkpoint (e.g. FLUX.2-klein-base-9B/4B, FLUX.1-dev, Z-Image, Qwen-Image, or SDXL base) — the trained LoRA still loads cleanly onto distilled variants.")
                         .max_w_full()
                         .font(type_::MONO_CAPTION)
                         .color(t.text)

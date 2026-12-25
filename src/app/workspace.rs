@@ -806,15 +806,22 @@ impl State {
             .map(|(_, repo, det)| (repo, det))
     }
 
-    /// Picks the highest-priority cached LoRA-trainable base model (preferring undistilled base).
-    pub(crate) fn best_cached_lora_train_model(&self) -> Option<String> {
+    /// Picks the highest-priority cached LoRA-trainable base model (preferring a matching
+    /// architecture family when requested, and preferring undistilled base checkpoints).
+    pub(crate) fn best_cached_lora_train_model(
+        &self,
+        preferred_adapter: Option<project::ModelAdapter>,
+    ) -> Option<String> {
         let eff = self.effective_cached_models();
         eff.iter()
             .filter(|m| crate::models::is_lora_trainable_model(m))
             .min_by_key(|m| {
+                let target =
+                    crate::models::lora_train_target_adapter(&m.repo_id).or(m.detected_adapter);
+                let family_mismatch = preferred_adapter.is_some_and(|pref| target != Some(pref));
                 let is_distilled = crate::models::is_lora_train_distilled_checkpoint(&m.repo_id);
                 let low = m.repo_id.to_ascii_lowercase();
-                (is_distilled, !low.contains("9b"), low)
+                (family_mismatch, is_distilled, !low.contains("9b"), low)
             })
             .map(|m| m.repo_id.clone())
     }
@@ -919,7 +926,14 @@ impl State {
     /// all selected Character Dataset candidates, anti-bleed captions, trigger word, and Character preset.
     pub(crate) fn create_or_update_lora_from_character(&mut self, char_work_item_id: String) {
         self.flush_active_editor_into_project();
-        let best_lora_model = self.best_cached_lora_train_model();
+        let preferred_adapter = self.active_project.as_ref().and_then(|h| {
+            h.project
+                .work_items
+                .iter()
+                .find(|w| w.id == char_work_item_id)
+                .map(|w| w.adapter)
+        });
+        let best_lora_model = self.best_cached_lora_train_model(preferred_adapter);
 
         let Some(handle) = self.active_project.as_mut() else {
             return;
@@ -1085,7 +1099,7 @@ impl State {
         keys: Vec<String>,
     ) {
         self.context_menu = None;
-        let best_lora_model = self.best_cached_lora_train_model();
+        let best_lora_model = self.best_cached_lora_train_model(None);
         let Some(handle) = self.active_project.as_mut() else {
             return;
         };

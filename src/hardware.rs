@@ -604,7 +604,7 @@ pub fn evaluate_queue_compatibility(
                                 item.model_id.as_str()
                             }
                         ),
-                        suggestion: "Select a cached FLUX.2-klein checkpoint (recommended: black-forest-labs/FLUX.2-klein-base-9B or FLUX.2-klein-base-4B).".to_owned(),
+                        suggestion: "Select a cached trainable base checkpoint: FLUX.2-klein (base-9B/base-4B), FLUX.1-dev, Z-Image, Qwen-Image, or SDXL.".to_owned(),
                     });
                 } else if crate::models::is_lora_train_distilled_checkpoint(&item.model_id) {
                     warnings.push(PreflightWarning {
@@ -614,7 +614,7 @@ pub fn evaluate_queue_compatibility(
                             "`{}` is a step-distilled checkpoint — undistilled base recommended for LoRA training",
                             item.model_id
                         ),
-                        suggestion: "For best identity retention and stability, train on `black-forest-labs/FLUX.2-klein-base-9B` (or `base-4B`). The resulting LoRA loads cleanly on `FLUX.2-klein-9b-kv` at 4 steps.".to_owned(),
+                        suggestion: "For best identity retention and stability, train on an undistilled base checkpoint (e.g. FLUX.2-klein-base-9B, FLUX.1-dev, Z-Image, Qwen-Image, or SDXL base).".to_owned(),
                     });
                 }
                 let training_imgs: Vec<&crate::queue::ResolvedInput> = step

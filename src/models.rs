@@ -587,7 +587,7 @@ pub fn adapter_supports_lora(adapter: ModelAdapter, model_id: &str) -> bool {
 
 /// Returns the target inference `ModelAdapter` supported by ligma's built-in `+LoRA` trainer
 /// for `model_id`, or `None` if LoRA training is not yet implemented for that model family.
-/// Currently supports `FLUX.2-klein` (`FLUX.2-klein-base-9B`, `base-4B`, `9b-kv`, `9B`, `4B`).
+/// Supports `FLUX.2-klein`, `FLUX.1` (`dev`/`schnell`/`Kontext`), `Z-Image`, `Qwen-Image`, and `SDXL`.
 pub fn lora_train_target_adapter(model_id: &str) -> Option<ModelAdapter> {
     let trimmed = model_id.trim();
     if trimmed.is_empty() {
@@ -597,12 +597,32 @@ pub fn lora_train_target_adapter(model_id: &str) -> Option<ModelAdapter> {
     if lower.starts_with("mock/") {
         return Some(ModelAdapter::Mock);
     }
-    if lower.contains("gguf") {
+    if lower.contains("gguf") || is_mlx_repo_id(trimmed) {
         return None;
     }
     match detect_supported_repo_id(trimmed) {
-        Some((_, ModelAdapter::Flux2KleinKv)) => Some(ModelAdapter::Flux2KleinKv),
+        Some((
+            _,
+            adapter @ (ModelAdapter::Flux2KleinKv
+            | ModelAdapter::Flux1
+            | ModelAdapter::ZImage
+            | ModelAdapter::QwenImage
+            | ModelAdapter::Sdxl),
+        )) => Some(adapter),
         _ => None,
+    }
+}
+
+/// Human-readable LoRA training architecture badge for the `+ LoRA` form header.
+pub fn lora_train_family_label(model_id: &str) -> &'static str {
+    match lora_train_target_adapter(model_id) {
+        Some(ModelAdapter::Flux2KleinKv) => "FLUX.2-klein",
+        Some(ModelAdapter::Flux1) => "FLUX.1",
+        Some(ModelAdapter::ZImage) => "Z-Image",
+        Some(ModelAdapter::QwenImage) => "Qwen-Image",
+        Some(ModelAdapter::Sdxl) => "SDXL",
+        Some(ModelAdapter::Mock) => "Mock",
+        _ => "Unsupported",
     }
 }
 
@@ -681,11 +701,23 @@ pub fn character_model_priority(model: &cache::CachedModel) -> Option<u8> {
 /// Returns true when a cached Hugging Face model can be selected as the base checkpoint
 /// for a `WorkItemKind::LoraTrain` work item.
 pub fn is_lora_trainable_model(model: &cache::CachedModel) -> bool {
-    if model.incomplete || !model.supported || !model.gguf_variants.is_empty() {
+    if model.incomplete
+        || !model.supported
+        || !model.gguf_variants.is_empty()
+        || is_mlx_repo_id(&model.repo_id)
+    {
         return false;
     }
-    matches!(model.detected_adapter, Some(ModelAdapter::Flux2KleinKv))
-        || lora_train_target_adapter(&model.repo_id) == Some(ModelAdapter::Flux2KleinKv)
+    matches!(
+        model.detected_adapter,
+        Some(
+            ModelAdapter::Flux2KleinKv
+                | ModelAdapter::Flux1
+                | ModelAdapter::ZImage
+                | ModelAdapter::QwenImage
+                | ModelAdapter::Sdxl
+        )
+    ) || lora_train_target_adapter(&model.repo_id).is_some()
 }
 
 /// Returns true when `model_id` appears to be a step-distilled checkpoint rather than an
