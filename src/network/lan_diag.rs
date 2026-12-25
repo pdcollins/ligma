@@ -157,45 +157,78 @@ pub fn check_lan_setup(
 
     #[cfg(target_os = "linux")]
     let (firewall_tool, firewall_ready, manual_command) = {
-        if let Ok(out) = Command::new("ufw").arg("status").output()
-            && out.status.success()
-        {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            if txt.to_ascii_lowercase().contains("status: active") {
-                let tcp_ok =
-                    txt.contains(&format!("{port}/tcp")) || txt.contains(&format!("{port} "));
-                let udp_ok = txt.contains(&format!("{discovery_port}/udp"));
+        let ufw_port_allowed = |txt: &str, p: u16, proto: &str| -> bool {
+            let exact_proto = format!("{p}/{proto}");
+            let exact_bare = p.to_string();
+            txt.lines().any(|line| {
+                let mut toks = line.split_whitespace();
+                let Some(rule_target) = toks.next() else {
+                    return false;
+                };
+                let target_matches =
+                    rule_target.eq_ignore_ascii_case(&exact_proto) || rule_target == exact_bare;
+                if !target_matches {
+                    return false;
+                }
+                toks.any(|t| t.eq_ignore_ascii_case("ALLOW"))
+            })
+        };
+        let check_firewalld = || -> (String, bool, Option<String>) {
+            if let Ok(out) = Command::new("firewall-cmd").arg("--state").output()
+                && out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("running")
+            {
+                let tcp_ok = Command::new("firewall-cmd")
+                    .args(["--query-port", &format!("{port}/tcp")])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                let udp_ok = Command::new("firewall-cmd")
+                    .args(["--query-port", &format!("{discovery_port}/udp")])
+                    .status()
+                    .is_ok_and(|s| s.success());
                 let ready = tcp_ok && udp_ok;
                 let cmd = (!ready).then(|| {
-                    format!("sudo ufw allow {port}/tcp && sudo ufw allow {discovery_port}/udp")
+                    format!(
+                        "sudo firewall-cmd --add-port={port}/tcp --add-port={discovery_port}/udp --permanent && sudo firewall-cmd --reload"
+                    )
                 });
-                ("ufw (active)".to_owned(), ready, cmd)
+                ("firewalld (running)".to_owned(), ready, cmd)
             } else {
-                ("ufw (inactive)".to_owned(), true, None)
+                ("None detected (open)".to_owned(), true, None)
             }
-        } else if let Ok(out) = Command::new("firewall-cmd").arg("--state").output()
-            && out.status.success()
-            && String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .eq_ignore_ascii_case("running")
-        {
-            let tcp_ok = Command::new("firewall-cmd")
-                .args(["--query-port", &format!("{port}/tcp")])
-                .status()
-                .is_ok_and(|s| s.success());
-            let udp_ok = Command::new("firewall-cmd")
-                .args(["--query-port", &format!("{discovery_port}/udp")])
-                .status()
-                .is_ok_and(|s| s.success());
-            let ready = tcp_ok && udp_ok;
-            let cmd = (!ready).then(|| {
-                format!(
-                    "sudo firewall-cmd --add-port={port}/tcp --add-port={discovery_port}/udp --permanent && sudo firewall-cmd --reload"
-                )
-            });
-            ("firewalld (running)".to_owned(), ready, cmd)
-        } else {
-            ("None detected (open)".to_owned(), true, None)
+        };
+        match Command::new("ufw").arg("status").output() {
+            Ok(out) if out.status.success() => {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if txt.to_ascii_lowercase().contains("status: active") {
+                    let tcp_ok = ufw_port_allowed(&txt, port, "tcp");
+                    let udp_ok = ufw_port_allowed(&txt, discovery_port, "udp");
+                    let ready = tcp_ok && udp_ok;
+                    let cmd = (!ready).then(|| {
+                        format!("sudo ufw allow {port}/tcp && sudo ufw allow {discovery_port}/udp")
+                    });
+                    ("ufw (active)".to_owned(), ready, cmd)
+                } else {
+                    ("ufw (inactive)".to_owned(), true, None)
+                }
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                if stderr.contains("root") || stderr.contains("permission") {
+                    (
+                        "ufw (requires sudo to inspect)".to_owned(),
+                        false,
+                        Some(format!(
+                            "sudo ufw allow {port}/tcp && sudo ufw allow {discovery_port}/udp"
+                        )),
+                    )
+                } else {
+                    check_firewalld()
+                }
+            }
+            Err(_) => check_firewalld(),
         }
     };
 

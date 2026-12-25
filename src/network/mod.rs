@@ -481,8 +481,9 @@ mod tests {
         use std::net::TcpListener;
         use std::sync::{Condvar, Mutex, mpsc};
 
-        // Reserve an ephemeral port and immediately drop the listener so the server is offline first.
-        let probe_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        // Reserve an ephemeral port on 0.0.0.0 (matching LanServerHandle::start) and drop it so
+        // the server starts offline first.
+        let probe_listener = TcpListener::bind(("0.0.0.0", 0)).expect("bind ephemeral port");
         let port = probe_listener.local_addr().unwrap().port();
         drop(probe_listener);
 

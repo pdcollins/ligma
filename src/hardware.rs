@@ -401,6 +401,38 @@ fn detect_system_ram_mb() -> u64 {
             return bytes / (1024 * 1024);
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
+            ])
+            .output()
+            && out.status.success()
+        {
+            if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+                && bytes > 0
+            {
+                return bytes / (1024 * 1024);
+            }
+        }
+        if let Ok(out) = Command::new("wmic")
+            .args(["ComputerSystem", "get", "TotalPhysicalMemory", "/value"])
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(val) = line.trim().strip_prefix("TotalPhysicalMemory=")
+                    && let Ok(bytes) = val.trim().parse::<u64>()
+                    && bytes > 0
+                {
+                    return bytes / (1024 * 1024);
+                }
+            }
+        }
+    }
     0
 }
 
@@ -2454,6 +2486,7 @@ pub fn parse_proc_meminfo(raw: &str) -> (u64, u64) {
     (used_kb / 1024, total_kb / 1024)
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_nvidia_usage_csv(stdout: &str) -> Option<(f32, u64, u64)> {
     let line = stdout.lines().find(|l| !l.trim().is_empty())?;
     let parts: Vec<&str> = line.split(',').map(str::trim).collect();
@@ -2508,15 +2541,8 @@ pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnaps
     #[cfg(target_os = "macos")]
     {
         let _ = prev_cpu;
-        if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output()
-            && out.status.success()
-        {
-            let bytes = String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(0);
-            snap.ram_total_mb = bytes / (1024 * 1024);
-        }
+        static MACOS_TOTAL_RAM_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        snap.ram_total_mb = *MACOS_TOTAL_RAM_MB.get_or_init(detect_system_ram_mb);
         if let Ok(out) = Command::new("vm_stat").output()
             && out.status.success()
         {
@@ -2524,6 +2550,7 @@ pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnaps
             let mut page_size = 16384u64;
             let mut active = 0u64;
             let mut wired = 0u64;
+            let mut compressed = 0u64;
             for line in text.lines() {
                 if let Some(pos) = line.find("page size of ") {
                     let rest = &line[pos + 13..];
@@ -2542,31 +2569,61 @@ pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnaps
                         .nth(1)
                         .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
                         .unwrap_or(0);
+                } else if line.starts_with("Pages occupied by compressor:") {
+                    compressed = line
+                        .split(':')
+                        .nth(1)
+                        .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                        .unwrap_or(0);
                 }
             }
-            snap.ram_used_mb = (active + wired).saturating_mul(page_size) / (1024 * 1024);
+            snap.ram_used_mb =
+                (active + wired + compressed).saturating_mul(page_size) / (1024 * 1024);
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = prev_cpu;
+        static WIN_TOTAL_RAM_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        snap.ram_total_mb = *WIN_TOTAL_RAM_MB.get_or_init(detect_system_ram_mb);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = prev_cpu;
     }
 
-    // Try NVIDIA GPU usage first.
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=utilization.gpu,memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        && out.status.success()
-        && let Some((util, used, total)) =
-            parse_nvidia_usage_csv(&String::from_utf8_lossy(&out.stdout))
+    // Try NVIDIA GPU usage on platforms that support NVIDIA GPUs (skip macOS and cache
+    // `NotFound` so non-NVIDIA machines do not spawn a missing binary every 500 ms).
+    #[cfg(not(target_os = "macos"))]
     {
-        snap.gpu_util_pct = Some(util);
-        snap.vram_used_mb = Some(used);
-        snap.vram_total_mb = Some(total);
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static NVIDIA_SMI_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+        if !NVIDIA_SMI_UNAVAILABLE.load(Ordering::Relaxed) {
+            match Command::new("nvidia-smi")
+                .args([
+                    "--query-gpu=utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output()
+            {
+                Ok(out) => {
+                    if out.status.success()
+                        && let Some((util, used, total)) =
+                            parse_nvidia_usage_csv(&String::from_utf8_lossy(&out.stdout))
+                    {
+                        snap.gpu_util_pct = Some(util);
+                        snap.vram_used_mb = Some(used);
+                        snap.vram_total_mb = Some(total);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    NVIDIA_SMI_UNAVAILABLE.store(true, Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     snap

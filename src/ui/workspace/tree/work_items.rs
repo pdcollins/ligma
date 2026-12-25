@@ -2284,9 +2284,8 @@ pub(super) fn render_work_items_section(
                     }
 
                     let out_disp_name = handle.project.output_display_name_for_path(&out_rel);
-                    let out_exists = s.project_files.file_sizes.contains_key(&out_rel)
-                        || handle.root.join(&out_rel).is_file()
-                        || out_rec_id.is_some();
+                    let out_exists =
+                        s.project_files.file_sizes.contains_key(&out_rel) || out_rec_id.is_some();
                     let is_renaming_wi_out = out_exists
                         && matches!(
                             &s.active_rename,

@@ -337,14 +337,43 @@ fn check_git_package_update(
     let entry = mods.get("__git_pkgs__")?.get(pkg)?;
     let url = entry.get("url")?.as_str()?;
     let installed_sha = entry.get("commit")?.as_str()?;
-    let out = Command::new("git")
-        .args(["ls-remote", url, "HEAD"])
-        .output()
+    let mut child = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["ls-remote", "--", url, "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+    let mut stdout_pipe = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return None;
+            }
+        }
+    };
+    let stdout_bytes = reader_handle.join().unwrap_or_default();
+    if !status.success() {
         return None;
     }
-    let remote_sha = parse_git_ls_remote_head(&String::from_utf8_lossy(&out.stdout))?;
+    let remote_sha = parse_git_ls_remote_head(&String::from_utf8_lossy(&stdout_bytes))?;
     if !remote_sha.eq_ignore_ascii_case(installed_sha) {
         let short: String = remote_sha.chars().take(7).collect();
         Some(format!("git {short}"))
@@ -917,16 +946,35 @@ where
     });
 
     if let Some(out_pipe) = stdout {
-        for line in BufReader::new(out_pipe).lines().map_while(Result::ok) {
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+        let stdout_handle = std::thread::spawn(move || {
+            for line in BufReader::new(out_pipe).lines().map_while(Result::ok) {
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_handle.join();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err("Installation cancelled by user".to_owned());
             }
-            if !line.trim().is_empty() {
-                on_line(line);
+            match line_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(line) => {
+                    if !line.trim().is_empty() {
+                        on_line(line);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
+        let _ = stdout_handle.join();
     }
 
     let status = child

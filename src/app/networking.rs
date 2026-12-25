@@ -267,13 +267,18 @@ pub(crate) fn run_remote_server_monitor_loop<W>(
             let listen_win = cfg.beacon_listen_window;
             let msg_tx_b = msg_tx.clone();
             let sig_b = Arc::clone(&signal);
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("lan-auto-beacon".to_owned())
                 .spawn(move || {
                     let found = network::discover_lan_beacons(disc_port, listen_win);
                     let _ = msg_tx_b.send(MonitorMsg::Beacons(found));
                     notify_monitor_signal(&sig_b);
-                });
+                })
+                .is_err()
+            {
+                beacon_in_flight = false;
+                last_beacon_at = Some(now);
+            }
         }
 
         // 4. Spawn per-server probes for every due remembered server (parallel so sleeping hosts
@@ -296,7 +301,7 @@ pub(crate) fn run_remote_server_monitor_loop<W>(
                     let total_timeout = cfg.total_timeout;
                     let msg_tx_p = msg_tx.clone();
                     let sig_p = Arc::clone(&signal);
-                    let _ = std::thread::Builder::new()
+                    if std::thread::Builder::new()
                         .name("lan-auto-probe".to_owned())
                         .spawn(move || {
                             let res = network::fetch_server_info_with_timeout(
@@ -314,7 +319,16 @@ pub(crate) fn run_remote_server_monitor_loop<W>(
                                 result: res.map(Box::new),
                             });
                             notify_monitor_signal(&sig_p);
+                        })
+                        .is_err()
+                    {
+                        track.in_flight = false;
+                        track.next_probe_at = now + cfg.offline_other_interval;
+                        earliest_next = Some(match earliest_next {
+                            Some(cur) => cur.min(track.next_probe_at),
+                            None => track.next_probe_at,
                         });
+                    }
                 } else {
                     earliest_next = Some(match earliest_next {
                         Some(cur) => cur.min(track.next_probe_at),
