@@ -209,7 +209,8 @@ mods = [
     "huggingface_hub", "bitsandbytes", "ftfy",
     "spandrel", "spandrel_extra_arches",
     "soundfile", "scipy", "torchsde", "librosa", "av",
-    "mmaudio", "hunyuanvideo_foley", "tangoflux"
+    "mmaudio", "hunyuanvideo_foley", "tangoflux",
+    "mlx", "mflux", "mlx_audio", "mlx_video"
 ]
 out = {}
 for m in mods:
@@ -414,6 +415,14 @@ pub fn check_dependencies_with_updates(
     let (mmaudio_ok, mmaudio_det) = mod_status("mmaudio");
     let (hvf_ok, hvf_det) = mod_status("hunyuanvideo_foley");
     let (tangoflux_ok, tangoflux_det) = mod_status("tangoflux");
+    #[cfg(target_os = "macos")]
+    let (mlx_ok, mlx_det) = mod_status("mlx");
+    #[cfg(target_os = "macos")]
+    let (mflux_ok, mflux_det) = mod_status("mflux");
+    #[cfg(target_os = "macos")]
+    let (mlx_audio_ok, mlx_audio_det) = mod_status("mlx_audio");
+    #[cfg(target_os = "macos")]
+    let (mlx_video_ok, mlx_video_det) = mod_status("mlx_video");
     let audio_io_ok = sf_ok && scipy_ok && sde_ok && librosa_ok;
     let audio_io_det = if audio_io_ok {
         let mut parts = vec![
@@ -753,6 +762,88 @@ pub fn check_dependencies_with_updates(
             update_available: tangoflux_update,
         },
     ];
+
+    #[cfg(target_os = "macos")]
+    let mut items = items;
+    #[cfg(target_os = "macos")]
+    {
+        items.push(DependencyItem {
+            id: Cow::Borrowed("mlx"),
+            name: Cow::Borrowed("MLX (Apple Silicon Native)"),
+            required: false,
+            installed: mlx_ok,
+            detail: if mlx_ok || mlx_det.starts_with("error:") {
+                mlx_det
+            } else {
+                "optional (Apple Silicon native acceleration)".to_owned()
+            },
+            tooltip: Cow::Borrowed(
+                "Apple's native unified-memory Metal array framework powering mflux, mlx-audio, and mlx-video on Apple Silicon Macs.",
+            ),
+            update_available: if mlx_ok {
+                find_pypi_update(&["mlx"])
+            } else {
+                None
+            },
+        });
+        items.push(DependencyItem {
+            id: Cow::Borrowed("mflux"),
+            name: Cow::Borrowed("mflux (MLX Image & SeedVR2)"),
+            required: false,
+            installed: mflux_ok,
+            detail: if mflux_ok || mflux_det.starts_with("error:") {
+                mflux_det
+            } else {
+                "optional (installed via Install/Update on Apple Silicon)".to_owned()
+            },
+            tooltip: Cow::Borrowed(
+                "Native Apple Silicon MLX image & SeedVR2 upscaling engine for FLUX.2-klein, FLUX.1, Qwen-Image/Edit, Z-Image-Turbo, and SeedVR2 with 4/8-bit quantization.",
+            ),
+            update_available: if mflux_ok {
+                find_pypi_update(&["mflux"])
+            } else {
+                None
+            },
+        });
+        items.push(DependencyItem {
+            id: Cow::Borrowed("mlx_audio"),
+            name: Cow::Borrowed("mlx-audio (MLX TTS & Audio)"),
+            required: false,
+            installed: mlx_audio_ok,
+            detail: if mlx_audio_ok || mlx_audio_det.starts_with("error:") {
+                mlx_audio_det
+            } else {
+                "optional (installed via Install/Update on Apple Silicon)".to_owned()
+            },
+            tooltip: Cow::Borrowed(
+                "Native Apple Silicon MLX audio engine supporting Kokoro, Qwen3-TTS, Dia, Chatterbox, F5-TTS, Stable Audio, and MiniMax Music.",
+            ),
+            update_available: if mlx_audio_ok {
+                find_pypi_update(&["mlx-audio"])
+            } else {
+                None
+            },
+        });
+        items.push(DependencyItem {
+            id: Cow::Borrowed("mlx_video"),
+            name: Cow::Borrowed("mlx-video (MLX LTX-2 & Wan)"),
+            required: false,
+            installed: mlx_video_ok,
+            detail: if mlx_video_ok || mlx_video_det.starts_with("error:") {
+                mlx_video_det
+            } else {
+                "optional (installed via Install/Update on Apple Silicon)".to_owned()
+            },
+            tooltip: Cow::Borrowed(
+                "Native Apple Silicon MLX video & synchronized audio-video engine for LTX-2 and Wan 2.1/2.2.",
+            ),
+            update_available: if mlx_video_ok {
+                find_pypi_update(&["mlx-video-with-audio", "mlx-video"])
+            } else {
+                None
+            },
+        });
+    }
 
     #[cfg(target_os = "linux")]
     let mut items = items;
@@ -1311,10 +1402,43 @@ pub fn install_dependencies_blocking<F>(
         return;
     }
 
-    // Step 8: Optional macOS Homebrew install for system ffmpeg if missing + final verification.
-    emit_progress(8, "Verifying installed dependencies...", &mut on_event);
+    // Step 8: Optional Apple Silicon MLX packages + Homebrew ffmpeg + final verification.
     #[cfg(target_os = "macos")]
     {
+        if hw.backend == GpuBackend::Mps {
+            emit_progress(
+                8,
+                "Installing/updating optional Apple Silicon MLX stack (mlx, mflux, mlx-audio, mlx-video)...",
+                &mut on_event,
+            );
+            for (label, pkg) in [
+                ("MLX", "mlx"),
+                ("mflux", "mflux"),
+                ("mlx-audio", "mlx-audio"),
+                ("mlx-video", "mlx-video-with-audio"),
+            ] {
+                if cancel.load(Ordering::Relaxed) {
+                    let report = check_dependencies(&py);
+                    on_event(DepInstallEvent::Finished {
+                        report,
+                        ok: false,
+                        summary: "Installation cancelled by user.".to_owned(),
+                    });
+                    return;
+                }
+                if let Err(err) = run_streaming_step(
+                    &py,
+                    &["-m", "pip", "install", "--upgrade", pkg],
+                    cancel,
+                    &mut |line| on_event(DepInstallEvent::LogLine(line)),
+                ) {
+                    on_event(DepInstallEvent::LogLine(format!(
+                        "Warning: optional Apple Silicon {label} install failed ({err}); continuing..."
+                    )));
+                    optional_warnings.push(label);
+                }
+            }
+        }
         if command_version("ffmpeg", &["-version"]).is_none()
             && command_version("brew", &["--version"]).is_some()
         {
@@ -1323,6 +1447,8 @@ pub fn install_dependencies_blocking<F>(
             });
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    emit_progress(8, "Verifying installed dependencies...", &mut on_event);
 
     let report = check_dependencies(&py);
     let missing_count = report.missing_required().len();

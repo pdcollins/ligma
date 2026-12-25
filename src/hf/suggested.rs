@@ -1,7 +1,7 @@
 //! Hardware-aware catalog of open-weight, ungated Hugging Face models that require
 //! no Hugging Face login to download.
 
-use crate::hardware::HardwareTier;
+use crate::hardware::{GpuBackend, HardwareTier};
 use crate::hf::cache::ModelCategory;
 
 /// Selection state for the Suggested Models section in the Hugging Face drawer.
@@ -303,6 +303,247 @@ const WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
     },
 ];
 
+const APPLE_LOW_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
+    SuggestedModel {
+        repo_id: "mflux-community/FLUX.2-klein-4B-mlx-4bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "FLUX.2-klein 4B MLX (4-bit) · fast native Apple Silicon T2I & edit",
+        size_hint: "~3 GB",
+    },
+    SuggestedModel {
+        repo_id: "mflux-community/Z-Image-Turbo-mlx-4bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "Z-Image-Turbo 6B MLX (4-bit) · 8-step photoreal & text",
+        size_hint: "~4.5 GB",
+    },
+    SuggestedModel {
+        repo_id: "Qwen/Qwen3-4B-GGUF",
+        category: ModelCategory::LocalInference,
+        summary: "Qwen3 4B GGUF · fast Metal prompt expansion",
+        size_hint: "~2.5 GB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/Kokoro-82M-bf16",
+        category: ModelCategory::AudioGeneration,
+        summary: "Kokoro 82M MLX · ultra-fast native Apple Silicon TTS",
+        size_hint: "~330 MB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/stable-audio-3-small-sfx",
+        category: ModelCategory::AudioGeneration,
+        summary: "Stable Audio Small MLX · native Apple Silicon SFX & ambience",
+        size_hint: "~1.5 GB",
+    },
+];
+
+const APPLE_MID_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
+    SuggestedModel {
+        repo_id: "mflux-community/FLUX.2-klein-4B-mlx-8bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "FLUX.2-klein 4B MLX (8-bit) · crisp native 4-step T2I & edit",
+        size_hint: "~5 GB",
+    },
+    SuggestedModel {
+        repo_id: "mflux-community/FLUX.1-schnell-mlx-4bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "FLUX.1-schnell 12B MLX (4-bit) · fast native 4-step T2I",
+        size_hint: "~7 GB",
+    },
+    SuggestedModel {
+        repo_id: "mflux-community/Z-Image-Turbo-mlx-8bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "Z-Image-Turbo 6B MLX (8-bit) · 8-step photoreal & text",
+        size_hint: "~7 GB",
+    },
+    SuggestedModel {
+        repo_id: "Qwen/Qwen3-8B-GGUF",
+        category: ModelCategory::LocalInference,
+        summary: "Qwen3 8B GGUF · balanced Metal prompt expansion",
+        size_hint: "~5 GB",
+    },
+    SuggestedModel {
+        repo_id: "Qwen/Qwen2.5-VL-7B-Instruct-GGUF",
+        category: ModelCategory::LocalInference,
+        summary: "Qwen2.5-VL 7B GGUF · Vision I2T reference captions",
+        size_hint: "~6 GB",
+    },
+    SuggestedModel {
+        repo_id: "Lightricks/LTX-Video",
+        category: ModelCategory::VideoGeneration,
+        summary: "LTX-Video 2B · fast 8n+1 T2V/I2V video",
+        size_hint: "~5 GB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/Kokoro-82M-bf16",
+        category: ModelCategory::AudioGeneration,
+        summary: "Kokoro 82M MLX · fast native Apple Silicon speech",
+        size_hint: "~330 MB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit",
+        category: ModelCategory::AudioGeneration,
+        summary: "Qwen3-TTS MLX (8-bit) · expressive voices & cloning",
+        size_hint: "~1.2 GB",
+    },
+    SuggestedModel {
+        repo_id: "skbhadra/ClearRealityV1",
+        category: ModelCategory::PostProcessing,
+        summary: "SPAN ClearReality 4× · fast realistic video upscaler",
+        size_hint: "~10 MB",
+    },
+];
+
+const APPLE_HIGH_VRAM_SUGGESTIONS: &[SuggestedModel] = &[
+    SuggestedModel {
+        repo_id: "mflux-community/FLUX.2-klein-9B-mlx-8bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "FLUX.2-klein 9B MLX (8-bit) · flagship fast T2I & edit",
+        size_hint: "~11 GB",
+    },
+    SuggestedModel {
+        repo_id: "mflux-community/FLUX.1-schnell-mlx-8bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "FLUX.1-schnell 12B MLX (8-bit) · native 4-step open T2I",
+        size_hint: "~13 GB",
+    },
+    SuggestedModel {
+        repo_id: "mflux-community/Z-Image-Turbo-mlx-8bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "Z-Image-Turbo 6B MLX (8-bit) · 8-step photoreal & typography",
+        size_hint: "~7 GB",
+    },
+    SuggestedModel {
+        repo_id: "Qwen/Qwen3-14B-GGUF",
+        category: ModelCategory::LocalInference,
+        summary: "Qwen3 14B GGUF · rich Metal prompt expansion",
+        size_hint: "~9 GB",
+    },
+    SuggestedModel {
+        repo_id: "Qwen/Qwen2.5-VL-7B-Instruct-GGUF",
+        category: ModelCategory::LocalInference,
+        summary: "Qwen2.5-VL 7B GGUF · Vision I2T reference captions",
+        size_hint: "~6 GB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/LTX-2-dev-4bit",
+        category: ModelCategory::VideoGeneration,
+        summary: "LTX-2 MLX (4-bit) · synchronized video + stereo audio",
+        size_hint: "~12 GB",
+    },
+    SuggestedModel {
+        repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        category: ModelCategory::VideoGeneration,
+        summary: "Wan 2.2 TI2V 5B · 720p T2V/I2V video (MPS)",
+        size_hint: "~11 GB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/Kokoro-82M-bf16",
+        category: ModelCategory::AudioGeneration,
+        summary: "Kokoro 82M MLX · fast native Apple Silicon speech",
+        size_hint: "~330 MB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit",
+        category: ModelCategory::AudioGeneration,
+        summary: "Qwen3-TTS MLX (8-bit) · expressive voices & cloning",
+        size_hint: "~1.2 GB",
+    },
+    SuggestedModel {
+        repo_id: "Kim2091/UltraSharp",
+        category: ModelCategory::PostProcessing,
+        summary: "4x-UltraSharp · high-detail realistic video upscaler",
+        size_hint: "~67 MB",
+    },
+];
+
+const APPLE_WORKSTATION_SUGGESTIONS: &[SuggestedModel] = &[
+    SuggestedModel {
+        repo_id: "mflux-community/FLUX.2-klein-9B-mlx-8bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "FLUX.2-klein 9B MLX (8-bit) · ultra-fast native T2I & edit",
+        size_hint: "~11 GB",
+    },
+    SuggestedModel {
+        repo_id: "mflux-community/Qwen-Image-2512-mlx-8bit",
+        category: ModelCategory::ImageGeneration,
+        summary: "Qwen-Image 2512 MLX (8-bit) · 20B T2I & typography",
+        size_hint: "~22 GB",
+    },
+    SuggestedModel {
+        repo_id: "Qwen/Qwen-Image-2.1",
+        category: ModelCategory::ImageGeneration,
+        summary: "Qwen-Image 2.1 · unified T2I & multi-ref edit (BF16 / MLX)",
+        size_hint: "~24 GB",
+    },
+    SuggestedModel {
+        repo_id: "Qwen/Qwen3-32B-GGUF",
+        category: ModelCategory::LocalInference,
+        summary: "Qwen3 32B GGUF · flagship Metal prompt expansion",
+        size_hint: "~19 GB",
+    },
+    SuggestedModel {
+        repo_id: "Qwen/Qwen2.5-VL-7B-Instruct-GGUF",
+        category: ModelCategory::LocalInference,
+        summary: "Qwen2.5-VL 7B GGUF · Vision I2T reference captions",
+        size_hint: "~6 GB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/LTX-2-dev-bf16",
+        category: ModelCategory::VideoGeneration,
+        summary: "LTX-2 MLX (BF16) · native synchronized video + audio",
+        size_hint: "~32 GB",
+    },
+    SuggestedModel {
+        repo_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        category: ModelCategory::VideoGeneration,
+        summary: "Wan 2.2 TI2V 5B · 720p T2V/I2V video",
+        size_hint: "~11 GB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit",
+        category: ModelCategory::AudioGeneration,
+        summary: "Qwen3-TTS MLX (8-bit) · expressive speech & voice cloning",
+        size_hint: "~1.2 GB",
+    },
+    SuggestedModel {
+        repo_id: "mlx-community/stable-audio-3-small-sfx",
+        category: ModelCategory::AudioGeneration,
+        summary: "Stable Audio MLX · native SFX & ambience",
+        size_hint: "~1.5 GB",
+    },
+    SuggestedModel {
+        repo_id: "ByteDance-Seed/SeedVR2-3B",
+        category: ModelCategory::PostProcessing,
+        summary: "SeedVR2 3B · native MLX diffusion video upscaler (`mflux`)",
+        size_hint: "~6 GB",
+    },
+    SuggestedModel {
+        repo_id: "Kim2091/UltraSharp",
+        category: ModelCategory::PostProcessing,
+        summary: "4x-UltraSharp · high-detail realistic video upscaler",
+        size_hint: "~67 MB",
+    },
+];
+
+/// Returns curated, ungated (no HF login required) model suggestions for `tier` tailored to `backend`.
+/// On Apple Silicon (`GpuBackend::Mps`), prioritizes native MLX quantized image, video, audio, and
+/// SeedVR2 checkpoints alongside unified-memory-friendly picks.
+pub fn suggested_models_for_hardware(
+    tier: HardwareTier,
+    backend: GpuBackend,
+) -> &'static [SuggestedModel] {
+    if backend == GpuBackend::Mps {
+        return match tier {
+            HardwareTier::Unsupported => UNSUPPORTED_SUGGESTIONS,
+            HardwareTier::LowVram => APPLE_LOW_VRAM_SUGGESTIONS,
+            HardwareTier::MidVram => APPLE_MID_VRAM_SUGGESTIONS,
+            HardwareTier::HighVram => APPLE_HIGH_VRAM_SUGGESTIONS,
+            HardwareTier::Workstation => APPLE_WORKSTATION_SUGGESTIONS,
+        };
+    }
+    suggested_models_for_tier(tier)
+}
+
 /// Returns curated, ungated (no HF login required) model suggestions for `tier`.
 /// Every tier includes at least one Image Generation model and one Text (Local Inference) model.
 pub fn suggested_models_for_tier(tier: HardwareTier) -> &'static [SuggestedModel] {
@@ -342,33 +583,41 @@ mod tests {
             HardwareTier::Workstation,
         ];
 
-        for tier in all_tiers {
-            let models = suggested_models_for_tier(tier);
-            assert!(
-                models
-                    .iter()
-                    .any(|m| m.category == ModelCategory::ImageGeneration),
-                "tier {tier:?} must include at least 1 image model"
-            );
-            assert!(
-                models
-                    .iter()
-                    .any(|m| m.category == ModelCategory::LocalInference),
-                "tier {tier:?} must include at least 1 text model"
-            );
-            assert!(
-                models
-                    .iter()
-                    .any(|m| m.category == ModelCategory::AudioGeneration),
-                "tier {tier:?} must include at least 1 audio model"
-            );
-            for m in models {
-                assert_eq!(
-                    classify_model(m.repo_id, &[]),
-                    m.category,
-                    "cache classifier should agree with suggested category for `{}`",
-                    m.repo_id
+        for backend in [GpuBackend::Cuda, GpuBackend::Mps] {
+            for tier in all_tiers {
+                let models = suggested_models_for_hardware(tier, backend);
+                assert!(
+                    models
+                        .iter()
+                        .any(|m| m.category == ModelCategory::ImageGeneration),
+                    "tier {tier:?} ({backend:?}) must include at least 1 image model"
                 );
+                assert!(
+                    models
+                        .iter()
+                        .any(|m| m.category == ModelCategory::LocalInference),
+                    "tier {tier:?} ({backend:?}) must include at least 1 text model"
+                );
+                assert!(
+                    models
+                        .iter()
+                        .any(|m| m.category == ModelCategory::AudioGeneration),
+                    "tier {tier:?} ({backend:?}) must include at least 1 audio model"
+                );
+                for m in models {
+                    assert_eq!(
+                        classify_model(m.repo_id, &[]),
+                        m.category,
+                        "cache classifier should agree with suggested category for `{}`",
+                        m.repo_id
+                    );
+                    assert!(
+                        crate::models::detect_supported_repo_id(m.repo_id).is_some()
+                            || m.category == ModelCategory::LocalInference,
+                        "suggested model `{}` should be recognized as supported",
+                        m.repo_id
+                    );
+                }
             }
         }
     }

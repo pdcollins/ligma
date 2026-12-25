@@ -68,6 +68,7 @@ pub enum ModelAdapter {
     #[serde(rename = "tangoflux", alias = "tango_flux")]
     TangoFlux,
     Bark,
+    MlxAudio,
     VideoConcat,
     VideoPostProcess,
     LoraTrain,
@@ -163,6 +164,7 @@ impl ModelAdapter {
                     | ModelAdapter::HunyuanFoley
                     | ModelAdapter::TangoFlux
                     | ModelAdapter::Bark
+                    | ModelAdapter::MlxAudio
             ),
             WorkItemKind::ImageGenerate => matches!(
                 self,
@@ -206,6 +208,7 @@ impl ModelAdapter {
             ModelAdapter::HunyuanFoley => "hunyuan_foley",
             ModelAdapter::TangoFlux => "tangoflux",
             ModelAdapter::Bark => "bark",
+            ModelAdapter::MlxAudio => "mlx_audio",
             ModelAdapter::VideoConcat => "video_concat",
             ModelAdapter::VideoPostProcess => "video_post_process",
             ModelAdapter::LoraTrain => "lora_train",
@@ -238,6 +241,7 @@ impl ModelAdapter {
             ModelAdapter::HunyuanFoley => "HunyuanVideo-Foley",
             ModelAdapter::TangoFlux => "TangoFlux",
             ModelAdapter::Bark => "Suno Bark",
+            ModelAdapter::MlxAudio => "MLX Audio (Apple Silicon)",
             ModelAdapter::VideoConcat => "Video Concat (ffmpeg)",
             ModelAdapter::VideoPostProcess => "Video Post-Process",
             ModelAdapter::LoraTrain => "LoRA Trainer",
@@ -289,7 +293,8 @@ impl ModelAdapter {
             | ModelAdapter::MmAudio
             | ModelAdapter::HunyuanFoley
             | ModelAdapter::TangoFlux
-            | ModelAdapter::Bark => vec![ModelCategory::AudioGeneration],
+            | ModelAdapter::Bark
+            | ModelAdapter::MlxAudio => vec![ModelCategory::AudioGeneration],
             ModelAdapter::Mock => vec![
                 ModelCategory::ImageGeneration,
                 ModelCategory::VideoGeneration,
@@ -551,6 +556,16 @@ impl ModelAdapter {
                 uses_voice_preset: true,
                 ..ModelCapabilities::base()
             },
+            ModelAdapter::MlxAudio => {
+                let is_music = lower.contains("music");
+                ModelCapabilities {
+                    uses_prompt: true,
+                    is_audio_model: true,
+                    uses_audio_temperature: true,
+                    uses_voice_preset: !is_music,
+                    ..ModelCapabilities::base()
+                }
+            }
             ModelAdapter::VideoConcat => ModelCapabilities::base(),
             ModelAdapter::VideoPostProcess => ModelCapabilities {
                 uses_post_process: true,
@@ -916,6 +931,10 @@ impl VideoAudioConfig {
                     self.tuning.guidance_scale = None;
                     self.tuning.temperature = Some(0.7);
                 }
+                ModelAdapter::MlxAudio => {
+                    self.tuning.guidance_scale = None;
+                    self.tuning.temperature = Some(0.7);
+                }
                 ModelAdapter::Mock => {
                     self.tuning.guidance_scale = None;
                 }
@@ -1266,7 +1285,7 @@ impl WorkItem {
                     | ModelAdapter::HunyuanFoley => {
                         self.tuning.guidance_scale = Some(4.5);
                     }
-                    ModelAdapter::Bark => {
+                    ModelAdapter::Bark | ModelAdapter::MlxAudio => {
                         self.tuning.temperature = Some(0.7);
                     }
                     _ => {}

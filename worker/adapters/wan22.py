@@ -13,6 +13,7 @@ from ..common import (
     CancelledError,
     apply_vae_memory_opts,
     configure_torch_runtime,
+    enable_mps_staged_offload,
     export_to_video_atomic,
     inputs_by_role,
     is_cuda_device,
@@ -25,6 +26,12 @@ from ..common import (
     resolve_prompt_text,
     switch_pipeline_class,
     to_uint8_pil,
+)
+from ..mlx_runtime import (
+    MlxPipelineHandle,
+    load_mlx_video_pipeline,
+    run_mlx_video,
+    should_use_mlx,
 )
 
 _HIGH_EXPERT_RE = re.compile(r"(?:^|[/\\._-])(high[\s_-]*noise|high)(?:[/\\._-]|$)")
@@ -269,6 +276,8 @@ def resolve_wan_gguf_sources(
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
+    if should_use_mlx(model_id, system):
+        return load_mlx_video_pipeline("wan22", model_id, system, tuning)
     try:
         import ftfy as _ftfy  # noqa: F401
     except ImportError as exc:
@@ -391,8 +400,15 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             if getattr(pipe, "image_encoder", None) is not None:
                 apply_group_offloading(pipe.image_encoder, **offload_kwargs)
         pipe.vae.to(device)
-    elif is_cuda_device(device) and offload_mode == "model_cpu":
+    elif is_cuda_device(device) and offload_mode in ("model_cpu", "staged_unload"):
         pipe.enable_model_cpu_offload()
+    elif device.lower() == "mps" and offload_mode == "staged_unload":
+        enable_mps_staged_offload(pipe, torch)
+        if hasattr(pipe, "enable_attention_slicing"):
+            try:
+                pipe.enable_attention_slicing("auto")
+            except Exception:
+                pass
     else:
         pipe.to(device)
 
@@ -409,6 +425,8 @@ def run_item(
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None],
 ) -> Path:
+    if isinstance(pipe, MlxPipelineHandle):
+        return run_mlx_video(pipe, project_root, item, resolved_inputs, system, is_cancelled, on_progress)
     import torch
     from diffusers import WanImageToVideoPipeline, WanPipeline
 

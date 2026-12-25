@@ -74,6 +74,25 @@ class DiffusionVideoUpscaler:
         self.num_steps = max(1, min(8, int(num_steps)))
         self.detail_blend = max(0.0, min(1.0, float(detail_blend)))
         self.pipe: Any = None
+        self._mlx_upscaler: Any = None
+
+        # On Apple Silicon macOS, prefer native MLX SeedVR2 via `mflux` when available so
+        # SeedVR2 works out-of-the-box without requiring a non-standard Diffusers conversion.
+        import sys
+
+        if self.engine == "seed_vr2" and sys.platform == "darwin":
+            try:
+                from ..mlx_runtime import MlxSeedVr2Upscaler
+
+                self._mlx_upscaler = MlxSeedVr2Upscaler(
+                    system,
+                    custom_repo=self.repo_id,
+                    detail_blend=self.detail_blend,
+                    on_status=on_status,
+                )
+                return
+            except ImportError:
+                pass
 
         if on_status:
             on_status(f"Loading {self.engine} Diffusion VSR ({self.repo_id})...")
@@ -226,6 +245,14 @@ class DiffusionVideoUpscaler:
         is_cancelled: Callable[[], bool],
         on_progress: Callable[[int, int, str], None],
     ) -> list[np.ndarray]:
+        if self._mlx_upscaler is not None:
+            return self._mlx_upscaler.process_video_frames(
+                frames_rgb,
+                target_w,
+                target_h,
+                is_cancelled=is_cancelled,
+                on_progress=on_progress,
+            )
         import numpy as np
 
         windows = plan_temporal_chunks(len(frames_rgb), self.chunk_frames, overlap=4)
@@ -255,5 +282,8 @@ class DiffusionVideoUpscaler:
         return out
 
     def unload(self) -> None:
+        if self._mlx_upscaler is not None:
+            self._mlx_upscaler.unload()
+            self._mlx_upscaler = None
         self.pipe = None
         cleanup_gpu()

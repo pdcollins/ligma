@@ -146,10 +146,26 @@ def configure_torch_runtime(torch_mod: Any, system: dict[str, Any], device: str)
                 )
             except Exception as exc:  # pragma: no cover
                 sys.stderr.write(f"[ligma-worker] memory fraction note: {exc}\n")
+    elif device.lower() == "mps" and hasattr(torch_mod, "mps"):
+        frac = system.get("cuda_memory_fraction")
+        if (
+            isinstance(frac, (int, float))
+            and 0.1 <= float(frac) <= 1.0
+            and hasattr(torch_mod.mps, "set_per_process_memory_fraction")
+        ):
+            try:
+                torch_mod.mps.set_per_process_memory_fraction(float(frac))
+            except Exception as exc:  # pragma: no cover
+                sys.stderr.write(f"[ligma-worker] MPS memory fraction note: {exc}\n")
 
 
 def pick_device(torch_mod: Any, system: dict[str, Any]) -> str:
     requested = str(system.get("device", "auto")).lower()
+    if requested == "mlx":
+        # Fallback for PyTorch-only adapters when the project selects DeviceMode::Mlx on Apple Silicon.
+        if hasattr(torch_mod.backends, "mps") and torch_mod.backends.mps.is_available():
+            return "mps"
+        return "cpu"
     if requested != "auto":
         return requested
     if torch_mod.cuda.is_available():
@@ -180,14 +196,93 @@ def apply_vae_memory_opts(pipe: Any, system: dict[str, Any]) -> None:
         vae.enable_slicing()
 
 
+_MPS_STAGE_COMPONENT_NAMES = (
+    "text_encoder",
+    "text_encoder_2",
+    "text_encoder_3",
+    "image_encoder",
+    "transformer",
+    "transformer_2",
+    "unet",
+    "vae",
+    "vocoder",
+)
+
+
+def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
+    """Unified-memory component staging for Apple Silicon MPS (`OffloadMode::StagedUnload`).
+
+    Keeps inactive heavy components in pageable CPU memory (0 Metal wired bytes) and stages
+    only the active component onto `mps` via lightweight forward pre-hooks, calling
+    `torch.mps.empty_cache()` whenever swapping stages (e.g. Text Encoder -> DiT -> VAE, or
+    Wan 2.2 High-Noise -> Low-Noise MoE expert).
+    """
+    components: list[tuple[str, Any]] = []
+    for name in _MPS_STAGE_COMPONENT_NAMES:
+        comp = getattr(pipe, name, None)
+        if comp is not None and hasattr(comp, "to") and hasattr(comp, "register_forward_pre_hook"):
+            components.append((name, comp))
+    if not components:
+        if hasattr(pipe, "to"):
+            pipe.to("mps")
+        return []
+
+    state: dict[str, Any] = {"active_name": None, "active_mod": None}
+    handles: list[Any] = []
+    staged_names: list[str] = []
+
+    for name, comp in components:
+        try:
+            comp.to("cpu")
+        except Exception:
+            continue
+        staged_names.append(name)
+
+        def _make_pre_hook(comp_name: str, comp_mod: Any) -> Callable[..., None]:
+            def _pre_hook(_mod: Any, _args: Any) -> None:
+                prev_name = state["active_name"]
+                prev_mod = state["active_mod"]
+                if prev_name == comp_name:
+                    return
+                if prev_mod is not None:
+                    try:
+                        prev_mod.to("cpu")
+                    except Exception:
+                        pass
+                    if hasattr(torch_mod, "mps") and hasattr(torch_mod.mps, "empty_cache"):
+                        try:
+                            torch_mod.mps.empty_cache()
+                        except Exception:
+                            pass
+                comp_mod.to("mps")
+                state["active_name"] = comp_name
+                state["active_mod"] = comp_mod
+
+            return _pre_hook
+
+        handles.append(comp.register_forward_pre_hook(_make_pre_hook(name, comp)))
+
+    setattr(pipe, "_ligma_mps_stage_handles", handles)
+    setattr(pipe, "_ligma_mps_stage_state", state)
+    return staged_names
+
+
 def apply_offload(pipe: Any, torch_mod: Any, system: dict[str, Any], device: str) -> None:
     mode = str(system.get("offload_mode", "sequential_cpu")).lower()
     if not is_cuda_device(device):
+        if device.lower() == "mps" and mode == "staged_unload":
+            enable_mps_staged_offload(pipe, torch_mod)
+            if hasattr(pipe, "enable_attention_slicing"):
+                try:
+                    pipe.enable_attention_slicing("auto")
+                except Exception:
+                    pass
+            return
         pipe.to(device)
         return
     if mode == "none":
         pipe.to(device)
-    elif mode == "model_cpu":
+    elif mode in ("model_cpu", "staged_unload"):
         pipe.enable_model_cpu_offload()
     elif mode == "group_leaf":
         offload_kwargs = dict(
@@ -241,6 +336,17 @@ def release_pipeline_hooks(pipe: Any) -> None:
             pipe.unload()
         except Exception:
             pass
+    mps_handles = getattr(pipe, "_ligma_mps_stage_handles", None)
+    if isinstance(mps_handles, list):
+        for h in mps_handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        mps_handles.clear()
+    mps_state = getattr(pipe, "_ligma_mps_stage_state", None)
+    if isinstance(mps_state, dict):
+        mps_state.clear()
     if hasattr(pipe, "remove_all_hooks") and callable(pipe.remove_all_hooks):
         try:
             pipe.remove_all_hooks()
@@ -292,6 +398,16 @@ def cleanup_gpu() -> None:
             torch.mps.empty_cache()
     except ImportError:
         pass
+    mx = sys.modules.get("mlx.core")
+    if mx is not None:
+        clear_fn = getattr(mx, "clear_cache", None) or getattr(
+            getattr(mx, "metal", None), "clear_cache", None
+        )
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except Exception:
+                pass
     _trim_process_heap()
 
 

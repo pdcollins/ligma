@@ -44,6 +44,7 @@ pub enum DeviceMode {
     Auto,
     Cuda,
     Mps,
+    Mlx,
     Cpu,
 }
 
@@ -53,6 +54,7 @@ impl DeviceMode {
             DeviceMode::Auto => "Auto",
             DeviceMode::Cuda => "CUDA",
             DeviceMode::Mps => "MPS (Apple Silicon)",
+            DeviceMode::Mlx => "MLX (Apple Silicon)",
             DeviceMode::Cpu => "CPU",
         }
     }
@@ -85,6 +87,7 @@ pub enum OffloadMode {
     #[default]
     SequentialCpu,
     GroupLeaf,
+    StagedUnload,
 }
 
 impl OffloadMode {
@@ -94,6 +97,7 @@ impl OffloadMode {
             OffloadMode::ModelCpu => "Model CPU Offload",
             OffloadMode::SequentialCpu => "Sequential CPU Offload",
             OffloadMode::GroupLeaf => "Group Leaf Offload",
+            OffloadMode::StagedUnload => "Staged Unload (Unified Memory)",
         }
     }
 }
@@ -105,6 +109,8 @@ pub enum QuantizationMode {
     None,
     BnbNf4,
     Gguf,
+    Mlx4Bit,
+    Mlx8Bit,
 }
 
 impl QuantizationMode {
@@ -113,6 +119,8 @@ impl QuantizationMode {
             QuantizationMode::None => "None",
             QuantizationMode::BnbNf4 => "4-bit NF4 (bitsandbytes)",
             QuantizationMode::Gguf => "GGUF",
+            QuantizationMode::Mlx4Bit => "4-bit MLX (Apple Silicon)",
+            QuantizationMode::Mlx8Bit => "8-bit MLX (Apple Silicon)",
         }
     }
 }
@@ -232,6 +240,10 @@ pub struct SystemConfig {
     pub vae_slicing: bool,
     pub reuse_pipeline_across_items: bool,
     pub precompute_and_unload_text_encoder: bool,
+    #[serde(default)]
+    pub mlx_cache_limit_gb: Option<f32>,
+    #[serde(default)]
+    pub mlx_wired_limit_gb: Option<f32>,
     pub skip_existing_outputs: bool,
     pub max_reference_dim: u32,
     pub local_llm: LocalLlmConfig,
@@ -262,6 +274,8 @@ impl Default for SystemConfig {
             vae_slicing: true,
             reuse_pipeline_across_items: true,
             precompute_and_unload_text_encoder: true,
+            mlx_cache_limit_gb: None,
+            mlx_wired_limit_gb: None,
             skip_existing_outputs: false,
             max_reference_dim: 768,
             local_llm: LocalLlmConfig::default(),

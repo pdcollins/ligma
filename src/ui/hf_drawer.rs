@@ -674,7 +674,10 @@ fn hf_suggested_section(s: &State, t: Theme, accent: Color) -> El {
             .wrap(),
     );
 
-    let models = suggested::suggested_models_for_tier(active_tier);
+    let active_backend = detected_hw
+        .map(|h| h.backend)
+        .unwrap_or(crate::hardware::GpuBackend::Cuda);
+    let models = suggested::suggested_models_for_hardware(active_tier, active_backend);
     let mut list = col().key("hf-suggested-list").w_full().gap(6.0);
 
     for (idx, item) in models.iter().enumerate() {

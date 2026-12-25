@@ -30,6 +30,13 @@ from ..common import (
     to_uint8_pil,
     trim_audio_leading_frame,
 )
+from ..mlx_runtime import (
+    MlxPipelineHandle,
+    load_mlx_video_pipeline,
+    run_mlx_ltx2_audio,
+    run_mlx_video,
+    should_use_mlx,
+)
 
 
 def _is_ltx2(model_id: str) -> bool:
@@ -38,6 +45,8 @@ def _is_ltx2(model_id: str) -> bool:
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
+    if _is_ltx2(model_id) and should_use_mlx(model_id, system):
+        return load_mlx_video_pipeline("ltx_video", model_id, system, tuning)
     import torch
     from diffusers import DiffusionPipeline
 
@@ -75,6 +84,8 @@ def run_item(
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None],
 ) -> Path:
+    if isinstance(pipe, MlxPipelineHandle):
+        return run_mlx_video(pipe, project_root, item, resolved_inputs, system, is_cancelled, on_progress)
     import torch
     from diffusers.utils import export_to_video
     from PIL import Image
@@ -252,6 +263,20 @@ def run_audio(
     out_wav_path: Path,
 ) -> Path:
     """Synthesizes a 24 kHz stereo soundtrack using LTX-2.x conditioned on the rendered video's first frame."""
+    if isinstance(pipe, MlxPipelineHandle):
+        return run_mlx_ltx2_audio(
+            pipe,
+            project_root,
+            item,
+            audio_cfg,
+            video_path,
+            video_meta,
+            audio_resolved_inputs,
+            system,
+            is_cancelled,
+            on_progress,
+            out_wav_path,
+        )
     import numpy as np
     import torch
 

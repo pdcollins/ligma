@@ -7,6 +7,47 @@
 use crate::hf::cache::{self, CachedFileEntry, LoraMetadata, ModelCategory};
 use crate::project::{ModelAdapter, WorkItemKind};
 
+/// Returns true if `repo_id` identifies a native Apple Silicon MLX repository
+/// (e.g. `mlx-community/*`, `mflux-community/*`, `argmaxinc/mlx-*`, or `*-mlx-*`).
+pub fn is_mlx_repo_id(repo_id: &str) -> bool {
+    let lower = repo_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.starts_with("mlx-community/")
+        || lower.starts_with("mflux-community/")
+        || lower.starts_with("argmaxinc/mlx-")
+        || lower.contains("/mlx-")
+        || lower.contains("/mlx_")
+        || lower.contains("-mlx-")
+        || lower.contains("_mlx_")
+        || lower.ends_with("-mlx")
+        || lower.ends_with("_mlx")
+}
+
+/// Returns true if `lower` identifies a native `mlx-audio` speech, TTS, voice-cloning,
+/// or music model repository (Kokoro, Qwen3-TTS, Dia, Chatterbox, F5-TTS, VoxCPM, MiniMax Music).
+pub fn is_mlx_audio_repo(lower: &str) -> bool {
+    lower.contains("kokoro")
+        || lower.contains("qwen3-tts")
+        || lower.contains("qwen3_tts")
+        || lower.contains("qwen-tts")
+        || lower.contains("f5-tts")
+        || lower.contains("f5_tts")
+        || lower.contains("chatterbox")
+        || lower.contains("indextts")
+        || lower.contains("index-tts")
+        || lower.contains("dia-1.6b")
+        || lower.contains("dia_1.6b")
+        || lower.contains("vibevoice")
+        || lower.contains("voxcpm")
+        || lower.contains("moss-tts")
+        || lower.contains("orpheus-tts")
+        || lower.contains("csm-1b")
+        || lower.contains("minimax-music")
+        || lower.contains("minimax_music")
+}
+
 /// Returns true if `lower` identifies a `MiniMax-H3` omni-modal video + audio repo.
 pub fn is_minimax_h3_repo(lower: &str) -> bool {
     lower.contains("minimax-h3")
@@ -132,6 +173,9 @@ pub fn adapter_from_pipeline_class(class_name: &str) -> Option<(ModelCategory, M
         | "musicgen"
         | "musicgen_melody" => Some((ModelCategory::AudioGeneration, ModelAdapter::MusicGen)),
         "barkmodel" | "bark" => Some((ModelCategory::AudioGeneration, ModelAdapter::Bark)),
+        "kokoro" | "qwen3_tts" | "chatterbox" | "f5_tts" | "dia" | "voxcpm" | "mlx_audio" => {
+            Some((ModelCategory::AudioGeneration, ModelAdapter::MlxAudio))
+        }
         _ => None,
     }
 }
@@ -174,6 +218,9 @@ pub fn detect_supported_repo_id(repo_id: &str) -> Option<(ModelCategory, ModelAd
     }
     if lower.contains("suno/bark") || lower.contains("/bark-") || lower.ends_with("/bark") {
         return Some((ModelCategory::AudioGeneration, ModelAdapter::Bark));
+    }
+    if is_mlx_audio_repo(&lower) {
+        return Some((ModelCategory::AudioGeneration, ModelAdapter::MlxAudio));
     }
 
     // Video
@@ -489,6 +536,10 @@ pub fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
         format!(
             "Suno Bark{size}: Ungated expressive speech, narration & vocal cues via transformers with speaker presets."
         )
+    } else if is_mlx_audio_repo(&lower) {
+        format!(
+            "MLX Audio{size}: Apple Silicon native speech/TTS, voice cloning, or music via `mlx-audio` (Kokoro, Qwen3-TTS, Dia, Chatterbox, F5-TTS, MiniMax Music)."
+        )
     } else {
         format!(
             "Model `{repo_id}`{size}. ligma automatically selects the matching Python diffusion pipeline."
@@ -525,6 +576,7 @@ pub fn adapter_supports_lora(adapter: ModelAdapter, model_id: &str) -> bool {
         | ModelAdapter::HunyuanFoley
         | ModelAdapter::TangoFlux
         | ModelAdapter::Bark
+        | ModelAdapter::MlxAudio
         | ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
         | ModelAdapter::LoraTrain

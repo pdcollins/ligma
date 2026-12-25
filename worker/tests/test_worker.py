@@ -154,6 +154,7 @@ class WorkerProtocolTests(unittest.TestCase):
             "hunyuan_foley",
             "tangoflux",
             "bark",
+            "mlx_audio",
             "video_concat",
             "video_post_process",
             "lora_train",
@@ -1346,6 +1347,183 @@ class WorkerProtocolTests(unittest.TestCase):
                 pre_4bit=True,
             )
         self.assertIn("bitsandbytes", str(ctx.exception))
+
+    def test_mlx_runtime_routing_memory_clamping_and_mps_staged_offload(self) -> None:
+        import types
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.adapters import get_adapter
+        from worker.common import enable_mps_staged_offload, release_pipeline_hooks
+        from worker.mlx_runtime import (
+            MlxPipelineHandle,
+            configure_mlx_memory,
+            is_mlx_low_ram,
+            is_mlx_repo_id,
+            resolve_mlx_quant_bits,
+            should_use_mlx,
+        )
+
+        # 1. Adapter registry exposes `mlx_audio`
+        mlx_audio_mod = get_adapter("mlx_audio")
+        self.assertTrue(callable(getattr(mlx_audio_mod, "load_pipeline", None)))
+        self.assertTrue(callable(getattr(mlx_audio_mod, "run_item", None)))
+        self.assertTrue(callable(getattr(mlx_audio_mod, "run_audio", None)))
+
+        # 2. MLX repo detection & pre-quant bit-width resolution
+        self.assertTrue(is_mlx_repo_id("mflux-community/FLUX.2-klein-9B-mlx-8bit"))
+        self.assertTrue(is_mlx_repo_id("mlx-community/LTX-2-dev-bf16"))
+        self.assertTrue(is_mlx_repo_id("argmaxinc/mlx-FLUX.1-schnell"))
+        self.assertFalse(is_mlx_repo_id("black-forest-labs/FLUX.2-klein-9b-kv"))
+        self.assertIsNone(
+            resolve_mlx_quant_bits("mflux-community/FLUX.2-klein-9B-mlx-8bit", {"quantization": "mlx_4bit"})
+        )
+        self.assertEqual(
+            resolve_mlx_quant_bits("black-forest-labs/FLUX.2-klein-9b-kv", {"quantization": "mlx_4bit"}),
+            4,
+        )
+        self.assertEqual(
+            resolve_mlx_quant_bits("black-forest-labs/FLUX.2-klein-9b-kv", {"quantization": "mlx_8bit"}),
+            8,
+        )
+        self.assertTrue(is_mlx_low_ram({"offload_mode": "staged_unload"}))
+        self.assertFalse(is_mlx_low_ram({"offload_mode": "none"}))
+
+        if sys.platform == "darwin":
+            self.assertTrue(should_use_mlx("mflux-community/FLUX.1-schnell-mlx-4bit", {"device": "auto"}))
+            self.assertTrue(should_use_mlx("black-forest-labs/FLUX.1-schnell", {"device": "mlx"}))
+            self.assertTrue(
+                should_use_mlx("black-forest-labs/FLUX.1-schnell", {"device": "auto", "quantization": "mlx_4bit"})
+            )
+            self.assertFalse(should_use_mlx("black-forest-labs/FLUX.1-schnell", {"device": "mps"}))
+
+        # 3. `configure_mlx_memory` clamps wired limit safely to Metal max_recommended_working_set_size
+        recorded: dict[str, int] = {}
+        fake_mx = types.ModuleType("mlx.core")
+        fake_metal = types.SimpleNamespace(
+            device_info=lambda: {"max_recommended_working_set_size": 16 * 1024**3}
+        )
+        fake_mx.metal = fake_metal
+        fake_mx.set_cache_limit = lambda b: recorded.__setitem__("cache", b)
+        fake_mx.set_wired_limit = lambda b: recorded.__setitem__("wired", b)
+        fake_mx.clear_cache = lambda: recorded.__setitem__("cleared", 1)
+        prev_mlx = sys.modules.get("mlx")
+        prev_mx = sys.modules.get("mlx.core")
+        fake_pkg = types.ModuleType("mlx")
+        fake_pkg.core = fake_mx
+        sys.modules["mlx"] = fake_pkg
+        sys.modules["mlx.core"] = fake_mx
+        try:
+            applied = configure_mlx_memory({"mlx_cache_limit_gb": 4.0, "mlx_wired_limit_gb": 64.0})
+            self.assertEqual(applied["cache_limit_bytes"], 4 * 1024**3)
+            self.assertEqual(applied["wired_limit_bytes"], 16 * 1024**3)
+            self.assertEqual(recorded["wired"], 16 * 1024**3)
+        finally:
+            if prev_mlx is None:
+                sys.modules.pop("mlx", None)
+            else:
+                sys.modules["mlx"] = prev_mlx
+            if prev_mx is None:
+                sys.modules.pop("mlx.core", None)
+            else:
+                sys.modules["mlx.core"] = prev_mx
+
+        # 4. `enable_mps_staged_offload` swaps components one-at-a-time and empties MPS cache
+        events: list[str] = []
+
+        class FakeHandle:
+            def __init__(self, hooks_list: list, fn: Any) -> None:
+                self._hooks = hooks_list
+                self._fn = fn
+                self.removed = False
+
+            def remove(self) -> None:
+                self.removed = True
+                if self._fn in self._hooks:
+                    self._hooks.remove(self._fn)
+
+        class FakeComp:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.device = "mps"
+                self._hooks: list = []
+
+            def to(self, dev: str) -> Any:
+                self.device = dev
+                events.append(f"{self.name}->{dev}")
+                return self
+
+            def register_forward_pre_hook(self, fn: Any) -> FakeHandle:
+                self._hooks.append(fn)
+                return FakeHandle(self._hooks, fn)
+
+            def __call__(self) -> None:
+                for fn in list(self._hooks):
+                    fn(self, ())
+
+        class FakeMpsPipe:
+            def __init__(self) -> None:
+                self.text_encoder = FakeComp("te")
+                self.transformer = FakeComp("dit")
+                self.vae = FakeComp("vae")
+
+        fake_torch = types.SimpleNamespace(
+            mps=types.SimpleNamespace(empty_cache=lambda: events.append("mps.empty_cache"))
+        )
+        pipe = FakeMpsPipe()
+        staged = enable_mps_staged_offload(pipe, fake_torch)
+        self.assertEqual(staged, ["text_encoder", "transformer", "vae"])
+        self.assertEqual(pipe.text_encoder.device, "cpu")
+        self.assertEqual(pipe.transformer.device, "cpu")
+        pipe.text_encoder()
+        self.assertEqual(pipe.text_encoder.device, "mps")
+        pipe.transformer()
+        self.assertEqual(pipe.text_encoder.device, "cpu")
+        self.assertEqual(pipe.transformer.device, "mps")
+        self.assertIn("mps.empty_cache", events)
+        pipe.vae()
+        self.assertEqual(pipe.transformer.device, "cpu")
+        self.assertEqual(pipe.vae.device, "mps")
+        release_pipeline_hooks(pipe)
+        self.assertEqual(pipe._ligma_mps_stage_handles, [])
+
+        # 5. `mlx_audio.run_audio` synthesizes WAV cleanly from a fake MLX model
+        class FakeAudioResult:
+            def __init__(self) -> None:
+                self.audio = [0.0, 0.1, -0.1, 0.0] * 100
+                self.sample_rate = 24000
+
+        class FakeMlxAudioModel:
+            sample_rate = 24000
+
+            def generate(self, text: str, voice: str | None = None, temperature: float = 0.7):
+                yield FakeAudioResult()
+
+        with tempfile.TemporaryDirectory() as td:
+            out_wav = Path(td) / "kokoro.wav"
+            handle = MlxPipelineHandle(
+                backend="mlx_audio",
+                family="mlx_audio",
+                model_id="mlx-community/Kokoro-82M-bf16",
+                model=FakeMlxAudioModel(),
+                system={},
+                tuning={},
+            )
+            saved = mlx_audio_mod.run_audio(
+                pipe=handle,
+                project_root=Path(td),
+                item={"prompt": "Hello Apple Silicon"},
+                audio_cfg={"prompt": "Hello Apple Silicon", "tuning": {"voice_preset": "af_heart"}},
+                video_path=None,
+                video_meta={"duration_s": 2.0},
+                audio_resolved_inputs=[],
+                system={},
+                is_cancelled=lambda: False,
+                on_progress=lambda *_a: None,
+                out_wav_path=out_wav,
+            )
+            self.assertTrue(saved.is_file())
+            self.assertGreater(saved.stat().st_size, 44)
 
 
 if __name__ == "__main__":

@@ -73,6 +73,8 @@ class PipelineManager:
             "group_offload_non_blocking": system.get("group_offload_non_blocking"),
             "group_offload_use_stream": system.get("group_offload_use_stream"),
             "bnb_skip_modules": system.get("bnb_skip_modules"),
+            "mlx_cache_limit_gb": system.get("mlx_cache_limit_gb"),
+            "mlx_wired_limit_gb": system.get("mlx_wired_limit_gb"),
             "gguf_file": tuning.get("gguf_file"),
             "lora_weights": tuning.get("lora_weights"),
             "loras": norm_loras,

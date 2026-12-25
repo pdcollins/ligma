@@ -525,14 +525,19 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
             .voice_preset
             .clone()
             .unwrap_or_else(|| "Auto (Model Default)".to_owned());
-        let vp_opts: Vec<(String, String, String)> = workspace::bark_voice_presets()
+        let presets = if adapter == crate::project::ModelAdapter::MlxAudio {
+            workspace::mlx_audio_voice_presets(&audio.model_id)
+        } else {
+            workspace::bark_voice_presets()
+        };
+        let vp_opts: Vec<(String, String, String)> = presets
             .iter()
             .map(|(v, lbl, tip_s)| ((*v).to_owned(), (*lbl).to_owned(), (*tip_s).to_owned()))
             .collect();
         form = form.child(simple_dropdown(
             "wi-audio-voice",
             "Voice Preset",
-            "Speaker timbre preset for Suno Bark narration/speech synthesis",
+            "Speaker timbre preset for speech synthesis (Bark or MLX Audio Kokoro / Qwen3-TTS)",
             cur_vp,
             vp_opts,
             s.open_dropdown.as_deref() == Some("wi-audio-voice"),

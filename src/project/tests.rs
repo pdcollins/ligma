@@ -595,8 +595,10 @@ fn infer_for_model_routes_all_supported_families_cleanly() {
         ModelAdapter::HunyuanFoley,
         ModelAdapter::TangoFlux,
         ModelAdapter::Bark,
+        ModelAdapter::MlxAudio,
         ModelAdapter::VideoConcat,
         ModelAdapter::VideoPostProcess,
+        ModelAdapter::LoraTrain,
         ModelAdapter::Mock,
     ];
     for adapter in all_adapters {

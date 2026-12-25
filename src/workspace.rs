@@ -1121,7 +1121,8 @@ pub fn dimensions_for_preset(
         | ModelAdapter::MmAudio
         | ModelAdapter::HunyuanFoley
         | ModelAdapter::TangoFlux
-        | ModelAdapter::Bark => match (aspect, size) {
+        | ModelAdapter::Bark
+        | ModelAdapter::MlxAudio => match (aspect, size) {
             (Landscape16x9, Small) => (768, 432),
             (Landscape16x9, Medium) => (1024, 576),
             (Landscape16x9, Large) => (1280, 720),
@@ -1177,6 +1178,7 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
             (1.0, 10.0, 4.5)
         }
         ModelAdapter::Bark
+        | ModelAdapter::MlxAudio
         | ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
         | ModelAdapter::LoraTrain
@@ -1226,6 +1228,7 @@ pub fn steps_range_for_model(adapter: ModelAdapter, model_id: &str) -> (u32, u32
         ModelAdapter::Mock => (1, 50, 4),
         ModelAdapter::MusicGen
         | ModelAdapter::Bark
+        | ModelAdapter::MlxAudio
         | ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
         | ModelAdapter::LoraTrain => (1, 50, 8),
@@ -1255,7 +1258,7 @@ pub fn is_default_opt_u32(val: Option<u32>, default: u32) -> bool {
 /// Audio sampling temperature `(min, max, default)` for autoregressive audio models (`MusicGen`, `Bark`).
 pub fn audio_temperature_range(adapter: ModelAdapter) -> (f32, f32, f32) {
     match adapter {
-        ModelAdapter::Bark => (0.1, 1.5, 0.7),
+        ModelAdapter::Bark | ModelAdapter::MlxAudio => (0.1, 1.5, 0.7),
         _ => (0.1, 2.0, 1.0),
     }
 }
@@ -1299,6 +1302,80 @@ pub fn bark_voice_presets() -> &'static [(&'static str, &'static str, &'static s
             "Measured, calm documentary-style English voice.",
         ),
     ]
+}
+
+/// Curated MLX Audio voice presets `(value, label, tooltip)` for Kokoro and Qwen3-TTS.
+pub fn mlx_audio_voice_presets(
+    model_id: &str,
+) -> &'static [(&'static str, &'static str, &'static str)] {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("qwen") {
+        &[
+            (
+                "",
+                "Auto (Model Default)",
+                "Use the checkpoint's default speaker voice.",
+            ),
+            (
+                "Vivian",
+                "Vivian (Warm Female)",
+                "Natural conversational female speaker in Qwen3-TTS.",
+            ),
+            (
+                "Ryan",
+                "Ryan (Clear Male)",
+                "Balanced male narrator speaker in Qwen3-TTS.",
+            ),
+            (
+                "Serena",
+                "Serena (Expressive Female)",
+                "Expressive storyteller speaker in Qwen3-TTS.",
+            ),
+            (
+                "Chelsie",
+                "Chelsie (Bright Female)",
+                "Crisp, energetic female speaker in Qwen3-TTS.",
+            ),
+        ]
+    } else {
+        &[
+            (
+                "",
+                "Auto (Model Default)",
+                "Use Kokoro's default voice (`af_heart`).",
+            ),
+            (
+                "af_heart",
+                "Heart (US Female)",
+                "Warm, expressive American English female voice.",
+            ),
+            (
+                "af_bella",
+                "Bella (US Female)",
+                "Smooth, clear American English female voice.",
+            ),
+            (
+                "am_adam",
+                "Adam (US Male)",
+                "Rich American English male narrator voice.",
+            ),
+            (
+                "am_michael",
+                "Michael (US Male)",
+                "Crisp American English male voice.",
+            ),
+            (
+                "bf_emma",
+                "Emma (UK Female)",
+                "Natural British English female voice.",
+            ),
+            (
+                "bm_george",
+                "George (UK Male)",
+                "Documentary-style British English male voice.",
+            ),
+        ]
+    }
 }
 
 /// Model-specific Simple Mode `(min, max, default)` flow shift range (snaps to 0.1).

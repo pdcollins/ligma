@@ -813,6 +813,31 @@ pub fn evaluate_queue_compatibility(
                 .to_owned(),
         });
     }
+    if hw.backend != GpuBackend::Mps && system.device == crate::project::DeviceMode::Mlx {
+        warnings.push(PreflightWarning {
+            severity: WarningSeverity::Critical,
+            scope: "System Config".to_owned(),
+            title: "MLX backend requires an Apple Silicon Mac".to_owned(),
+            suggestion: "Switch Device to Auto or CUDA/CPU in System Config.".to_owned(),
+        });
+    }
+    if hw.backend != GpuBackend::Mps
+        && matches!(
+            system.quantization,
+            QuantizationMode::Mlx4Bit | QuantizationMode::Mlx8Bit
+        )
+    {
+        warnings.push(PreflightWarning {
+            severity: WarningSeverity::Critical,
+            scope: "System Config".to_owned(),
+            title: format!(
+                "{} quantization requires Apple Silicon (MLX)",
+                system.quantization.label()
+            ),
+            suggestion: "Switch Quantization to None, GGUF, or 4-bit NF4 (CUDA) in System Config."
+                .to_owned(),
+        });
+    }
 
     // Local LLM / Vision LLM configuration checks.
     // Note: when `local_llm.enabled` is false, Phase 1 expansion is cleanly bypassed at runtime
@@ -897,6 +922,23 @@ pub fn evaluate_queue_compatibility(
                     item.model_id
                 ),
                 suggestion: "Select the standard BF16/FP16 Diffusers checkpoint (or a GGUF variant where supported) instead.".to_owned(),
+            });
+        }
+        if hw.backend != GpuBackend::Mps
+            && (crate::models::is_mlx_repo_id(&item.model_id)
+                || item.adapter == ModelAdapter::MlxAudio)
+        {
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Critical,
+                scope: scope.clone(),
+                title: format!(
+                    "`{}` is an Apple Silicon MLX model and cannot run on {}",
+                    item.model_id,
+                    hw.backend.label()
+                ),
+                suggestion:
+                    "Select a PyTorch/Diffusers or GGUF checkpoint for this GPU, or run this project on an Apple Silicon Mac."
+                        .to_owned(),
             });
         }
 
@@ -1732,15 +1774,19 @@ pub fn evaluate_queue_compatibility(
             ModelAdapter::VideoPostProcess => {
                 let pp = &item.tuning.post_process;
                 if pp.needs_diffusion_vsr() {
-                    warnings.push(PreflightWarning {
-                        severity: WarningSeverity::Warning,
-                        scope: scope.clone(),
-                        title: format!(
-                            "{} is experimental and requires a Diffusers-compatible checkpoint repo",
-                            pp.upscale.engine.short_label()
-                        ),
-                        suggestion: "Upstream SeedVR2 / FlashVSR repos use custom non-Diffusers scripts and will fail unless pointed at a mainline Diffusers-format repo (model_index.json). For reliable out-of-the-box upscaling, select SPAN ClearReality, 4x-UltraSharp, or Real-ESRGAN AnimeVideo v3.".to_owned(),
-                    });
+                    if !(hw.backend == GpuBackend::Mps
+                        && pp.upscale.engine == crate::project::UpscaleEngine::SeedVr2)
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "{} is experimental and requires a Diffusers-compatible checkpoint repo",
+                                pp.upscale.engine.short_label()
+                            ),
+                            suggestion: "Upstream SeedVR2 / FlashVSR repos use custom non-Diffusers scripts and will fail unless pointed at a mainline Diffusers-format repo (model_index.json). For reliable out-of-the-box upscaling, select SPAN ClearReality, 4x-UltraSharp, or Real-ESRGAN AnimeVideo v3.".to_owned(),
+                        });
+                    }
                     let min_vram = match pp.upscale.engine {
                         crate::project::UpscaleEngine::SeedVr2 => 12.0,
                         _ => 8.0,
@@ -1825,7 +1871,8 @@ pub fn evaluate_queue_compatibility(
             | ModelAdapter::MmAudio
             | ModelAdapter::HunyuanFoley
             | ModelAdapter::TangoFlux
-            | ModelAdapter::Bark => {}
+            | ModelAdapter::Bark
+            | ModelAdapter::MlxAudio => {}
         }
 
         if vram_gb > 0.0
@@ -1860,6 +1907,21 @@ pub fn evaluate_queue_compatibility(
             let audio_adapter = item.audio.effective_adapter();
             let audio_scope = format!("{} · Audio", item.name);
             let audio_lower = item.audio.model_id.to_ascii_lowercase();
+            if hw.backend != GpuBackend::Mps
+                && (crate::models::is_mlx_repo_id(&item.audio.model_id)
+                    || audio_adapter == ModelAdapter::MlxAudio)
+            {
+                warnings.push(PreflightWarning {
+                    severity: WarningSeverity::Critical,
+                    scope: audio_scope.clone(),
+                    title: format!(
+                        "Audio model `{}` requires Apple Silicon MLX",
+                        item.audio.model_id
+                    ),
+                    suggestion: "Pick a cross-platform audio model (AudioLDM 2, Stable Audio, MusicGen, MMAudio, Bark) for this GPU."
+                        .to_owned(),
+                });
+            }
             match audio_adapter {
                 ModelAdapter::MiniMaxH3 => {
                     if hw.backend != GpuBackend::CpuOnly {
@@ -1944,6 +2006,7 @@ pub fn evaluate_queue_compatibility(
                 | ModelAdapter::MmAudio
                 | ModelAdapter::TangoFlux
                 | ModelAdapter::Bark
+                | ModelAdapter::MlxAudio
                 | ModelAdapter::Mock => {}
                 _ => {}
             }
@@ -2004,6 +2067,19 @@ fn auto_adjust_system_and_items(
     if hw.backend == GpuBackend::Mps && system.quantization == QuantizationMode::BnbNf4 {
         system.quantization = QuantizationMode::None;
         changes.push("Quantization: 4-bit NF4 (bitsandbytes) -> None (CUDA-only)".to_owned());
+    }
+    if hw.backend != GpuBackend::Mps && system.device == crate::project::DeviceMode::Mlx {
+        system.device = crate::project::DeviceMode::Auto;
+        changes.push("Device: MLX -> Auto (Apple Silicon only)".to_owned());
+    }
+    if hw.backend != GpuBackend::Mps
+        && matches!(
+            system.quantization,
+            QuantizationMode::Mlx4Bit | QuantizationMode::Mlx8Bit
+        )
+    {
+        system.quantization = QuantizationMode::None;
+        changes.push("Quantization: MLX -> None (Apple Silicon only)".to_owned());
     }
 
     let any_expand = items
@@ -2277,19 +2353,24 @@ fn auto_adjust_system_and_items(
             | ModelAdapter::MmAudio
             | ModelAdapter::HunyuanFoley
             | ModelAdapter::TangoFlux
-            | ModelAdapter::Bark => {}
+            | ModelAdapter::Bark
+            | ModelAdapter::MlxAudio => {}
         }
     }
 
     if need_offload_upgrade
-        && hw.backend != GpuBackend::Mps
         && matches!(
             system.offload_mode,
             OffloadMode::None | OffloadMode::ModelCpu
         )
     {
-        system.offload_mode = OffloadMode::GroupLeaf;
-        changes.push("Offload Mode -> Group Leaf Offload".to_owned());
+        if hw.backend == GpuBackend::Mps {
+            system.offload_mode = OffloadMode::StagedUnload;
+            changes.push("Offload Mode -> Staged Unload (Unified Memory)".to_owned());
+        } else {
+            system.offload_mode = OffloadMode::GroupLeaf;
+            changes.push("Offload Mode -> Group Leaf Offload".to_owned());
+        }
     }
     if need_vae_opts && (!system.vae_tiling || !system.vae_slicing) {
         system.vae_tiling = true;
@@ -2790,8 +2871,7 @@ mod tests {
             "expected Quantization auto-fix log, got: {changes:?}"
         );
 
-        // Even on a smaller 24 GB Mac, Auto-Fix should NOT flip OffloadMode to GroupLeaf
-        // (CUDA-only CPU offload is ignored on MPS unified memory).
+        // On a smaller 24 GB Mac, Auto-Fix selects unified-memory StagedUnload (NOT CUDA GroupLeaf).
         let m4_24 = HardwareProfile {
             backend: GpuBackend::Mps,
             gpu_name: Some("Apple M4".to_owned()),
@@ -2810,6 +2890,36 @@ mod tests {
         wan.model_id = "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_owned();
         small_proj.work_items.push(wan);
         let _ = auto_adjust_project_for_preflight(&m4_24, &mut small_proj, &[]);
-        assert_eq!(small_proj.system.offload_mode, OffloadMode::None);
+        assert_eq!(small_proj.system.offload_mode, OffloadMode::StagedUnload);
+
+        // On NVIDIA CUDA, selecting DeviceMode::Mlx, Mlx4Bit, or an MLX repo emits Critical warnings
+        // and Auto-Fix restores Device -> Auto and Quantization -> None.
+        let cuda_hw = rtx_3080_ti();
+        let mut cuda_proj = crate::project::Project::new("CUDA MLX Guard");
+        cuda_proj.system.device = crate::project::DeviceMode::Mlx;
+        cuda_proj.system.quantization = QuantizationMode::Mlx4Bit;
+        let mut mlx_img = WorkItem::new_image("img-mlx", "MLX Shot");
+        mlx_img.adapter = ModelAdapter::Flux2KleinKv;
+        mlx_img.model_id = "mflux-community/FLUX.2-klein-9B-mlx-8bit".to_owned();
+        cuda_proj.work_items.push(mlx_img.clone());
+        let cuda_warnings = evaluate_queue_compatibility(
+            &cuda_hw,
+            &cuda_proj.system,
+            &[PlannedStep {
+                item: mlx_img,
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+            }],
+        );
+        assert!(cuda_warnings.iter().any(|w| {
+            w.severity == WarningSeverity::Critical && w.title.contains("Apple Silicon")
+        }));
+        let _ = auto_adjust_project_for_preflight(&cuda_hw, &mut cuda_proj, &[]);
+        assert_eq!(cuda_proj.system.device, crate::project::DeviceMode::Auto);
+        assert_eq!(cuda_proj.system.quantization, QuantizationMode::None);
     }
 }

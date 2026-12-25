@@ -21,9 +21,12 @@ from ..common import (
     save_generated_images,
     switch_pipeline_class,
 )
+from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_image, should_use_mlx
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
+    if should_use_mlx(model_id, system):
+        return load_mflux_pipeline("z_image", model_id, system, tuning)
     import torch
     from diffusers import DiffusionPipeline
 
@@ -52,7 +55,9 @@ def run_item(
     system: dict[str, Any],
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None],
-) -> Path:
+) -> Path | list[Path]:
+    if isinstance(pipe, MlxPipelineHandle):
+        return run_mflux_image(pipe, project_root, item, resolved_inputs, system, is_cancelled, on_progress)
     import torch
 
     tuning = item.get("tuning", {})

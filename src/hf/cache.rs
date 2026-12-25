@@ -383,7 +383,10 @@ pub fn classify_model(repo_id: &str, snapshot_files: &[String]) -> ModelCategory
         "bark-small",
         "text-to-audio",
     ];
-    if audio_markers.iter().any(|m| lower.contains(m)) || lower.ends_with("/bark") {
+    if audio_markers.iter().any(|m| lower.contains(m))
+        || lower.ends_with("/bark")
+        || crate::models::is_mlx_audio_repo(&lower)
+    {
         return ModelCategory::AudioGeneration;
     }
 

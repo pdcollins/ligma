@@ -540,7 +540,8 @@ pub fn build_expansion_messages_with_context(
         | ModelAdapter::MmAudio
         | ModelAdapter::HunyuanFoley
         | ModelAdapter::TangoFlux
-        | ModelAdapter::Bark => {
+        | ModelAdapter::Bark
+        | ModelAdapter::MlxAudio => {
             let target_dur = item.tuning.duration_s.unwrap_or(10.0);
             let contract =
                 audio_adapter_contract(item.adapter, &item.model_id, expand_neg, target_dur);
@@ -729,6 +730,15 @@ fn audio_adapter_contract(
                  Output ONLY the exact speakable dialogue/narration text with no quotes around the whole line, metadata, or commentary."
             )
         }
+        ModelAdapter::MlxAudio => {
+            let max_words = ((target_duration_s * 2.4).round() as u32).clamp(6, 40);
+            format!(
+                "Target model: MLX Audio (Apple Silicon native speech/TTS via Kokoro / Qwen3-TTS / Dia / Chatterbox).\n\
+                 STRICT LENGTH BUDGET: <= {max_words} spoken words total so speech fits naturally within ~{target_duration_s:.1}s.\n\
+                 Write clean, natural, well-punctuated spoken dialogue or narration with realistic cadence.\n\
+                 Output ONLY the speakable text without outer quotation marks, stage directions, or commentary."
+            )
+        }
         _ => wrap_output_format(
             "Refine and clarify the audio prompt for the target scene while stripping visual-only jargon.",
             false,
@@ -814,7 +824,7 @@ pub fn build_audio_expansion_messages(item: &WorkItem) -> (String, String) {
             "(Compose a musical cue matching the mood and pacing of the parent video above.)"
                 .to_owned()
         }
-        ModelAdapter::Bark => format!(
+        ModelAdapter::Bark | ModelAdapter::MlxAudio => format!(
             "(Write brief, natural spoken narration or dialogue fitting comfortably within ~{target_dur:.1}s that matches the parent video above.)"
         ),
         _ => {

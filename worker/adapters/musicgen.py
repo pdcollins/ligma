@@ -18,9 +18,13 @@ from ..common import (
     save_wav,
     target_audio_duration,
 )
+from ..mlx_runtime import MlxPipelineHandle, should_use_mlx
+from . import mlx_audio as _mlx_audio_adapter
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
+    if should_use_mlx(model_id, system):
+        return _mlx_audio_adapter.load_pipeline(model_id, system, tuning)
     import torch
     from transformers import AutoProcessor, MusicgenForConditionalGeneration
 
@@ -52,6 +56,20 @@ def run_audio(
     on_progress: Callable[[int, int, str], None],
     out_wav_path: Path,
 ) -> Path:
+    if isinstance(pipe, MlxPipelineHandle):
+        return _mlx_audio_adapter.run_audio(
+            pipe,
+            project_root,
+            item,
+            audio_cfg,
+            video_path,
+            video_meta,
+            audio_resolved_inputs,
+            system,
+            is_cancelled,
+            on_progress,
+            out_wav_path,
+        )
     import torch
 
     if is_cancelled():

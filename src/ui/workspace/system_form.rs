@@ -33,7 +33,12 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
         (
             "Mps".to_owned(),
             DeviceMode::Mps.label().to_owned(),
-            "Force Apple Silicon Metal Performance Shaders (Apple Silicon M-series Macs with unified memory).".to_owned(),
+            "Force Apple Silicon Metal Performance Shaders via PyTorch (M-series Macs with unified memory).".to_owned(),
+        ),
+        (
+            "Mlx".to_owned(),
+            DeviceMode::Mlx.label().to_owned(),
+            "Run Apple Silicon native MLX pipelines (`mflux`, `mlx-video`, `mlx-audio`) with native Metal graph fusion and 4/8-bit MLX quantization.".to_owned(),
         ),
         (
             "Cpu".to_owned(),
@@ -79,6 +84,11 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
             OffloadMode::None.label().to_owned(),
             "Keeps the entire pipeline resident in GPU VRAM. Fastest throughput; requires 24–48+ GB VRAM depending on model.".to_owned(),
         ),
+        (
+            "StagedUnload".to_owned(),
+            OffloadMode::StagedUnload.label().to_owned(),
+            "Apple Silicon unified-memory staging: keeps inactive components (Text Encoder, Transformer, VAE) off Metal / enables MLX `--low-ram` stage unloading to cut peak wired GPU memory without CUDA PCIe overhead.".to_owned(),
+        ),
     ];
     let quant_opts: Vec<(String, String, String)> = vec![
         (
@@ -95,6 +105,16 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
             "Gguf".to_owned(),
             QuantizationMode::Gguf.label().to_owned(),
             "Loads pre-quantized .gguf transformer weights (Q4_K_M–Q8_0) for GGUF checkpoints like Qwen-Image-Edit-2511-GGUF or Wan2.2-GGUF.".to_owned(),
+        ),
+        (
+            "Mlx4Bit".to_owned(),
+            QuantizationMode::Mlx4Bit.label().to_owned(),
+            "Apple Silicon native 4-bit MLX quantization (`mflux` / `mlx`): ~4x smaller unified memory footprint with native Metal kernels (Apple Silicon only).".to_owned(),
+        ),
+        (
+            "Mlx8Bit".to_owned(),
+            QuantizationMode::Mlx8Bit.label().to_owned(),
+            "Apple Silicon native 8-bit MLX quantization (`mflux` / `mlx`): near-lossless fidelity at half memory footprint with fast Metal kernels (Apple Silicon only).".to_owned(),
         ),
     ];
 
@@ -258,6 +278,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                     h.project.system.device = match val.as_str() {
                         "Cuda" => DeviceMode::Cuda,
                         "Mps" => DeviceMode::Mps,
+                        "Mlx" => DeviceMode::Mlx,
                         "Cpu" => DeviceMode::Cpu,
                         _ => DeviceMode::Auto,
                     };
@@ -304,6 +325,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                         "None" => OffloadMode::None,
                         "ModelCpu" => OffloadMode::ModelCpu,
                         "GroupLeaf" => OffloadMode::GroupLeaf,
+                        "StagedUnload" => OffloadMode::StagedUnload,
                         _ => OffloadMode::SequentialCpu,
                     };
                     s.sync_json_editor_from_selection();
@@ -314,7 +336,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
         .child(simple_dropdown(
             "sys-quant",
             "Quantization",
-            "Weight quantization mode (None, 4-bit NF4 via bitsandbytes, or GGUF)",
+            "Weight quantization mode (None, 4-bit NF4 via bitsandbytes, GGUF, or Apple Silicon 4/8-bit MLX)",
             sys.quantization.label().to_owned(),
             quant_opts,
             s.open_dropdown.as_deref() == Some("sys-quant"),
@@ -326,6 +348,8 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
                     h.project.system.quantization = match val.as_str() {
                         "BnbNf4" => QuantizationMode::BnbNf4,
                         "Gguf" => QuantizationMode::Gguf,
+                        "Mlx4Bit" => QuantizationMode::Mlx4Bit,
+                        "Mlx8Bit" => QuantizationMode::Mlx8Bit,
                         _ => QuantizationMode::None,
                     };
                     s.sync_json_editor_from_selection();

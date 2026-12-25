@@ -238,7 +238,7 @@ pub fn build_vision_describe_messages(
         ModelAdapter::LtxVideo => {
             "Target model: Lightricks LTX-2 / LTX-Video. Describe the subject, visible materials, setting, lighting, and camera framing concisely (1–2 sentences) in present-tense visual prose so downstream motion builds naturally from this starting frame."
         }
-        ModelAdapter::Bark => {
+        ModelAdapter::Bark | ModelAdapter::MlxAudio => {
             "Target model: Suno Bark (expressive speech & narration). Briefly describe the visible speaker/character, mood, and setting in 1–2 sentences to guide spoken narration tone."
         }
         ModelAdapter::StableAudio
