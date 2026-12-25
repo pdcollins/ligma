@@ -80,7 +80,7 @@ def run_audio(
     device = pipe["device"]
     tuning = audio_cfg.get("tuning") or {}
 
-    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root)
     duration_s = min(30.0, target_audio_duration(audio_cfg, video_meta))
     guidance = float(3.0 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
     temperature = float(1.0 if tuning.get("temperature") is None else tuning["temperature"])

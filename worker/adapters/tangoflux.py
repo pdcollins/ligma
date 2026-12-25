@@ -60,7 +60,7 @@ def run_audio(
     model = pipe["model"]
     tuning = audio_cfg.get("tuning") or {}
 
-    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root)
     duration_s = min(30.0, target_audio_duration(audio_cfg, video_meta))
     steps = max(1, int(tuning.get("steps") or 25))
     guidance = float(4.5 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])

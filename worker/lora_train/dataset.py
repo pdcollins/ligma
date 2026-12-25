@@ -149,11 +149,16 @@ def _detect_primary_face_center(img: Any) -> tuple[float, float] | None:
     if h < 32 or w < 32:
         return None
 
-    # Try YuNet from ligma's existing face_restore helper first (if already cached).
+    # Try YuNet from ligma's curated HF weight cache first (zero network download).
     try:
-        from ..postprocess.face_restore import _find_cached_yunet
+        from ..postprocess.models import CURATED_WEIGHT_MIRRORS, _find_cached_snapshot_file
 
-        yunet_path = _find_cached_yunet()
+        yunet_path = None
+        for repo_id, filename in CURATED_WEIGHT_MIRRORS.get("yunet", []):
+            found = _find_cached_snapshot_file(repo_id, filename)
+            if found is not None:
+                yunet_path = found
+                break
         if yunet_path is not None and hasattr(cv2, "FaceDetectorYN"):
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             det = cv2.FaceDetectorYN.create(str(yunet_path), "", (w, h), 0.6, 0.3, 10)
@@ -197,9 +202,9 @@ def crop_and_resize_for_bucket(
     """Aspect-preserving cover-crop + LANCZOS resize to `(target_w, target_h)`.
     When `face_aware=True`, biases the crop window toward the detected face (upper-center
     bias for portraits) so faces and heads are never clipped."""
-    from PIL import Image
+    from PIL import Image, ImageOps
 
-    rgb = img.convert("RGB")
+    rgb = ImageOps.exif_transpose(img).convert("RGB")
     src_w, src_h = rgb.size
     if src_w == target_w and src_h == target_h:
         return rgb
@@ -236,7 +241,7 @@ def collect_training_samples(
     align: int = 16,
 ) -> list[TrainingSampleSpec]:
     """Resolves all image inputs + captions + target `(width, height)` buckets."""
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     target_res = int(lora_cfg.get("resolution") or 768)
     aspect_bucketing = bool(lora_cfg.get("aspect_bucketing", True))
@@ -253,6 +258,7 @@ def collect_training_samples(
         if p.suffix.lower() not in IMAGE_EXTS:
             raise ValueError(f"Unsupported LoRA training image format: `{entry['path']}`")
         with Image.open(p) as im:
+            im = ImageOps.exif_transpose(im)
             src_w, src_h = im.size
         bw, bh = choose_bucket(
             src_w,

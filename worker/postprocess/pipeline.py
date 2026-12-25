@@ -82,17 +82,19 @@ def _probe_dimensions_and_meta(video_path: Path) -> dict[str, Any]:
             import cv2
 
             cap = cv2.VideoCapture(str(video_path))
-            if cap.isOpened():
-                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-                fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-                fc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                if w > 0 and h > 0:
-                    width, height = w, h
-                if fps > 0.5:
-                    meta["fps"] = fps
-                if fc > 0:
-                    meta["frame_count"] = fc
+            try:
+                if cap.isOpened():
+                    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    fc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    if w > 0 and h > 0:
+                        width, height = w, h
+                    if fps > 0.5:
+                        meta["fps"] = fps
+                    if fc > 0:
+                        meta["frame_count"] = fc
+            finally:
                 cap.release()
         except Exception:
             pass
@@ -251,7 +253,12 @@ def _iter_decoded_rgb_frames(
         except Exception:
             pass
         if eof_clean and not is_cancelled():
-            proc.wait(timeout=10.0)
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                _terminate_proc(proc)
+                drain.finish()
+                raise RuntimeError("FFmpeg video decode timed out after EOF")
             stderr_txt = drain.finish()
             if proc.returncode != 0:
                 raise RuntimeError(
@@ -526,20 +533,31 @@ def _stabilize_single_clip_to_file(
                 raise CancelledError("cancelled during per-clip stabilization encode")
             proc.stdin.write(np.ascontiguousarray(fr, dtype=np.uint8).tobytes())
         proc.stdin.close()
+        proc.wait()
+        err_txt = drain.finish()
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Per-clip stabilization encode failed (exit {proc.returncode}): {err_txt[-800:]}"
+            )
     except (BrokenPipeError, OSError) as exc:
         try:
             proc.stdin.close()
         except Exception:
             pass
-        proc.wait(timeout=10.0)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            _terminate_proc(proc)
         err_txt = drain.finish()
         raise RuntimeError(f"Per-clip stabilization encode failed: {err_txt[-800:] or exc}") from exc
-    proc.wait()
-    err_txt = drain.finish()
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Per-clip stabilization encode failed (exit {proc.returncode}): {err_txt[-800:]}"
-        )
+    finally:
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+        except Exception:
+            pass
+        _terminate_proc(proc)
+        drain.finish()
     return out_mkv
 
 
@@ -838,6 +856,7 @@ def run_post_process_pipeline(
                     tile_mode=str(upscale_cfg.get("tile_size", "auto")),
                     detail_blend=float(upscale_cfg.get("detail_blend", 1.0)),
                 )
+                desc = None
 
             # Prepare streaming Stage 2 (Face Restoration)
             if face_engine != "off":
@@ -858,6 +877,7 @@ def run_post_process_pipeline(
                     temporal_smoothing=bool(face_cfg.get("temporal_smoothing", True)),
                     min_face_px=int(face_cfg.get("min_face_px", 32)),
                 )
+                f_desc = None
 
             # Prepare streaming Stage 3 (RIFE v4.x)
             if use_rife:
@@ -1021,6 +1041,11 @@ def run_post_process_pipeline(
                 except Exception:
                     pass
                 vsr_model = None
+            if rife_model is not None and hasattr(rife_model, "unload"):
+                try:
+                    rife_model.unload()
+                except Exception:
+                    pass
             spandrel_upscaler = None
             face_restorer = None
             rife_model = None

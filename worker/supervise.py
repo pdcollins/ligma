@@ -38,6 +38,14 @@ def _terminate_child(proc: subprocess.Popen[bytes], lock: threading.Lock) -> Non
         try:
             if sys.platform != "win32" and hasattr(os, "killpg"):
                 os.killpg(proc.pid, signal.SIGTERM)
+            elif sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
             else:
                 proc.terminate()
         except Exception:
@@ -92,6 +100,26 @@ def main() -> int:
     signal.signal(signal.SIGINT, _signal_handler)
 
     def _watch_parent() -> None:
+        if sys.platform == "win32":
+            try:
+                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                SYNCHRONIZE = 0x00100000
+                WAIT_OBJECT_0 = 0x00000000
+                handle = kernel32.OpenProcess(SYNCHRONIZE, False, orig_ppid)
+                if handle:
+                    try:
+                        while not stop_event.is_set():
+                            res = kernel32.WaitForSingleObject(handle, 400)
+                            if res == WAIT_OBJECT_0:
+                                stop_event.set()
+                                _terminate_child(proc, kill_lock)
+                                return
+                    finally:
+                        kernel32.CloseHandle(handle)
+                    _terminate_child(proc, kill_lock)
+                    return
+            except Exception:
+                pass
         while not stop_event.is_set():
             if os.getppid() != orig_ppid:
                 stop_event.set()

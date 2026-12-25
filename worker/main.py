@@ -158,6 +158,20 @@ def _install_parent_death_watchdog() -> None:
         pass
 
     def _watch_ppid() -> None:
+        if sys.platform == "win32":
+            try:
+                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                SYNCHRONIZE = 0x00100000
+                INFINITE = 0xFFFFFFFF
+                handle = kernel32.OpenProcess(SYNCHRONIZE, False, orig_ppid)
+                if handle:
+                    try:
+                        kernel32.WaitForSingleObject(handle, INFINITE)
+                    finally:
+                        kernel32.CloseHandle(handle)
+                    os._exit(1)
+            except Exception:
+                pass
         while True:
             time.sleep(1.0)
             if os.getppid() != orig_ppid:
@@ -172,7 +186,7 @@ def execute_run_item(
     cancel_flag: threading.Event,
 ) -> None:
     job_id = int(cmd.get("id", 0))
-    project_root = Path(str(cmd["project_root"]))
+    project_root = Path(str(cmd["project_root"])).resolve()
     system = dict(cmd.get("system", {}))
     item = dict(cmd["item"])
     resolved_inputs = list(cmd.get("resolved_inputs", []))
@@ -197,10 +211,34 @@ def execute_run_item(
             item["audio"] = dict(item["audio"])
             item["audio"]["expand_prompt"] = False
 
+    if cancel_flag.is_set():
+        emit_event({"id": job_id, "event": "cancelled"})
+        return
+
     configure_cuda_env(system)
 
-    output_rel = str(item["output_path"])
-    output_abs = project_root / output_rel
+    from worker.postprocess.models import resolve_safe_project_file
+
+    try:
+        output_rel = str(item["output_path"])
+        output_abs = resolve_safe_project_file(project_root, output_rel)
+        if item.get("prompt_file"):
+            resolve_safe_project_file(project_root, str(item["prompt_file"]))
+        audio_raw = item.get("audio")
+        if isinstance(audio_raw, dict) and audio_raw.get("prompt_file"):
+            resolve_safe_project_file(project_root, str(audio_raw["prompt_file"]))
+        for entry in resolved_inputs:
+            rel_p = str(entry.get("path") or "").strip()
+            if rel_p:
+                resolve_safe_project_file(project_root, rel_p)
+        for entry in audio_resolved_inputs:
+            rel_p = str(entry.get("path") or "").strip()
+            if rel_p:
+                resolve_safe_project_file(project_root, rel_p)
+    except ValueError as exc:
+        emit_event({"id": job_id, "event": "error", "message": str(exc), "details": ""})
+        return
+
     if system.get("skip_existing_outputs", False) and output_abs.is_file():
         emit_event(
             {
@@ -448,13 +486,19 @@ def main() -> int:
     init_protocol_stdout()
     _install_parent_death_watchdog()
     manager = PipelineManager()
-    cancel_flag = threading.Event()
     # Keep a single persistent execution thread across all items in the batch so Linux glibc
     # allocations stay in one thread arena instead of stranding freed model buffers across
-    # per-item thread arenas.
+    # per-item thread arenas. Each queued `run_item` gets its own cancel Event so the stdin
+    # reader thread never blocks on `idle_event.wait()` and always processes `cancel`/`shutdown`
+    # promptly even if commands are pipelined.
     work_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
-    idle_event = threading.Event()
-    idle_event.set()
+    cancels_lock = threading.Lock()
+    active_cancels: list[threading.Event] = []
+
+    def _cancel_all_pending() -> None:
+        with cancels_lock:
+            for ev in active_cancels:
+                ev.set()
 
     def _exec_loop() -> None:
         while True:
@@ -469,14 +513,22 @@ def main() -> int:
                         {"id": int(payload), "event": "status", "message": "Model unloaded"}
                     )
                 elif kind == "run_item":
-                    execute_run_item(manager, payload, cancel_flag)
+                    item_cmd, item_cancel = payload
+                    try:
+                        execute_run_item(manager, item_cmd, item_cancel)
+                    finally:
+                        with cancels_lock:
+                            try:
+                                active_cancels.remove(item_cancel)
+                            except ValueError:
+                                pass
             finally:
-                idle_event.set()
                 work_queue.task_done()
 
     exec_thread = threading.Thread(target=_exec_loop, name="ligma-worker-exec", daemon=True)
     exec_thread.start()
 
+    saw_shutdown = False
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -489,21 +541,19 @@ def main() -> int:
 
         op = cmd.get("op")
         if op == "shutdown":
-            cancel_flag.set()
+            saw_shutdown = True
             work_queue.put(("shutdown", None))
-            exec_thread.join(timeout=5.0)
+            exec_thread.join(timeout=30.0)
             break
         elif op == "cancel":
-            cancel_flag.set()
+            _cancel_all_pending()
         elif op == "unload":
-            idle_event.wait()
-            idle_event.clear()
             work_queue.put(("unload", int(cmd.get("id", 0))))
         elif op == "run_item":
-            idle_event.wait()
-            idle_event.clear()
-            cancel_flag.clear()
-            work_queue.put(("run_item", cmd))
+            item_cancel = threading.Event()
+            with cancels_lock:
+                active_cancels.append(item_cancel)
+            work_queue.put(("run_item", (cmd, item_cancel)))
         else:
             emit_event(
                 {
@@ -514,8 +564,9 @@ def main() -> int:
             )
 
     if exec_thread.is_alive():
-        cancel_flag.set()
-        work_queue.put(("shutdown", None))
+        if not saw_shutdown:
+            _cancel_all_pending()
+            work_queue.put(("shutdown", None))
         exec_thread.join(timeout=5.0)
     return 0
 

@@ -287,7 +287,7 @@ def run_audio(
         )
 
     audio_tuning = dict(audio_cfg.get("tuning") or {})
-    prompt = resolve_audio_prompt_text(item, audio_cfg) or resolve_prompt_text(project_root, item)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root) or resolve_prompt_text(project_root, item)
     neg = resolve_audio_negative_prompt(audio_cfg) or "distortion, noise, harsh, low quality"
 
     fps = 24

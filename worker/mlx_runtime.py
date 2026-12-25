@@ -14,12 +14,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from .common import (
     CancelledError,
+    atomic_temp_path,
     export_to_video_atomic,
     inputs_by_role,
     load_image_or_video_frame,
@@ -38,6 +40,84 @@ from .common import (
 )
 
 _PREQUANT_RE = re.compile(r"(?:^|[-_/])(?:q?[34568]bit|q[34568](?:_k)?|mxfp4|int4|int8)(?:$|[-_/])")
+
+
+def _run_cancellable_subprocess(
+    cmd: list[str],
+    is_cancelled: Callable[[], bool],
+    label: str,
+) -> tuple[int, str]:
+    """Runs a subprocess with `stdin=DEVNULL` while polling `is_cancelled()` so
+    worker JSONL stdin is never stolen and cancellation terminates the child promptly."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    stderr_chunks: list[bytes] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                data = proc.stderr.read(4096)
+                if not data:
+                    break
+                stderr_chunks.append(data)
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+    import threading
+
+    drain_t = threading.Thread(target=_drain_stderr, daemon=True)
+    drain_t.start()
+    try:
+        while proc.poll() is None:
+            if is_cancelled():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                drain_t.join(timeout=2.0)
+                raise CancelledError(f"cancelled during {label}")
+            time.sleep(0.1)
+        drain_t.join(timeout=2.0)
+        return int(proc.returncode or 0), b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    except Exception:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        drain_t.join(timeout=2.0)
+        raise
+
+
+def _publish_file_atomic(src_path: Path, out_path: Path, tag: str = "mlxtmp") -> None:
+    """Safely publishes `src_path` to `out_path` even across filesystems (avoids EXDEV)."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sibling_tmp = atomic_temp_path(out_path, tag)
+    try:
+        shutil.move(str(src_path), str(sibling_tmp))
+        os.replace(sibling_tmp, out_path)
+    except Exception:
+        try:
+            if sibling_tmp.exists():
+                sibling_tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def is_mlx_repo_id(model_id: str) -> bool:
@@ -653,10 +733,10 @@ def run_mlx_video(
                 ]
                 if image_arg:
                     cmd.extend(["--image", image_arg])
-                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                if proc.returncode != 0:
+                rc, err_txt = _run_cancellable_subprocess(cmd, is_cancelled, "MLX LTX-2 video generation")
+                if rc != 0:
                     raise RuntimeError(
-                        f"mlx_video LTX-2 generation failed (exit {proc.returncode}): {proc.stderr[-1200:]}"
+                        f"mlx_video LTX-2 generation failed (exit {rc}): {err_txt[-1200:]}"
                     )
         else:
             # Wan 2.1 / Wan 2.2 via `mlx_video.wan_2.generate`
@@ -706,10 +786,10 @@ def run_mlx_video(
                 ]
                 if image_arg:
                     cmd.extend(["--image", image_arg])
-                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-                if proc.returncode != 0:
+                rc, err_txt = _run_cancellable_subprocess(cmd, is_cancelled, "MLX Wan video generation")
+                if rc != 0:
                     raise RuntimeError(
-                        f"mlx_video Wan generation failed (exit {proc.returncode}): {proc.stderr[-1200:]}"
+                        f"mlx_video Wan generation failed (exit {rc}): {err_txt[-1200:]}"
                     )
 
         if is_cancelled():
@@ -721,17 +801,46 @@ def run_mlx_video(
         # Handle `drop_first_frame` cleanly if requested for multi-clip continuations.
         if tuning.get("drop_first_frame", False):
             import av
+            import numpy as np
 
             frames: list[Any] = []
+            audio_chunks: list[Any] = []
+            audio_sr: int | None = None
             with av.open(str(tmp_out)) as container:
+                has_audio_stream = len(container.streams.audio) > 0
                 for f in container.decode(video=0):
                     frames.append(f.to_image().convert("RGB"))
+                if has_audio_stream:
+                    container.seek(0)
+                    audio_sr = int(container.streams.audio[0].rate or 24000)
+                    for af in container.decode(audio=0):
+                        arr = af.to_ndarray()
+                        if arr.ndim == 2:
+                            # (channels, samples) -> (samples, channels)
+                            arr = arr.T
+                        audio_chunks.append(arr.astype(np.float32, copy=False))
             if len(frames) > 1:
-                export_to_video_atomic(frames[1:], out_path, fps=fps)
+                if audio_chunks and audio_sr:
+                    full_audio = np.concatenate(audio_chunks, axis=0)
+                    trimmed = trim_audio_leading_frame(full_audio, audio_sr, fps)
+                    vid_only = tmp_dir / "video_trimmed.mp4"
+                    aud_only = tmp_dir / "audio_trimmed.wav"
+                    export_to_video_atomic(frames[1:], vid_only, fps=fps)
+                    save_wav(aud_only, trimmed, audio_sr)
+                    mux_video_and_audio(
+                        video_path=vid_only,
+                        audio_path=aud_only,
+                        out_path=out_path,
+                        mix_mode="replace",
+                        gain_db=0.0,
+                        video_has_audio=False,
+                    )
+                else:
+                    export_to_video_atomic(frames[1:], out_path, fps=fps)
             else:
-                shutil.move(str(tmp_out), str(out_path))
+                _publish_file_atomic(tmp_out, out_path, "mlxvidtmp")
         else:
-            os.replace(tmp_out, out_path)
+            _publish_file_atomic(tmp_out, out_path, "mlxvidtmp")
 
         on_progress(steps, steps, f"MLX ({handle.family}) video complete")
         return out_path
@@ -757,7 +866,7 @@ def run_mlx_ltx2_audio(
     if is_cancelled():
         raise CancelledError("cancelled before MLX LTX-2 audio generation")
 
-    prompt = resolve_audio_prompt_text(item, audio_cfg) or resolve_prompt_text(project_root, item)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root) or resolve_prompt_text(project_root, item)
     duration_s = min(12.0, target_audio_duration(audio_cfg, video_meta))
     fps = 24
     raw_frames = max(25, int(round(duration_s * fps)))
@@ -786,10 +895,10 @@ def run_mlx_ltx2_audio(
             "--output-audio",
             str(tmp_wav),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0 or not tmp_wav.is_file():
+        rc, err_txt = _run_cancellable_subprocess(cmd, is_cancelled, "MLX LTX-2 audio synthesis")
+        if rc != 0 or not tmp_wav.is_file():
             raise RuntimeError(
-                f"MLX LTX-2 audio synthesis failed (exit {proc.returncode}): {proc.stderr[-1000:]}"
+                f"MLX LTX-2 audio synthesis failed (exit {rc}): {err_txt[-1000:]}"
             )
         out_wav_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(tmp_wav, out_wav_path)

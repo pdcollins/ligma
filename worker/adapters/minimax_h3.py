@@ -98,6 +98,9 @@ class _MiniMaxH3Handle:
 
     def unload(self) -> None:
         if self.pipe is not None:
+            from ..common import release_pipeline_hooks
+
+            release_pipeline_hooks(self.pipe)
             del self.pipe
             self.pipe = None
             self.workflow = None
@@ -145,7 +148,9 @@ def _build_ref2va_references(
     aud_count = 0
 
     for entry in resolved_inputs:
-        role = str(entry.get("role", "reference"))
+        role = str(entry.get("role", "reference")).lower()
+        if role == "lora":
+            continue
         path = project_root / str(entry["path"])
         if not path.is_file():
             continue
@@ -195,7 +200,7 @@ def run_item(
     other_refs = [
         e
         for e in resolved_inputs
-        if str(e.get("role", "reference")) not in {"first_frame", "last_frame"}
+        if str(e.get("role", "reference")).lower() not in {"first_frame", "last_frame", "lora"}
     ]
 
     workflow = _select_workflow(
@@ -304,7 +309,7 @@ def run_audio(
         raise CancelledError("cancelled before MiniMax-H3 audio generation")
 
     audio_tuning = dict(audio_cfg.get("tuning") or {})
-    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root)
     if not prompt:
         prompt = resolve_prompt_text(project_root, item)
 

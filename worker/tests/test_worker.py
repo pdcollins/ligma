@@ -1525,6 +1525,80 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertTrue(saved.is_file())
             self.assertGreater(saved.stat().st_size, 44)
 
+    def test_review_fixes_hunyuan_import_nostdin_path_guard_and_audio_prompt_root(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.adapters import hunyuan_video
+        from worker.common import build_mux_command, resolve_audio_prompt_text
+
+        # 1. `hunyuan_video` imports `export_to_video_atomic` cleanly.
+        self.assertTrue(callable(getattr(hunyuan_video, "export_to_video_atomic", None)))
+
+        # 2. `build_mux_command` passes `-nostdin` so FFmpeg never reads JSONL stdin.
+        cmd = build_mux_command("ffmpeg", Path("v.mp4"), Path("a.wav"), Path("o.mp4"))
+        self.assertIn("-nostdin", cmd)
+
+        # 3. `resolve_audio_prompt_text` resolves relative `prompt_file` under `project_root`
+        # and refuses path traversal outside `project_root`.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "prompts").mkdir()
+            (root / "prompts" / "aud.txt").write_text("rain on tin roof", encoding="utf-8")
+            got = resolve_audio_prompt_text(
+                {"prompt": "fallback"},
+                {"prompt": "", "prompt_file": "prompts/aud.txt"},
+                project_root=root,
+            )
+            self.assertEqual(got, "rain on tin roof")
+            escaped = resolve_audio_prompt_text(
+                {"prompt": "fallback"},
+                {"prompt": "", "prompt_file": "../escape.txt"},
+                project_root=root,
+            )
+            self.assertEqual(escaped, "fallback")
+
+        # 4. Worker rejects path traversal in `output_path` cleanly with an error event.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with subprocess.Popen(
+                [sys.executable, "-u", str(WORKER_MAIN)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=str(REPO_ROOT),
+            ) as proc:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(
+                    json.dumps(
+                        {
+                            "id": 99,
+                            "op": "run_item",
+                            "project_root": str(root),
+                            "system": {},
+                            "item": {
+                                "id": "bad",
+                                "name": "Bad",
+                                "kind": "image_generate",
+                                "adapter": "mock",
+                                "model_id": "mock/test",
+                                "prompt": "hi",
+                                "output_path": "../escape.png",
+                                "tuning": {},
+                            },
+                            "resolved_inputs": [],
+                        }
+                    )
+                    + "\n"
+                )
+                proc.stdin.write(json.dumps({"id": 100, "op": "shutdown"}) + "\n")
+                proc.stdin.flush()
+                events = [json.loads(line) for line in proc.stdout if line.strip()]
+                proc.wait(timeout=10)
+            err_events = [e for e in events if e.get("id") == 99 and e.get("event") == "error"]
+            self.assertEqual(len(err_events), 1)
+            self.assertIn("escapes", err_events[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

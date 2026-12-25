@@ -10,6 +10,7 @@ from ..common import (
     apply_offload,
     apply_vae_memory_opts,
     configure_torch_runtime,
+    export_to_video_atomic,
     inputs_by_role,
     is_cuda_device,
     load_image_or_video_frame,

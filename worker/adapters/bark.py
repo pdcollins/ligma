@@ -56,7 +56,7 @@ def run_audio(
     device = pipe["device"]
     tuning = audio_cfg.get("tuning") or {}
 
-    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root)
     voice_preset = str(tuning.get("voice_preset") or "").strip() or None
     temperature = float(0.7 if tuning.get("temperature") is None else tuning["temperature"])
     seed = opt_int(tuning, "seed", 42)

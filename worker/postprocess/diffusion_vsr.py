@@ -285,5 +285,9 @@ class DiffusionVideoUpscaler:
         if self._mlx_upscaler is not None:
             self._mlx_upscaler.unload()
             self._mlx_upscaler = None
-        self.pipe = None
+        if self.pipe is not None:
+            from ..common import release_pipeline_hooks
+
+            release_pipeline_hooks(self.pipe)
+            self.pipe = None
         cleanup_gpu()

@@ -143,7 +143,7 @@ def run_audio(
     model_id = str(audio_cfg.get("model_id", ""))
     is_musicldm = "musicldm" in model_id.lower()
 
-    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root)
     neg = resolve_audio_negative_prompt(audio_cfg)
     duration_s = min(30.0, target_audio_duration(audio_cfg, video_meta))
     steps = max(1, int(tuning.get("steps") or 100))

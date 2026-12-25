@@ -9,6 +9,7 @@ from typing import Any, Callable
 from ..common import (
     CancelledError,
     configure_torch_runtime,
+    is_cuda_device,
     opt_int,
     pick_device,
     pick_dtype,
@@ -250,7 +251,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     local_dir = snapshot_download(model_id)
     config_path = _resolve_config_path(local_dir, getattr(hunyuanvideo_foley, "__file__", None))
     offload_mode = str(system.get("offload_mode", "sequential_cpu")).lower()
-    enable_offload = device_str == "cuda" and offload_mode != "none"
+    enable_offload = is_cuda_device(device_str) and offload_mode != "none"
 
     sig_params = inspect.signature(load_model).parameters
     if "config_path" in sig_params:
@@ -293,7 +294,7 @@ def run_audio(
     model_dict = pipe["model_dict"]
     cfg = pipe["cfg"]
 
-    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root)
     neg = resolve_audio_negative_prompt(audio_cfg)
     steps = max(1, int(tuning.get("steps") or 30))
     guidance = float(4.5 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])

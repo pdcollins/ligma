@@ -519,7 +519,14 @@ def _synthesize_rife_morph_bridges(
             raw_payload = b"".join(
                 np.ascontiguousarray(bf, dtype=np.uint8).tobytes() for bf in bridge_frames
             )
-            _, err_b = enc.communicate(input=raw_payload, timeout=60)
+            try:
+                _, err_b = enc.communicate(input=raw_payload, timeout=60)
+            except subprocess.TimeoutExpired:
+                enc.kill()
+                _, err_b = enc.communicate()
+                raise RuntimeError(
+                    f"RIFE morph bridge encode timed out: {err_b.decode('utf-8', errors='replace')[-800:]}"
+                )
             if enc.returncode != 0:
                 raise RuntimeError(
                     f"RIFE morph bridge encode failed: {err_b.decode('utf-8', errors='replace')[-800:]}"

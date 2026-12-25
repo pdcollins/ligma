@@ -101,7 +101,7 @@ def run_audio(
     model_id = handle.model_id if handle is not None else str(audio_cfg.get("model_id") or "")
     tuning = audio_cfg.get("tuning") or {}
 
-    prompt = resolve_audio_prompt_text(item, audio_cfg)
+    prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root)
     if not prompt:
         prompt = resolve_prompt_text(project_root, item)
     if not prompt:

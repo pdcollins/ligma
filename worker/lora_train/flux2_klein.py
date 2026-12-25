@@ -111,8 +111,6 @@ def sample_flow_sigmas(
     generator: Any,
 ) -> Any:
     """Samples rectified flow-matching `sigma in (0.001, 0.999)` on CPU."""
-    from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu
-
     low_mode = str(mode or "logit_normal").lower()
     if low_mode == "uniform":
         u = torch.rand((batch_size,), generator=generator, dtype=torch.float32)
@@ -120,7 +118,14 @@ def sample_flow_sigmas(
         # Logit-normal (SD3 / FLUX standard): concentrates mass at mid-range noise levels.
         u = torch.sigmoid(torch.randn((batch_size,), generator=generator, dtype=torch.float32))
         if low_mode == "flux_shift":
-            mu = compute_empirical_mu(image_seq_len=image_seq_len, num_steps=50)
+            try:
+                from diffusers.pipelines.flux2.pipeline_flux2_klein import compute_empirical_mu
+
+                mu = compute_empirical_mu(image_seq_len=image_seq_len, num_steps=50)
+            except Exception:
+                # Standard FLUX linear shift fallback (256 -> 0.5, 4096 -> 1.15).
+                m = (1.15 - 0.5) / (4096.0 - 256.0)
+                mu = 0.5 + m * (float(image_seq_len) - 256.0)
             exp_mu = math.exp(mu)
             u = exp_mu / (exp_mu + (1.0 / u.clamp(1e-4, 1.0 - 1e-4) - 1.0))
     return u.clamp(1e-3, 1.0 - 1e-3)
@@ -404,7 +409,16 @@ def _generate_validation_sample(
         vae.eval()
         if system.get("vae_tiling", True) and hasattr(vae, "enable_tiling"):
             vae.enable_tiling()
-        decode_dev = device if (not is_cuda_device(device) or torch.cuda.mem_get_info()[0] > 2 * 1024**3) else "cpu"
+        from ..common import cuda_device_index
+
+        decode_dev = (
+            device
+            if (
+                not is_cuda_device(device)
+                or torch.cuda.mem_get_info(cuda_device_index(device))[0] > 2 * 1024**3
+            )
+            else "cpu"
+        )
         vae.to(decode_dev)
         try:
             with torch.inference_mode():
@@ -425,8 +439,16 @@ def _generate_validation_sample(
 
         out_png.parent.mkdir(parents=True, exist_ok=True)
         tmp_png = out_png.with_name(f".{out_png.name}.tmp.{os.getpid()}.png")
-        pil_img.save(tmp_png, format="PNG")
-        os.replace(str(tmp_png), str(out_png))
+        try:
+            pil_img.save(tmp_png, format="PNG")
+            os.replace(str(tmp_png), str(out_png))
+        except Exception:
+            try:
+                if tmp_png.exists():
+                    tmp_png.unlink()
+            except OSError:
+                pass
+            raise
         return out_png
     except Exception as exc:
         sys.stderr.write(f"[ligma-lora] validation sample skipped due to error: {exc}\n")

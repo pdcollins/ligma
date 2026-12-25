@@ -490,27 +490,29 @@ def load_image_or_video_frame(
             import cv2
 
             cap = cv2.VideoCapture(str(path))
-            if cap.isOpened():
-                if which == "last":
-                    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                    if total > 1:
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total - 1))
-                ok, frame = cap.read()
-                if not ok and which == "last":
-                    # Fallback sequential read to last decodable frame
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    last_f = None
-                    while True:
-                        r_ok, f = cap.read()
-                        if not r_ok:
-                            break
-                        last_f = f
-                    if last_f is not None:
-                        ok, frame = True, last_f
+            try:
+                if cap.isOpened():
+                    if which == "last":
+                        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                        if total > 1:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, total - 1))
+                    ok, frame = cap.read()
+                    if not ok and which == "last":
+                        # Fallback sequential read to last decodable frame
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        last_f = None
+                        while True:
+                            r_ok, f = cap.read()
+                            if not r_ok:
+                                break
+                            last_f = f
+                        if last_f is not None:
+                            ok, frame = True, last_f
+                    if ok and frame is not None:
+                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        img = Image.fromarray(rgb).convert("RGB")
+            finally:
                 cap.release()
-                if ok and frame is not None:
-                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    img = Image.fromarray(rgb).convert("RGB")
         except Exception:
             pass
 
@@ -1710,7 +1712,11 @@ def run_standalone_audio_item(
     )
 
 
-def resolve_audio_prompt_text(item: dict[str, Any], audio_cfg: dict[str, Any]) -> str:
+def resolve_audio_prompt_text(
+    item: dict[str, Any],
+    audio_cfg: dict[str, Any],
+    project_root: Path | None = None,
+) -> str:
     """Resolves the effective audio prompt, honoring `expand_prompt` + `expanded_prompt` and
     audio reference descriptions, falling back to parent video prompt if audio prompt is blank."""
     if audio_cfg.get("expand_prompt"):
@@ -1722,8 +1728,18 @@ def resolve_audio_prompt_text(item: dict[str, Any], audio_cfg: dict[str, Any]) -
     parts = [str(d).strip() for d in descs if isinstance(d, str) and str(d).strip()]
     base = str(audio_cfg.get("prompt", "")).strip()
     if not base and audio_cfg.get("prompt_file"):
-        pf = Path(str(audio_cfg["prompt_file"]))
-        if pf.is_file():
+        raw_pf = str(audio_cfg["prompt_file"]).strip()
+        pf: Path | None = None
+        if project_root is not None:
+            from .postprocess.models import resolve_safe_project_file
+
+            try:
+                pf = resolve_safe_project_file(project_root, raw_pf)
+            except ValueError:
+                pf = None
+        else:
+            pf = Path(raw_pf)
+        if pf is not None and pf.is_file():
             try:
                 base = pf.read_text(encoding="utf-8").strip()
             except OSError:
@@ -1873,6 +1889,7 @@ def load_reference_audio(path: Path, target_sr: int) -> tuple[Any, int]:
     proc = subprocess.run(
         [
             ffmpeg,
+            "-nostdin",
             "-v",
             "error",
             "-i",
@@ -1887,6 +1904,7 @@ def load_reference_audio(path: Path, target_sr: int) -> tuple[Any, int]:
             str(target_sr),
             "pipe:1",
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         check=True,
     )
@@ -1908,7 +1926,7 @@ def build_mux_command(
     """Constructs the exact FFmpeg command to merge a video stream with a generated WAV track."""
     mode = (mix_mode or "replace").strip().lower()
     gain = float(gain_db or 0.0)
-    cmd = [ffmpeg_bin, "-y", "-i", str(video_path), "-i", str(audio_path)]
+    cmd = [ffmpeg_bin, "-nostdin", "-y", "-i", str(video_path), "-i", str(audio_path)]
 
     if mode == "mix" and video_has_audio:
         a1_filter = f"[1:a]volume={gain:.2f}dB[a1]" if abs(gain) > 0.05 else "[1:a]anull[a1]"
@@ -1998,7 +2016,9 @@ def mux_video_and_audio(
         video_has_audio=video_has_audio,
     )
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+        )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"ffmpeg audio/video merge failed (exit {proc.returncode}): {proc.stderr.strip()}"

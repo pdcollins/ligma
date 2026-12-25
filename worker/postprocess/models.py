@@ -136,13 +136,18 @@ def _find_cached_snapshot_file(repo_id: str, filename: str | None = None) -> Pat
 
 
 def _extract_rife_zip_if_needed(path: Path) -> Path:
-    """If `path` is a downloaded Practical-RIFE `.zip`, safely extracts `flownet.pkl` next to it."""
+    """If `path` is a downloaded Practical-RIFE `.zip`, safely extracts its weight file next to it."""
     if path.suffix.lower() != ".zip":
         return path
     extract_dir = path.parent / f".extracted_{path.stem}"
-    target_pkl = extract_dir / "flownet.pkl"
-    if target_pkl.is_file():
-        return target_pkl
+    if extract_dir.is_dir():
+        for existing_name in ("flownet.pkl",):
+            cand = extract_dir / existing_name
+            if cand.is_file():
+                return cand
+        for cand in sorted(extract_dir.iterdir()):
+            if cand.is_file() and cand.suffix.lower() in (".safetensors", ".pth", ".pkl"):
+                return cand
     extract_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "r") as zf:
         member = None
@@ -156,10 +161,18 @@ def _extract_rife_zip_if_needed(path: Path) -> Path:
             raise RuntimeError(f"RIFE archive `{path.name}` did not contain flownet.pkl weights")
         out_name = "flownet.pkl" if member.lower().endswith(".pkl") else Path(member).name
         dest = extract_dir / out_name
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        with zf.open(member, "r") as src, tmp.open("wb") as dst:
-            dst.write(src.read())
-        os.replace(tmp, dest)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+        try:
+            with zf.open(member, "r") as src, tmp.open("wb") as dst:
+                dst.write(src.read())
+            os.replace(tmp, dest)
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
         return dest
 
 
