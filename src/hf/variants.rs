@@ -238,8 +238,9 @@ pub fn parse_tree_response(body: &str) -> Result<Vec<RepoFileEntry>, String> {
 /// Returns `Some((stem_before_shard, shard_index, shard_total))` if sharded.
 /// UTF-8 safe: only slices at ASCII boundaries.
 pub fn parse_gguf_shard(file_name: &str) -> Option<(&str, usize, usize)> {
-    let len = file_name.len();
-    if len < 5 || !file_name[len - 5..].eq_ignore_ascii_case(".gguf") {
+    let bytes = file_name.as_bytes();
+    let len = bytes.len();
+    if len < 5 || !bytes[len - 5..].eq_ignore_ascii_case(b".gguf") {
         return None;
     }
     let stem = &file_name[..len - 5];
@@ -647,7 +648,9 @@ fn build_gguf_variants(entries: &[&RepoFileEntry]) -> Vec<RepoVariant> {
         let (stem, shard_idx) = match parse_gguf_shard(name) {
             Some((s, idx, _)) => (s.to_owned(), idx),
             None => {
-                let s = if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+                let s = if name.len() >= 5
+                    && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".gguf")
+                {
                     &name[..name.len() - 5]
                 } else {
                     name
@@ -1568,5 +1571,22 @@ mod tests {
         assert_eq!(flat_manifest.variants[0].label, "Q5_K_M");
         assert_eq!(flat_manifest.variants[0].files.len(), 2);
         assert_eq!(flat_manifest.variants[0].size_bytes, 20 * GIB);
+
+        // Non-ASCII filenames whose `len - 5` lands inside a multi-byte UTF-8 character
+        // must never panic in `parse_gguf_shard` or `build_gguf_variants`.
+        assert!(parse_gguf_shard("模型.pt").is_none());
+        assert!(parse_gguf_shard("测试.txt").is_none());
+        let utf8_files = vec![
+            RepoFileEntry {
+                path: "模型.gguf".to_owned(),
+                size_bytes: 1024,
+            },
+            RepoFileEntry {
+                path: "测试.txt".to_owned(),
+                size_bytes: 128,
+            },
+        ];
+        let utf8_manifest = build_repo_manifest("demo/utf8-gguf", &utf8_files);
+        assert!(utf8_manifest.is_gguf_repo);
     }
 }

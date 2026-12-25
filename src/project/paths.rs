@@ -275,6 +275,41 @@ pub(super) fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectErr
             validate_relative_path("work_item.audio.inputs.path", path)?;
         }
     }
+    if let Some(gf) = item.tuning.gguf_file.as_deref()
+        && !gf.trim().is_empty()
+    {
+        validate_relative_path("work_item.tuning.gguf_file", gf)?;
+    }
+    for lora in &item.tuning.loras {
+        let repo = lora.repo_id.trim();
+        if !repo.is_empty() && super::is_local_weight_file_path(repo) {
+            validate_relative_path("work_item.tuning.loras.repo_id", repo)?;
+        }
+        if let Some(wn) = lora.weight_name.as_deref()
+            && !wn.trim().is_empty()
+        {
+            validate_relative_path("work_item.tuning.loras.weight_name", wn)?;
+        }
+    }
+    for key in [
+        "ip_adapter_repo",
+        "ip_adapter_image_encoder",
+        "ip_adapter_subfolder",
+        "ip_adapter_weight_name",
+    ] {
+        if let Some(val) = item
+            .tuning
+            .extra
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (matches!(key, "ip_adapter_subfolder" | "ip_adapter_weight_name")
+                || super::is_local_weight_file_path(val))
+        {
+            validate_relative_path(key, val)?;
+        }
+    }
     if item.is_video_post_process() {
         if let Some(lut) = item.tuning.post_process.polish.lut_path.as_deref()
             && !lut.trim().is_empty()
@@ -319,14 +354,16 @@ pub fn list_relative_files_with_sizes(project_root: &Path, sub_dir: &str) -> Vec
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
                 stack.push(path);
-            } else if path.is_file()
+            } else if meta.file_type().is_file()
                 && let Ok(rel) = path.strip_prefix(project_root)
             {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                results.push((rel_str, size));
+                results.push((rel_str, meta.len()));
             }
         }
     }
@@ -504,12 +541,13 @@ pub fn clear_outputs_on_disk(project_root: &Path, output_dir: &str) -> Result<us
         for entry in fs::read_dir(&base)? {
             let entry = entry?;
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
                 removed += count_files_recursive(&p);
                 fs::remove_dir_all(&p)?;
-            } else if p.is_file()
-                || fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
-            {
+            } else if meta.file_type().is_file() || meta.file_type().is_symlink() {
                 fs::remove_file(&p)?;
                 removed += 1;
             }
@@ -527,7 +565,10 @@ fn count_files_recursive(dir: &Path) -> usize {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
                 stack.push(p);
             } else {
                 count += 1;

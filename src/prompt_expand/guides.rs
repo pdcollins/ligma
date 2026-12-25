@@ -1180,11 +1180,13 @@ fn extract_prompt_and_negative_fields_loosely(text: &str) -> Option<ExpandedProm
     let neg_match = find_key_value_start(text, &["negative_prompt", "negative"]);
 
     let (prompt_raw, neg_raw) = match neg_match {
-        Some((n_key_pos, n_val_start)) if p_key_pos < n_key_pos => {
-            (&text[p_val_start..n_key_pos], Some(&text[n_val_start..]))
+        Some((n_key_pos, n_val_start)) if p_key_pos < n_key_pos && p_val_start <= n_key_pos => {
+            (text.get(p_val_start..n_key_pos)?, text.get(n_val_start..))
         }
-        Some((_, n_val_start)) => (&text[p_val_start..], Some(&text[n_val_start..p_key_pos])),
-        None => (&text[p_val_start..], None),
+        Some((_, n_val_start)) if n_val_start <= p_key_pos => {
+            (text.get(p_val_start..)?, text.get(n_val_start..p_key_pos))
+        }
+        _ => (text.get(p_val_start..)?, None),
     };
 
     let prompt = trim_field_slice(prompt_raw);

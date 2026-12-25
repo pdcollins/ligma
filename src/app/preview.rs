@@ -162,7 +162,8 @@ impl State {
                         Some(fallback.to_string_lossy().replace('\\', "/"))
                     });
                 let sample_image = sample_rel_candidate.and_then(|srel| {
-                    let sabs = project_root.join(&srel);
+                    let safe_rel = crate::bundle::validate_bundle_rel_path(&srel).ok()?;
+                    let sabs = project_root.join(&safe_rel);
                     let smeta = std::fs::metadata(&sabs).ok()?;
                     if !smeta.is_file() {
                         return None;
@@ -505,8 +506,8 @@ fn open_path_with_os_default(abs: &Path) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     let status = std::process::Command::new("xdg-open").arg(abs).status();
     #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
+    let status = std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
         .arg(abs)
         .status();
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]

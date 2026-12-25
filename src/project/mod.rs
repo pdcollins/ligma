@@ -1957,6 +1957,21 @@ impl Project {
                 validate_work_item_paths(snap)?;
             }
         }
+        if let Some(gf) = self.system.local_llm.gguf_file.as_deref()
+            && !gf.trim().is_empty()
+        {
+            validate_relative_path("system.local_llm.gguf_file", gf)?;
+        }
+        if let Some(gf) = self.system.vision_llm.gguf_file.as_deref()
+            && !gf.trim().is_empty()
+        {
+            validate_relative_path("system.vision_llm.gguf_file", gf)?;
+        }
+        if let Some(mf) = self.system.vision_llm.mmproj_file.as_deref()
+            && !mf.trim().is_empty()
+        {
+            validate_relative_path("system.vision_llm.mmproj_file", mf)?;
+        }
         self.assets_tree.validate("assets_tree")?;
         self.outputs_tree.validate("outputs_tree")?;
         Ok(())

@@ -1511,7 +1511,9 @@ fn inspect_snapshots(snapshots_dir: &Path) -> (usize, Vec<String>, Vec<String>, 
                                 match crate::hf::variants::parse_gguf_shard(file_name) {
                                     Some((s, idx, total)) => (s.to_owned(), idx, Some(total)),
                                     None => {
-                                        let s = &file_name[..file_name.len().saturating_sub(5)];
+                                        let s = file_name
+                                            .get(..file_name.len().saturating_sub(5))
+                                            .unwrap_or(file_name);
                                         (s.to_owned(), 1, None)
                                     }
                                 };

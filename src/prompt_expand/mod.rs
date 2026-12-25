@@ -462,6 +462,13 @@ mod tests {
                 .unwrap()
                 .starts_with("wtrclr style, A cozy cafe exterior.")
         );
+
+        // Malformed overlapping JSON keys must never panic with inverted slice bounds.
+        let mut wan = WorkItem::new_video("vid-overlap", "Overlap");
+        wan.adapter = ModelAdapter::Wan22;
+        wan.expand_negative_prompt = true;
+        let _ = parse_expansion_response(&wan, r#"{"negative": "prompt": "cat"}"#);
+        let _ = parse_expansion_response(&wan, r#"{"prompt": "negative": "blurry"}"#);
     }
 
     #[test]

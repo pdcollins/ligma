@@ -368,7 +368,7 @@ fn write_pending_remote_jobs_unlocked(
     ));
     let bytes = serde_json::to_vec_pretty(jobs)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp, &bytes)?;
+    crate::config::write_private_file(&tmp, &bytes)?;
     if let Err(err) = fs::rename(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);

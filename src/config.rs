@@ -1,5 +1,6 @@
 //! Persistent non-project application configuration (`AppConfig`).
-//! Never stores secrets (such as Hugging Face tokens).
+//! Stores UI preferences, linked projects, and LAN server bearer tokens with owner-only
+//! (`0600`) file permissions on Unix; Hugging Face tokens remain in the OS keychain.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -403,12 +404,39 @@ pub fn save_to(path: &Path, cfg: &AppConfig) -> Result<(), ConfigError> {
         .and_then(|n| n.to_str())
         .unwrap_or("config.json");
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-    fs::write(&tmp_path, json)?;
+    write_private_file(&tmp_path, json.as_bytes())?;
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(ConfigError::Io(err));
     }
     Ok(())
+}
+
+/// Writes `bytes` to `path` with owner-only (`0600`) permissions on Unix.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.flush()
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.flush()
+    }
 }
 
 #[cfg(test)]

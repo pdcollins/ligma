@@ -363,7 +363,7 @@ fn read_http_head<R: BufRead>(reader: &mut R) -> Result<ParsedHttpHead, String> 
                 range_start = parse_range_start(val);
             } else if key.eq_ignore_ascii_case("authorization") {
                 let v = val.trim();
-                if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+                if v.len() > 7 && v.as_bytes()[..7].eq_ignore_ascii_case(b"bearer ") {
                     let tok = v[7..].trim();
                     if !tok.is_empty() {
                         bearer_token = Some(tok.to_owned());
@@ -536,12 +536,23 @@ fn handle_http_connection(
         .unwrap_or((head.target.as_str(), ""));
 
     // Enforce constant-time bearer token authentication on all `/api/v1/*` routes when configured.
-    let expected_token = node
-        .read()
-        .ok()
-        .and_then(|g| g.auth_token.clone())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    // Fail closed if the node RwLock is poisoned so auth can never silently disable itself.
+    let expected_token = match node.read() {
+        Ok(g) => g
+            .auth_token
+            .clone()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        Err(_) => {
+            let _ = write_http_response(
+                &mut writer_stream,
+                "500 Internal Server Error",
+                "text/plain",
+                b"LAN server internal state error.",
+            );
+            return;
+        }
+    };
     if let Some(expected) = expected_token {
         let authorized = head.bearer_token.as_deref().is_some_and(|provided| {
             crate::config::constant_time_eq(provided.as_bytes(), expected.as_bytes())
@@ -602,10 +613,14 @@ fn handle_http_connection(
                 );
                 return;
             };
-            // Prevent LAN RCE & arbitrary file probing: never honor client-supplied executable
-            // paths, extra CLI flags, traversal paths, or flag-like model IDs.
+            // Prevent LAN RCE, timeout DoS, & arbitrary file probing: never honor client-supplied
+            // executable paths, extra CLI flags, unbounded timeouts, traversal paths, or flag-like model IDs.
             req.vision_llm.server_bin = "llama-server".to_owned();
             req.vision_llm.extra_args.clear();
+            req.vision_llm.startup_timeout_secs =
+                req.vision_llm.startup_timeout_secs.clamp(10, 300);
+            req.vision_llm.request_timeout_secs =
+                req.vision_llm.request_timeout_secs.clamp(15, 600);
             if let Err(msg) = sanitize_untrusted_llm_model_fields(
                 &req.vision_llm.model_id,
                 req.vision_llm.gguf_file.as_deref(),
@@ -745,10 +760,12 @@ fn handle_http_connection(
                 );
                 return;
             };
-            // Prevent LAN RCE & arbitrary file probing: never honor client-supplied executable
-            // paths, extra CLI flags, traversal paths, or flag-like model IDs.
+            // Prevent LAN RCE, timeout DoS, & arbitrary file probing: never honor client-supplied
+            // executable paths, extra CLI flags, unbounded timeouts, traversal paths, or flag-like model IDs.
             req.local_llm.server_bin = "llama-server".to_owned();
             req.local_llm.extra_args.clear();
+            req.local_llm.startup_timeout_secs = req.local_llm.startup_timeout_secs.clamp(10, 300);
+            req.local_llm.request_timeout_secs = req.local_llm.request_timeout_secs.clamp(15, 600);
             if let Err(msg) = sanitize_untrusted_llm_model_fields(
                 &req.local_llm.model_id,
                 req.local_llm.gguf_file.as_deref(),

@@ -22,7 +22,8 @@ use crate::queue::PlannedStep;
 pub const BUNDLE_MAGIC: &[u8; 16] = b"LIGMA_BUNDLE_V1\n";
 pub const BUNDLE_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety ceiling for manifest JSON
-const MAX_BUNDLE_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB cumulative file extraction cap
+const MAX_JOB_BUNDLE_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB cap for untrusted LAN jobs
+const MAX_PROJECT_BUNDLE_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB cap for local project exports
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,9 +241,8 @@ fn write_bundle<W: Write>(
     })
 }
 
-fn read_bundle_manifest_and_extract<R: Read>(
-    mut reader: R,
-    dest_dir: &Path,
+fn read_bundle_manifest<R: Read>(
+    reader: &mut R,
     expected_kind: BundleKind,
 ) -> Result<BundleManifest, BundleError> {
     let mut magic = [0u8; 16];
@@ -281,20 +281,33 @@ fn read_bundle_manifest_and_extract<R: Read>(
         });
     }
 
+    let max_bytes = match expected_kind {
+        BundleKind::Job => MAX_JOB_BUNDLE_EXTRACTED_BYTES,
+        BundleKind::Project => MAX_PROJECT_BUNDLE_EXTRACTED_BYTES,
+    };
+
     // Validate cumulative size and every relative path before writing any files to disk.
     let mut total_declared: u64 = 0;
     for entry in &manifest.files {
         validate_bundle_rel_path(&entry.rel_path)?;
         total_declared = total_declared.saturating_add(entry.size_bytes);
-        if total_declared > MAX_BUNDLE_EXTRACTED_BYTES {
+        if total_declared > max_bytes {
             return Err(BundleError::PayloadTooLarge(total_declared));
         }
     }
 
+    Ok(manifest)
+}
+
+fn extract_bundle_files<R: Read>(
+    reader: &mut R,
+    files: &[BundleFileEntry],
+    dest_dir: &Path,
+) -> Result<(), BundleError> {
     fs::create_dir_all(dest_dir)?;
 
     let mut buf = [0u8; 64 * 1024];
-    for entry in &manifest.files {
+    for entry in files {
         let safe_rel = validate_bundle_rel_path(&entry.rel_path)?;
         let out_path = dest_dir.join(&safe_rel);
         if let Some(parent) = out_path.parent() {
@@ -324,7 +337,7 @@ fn read_bundle_manifest_and_extract<R: Read>(
         }
     }
 
-    Ok(manifest)
+    Ok(())
 }
 
 fn collect_relative_files_in_dir(project_root: &Path, sub_dir: &str, out: &mut BTreeSet<String>) {
@@ -429,25 +442,38 @@ pub fn unpack_project_bundle(
     bundle_path: &Path,
     dest_dir: &Path,
 ) -> Result<ProjectHandle, BundleError> {
-    let file = File::open(bundle_path)?;
-    let manifest =
-        read_bundle_manifest_and_extract(BufReader::new(file), dest_dir, BundleKind::Project)?;
+    let mut reader = BufReader::new(File::open(bundle_path)?);
+    let manifest = read_bundle_manifest(&mut reader, BundleKind::Project)?;
     let mut project = manifest
         .project
         .ok_or(BundleError::MissingPayload("project"))?;
 
-    // Sanitize untrusted external binary overrides and character/post-process settings before saving.
+    // Sanitize untrusted external binary overrides and item configs BEFORE writing any files.
     project.system.sanitize_untrusted_binaries();
-    for item in &mut project.work_items {
+    let sanitize_item = |item: &mut crate::project::WorkItem| {
         item.tuning.post_process.sanitize();
+        if item.kind == crate::project::WorkItemKind::LoraTrain {
+            item.tuning.lora_train.sanitize();
+        }
         if item.kind == crate::project::WorkItemKind::CharacterDataset {
             item.tuning.character_dataset.sanitize();
         }
+    };
+    for item in &mut project.work_items {
+        sanitize_item(item);
     }
-    // Validate relative directories and paths BEFORE creating any subdirectories on disk.
+    for q in &mut project.queued_items {
+        sanitize_item(&mut q.item);
+        for snap in &mut q.upstream_snapshots {
+            sanitize_item(snap);
+        }
+    }
+    // Validate relative directories and paths BEFORE extracting any archive files to disk.
     project
         .validate()
         .map_err(|e| BundleError::Project(e.to_string()))?;
+
+    extract_bundle_files(&mut reader, &manifest.files, dest_dir)?;
 
     fs::create_dir_all(dest_dir.join(&project.output_dir))?;
     fs::create_dir_all(dest_dir.join(&project.assets_dir))?;
@@ -593,10 +619,10 @@ pub fn pack_job_bundle_to_file(
 
 /// Unpacks a streamed job bundle into `dest_dir` and returns the validated `JobBundleSpec`.
 pub fn unpack_job_bundle_from_reader<R: Read>(
-    reader: R,
+    mut reader: R,
     dest_dir: &Path,
 ) -> Result<JobBundleSpec, BundleError> {
-    let manifest = read_bundle_manifest_and_extract(reader, dest_dir, BundleKind::Job)?;
+    let manifest = read_bundle_manifest(&mut reader, BundleKind::Job)?;
     let mut job = manifest.job.ok_or(BundleError::MissingPayload("job"))?;
 
     // Validate every path inside `job.steps` so untrusted LAN clients cannot read or write
@@ -750,6 +776,8 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
         validate_bundle_rel_path(mf)?;
     }
     job.system.sanitize_untrusted_binaries();
+
+    extract_bundle_files(&mut reader, &manifest.files, dest_dir)?;
 
     fs::create_dir_all(dest_dir.join("outputs"))?;
     Ok(job)

@@ -99,10 +99,12 @@ pub(crate) fn post_json_cancellable(
         return Err(PostError::Cancelled);
     }
 
+    let clamped_timeout = timeout_secs.clamp(10, 600);
     let (tx, rx) = std::sync::mpsc::channel::<Result<(u16, String), String>>();
     std::thread::spawn(move || {
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(timeout_secs)))
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(clamped_timeout)))
             .http_status_as_error(false)
             .build()
             .new_agent();
@@ -350,8 +352,10 @@ pub(crate) fn wait_for_health(
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), ExpansionFailure> {
     let url = format!("http://127.0.0.1:{port}/health");
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(10));
+    let clamped_timeout = timeout_secs.clamp(10, 600);
+    let deadline = Instant::now() + Duration::from_secs(clamped_timeout);
     let agent = ureq::Agent::config_builder()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(1)))
         .http_status_as_error(false)
         .build()

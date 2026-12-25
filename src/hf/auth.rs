@@ -774,8 +774,20 @@ pub fn run_oauth_pkce_flow(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut req_buf = [0u8; 8192];
-                let n = stream.read(&mut req_buf).unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let mut total = 0usize;
+                while total < req_buf.len() {
+                    match stream.read(&mut req_buf[total..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n;
+                            if req_buf[..total].windows(2).any(|w| w == b"\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..total]);
                 let target = req_str
                     .lines()
                     .next()
@@ -811,7 +823,7 @@ pub fn run_oauth_pkce_flow(
                 }
 
                 let state = get_param("state").unwrap_or_default();
-                if state != expected_state {
+                if !crate::config::constant_time_eq(state.as_bytes(), expected_state.as_bytes()) {
                     write_http_html(
                         &mut stream,
                         "400 Bad Request",

@@ -32,6 +32,7 @@ use crate::workspace::ExecutionReport;
 
 fn short_http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .http_status_as_error(false)
         .max_idle_connections(0)
@@ -95,8 +96,13 @@ pub fn remote_describe_reference(
         format_host_port_for_url(host, port)
     );
     let agent = ureq::Agent::config_builder()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(
-            vision_llm.request_timeout_secs.max(180) + 60,
+            vision_llm
+                .request_timeout_secs
+                .clamp(15, 600)
+                .max(180)
+                .saturating_add(60),
         )))
         .http_status_as_error(false)
         .build()
@@ -216,8 +222,13 @@ fn remote_expand_prompt_inner(
         format_host_port_for_url(host, port)
     );
     let agent = ureq::Agent::config_builder()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(
-            local_llm.request_timeout_secs.max(180) + 60,
+            local_llm
+                .request_timeout_secs
+                .clamp(15, 600)
+                .max(180)
+                .saturating_add(60),
         )))
         .http_status_as_error(false)
         .build()
@@ -299,6 +310,7 @@ pub fn fetch_server_info_with_timeout(
         format_host_port_for_url(host, port)
     );
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
         .timeout_connect(Some(connect_timeout))
         .timeout_global(Some(total_timeout))
         .http_status_as_error(false)
