@@ -208,6 +208,19 @@ pub(crate) enum AppEvent {
         seed: u64,
         result: Result<Vec<crate::character_score::TurnaroundSplitPanel>, String>,
     },
+    CharacterShotsTailored {
+        project_root: PathBuf,
+        work_item_id: String,
+        result: Result<
+            Vec<crate::prompt_expand::TailoredShotPatch>,
+            crate::prompt_expand::ExpansionFailure,
+        >,
+    },
+    CharacterFacesPolished {
+        project_root: PathBuf,
+        work_item_id: String,
+        result: Result<crate::character_score::PolishFacesReport, String>,
+    },
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
     HfCacheScanned(Result<Vec<CachedModel>, String>),
@@ -344,6 +357,7 @@ pub(crate) struct SimpleTuningEdits {
     pub(crate) char_class_token: TextEdit,
     pub(crate) char_identity_summary: TextEdit,
     pub(crate) char_removable_traits: TextEdit,
+    pub(crate) char_theme_hint: TextEdit,
 }
 
 impl SimpleTuningEdits {
@@ -385,6 +399,7 @@ impl SimpleTuningEdits {
             char_class_token: TextEdit::new(&item.tuning.character_dataset.class_token),
             char_identity_summary: TextEdit::new(&item.tuning.character_dataset.identity_summary),
             char_removable_traits: TextEdit::new(&item.tuning.character_dataset.removable_traits),
+            char_theme_hint: TextEdit::new(&item.tuning.character_dataset.theme_hint),
         }
     }
 
@@ -483,6 +498,7 @@ impl SimpleTuningEdits {
                 || self.char_class_token.text.trim() != ch.class_token.trim()
                 || self.char_identity_summary.text.trim() != ch.identity_summary.trim()
                 || self.char_removable_traits.text.trim() != ch.removable_traits.trim()
+                || self.char_theme_hint.text.trim() != ch.theme_hint.trim()
             {
                 return false;
             }
@@ -591,6 +607,7 @@ impl SimpleTuningEdits {
                 self.char_identity_summary.text.trim().to_owned();
             item.tuning.character_dataset.removable_traits =
                 self.char_removable_traits.text.trim().to_owned();
+            item.tuning.character_dataset.theme_hint = self.char_theme_hint.text.trim().to_owned();
             item.tuning.character_dataset.sanitize();
         }
         Ok(())

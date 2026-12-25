@@ -778,6 +778,68 @@ def resolve_prompt_text(project_root: Path, item: dict[str, Any]) -> str:
     return inject_lora_triggers(combined, triggers, is_ideogram_json=False)
 
 
+def maybe_load_ip_adapter(
+    pipe: Any,
+    tuning: dict[str, Any],
+    *,
+    default_repo: str,
+    default_subfolder: str | None = None,
+    default_weight_name: str | None = None,
+    default_image_encoder: str | None = None,
+) -> bool:
+    """Optionally attaches a Diffusers IP-Adapter (e.g. SDXL IP-Adapter-Plus-Face or FLUX.1
+    IP-Adapter) when `tuning['extra']['ip_adapter_enabled']` is truthy or `ip_adapter_repo` is set.
+    Must be called BEFORE `apply_offload(...)`. Returns True when active on `pipe`."""
+    extra = tuning.get("extra") if isinstance(tuning.get("extra"), dict) else {}
+    enabled = bool(extra.get("ip_adapter_enabled", False))
+    custom_repo = str(extra.get("ip_adapter_repo") or "").strip()
+    if not enabled and not custom_repo:
+        setattr(pipe, "_ligma_ip_adapter_active", False)
+        return False
+
+    repo = custom_repo or default_repo
+    subfolder = (
+        str(extra.get("ip_adapter_subfolder")).strip()
+        if extra.get("ip_adapter_subfolder") is not None
+        else default_subfolder
+    )
+    weight_name = (
+        str(extra.get("ip_adapter_weight_name") or "").strip() or default_weight_name
+    )
+    scale = float(extra.get("ip_adapter_scale") if extra.get("ip_adapter_scale") is not None else 0.65)
+    scale = max(0.0, min(1.5, scale))
+
+    if not hasattr(pipe, "load_ip_adapter"):
+        sys.stderr.write(
+            f"[ligma-worker] note: pipeline `{type(pipe).__name__}` does not support load_ip_adapter; falling back to standard img2img.\n"
+        )
+        setattr(pipe, "_ligma_ip_adapter_active", False)
+        return False
+
+    try:
+        kwargs: dict[str, Any] = {}
+        if subfolder:
+            kwargs["subfolder"] = subfolder
+        if weight_name:
+            kwargs["weight_name"] = weight_name
+        if default_image_encoder and not custom_repo:
+            kwargs["image_encoder_folder"] = default_image_encoder
+        pipe.load_ip_adapter(repo, **kwargs)
+        if hasattr(pipe, "set_ip_adapter_scale"):
+            pipe.set_ip_adapter_scale(scale)
+        setattr(pipe, "_ligma_ip_adapter_active", True)
+        sys.stderr.write(
+            f"[ligma-worker] loaded IP-Adapter `{repo}` (weight={weight_name}, scale={scale:.2f})\n"
+        )
+        return True
+    except Exception as exc:
+        sys.stderr.write(
+            f"[ligma-worker] warning: failed loading IP-Adapter `{repo}` ({exc}); falling back to img2img.\n"
+        )
+        setattr(pipe, "_ligma_ip_adapter_active", False)
+        return False
+
+
 def inputs_by_role(project_root: Path, resolved_inputs: list[dict[str, Any]], role: str) -> list[Path]:
     paths: list[Path] = []
     anchors: list[Path] = []

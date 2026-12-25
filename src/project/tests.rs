@@ -1654,4 +1654,64 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
         decoded.work_items[0].tuning.character_dataset.trigger_word,
         "mira9k"
     );
+
+    // Multi-architecture LoRA target detection & family labels.
+    assert_eq!(
+        crate::models::lora_train_target_adapter("black-forest-labs/FLUX.1-dev"),
+        Some(ModelAdapter::Flux1)
+    );
+    assert_eq!(
+        crate::models::lora_train_target_adapter("Tongyi-MAI/Z-Image"),
+        Some(ModelAdapter::ZImage)
+    );
+    assert_eq!(
+        crate::models::lora_train_target_adapter("Qwen/Qwen-Image"),
+        Some(ModelAdapter::QwenImage)
+    );
+    assert_eq!(
+        crate::models::lora_train_target_adapter("stabilityai/stable-diffusion-xl-base-1.0"),
+        Some(ModelAdapter::Sdxl)
+    );
+    assert_eq!(
+        crate::models::lora_train_family_label("stabilityai/stable-diffusion-xl-base-1.0"),
+        "SDXL"
+    );
+    assert!(
+        crate::models::lora_train_target_adapter("mflux-community/FLUX.1-dev-mlx-8bit").is_none()
+    );
+
+    // SDXL & FLUX.1-dev propagate IP-Adapter FaceID extras when enabled; FLUX.1-Kontext does not.
+    let mut sdxl_char = WorkItem::new_character_dataset("char-sdxl", "SDXL Char");
+    sdxl_char.select_model(
+        "stabilityai/stable-diffusion-xl-base-1.0".to_owned(),
+        Some(ModelAdapter::Sdxl),
+    );
+    sdxl_char.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    sdxl_char.tuning.character_dataset.use_ip_adapter = true;
+    sdxl_char.tuning.character_dataset.ip_adapter_scale = 0.7;
+    sdxl_char.tuning.character_dataset.scoring_engine = CharacterScoringEngine::ArcFace;
+    let mut p2 = Project::new("SDXL IP Test");
+    p2.work_items.push(sdxl_char);
+    let sdxl_q = p2
+        .enqueue_character_shots_with_active(
+            "char-sdxl",
+            &CharacterRunMode::Stage1Anchors,
+            &BTreeMap::new(),
+        )
+        .expect("sdxl stage 1 should enqueue");
+    assert_eq!(
+        sdxl_q[0].item.tuning.extra.get("ip_adapter_enabled"),
+        Some(&serde_json::Value::Bool(true))
+    );
+
+    // Local LLM shot-list tailoring JSON parser handles fenced arrays and wrapped objects.
+    let raw_tailored = "```json\n[{\"id\":\"s2-01\",\"prompt_body\":\"Close-up in neon alley, {outfit}.\",\"caption_template\":\"{trigger}, close-up in neon alley, {outfit}\",\"outfit_hint\":\"wearing a reflective cyber jacket\"}]\n```";
+    let parsed = crate::prompt_expand::server::parse_tailored_shots_json(raw_tailored)
+        .expect("should parse tailored shot JSON");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].id, "s2-01");
+    assert!(parsed[0].prompt_body.contains("neon alley"));
 }

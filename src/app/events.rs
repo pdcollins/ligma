@@ -1108,6 +1108,166 @@ impl State {
                 }
                 true
             }
+            AppEvent::CharacterShotsTailored {
+                project_root,
+                work_item_id,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return false;
+                }
+                match result {
+                    Ok(patches) => {
+                        let mut applied = 0usize;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(wi) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                        {
+                            let by_id: std::collections::HashMap<
+                                &str,
+                                &crate::prompt_expand::TailoredShotPatch,
+                            > = patches.iter().map(|p| (p.id.as_str(), p)).collect();
+                            for shot in &mut wi.tuning.character_dataset.shots {
+                                if let Some(patch) = by_id.get(shot.id.as_str()) {
+                                    shot.prompt_body = patch.prompt_body.clone();
+                                    if !patch.caption_template.is_empty() {
+                                        shot.caption_template = patch.caption_template.clone();
+                                    }
+                                    if !wi.tuning.character_dataset.keep_signature_outfit
+                                        && !patch.outfit_hint.is_empty()
+                                    {
+                                        shot.outfit_hint = patch.outfit_hint.clone();
+                                    }
+                                    applied += 1;
+                                }
+                            }
+                            if applied > 0 {
+                                wi.tuning.character_dataset.pack_size =
+                                    crate::project::CharacterPackSize::Custom;
+                                self.mark_project_dirty();
+                                self.spawn_save_project();
+                            }
+                        }
+                        self.status_text =
+                            format!("Tailored {applied} Stage 2 character shot(s) via Local LLM");
+                    }
+                    Err(failure) => {
+                        self.status_text =
+                            format!("Shot-list theme tailoring failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Local LLM Shot Tailoring Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
+            AppEvent::CharacterFacesPolished {
+                project_root,
+                work_item_id,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return false;
+                }
+                match result {
+                    Ok(report) => {
+                        let polished_count = report.polished.len();
+                        let mut auto_score = false;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(wi_idx) = handle
+                                .project
+                                .work_items
+                                .iter()
+                                .position(|w| w.id == work_item_id)
+                        {
+                            auto_score = handle.project.work_items[wi_idx]
+                                .tuning
+                                .character_dataset
+                                .auto_score_after_run;
+                            let folder_id = handle.project.work_items[wi_idx]
+                                .tuning
+                                .character_dataset
+                                .output_folder_id
+                                .clone();
+                            let base_snap = handle.project.work_items[wi_idx].clone();
+                            for entry in &report.polished {
+                                let abs = handle.root.join(&entry.new_rel_path);
+                                let size_bytes =
+                                    std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+                                let mut snap = base_snap.clone();
+                                snap.kind = crate::project::WorkItemKind::ImageGenerate;
+                                let disp = Some(format!(
+                                    "{} · polished ({}px)",
+                                    base_snap.name, entry.face_px
+                                ));
+                                let rec = handle.project.record_output_into_folder(
+                                    entry.new_rel_path.clone(),
+                                    size_bytes,
+                                    snap,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    disp,
+                                    folder_id.as_deref(),
+                                );
+                                for cands in handle.project.work_items[wi_idx]
+                                    .tuning
+                                    .character_dataset
+                                    .candidates
+                                    .values_mut()
+                                {
+                                    for c in cands.iter_mut() {
+                                        if c.output_id == entry.output_id {
+                                            c.output_id = rec.id.clone();
+                                            c.rel_path = entry.new_rel_path.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            if polished_count > 0 {
+                                self.mark_project_dirty();
+                                self.spawn_save_project_inner(true);
+                            }
+                        }
+                        self.spawn_scan_project_files();
+                        self.status_text = if polished_count > 0 {
+                            format!(
+                                "Polished {polished_count} small-face shot(s) via {} ({} skipped)",
+                                report.engine, report.skipped
+                            )
+                        } else if let Some(warn) = report.warnings.first() {
+                            format!("Small-face polish note: {warn}")
+                        } else {
+                            format!(
+                                "Small-face polish complete: no shots needed polishing ({} checked)",
+                                report.skipped
+                            )
+                        };
+                        if auto_score && polished_count > 0 {
+                            self.spawn_score_character_dataset(work_item_id);
+                        }
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Small-face polish failed: {err}");
+                    }
+                }
+                true
+            }
             AppEvent::HfAuthUpdated(next) => {
                 match &next {
                     HfAuthState::SignedIn { username, .. } => {

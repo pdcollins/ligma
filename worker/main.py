@@ -80,6 +80,12 @@ class PipelineManager:
             "loras": norm_loras,
             "scheduler": tuning.get("scheduler"),
             "flow_shift": tuning.get("flow_shift"),
+            "ip_adapter": {
+                k: (tuning.get("extra") or {}).get(k)
+                for k in ("ip_adapter_enabled", "ip_adapter_repo", "ip_adapter_subfolder", "ip_adapter_weight_name")
+            }
+            if isinstance(tuning.get("extra"), dict)
+            else None,
         }
         return json.dumps(relevant, sort_keys=True)
 

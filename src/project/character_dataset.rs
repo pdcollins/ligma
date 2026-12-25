@@ -212,17 +212,25 @@ pub enum CharacterScoringEngine {
     Auto,
     /// Strictly fast CPU OpenCV YuNet + SFace face embedding scoring (~30 ms/image).
     FaceEmbedding,
+    /// Higher-precision InsightFace ArcFace ResNet-50 ONNX (`w600k_r50.onnx` via `onnxruntime`, falls back to SFace if absent).
+    ArcFace,
     /// Local Vision LLM visual consistency judge (best for anime, creatures, and stylized non-human characters).
     VisionLlm,
 }
 
 impl CharacterScoringEngine {
-    pub const ALL: [CharacterScoringEngine; 3] = [Self::Auto, Self::FaceEmbedding, Self::VisionLlm];
+    pub const ALL: [CharacterScoringEngine; 4] = [
+        Self::Auto,
+        Self::FaceEmbedding,
+        Self::ArcFace,
+        Self::VisionLlm,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::FaceEmbedding => "face_embedding",
+            Self::ArcFace => "arcface",
             Self::VisionLlm => "vision_llm",
         }
     }
@@ -230,7 +238,8 @@ impl CharacterScoringEngine {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Auto => "Auto (SFace + VLM)",
-            Self::FaceEmbedding => "Face Embedding",
+            Self::FaceEmbedding => "SFace",
+            Self::ArcFace => "ArcFace (ONNX)",
             Self::VisionLlm => "Vision LLM",
         }
     }
@@ -242,6 +251,9 @@ impl CharacterScoringEngine {
             }
             Self::FaceEmbedding => {
                 "Fast CPU-only OpenCV YuNet 5-point alignment + SFace ONNX cosine similarity + yaw/sharpness/dHash metrics."
+            }
+            Self::ArcFace => {
+                "High-precision 512-D InsightFace ArcFace ResNet-50 ONNX (`w600k_r50.onnx`) via onnxruntime on CPU (automatically falls back to SFace if onnxruntime or weights are absent)."
             }
             Self::VisionLlm => {
                 "Compares hero and candidate images side-by-side with your local Vision LLM (works for stylized, anime, and non-human characters)."
@@ -390,6 +402,14 @@ pub struct CharacterDatasetConfig {
     /// Automatically score newly completed shots once a character batch finishes.
     pub auto_score_after_run: bool,
     pub scoring_engine: CharacterScoringEngine,
+    /// Optional genre/setting theme for 1-click Local LLM Stage 2 shot tailoring (e.g. "1920s noir detective").
+    pub theme_hint: String,
+    /// Optional small-face (<140 px) CodeFormer/GFPGAN polish on wide & full-body shots.
+    pub polish_small_faces: bool,
+    /// Enable Diffusers IP-Adapter FaceID/Reference conditioning when using SDXL or non-Kontext FLUX.1 T2I.
+    pub use_ip_adapter: bool,
+    /// IP-Adapter conditioning strength (`0.1..=1.2`, default `0.65`) for SDXL / FLUX.1 T2I.
+    pub ip_adapter_scale: f32,
     /// Virtual folder ID inside `Outputs` where this character's generated dataset images are filed.
     pub output_folder_id: Option<String>,
     /// Linked `WorkItemKind::LoraTrain` work item ID created/updated by the 1-click LoRA handoff.
@@ -436,6 +456,10 @@ impl CharacterDatasetConfig {
             min_identity_score: 0.42,
             auto_score_after_run: true,
             scoring_engine: CharacterScoringEngine::Auto,
+            theme_hint: String::new(),
+            polish_small_faces: false,
+            use_ip_adapter: true,
+            ip_adapter_scale: 0.65,
             output_folder_id: None,
             linked_lora_work_item_id: None,
             shots,
@@ -500,6 +524,11 @@ impl CharacterDatasetConfig {
             self.min_identity_score = 0.42;
         } else {
             self.min_identity_score = self.min_identity_score.clamp(0.15, 0.90);
+        }
+        if !self.ip_adapter_scale.is_finite() {
+            self.ip_adapter_scale = 0.65;
+        } else {
+            self.ip_adapter_scale = self.ip_adapter_scale.clamp(0.10, 1.20);
         }
         for shot in &mut self.shots {
             shot.width = ((shot.width.clamp(512, 1536) + 8) / 16) * 16;

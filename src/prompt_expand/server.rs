@@ -1084,3 +1084,250 @@ pub fn expand_single_work_item_prompt(
     server.shutdown();
     res
 }
+
+/// Tailored per-shot prompt/caption update returned by `tailor_character_shots_with_llm`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailoredShotPatch {
+    pub id: String,
+    pub prompt_body: String,
+    pub caption_template: String,
+    pub outfit_hint: String,
+}
+
+/// Parses a Local LLM JSON array of `{id, prompt_body, caption_template, outfit_hint}` patches.
+pub fn parse_tailored_shots_json(raw: &str) -> Result<Vec<TailoredShotPatch>, String> {
+    let cleaned = super::guides::clean_llm_output(raw);
+    let trimmed = cleaned.trim();
+    let slice = trimmed
+        .find('[')
+        .and_then(|start| trimmed.rfind(']').map(|end| &trimmed[start..=end]))
+        .unwrap_or(trimmed);
+    let val: serde_json::Value = serde_json::from_str(slice)
+        .map_err(|e| format!("Invalid JSON array from Local LLM: {e}"))?;
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("shots").and_then(|v| v.as_array()))
+        .ok_or_else(|| "Expected a JSON array of shot patches".to_owned())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(id) = entry.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let prompt_body = entry
+            .get("prompt_body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let caption_template = entry
+            .get("caption_template")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let outfit_hint = entry
+            .get("outfit_hint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !prompt_body.is_empty() {
+            out.push(TailoredShotPatch {
+                id: id.to_owned(),
+                prompt_body,
+                caption_template,
+                outfit_hint,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err("Local LLM returned zero usable shot patches".to_owned());
+    }
+    Ok(out)
+}
+
+/// Runs Local LLM once to rewrite Stage 2 shot environments, lighting, and outfits for a custom
+/// theme while strictly preserving each shot's framing scale, camera yaw, and `{trigger}`/`{outfit}` tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn tailor_character_shots_with_llm(
+    cfg: &LocalLlmConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    theme: &str,
+    domain: crate::project::CharacterDomainPreset,
+    keep_signature_outfit: bool,
+    shots: &[crate::project::CharacterShotSpec],
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<TailoredShotPatch>, ExpansionFailure> {
+    if !cfg.enabled || cfg.model_id.trim().is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Local LLM is not enabled or no GGUF model is selected".to_owned(),
+            details:
+                "Open System Config -> Local LLM, enable it, and select an installed GGUF model."
+                    .to_owned(),
+            exit_code: None,
+        });
+    }
+    let theme = theme.trim();
+    if theme.is_empty() {
+        return Err(ExpansionFailure {
+            summary: "Theme is empty".to_owned(),
+            details: "Enter a genre or setting theme (e.g. '1920s noir detective' or 'cyberpunk neon courier') before tailoring shots.".to_owned(),
+            exit_code: None,
+        });
+    }
+    if shots.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExpansionFailure {
+            summary: "Shot tailoring cancelled".to_owned(),
+            details: String::new(),
+            exit_code: None,
+        });
+    }
+
+    let port = pick_free_loopback_port().map_err(|msg| ExpansionFailure {
+        summary: msg,
+        details: String::new(),
+        exit_code: None,
+    })?;
+    let mut server = spawn_llama_server(cfg, hf_hub_dir, hf_token, port, None, cancel)?;
+    if let Err(err) = wait_for_health(&mut server, port, cfg.startup_timeout_secs, cancel) {
+        server.shutdown();
+        return Err(err);
+    }
+
+    let system_msg = format!(
+        "You are a cinematographer and LoRA dataset designer adapting a character dataset shot list to a specific theme: \"{theme}\" (visual style: {}).\n\
+For EVERY input shot, return a JSON array of objects with exact keys: \"id\", \"prompt_body\", \"caption_template\", \"outfit_hint\".\n\
+Rules:\n\
+- Preserve every shot's exact `id`, framing scale (close-up, portrait, waist-up, profile, full-body), and head/camera yaw orientation.\n\
+- Include the literal token `{{outfit}}` inside `prompt_body` and `caption_template`.\n\
+- Start `caption_template` with `{{trigger}}, ` and describe ONLY variable scene/pose/outfit/lighting details (NEVER describe immutable face/eye/hair/skin traits).\n\
+- {} \n\
+- Output ONLY the raw JSON array (no markdown fences, no commentary).",
+        domain.label(),
+        if keep_signature_outfit {
+            "Keep `outfit_hint` empty because signature outfit lock is ON."
+        } else {
+            "Give each shot a distinct, theme-authentic `outfit_hint` starting with `wearing ...`."
+        }
+    );
+
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let mut all_patches: Vec<TailoredShotPatch> = Vec::with_capacity(shots.len());
+
+    // Process in chunks of 10 shots so output stays well within `max_tokens`.
+    for chunk in shots.chunks(10) {
+        if cancel.load(Ordering::Relaxed) {
+            server.shutdown();
+            return Err(ExpansionFailure {
+                summary: "Shot tailoring cancelled".to_owned(),
+                details: String::new(),
+                exit_code: None,
+            });
+        }
+        let compact_in: Vec<serde_json::Value> = chunk
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "id": s.id,
+                    "label": s.label,
+                    "category": s.category.short_label(),
+                    "expected_yaw": s.expected_yaw,
+                    "prompt_body": s.prompt_body,
+                })
+            })
+            .collect();
+        let user_msg = format!(
+            "Adapt these {} shots to theme \"{theme}\" while preserving each shot's framing & yaw:\n{}",
+            chunk.len(),
+            serde_json::to_string(&compact_in).unwrap_or_default()
+        );
+        let body = serde_json::json!({
+            "model": if cfg.model_id.trim().is_empty() { "local-llm" } else { cfg.model_id.trim() },
+            "temperature": 0.45,
+            "top_p": 0.9,
+            "max_tokens": cfg.max_tokens.max(1536),
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [
+                { "role": "system", "content": system_msg },
+                { "role": "user", "content": user_msg }
+            ]
+        });
+        let req_json = serde_json::to_string(&body).map_err(|e| ExpansionFailure {
+            summary: format!("Failed serializing shot-tailoring request: {e}"),
+            details: String::new(),
+            exit_code: None,
+        })?;
+        let resp = post_json_cancellable(
+            url.clone(),
+            req_json,
+            cfg.request_timeout_secs.max(45),
+            cancel,
+        );
+        let (status, resp_text) = match resp {
+            Ok(v) => v,
+            Err(PostError::Cancelled) => {
+                server.shutdown();
+                return Err(ExpansionFailure {
+                    summary: "Shot tailoring cancelled".to_owned(),
+                    details: String::new(),
+                    exit_code: None,
+                });
+            }
+            Err(PostError::Transport(msg)) => {
+                let tail = server.stderr_tail();
+                server.shutdown();
+                return Err(ExpansionFailure {
+                    summary: format!("Local LLM request failed: {msg}"),
+                    details: tail,
+                    exit_code: None,
+                });
+            }
+        };
+        if !(200..300).contains(&status) {
+            let tail = server.stderr_tail();
+            server.shutdown();
+            return Err(ExpansionFailure {
+                summary: format!("Local LLM returned HTTP {status}"),
+                details: format!("{resp_text}\n\n{tail}"),
+                exit_code: None,
+            });
+        }
+        let parsed: super::guides::ChatResponse =
+            serde_json::from_str(&resp_text).map_err(|e| {
+                let tail = server.stderr_tail();
+                ExpansionFailure {
+                    summary: format!("Invalid JSON response from llama-server: {e}"),
+                    details: tail,
+                    exit_code: None,
+                }
+            })?;
+        let content = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .unwrap_or_default();
+        match parse_tailored_shots_json(&content) {
+            Ok(patches) => all_patches.extend(patches),
+            Err(err) => {
+                let tail = server.stderr_tail();
+                server.shutdown();
+                return Err(ExpansionFailure {
+                    summary: format!("Could not parse tailored shot list: {err}"),
+                    details: format!("Raw output:\n{content}\n\n{tail}"),
+                    exit_code: None,
+                });
+            }
+        }
+    }
+
+    server.shutdown();
+    Ok(all_patches)
+}

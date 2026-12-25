@@ -1568,6 +1568,19 @@ impl Project {
                 step_item.tuning.width = snapped_w;
                 step_item.tuning.height = snapped_h;
                 step_item.tuning.num_images_per_prompt = 1;
+                let supports_ip_adapter = matches!(source.adapter, ModelAdapter::Sdxl)
+                    || (source.adapter == ModelAdapter::Flux1
+                        && !source.model_id.to_ascii_lowercase().contains("kontext"));
+                if cfg.use_ip_adapter && supports_ip_adapter {
+                    step_item.tuning.extra.insert(
+                        "ip_adapter_enabled".to_owned(),
+                        serde_json::Value::Bool(true),
+                    );
+                    step_item.tuning.extra.insert(
+                        "ip_adapter_scale".to_owned(),
+                        serde_json::json!(cfg.ip_adapter_scale.clamp(0.10, 1.20)),
+                    );
+                }
                 step_item.output_path = format!(
                     "{}/{}.png",
                     self.output_dir.trim_end_matches('/'),

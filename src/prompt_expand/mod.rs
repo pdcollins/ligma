@@ -3,11 +3,12 @@
 
 pub mod guides;
 pub mod ideogram_json;
-mod server;
+pub(crate) mod server;
 pub mod vision;
 
 pub use server::{
-    expand_batch_prompts, expand_single_audio_prompt, expand_single_work_item_prompt,
+    TailoredShotPatch, expand_batch_prompts, expand_single_audio_prompt,
+    expand_single_work_item_prompt, tailor_character_shots_with_llm,
 };
 pub use vision::{
     CharacterHeroAnalysis, analyze_character_hero_image, describe_batch_references,

@@ -13,6 +13,7 @@ from ..common import (
     inputs_by_role,
     is_cuda_device,
     load_reference_image,
+    maybe_load_ip_adapter,
     maybe_load_lora,
     opt_float,
     opt_int,
@@ -88,6 +89,13 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         pipe = FluxPipeline.from_pretrained(model_id, **load_kwargs)
 
     maybe_load_lora(pipe, tuning, system)
+    if not is_kontext:
+        maybe_load_ip_adapter(
+            pipe,
+            tuning,
+            default_repo="XLabs-AI/flux-ip-adapter",
+            default_weight_name="ip_adapter.safetensors",
+        )
     if use_bnb_nf4 and is_cuda_device(device):
         pipe.enable_model_cpu_offload()
     else:
@@ -150,9 +158,15 @@ def run_item(
         call_kwargs["max_sequence_length"] = 256
 
     active_pipe = pipe
+    ip_adapter_active = bool(getattr(pipe, "_ligma_ip_adapter_active", False))
     if is_kontext:
         if ref_paths:
             call_kwargs["image"] = load_reference_image(ref_paths[0], max_dim=max_dim, align=16)
+    elif ref_paths and ip_adapter_active:
+        extra = tuning.get("extra") if isinstance(tuning.get("extra"), dict) else {}
+        if extra.get("ip_adapter_scale") is not None and hasattr(pipe, "set_ip_adapter_scale"):
+            pipe.set_ip_adapter_scale(max(0.0, min(1.5, float(extra["ip_adapter_scale"]))))
+        call_kwargs["ip_adapter_image"] = load_reference_image(ref_paths[0], max_dim=max_dim, align=16)
     elif ref_paths:
         from diffusers import FluxImg2ImgPipeline
 

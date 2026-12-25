@@ -168,8 +168,19 @@ pub(super) fn simple_character_dataset_view(
     };
     let vision_ready = handle.project.system.vision_llm.enabled
         && !handle.project.system.vision_llm.model_id.trim().is_empty();
+    let local_llm_ready = handle.project.system.local_llm.enabled
+        && !handle.project.system.local_llm.model_id.trim().is_empty();
     let gpu_busy = s.is_gpu_busy();
     let is_scoring = s.active_character_scoring.contains(&item.id);
+    let supports_ip_adapter = matches!(item.adapter, crate::project::ModelAdapter::Sdxl)
+        || (item.adapter == crate::project::ModelAdapter::Flux1
+            && !item.model_id.to_ascii_lowercase().contains("kontext"));
+    let small_face_count = cfg
+        .candidates
+        .values()
+        .flatten()
+        .filter(|c| c.selected && c.face_detected && c.face_px > 0 && c.face_px < 140)
+        .count();
     let has_hero = item
         .inputs
         .iter()
@@ -249,22 +260,66 @@ pub(super) fn simple_character_dataset_view(
         ));
 
     if model_selected && ref_support == ReferenceSupport::Img2ImgOnly {
-        form = form.child(
-            col()
-                .key("char-img2img-warn")
-                .w_full()
-                .padding(8.0)
-                .radius(radius::SM)
-                .fill(warn_col.alpha(0.12))
-                .border(1.0, warn_col.alpha(0.45))
-                .child(
-                    text("Tip: For strongest facial consistency across angles and scenes, switch the model above to FLUX.2-klein-9b-kv, Qwen-Image-Edit-2511, FLUX.1-Kontext-dev, FLUX.2-dev, or Ideogram-4.6.")
-                        .max_w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text)
-                        .wrap(),
-                ),
-        );
+        let id_ipa = id_base.clone();
+        let id_ipa_scale = id_base.clone();
+        let mut img2img_box = col()
+            .key("char-img2img-warn")
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(radius::SM)
+            .fill(warn_col.alpha(0.12))
+            .border(1.0, warn_col.alpha(0.45))
+            .child(
+                text(if supports_ip_adapter {
+                    "IP-Adapter FaceID / Reference conditioning is available for this SDXL / FLUX.1 checkpoint so pose & framing stay free while holding character identity. (For highest multi-angle consistency, FLUX.2-klein-9b-kv or Qwen-Image-Edit-2511 are also recommended.)"
+                } else {
+                    "Tip: For strongest facial consistency across angles and scenes, switch the model above to FLUX.2-klein-9b-kv, Qwen-Image-Edit-2511, FLUX.1-Kontext-dev, FLUX.2-dev, or Ideogram-4.6."
+                })
+                .max_w_full()
+                .font(type_::MONO_CAPTION)
+                .color(t.text)
+                .wrap(),
+            );
+        if supports_ip_adapter {
+            img2img_box = img2img_box.child(simple_toggle_row(
+                "char-use-ip-adapter",
+                "char-use-ip-adapter-knob",
+                "IP-Adapter FaceID",
+                "Loads Diffusers IP-Adapter (SDXL IP-Adapter-Plus-Face or FLUX.1 IP-Adapter) so reference identity transfers without locking pose/composition to img2img",
+                cfg.use_ip_adapter,
+                tips,
+                t,
+                accent,
+                move |s| {
+                    mutate_char_cfg(s, &id_ipa, |c| c.use_ip_adapter = !c.use_ip_adapter);
+                },
+            ));
+            if cfg.use_ip_adapter {
+                img2img_box = img2img_box.child(simple_slider_row(
+                    "char-ip-adapter-scale",
+                    "IP-Adapter Scale",
+                    "Identity conditioning strength (0.50–0.75 recommended; higher locks face more tightly, lower allows more stylistic freedom)",
+                    cfg.ip_adapter_scale,
+                    0.10,
+                    1.20,
+                    0.05,
+                    false,
+                    false,
+                    false,
+                    "0.65".to_owned(),
+                    tips,
+                    t,
+                    accent,
+                    move |s, v| {
+                        let sc = ((v * 20.0).round() / 20.0).clamp(0.10, 1.20);
+                        mutate_char_cfg(s, &id_ipa_scale, |c| c.ip_adapter_scale = sc);
+                    },
+                    None::<fn(&mut State)>,
+                ));
+            }
+        }
+        form = form.child(img2img_box);
     }
 
     // 1. Hero Reference Dropzone + Optional Vision LLM Hero Analysis
@@ -857,7 +912,46 @@ pub(super) fn simple_character_dataset_view(
             engine_pills,
             tips,
             t,
+        ))
+        .child(simple_field_row(
+            "char-theme-hint",
+            "Scene Theme (LLM)",
+            "Optional genre or world theme (e.g. '1920s noir detective', 'cyberpunk courier', 'medieval ranger') — click Tailor Shots below to rewrite Stage 2 scenes while preserving framing & yaw balance",
+            &s.simple_tuning.char_theme_hint,
+            "e.g. cyberpunk neon courier, 1920s noir detective",
+            tips,
+            t,
+            |s| &mut s.simple_tuning.char_theme_hint,
         ));
+
+    if local_llm_ready && !gpu_busy {
+        let id_tailor = id_base.clone();
+        form = form.child(
+            row()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("Rewrite Stage 2 environments & outfits to match Scene Theme while keeping camera angles balanced.")
+                        .shrink()
+                        .min_w(0.0)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(tip(
+                    char_secondary_btn(
+                        "char-tailor-shots",
+                        "Tailor Shots (LLM)",
+                        t,
+                        move |s| s.spawn_tailor_character_shots(id_tailor.clone()),
+                    ),
+                    tips,
+                    "Use your Local LLM to adapt all enabled Stage 2 prompts, outfits, and anti-bleed captions to the Scene Theme above",
+                )),
+        );
+    }
 
     // 3. Stage 1 — Canonical Studio Anchors
     let id_run_s1 = id_base.clone();
@@ -932,6 +1026,7 @@ pub(super) fn simple_character_dataset_view(
     // 4. Stage 2 Diverse Dataset Shots
     let id_run_s2 = id_base.clone();
     let id_score_all = id_base.clone();
+    let id_polish = id_base.clone();
     let id_add_shot = id_base.clone();
 
     form = form
@@ -971,6 +1066,20 @@ pub(super) fn simple_character_dataset_view(
                             ),
                             tips,
                             "Run CPU OpenCV YuNet + SFace face embedding & yaw diversity scoring on all generated shots (auto-selects Best-of-K)",
+                        ))
+                        .child(tip(
+                            char_secondary_btn(
+                                "char-polish-small-faces",
+                                if small_face_count > 0 {
+                                    format!("Polish Small Faces ({small_face_count})")
+                                } else {
+                                    "Polish Small Faces".to_owned()
+                                },
+                                t,
+                                move |s| s.spawn_polish_character_faces(id_polish.clone()),
+                            ),
+                            tips,
+                            "Run YuNet + CodeFormer/GFPGAN detail restoration on selected full-body/wide shots whose face is smaller than 140 px",
                         ))
                         .child(tip(
                             char_secondary_btn(

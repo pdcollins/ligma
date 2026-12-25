@@ -131,13 +131,17 @@ def _load_bgr(path: Path) -> tuple[Any, Any]:
     return rgb_pil, bgr
 
 
-def _resolve_face_models(offline: bool = False) -> tuple[Path | None, Path | None, list[str]]:
-    """Resolves cached (or downloaded) YuNet + SFace ONNX weights cleanly."""
+def _resolve_face_models(
+    offline: bool = False,
+    prefer_arcface: bool = False,
+) -> tuple[Path | None, Path | None, Path | None, list[str]]:
+    """Resolves cached (or downloaded) YuNet, SFace, and optional ArcFace ONNX weights cleanly."""
     from ..postprocess.models import _find_cached_snapshot_file, resolve_weight_file
 
     warnings: list[str] = []
     yunet_path: Path | None = None
     sface_path: Path | None = None
+    arcface_path: Path | None = None
 
     if offline:
         yunet_path = _find_cached_snapshot_file(
@@ -146,17 +150,85 @@ def _resolve_face_models(offline: bool = False) -> tuple[Path | None, Path | Non
         sface_path = _find_cached_snapshot_file(
             "opencv/face_recognition_sface", "face_recognition_sface_2021dec.onnx"
         )
+        if prefer_arcface:
+            arcface_path = _find_cached_snapshot_file(
+                "public-data/insightface", "models/buffalo_l/w600k_r50.onnx"
+            ) or _find_cached_snapshot_file("MonsterMMORPG/tools", "w600k_r50.onnx")
     else:
         try:
             yunet_path = resolve_weight_file("yunet")
         except Exception as exc:
             warnings.append(f"YuNet face detector unavailable: {exc}")
+        if prefer_arcface:
+            try:
+                arcface_path = resolve_weight_file("arcface_r50")
+            except Exception as exc:
+                warnings.append(f"ArcFace R50 unavailable (falling back to OpenCV SFace): {exc}")
         try:
             sface_path = resolve_weight_file("sface")
         except Exception as exc:
             warnings.append(f"SFace identity model unavailable: {exc}")
 
-    return yunet_path, sface_path, warnings
+    return yunet_path, sface_path, arcface_path, warnings
+
+
+# Standard InsightFace ArcFace 112x112 5-point reference landmarks
+_ARCFACE_112_LANDMARKS = (
+    (38.2946, 51.6963),
+    (73.5318, 51.5014),
+    (56.0252, 71.7366),
+    (41.5493, 92.3655),
+    (70.7299, 92.2041),
+)
+
+
+def align_face_arcface_112(bgr: Any, face_row: Any) -> Any | None:
+    """5-point similarity affine alignment to ArcFace's canonical 112x112 crop."""
+    import cv2
+    import numpy as np
+
+    # YuNet landmarks: right-eye (viewer-left), left-eye (viewer-right), nose, right-mouth, left-mouth
+    src = np.array(
+        [
+            [float(face_row[4]), float(face_row[5])],
+            [float(face_row[6]), float(face_row[7])],
+            [float(face_row[8]), float(face_row[9])],
+            [float(face_row[10]), float(face_row[11])],
+            [float(face_row[12]), float(face_row[13])],
+        ],
+        dtype=np.float32,
+    )
+    dst = np.array(_ARCFACE_112_LANDMARKS, dtype=np.float32)
+    m_mat, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
+    if m_mat is None:
+        return None
+    return cv2.warpAffine(
+        bgr, m_mat, (112, 112), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
+    )
+
+
+class _ArcFaceOnnxEmbedder:
+    """Zero-compile InsightFace ArcFace ResNet-50 embedder powered purely by `onnxruntime`."""
+
+    def __init__(self, onnx_path: Path) -> None:
+        import onnxruntime as ort  # type: ignore[import-not-found]
+
+        self._sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        self._input_name = self._sess.get_inputs()[0].name
+
+    def embed(self, bgr: Any, face_row: Any) -> Any | None:
+        import cv2
+        import numpy as np
+
+        aligned = align_face_arcface_112(bgr, face_row)
+        if aligned is None:
+            return None
+        rgb = cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB).astype(np.float32)
+        blob = ((rgb - 127.5) / 127.5).transpose(2, 0, 1)[None, :, :, :]
+        out = self._sess.run(None, {self._input_name: blob})[0]
+        vec = np.asarray(out, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        return (vec / norm) if norm > 1e-8 else vec
 
 
 def score_candidates(
@@ -164,6 +236,7 @@ def score_candidates(
     candidates: list[dict[str, Any]],
     *,
     offline: bool = False,
+    prefer_arcface: bool = False,
     dup_hamming_threshold: int = 6,
 ) -> dict[str, Any]:
     """Scores candidate images against `hero_paths` (first entry = primary Hero, rest = anchors).
@@ -171,7 +244,7 @@ def score_candidates(
     Returns:
         {
           "ok": True,
-          "engine": "opencv_sface" | "dhash_only",
+          "engine": "arcface_r50" | "opencv_sface" | "dhash_only",
           "hero_faces_detected": int,
           "warnings": list[str],
           "results": [
@@ -199,11 +272,14 @@ def score_candidates(
             "results": [],
         }
 
-    yunet_path, sface_path, resolve_warns = _resolve_face_models(offline=offline)
+    yunet_path, sface_path, arcface_path, resolve_warns = _resolve_face_models(
+        offline=offline, prefer_arcface=prefer_arcface
+    )
     warnings.extend(resolve_warns)
 
     detector = None
     recognizer = None
+    arcface_embedder: _ArcFaceOnnxEmbedder | None = None
     engine = "dhash_only"
 
     if yunet_path is not None and hasattr(cv2, "FaceDetectorYN"):
@@ -214,15 +290,35 @@ def score_candidates(
         except Exception as exc:
             warnings.append(f"Failed initializing YuNet detector: {exc}")
 
-    if detector is not None and sface_path is not None and hasattr(cv2, "FaceRecognizerSF"):
+    if detector is not None and prefer_arcface and arcface_path is not None:
+        try:
+            arcface_embedder = _ArcFaceOnnxEmbedder(arcface_path)
+            engine = "arcface_r50"
+        except Exception as exc:
+            warnings.append(f"ArcFace ONNX init failed (falling back to OpenCV SFace): {exc}")
+
+    if (
+        detector is not None
+        and arcface_embedder is None
+        and sface_path is not None
+        and hasattr(cv2, "FaceRecognizerSF")
+    ):
         try:
             recognizer = cv2.FaceRecognizerSF.create(str(sface_path), "")
             engine = "opencv_sface"
         except Exception as exc:
             warnings.append(f"Failed initializing SFace recognizer: {exc}")
 
+    def _extract_embedding(bgr_img: Any, face_row: Any) -> Any | None:
+        if arcface_embedder is not None:
+            return arcface_embedder.embed(bgr_img, face_row)
+        if recognizer is not None:
+            aligned = recognizer.alignCrop(bgr_img, face_row)
+            return recognizer.feature(aligned)
+        return None
+
     hero_embeddings: list[tuple[Any, float]] = []
-    if detector is not None and recognizer is not None:
+    if detector is not None and (arcface_embedder is not None or recognizer is not None):
         for idx, hp in enumerate(hero_paths):
             if not hp.is_file():
                 continue
@@ -230,15 +326,15 @@ def score_candidates(
                 _, bgr = _load_bgr(hp)
                 face = _detect_largest_face(detector, bgr)
                 if face is not None:
-                    aligned = recognizer.alignCrop(bgr, face)
-                    feat = recognizer.feature(aligned)
-                    # Primary hero keeps weight 1.0; promoted Stage 1 anchors get 0.96 so hero stays authoritative.
-                    weight = 1.0 if idx == 0 else 0.96
-                    hero_embeddings.append((feat, weight))
+                    feat = _extract_embedding(bgr, face)
+                    if feat is not None:
+                        # Primary hero keeps weight 1.0; promoted Stage 1 anchors get 0.96 so hero stays authoritative.
+                        weight = 1.0 if idx == 0 else 0.96
+                        hero_embeddings.append((feat, weight))
             except Exception as exc:
                 warnings.append(f"Could not extract hero face from {hp.name}: {exc}")
 
-    if engine == "opencv_sface" and not hero_embeddings:
+    if engine in ("opencv_sface", "arcface_r50") and not hero_embeddings:
         warnings.append(
             "No human face was detected in the hero reference image (normal for stylized, anime, or non-human characters). Consider using Vision LLM scoring."
         )
@@ -293,19 +389,18 @@ def score_candidates(
                 )
                 entry["yaw_bucket"] = yaw_bucket
 
-                if recognizer is not None and hero_embeddings:
+                if hero_embeddings:
                     try:
-                        aligned = recognizer.alignCrop(bgr, face)
-                        feat = recognizer.feature(aligned)
-                        best_sim = 0.0
-                        for ref_feat, weight in hero_embeddings:
-                            # Use OpenCV's cosine metric (consistent with unit-norm dot product)
-                            sim = cosine_similarity(ref_feat, feat) * weight
-                            if sim > best_sim:
-                                best_sim = sim
-                        entry["identity_score"] = round(max(0.0, min(1.0, best_sim)), 4)
+                        feat = _extract_embedding(bgr, face)
+                        if feat is not None:
+                            best_sim = 0.0
+                            for ref_feat, weight in hero_embeddings:
+                                sim = cosine_similarity(ref_feat, feat) * weight
+                                if sim > best_sim:
+                                    best_sim = sim
+                            entry["identity_score"] = round(max(0.0, min(1.0, best_sim)), 4)
                     except Exception as exc:
-                        warnings.append(f"SFace comparison failed for {path.name}: {exc}")
+                        warnings.append(f"Face identity comparison failed for {path.name}: {exc}")
 
         results.append(entry)
 

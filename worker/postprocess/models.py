@@ -52,6 +52,10 @@ CURATED_WEIGHT_MIRRORS: dict[str, list[tuple[str, str]]] = {
     "sface": [
         ("opencv/face_recognition_sface", "face_recognition_sface_2021dec.onnx"),
     ],
+    "arcface_r50": [
+        ("public-data/insightface", "models/buffalo_l/w600k_r50.onnx"),
+        ("MonsterMMORPG/tools", "w600k_r50.onnx"),
+    ],
     # RIFE v4.x optical flow weights
     "rife_425": [
         ("anon0077/RIFE-Models", "RIFE_v4.25.zip"),

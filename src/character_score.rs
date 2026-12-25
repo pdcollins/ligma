@@ -49,6 +49,22 @@ pub struct TurnaroundSplitPanel {
     pub height: u32,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct PolishedFaceEntry {
+    pub output_id: String,
+    pub new_rel_path: String,
+    #[serde(default)]
+    pub face_px: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PolishFacesReport {
+    pub engine: String,
+    pub polished: Vec<PolishedFaceEntry>,
+    pub skipped: usize,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct CliScoreRaw {
     #[serde(default)]
@@ -73,6 +89,22 @@ struct CliSplitRaw {
     error: Option<String>,
     #[serde(default)]
     panels: Vec<TurnaroundSplitPanel>,
+}
+
+#[derive(Deserialize)]
+struct CliPolishRaw {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    polished: Vec<PolishedFaceEntry>,
+    #[serde(default)]
+    skipped: usize,
+    #[serde(default)]
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -177,6 +209,7 @@ pub fn run_character_score_blocking(
             "hero_paths": hero_rel_paths,
             "candidates": cand_objs,
             "offline": offline,
+            "prefer_arcface": engine == CharacterScoringEngine::ArcFace,
         });
         match invoke_character_cli_json(python_bin, Some(hf_hub_dir), hf_token, &req) {
             Ok(stdout) => {
@@ -187,7 +220,10 @@ pub fn run_character_score_blocking(
                         .error
                         .or_else(|| parsed.warnings.first().cloned())
                         .unwrap_or_else(|| "character scoring failed".to_owned());
-                    if engine == CharacterScoringEngine::FaceEmbedding {
+                    if matches!(
+                        engine,
+                        CharacterScoringEngine::FaceEmbedding | CharacterScoringEngine::ArcFace
+                    ) {
                         return Err(msg);
                     }
                     report.warnings.push(msg);
@@ -199,7 +235,10 @@ pub fn run_character_score_blocking(
                 }
             }
             Err(err) => {
-                if engine == CharacterScoringEngine::FaceEmbedding {
+                if matches!(
+                    engine,
+                    CharacterScoringEngine::FaceEmbedding | CharacterScoringEngine::ArcFace
+                ) {
                     return Err(err);
                 }
                 report.warnings.push(err);
@@ -230,7 +269,7 @@ pub fn run_character_score_blocking(
     let vision_ready = vision_cfg.enabled && !vision_cfg.model_id.trim().is_empty();
     let needs_vision = match engine {
         CharacterScoringEngine::VisionLlm => true,
-        CharacterScoringEngine::FaceEmbedding => false,
+        CharacterScoringEngine::FaceEmbedding | CharacterScoringEngine::ArcFace => false,
         CharacterScoringEngine::Auto => {
             vision_ready
                 && (report.hero_faces_detected == 0
@@ -328,4 +367,54 @@ pub fn run_split_turnaround_blocking(
             .unwrap_or_else(|| "turnaround sheet splitting failed".to_owned()));
     }
     Ok(parsed.panels)
+}
+
+/// Runs small-face (< `max_face_px`) CodeFormer / GFPGAN detail polish on full-body / wide
+/// character dataset candidates off-thread.
+#[allow(clippy::too_many_arguments)]
+pub fn run_polish_character_faces_blocking(
+    python_bin: &str,
+    project_root: &Path,
+    candidates: &[(String, String, u32)],
+    system: &crate::project::SystemConfig,
+    hf_hub_dir: &Path,
+    hf_token: Option<&str>,
+    max_face_px: u32,
+) -> Result<PolishFacesReport, String> {
+    if candidates.is_empty() {
+        return Ok(PolishFacesReport::default());
+    }
+    let cand_vals: Vec<serde_json::Value> = candidates
+        .iter()
+        .map(|(oid, rel, px)| {
+            serde_json::json!({
+                "output_id": oid,
+                "rel_path": rel,
+                "face_px": px,
+            })
+        })
+        .collect();
+    let req = serde_json::json!({
+        "op": "polish_faces",
+        "project_root": project_root.to_string_lossy(),
+        "candidates": cand_vals,
+        "system": system,
+        "max_face_px": max_face_px,
+        "engine": "codeformer",
+        "fidelity": 0.78,
+    });
+    let stdout = invoke_character_cli_json(python_bin, Some(hf_hub_dir), hf_token, &req)?;
+    let parsed: CliPolishRaw = serde_json::from_str(&stdout)
+        .map_err(|e| format!("invalid JSON from small-face polisher: {e}"))?;
+    if !parsed.ok {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| "small-face polish failed".to_owned()));
+    }
+    Ok(PolishFacesReport {
+        engine: parsed.engine,
+        polished: parsed.polished,
+        skipped: parsed.skipped,
+        warnings: parsed.warnings,
+    })
 }

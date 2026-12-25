@@ -13,6 +13,7 @@ from ..common import (
     configure_torch_runtime,
     inputs_by_role,
     load_reference_image,
+    maybe_load_ip_adapter,
     maybe_load_lora,
     opt_float,
     opt_int,
@@ -45,6 +46,13 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     apply_classic_scheduler(pipe, tuning.get("scheduler"))
     maybe_load_lora(pipe, tuning, system)
+    maybe_load_ip_adapter(
+        pipe,
+        tuning,
+        default_repo="h94/IP-Adapter",
+        default_subfolder="sdxl_models",
+        default_weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors",
+    )
     apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)
     return pipe
@@ -99,7 +107,15 @@ def run_item(
         call_kwargs["negative_prompt"] = neg
 
     active_pipe = pipe
-    if ref_paths:
+    ip_adapter_active = bool(getattr(pipe, "_ligma_ip_adapter_active", False))
+    if ref_paths and ip_adapter_active:
+        extra = tuning.get("extra") if isinstance(tuning.get("extra"), dict) else {}
+        if extra.get("ip_adapter_scale") is not None and hasattr(pipe, "set_ip_adapter_scale"):
+            pipe.set_ip_adapter_scale(max(0.0, min(1.5, float(extra["ip_adapter_scale"]))))
+        call_kwargs["ip_adapter_image"] = load_reference_image(ref_paths[0], max_dim=max_dim, align=16)
+        call_kwargs["width"] = width
+        call_kwargs["height"] = height
+    elif ref_paths:
         from diffusers import StableDiffusionXLImg2ImgPipeline
 
         active_pipe = switch_pipeline_class(StableDiffusionXLImg2ImgPipeline, pipe)

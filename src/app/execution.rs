@@ -1136,6 +1136,160 @@ impl State {
         });
     }
 
+    /// Runs Local LLM once to tailor Stage 2 shot prompts/captions/outfits to `cfg.theme_hint`.
+    pub(crate) fn spawn_tailor_character_shots(&mut self, work_item_id: String) {
+        self.flush_active_editor_into_project();
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Wait for the active GPU task to finish before tailoring shots with Local LLM."
+                    .to_owned();
+            return;
+        }
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let Some(wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+        else {
+            return;
+        };
+        let ch = &wi.tuning.character_dataset;
+        let theme = ch.theme_hint.trim().to_owned();
+        if theme.is_empty() {
+            self.status_text =
+                "Enter a theme (e.g. '1920s noir detective') before clicking Tailor Shots."
+                    .to_owned();
+            return;
+        }
+        let stage2_shots: Vec<project::CharacterShotSpec> = ch
+            .shots
+            .iter()
+            .filter(|s| s.stage == project::CharacterStage::Stage2Dataset && s.enabled)
+            .cloned()
+            .collect();
+        if stage2_shots.is_empty() {
+            self.status_text = "No enabled Stage 2 shots to tailor.".to_owned();
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let project_root = handle.root.clone();
+        let llm_cfg = handle.project.system.local_llm.clone();
+        let hf_home = self.config.hf_cache_dir.clone();
+        let domain = ch.domain;
+        let keep_outfit = ch.keep_signature_outfit;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.on_demand_gpu_task = Some(format!("Tailoring shots for '{theme}' with Local LLM..."));
+        self.on_demand_gpu_cancel = Some(cancel.clone());
+        self.status_text = format!(
+            "Tailoring {} Stage 2 shot(s) to theme '{theme}' with Local LLM...",
+            stage2_shots.len()
+        );
+
+        let _ = rune::task::spawn("character-tailor-shots", move || {
+            let store = rune::credentials::Credentials::system();
+            let hf_token = crate::hf::auth::resolve_token(&store).map(|(t, _)| t);
+            let hf_hub_dir = crate::hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+            let result = crate::prompt_expand::tailor_character_shots_with_llm(
+                &llm_cfg,
+                &hf_hub_dir,
+                hf_token.as_deref(),
+                &theme,
+                domain,
+                keep_outfit,
+                &stage2_shots,
+                &cancel,
+            );
+            let _ = tx.send(AppEvent::CharacterShotsTailored {
+                project_root,
+                work_item_id,
+                result,
+            });
+            waker();
+        });
+    }
+
+    /// Runs CodeFormer / GFPGAN small-face detail polish on wide/full-body character shots (`face_px < 140`).
+    pub(crate) fn spawn_polish_character_faces(&mut self, work_item_id: String) {
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Wait for the active GPU task to finish before running small-face polish."
+                    .to_owned();
+            return;
+        }
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let Some(wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == work_item_id)
+        else {
+            return;
+        };
+        let mut cands: Vec<(String, String, u32)> = Vec::new();
+        for list in wi.tuning.character_dataset.candidates.values() {
+            for c in list {
+                if c.selected
+                    && handle.root.join(&c.rel_path).is_file()
+                    && (c.face_px == 0 || c.face_px < 140)
+                {
+                    cands.push((c.output_id.clone(), c.rel_path.clone(), c.face_px));
+                }
+            }
+        }
+        if cands.is_empty() {
+            self.status_text =
+                "No selected shots with small (<140 px) faces need polishing.".to_owned();
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let project_root = handle.root.clone();
+        let python_bin = crate::worker::resolve_python_bin(&handle.project.system.python_bin);
+        let system = handle.project.system.clone();
+        let hf_home = self.config.hf_cache_dir.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.on_demand_gpu_task = Some(format!(
+            "Polishing small faces across {} character shot(s)...",
+            cands.len()
+        ));
+        self.on_demand_gpu_cancel = Some(cancel);
+        self.status_text = format!(
+            "Polishing small (<140 px) faces across {} character shot(s)...",
+            cands.len()
+        );
+
+        let _ = rune::task::spawn("character-polish-faces", move || {
+            let store = rune::credentials::Credentials::system();
+            let hf_token = crate::hf::auth::resolve_token(&store).map(|(t, _)| t);
+            let hf_hub_dir = crate::hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+            let result = crate::character_score::run_polish_character_faces_blocking(
+                &python_bin,
+                &project_root,
+                &cands,
+                &system,
+                &hf_hub_dir,
+                hf_token.as_deref(),
+                140,
+            );
+            let _ = tx.send(AppEvent::CharacterFacesPolished {
+                project_root,
+                work_item_id,
+                result,
+            });
+            waker();
+        });
+    }
+
     pub(crate) fn build_active_variation_runs_from_steps(
         steps: &[PlannedStep],
         fallback_base_name: Option<&str>,

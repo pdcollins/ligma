@@ -16,6 +16,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from worker.character.face_polish import polish_small_faces
 from worker.character.identity import score_candidates
 from worker.character.sheet_split import split_turnaround_2x2
 from worker.postprocess.models import resolve_safe_project_file
@@ -44,7 +45,34 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
             hero_paths=hero_paths,
             candidates=cands,
             offline=bool(req.get("offline", False)),
+            prefer_arcface=bool(req.get("prefer_arcface", False)),
             dup_hamming_threshold=int(req.get("dup_hamming_threshold", 6)),
+        )
+
+    if op == "polish_faces":
+        raw_cands = list(req.get("candidates") or [])
+        cands: list[dict[str, Any]] = []
+        for entry in raw_cands:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("rel_path") or "").strip()
+            if not rel:
+                continue
+            abs_p = resolve_safe_project_file(project_root, rel)
+            cands.append(
+                {
+                    "output_id": str(entry.get("output_id") or ""),
+                    "abs_path": str(abs_p),
+                    "face_px": int(entry.get("face_px") or 0),
+                }
+            )
+        return polish_small_faces(
+            project_root=project_root,
+            candidates=cands,
+            system=dict(req.get("system") or {}),
+            max_face_px=int(req.get("max_face_px") or 140),
+            engine=str(req.get("engine") or "codeformer"),
+            fidelity=float(req.get("fidelity") or 0.78),
         )
 
     if op == "split_2x2":

@@ -145,6 +145,72 @@ class CharacterIdentityTests(unittest.TestCase):
             # Ensure JSON serializable
             json.dumps(split_resp)
 
+    def test_arcface_fallback_and_ip_adapter_hook_and_extra_trainers(self) -> None:
+        from worker.common import maybe_load_ip_adapter
+        from worker.lora_train.dit_extra import dit_target_modules
+        from worker.lora_train.flux1 import build_flux1_lora_metadata, flux1_target_modules_regex
+        from worker.lora_train.sdxl import build_sdxl_lora_metadata, sdxl_target_modules
+
+        # ArcFace offline graceful fallback
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            resp = score_candidates([], [], offline=True, prefer_arcface=True)
+            self.assertIn("ok", resp)
+
+        # IP-Adapter helper sets active flag + scale cleanly on mock pipeline
+        class _FakePipe:
+            def __init__(self) -> None:
+                self.loaded: tuple[Any, ...] | None = None
+                self.scale: float | None = None
+
+            def load_ip_adapter(self, repo: str, **kwargs: Any) -> None:
+                self.loaded = (repo, kwargs)
+
+            def set_ip_adapter_scale(self, scale: float) -> None:
+                self.scale = scale
+
+        pipe = _FakePipe()
+        self.assertFalse(
+            maybe_load_ip_adapter(pipe, {}, default_repo="h94/IP-Adapter", default_weight_name="w.safetensors")
+        )
+        self.assertFalse(getattr(pipe, "_ligma_ip_adapter_active", False))
+
+        self.assertTrue(
+            maybe_load_ip_adapter(
+                pipe,
+                {"extra": {"ip_adapter_enabled": True, "ip_adapter_scale": 0.72}},
+                default_repo="h94/IP-Adapter",
+                default_subfolder="sdxl_models",
+                default_weight_name="ip-adapter-plus-face_sdxl_vit-h.safetensors",
+            )
+        )
+        self.assertTrue(getattr(pipe, "_ligma_ip_adapter_active", False))
+        self.assertAlmostEqual(pipe.scale or 0.0, 0.72, places=3)
+        self.assertEqual(pipe.loaded[0], "h94/IP-Adapter")
+
+        # Multi-architecture LoRA trainer metadata & target module helpers
+        self.assertIn("proj_mlp", flux1_target_modules_regex("attention_and_mlp"))
+        self.assertNotIn("proj_mlp", flux1_target_modules_regex("attention_only"))
+        self.assertIn("ff.net.2", sdxl_target_modules("attention_and_mlp"))
+        self.assertNotIn("ff.net.2", sdxl_target_modules("attention_only"))
+        self.assertIn("w1", dit_target_modules("attention_and_mlp"))
+        f1_meta = build_flux1_lora_metadata(
+            model_id="black-forest-labs/FLUX.1-dev",
+            lora_cfg={"rank": 16, "alpha": 16, "trigger_word": "mira9k", "class_token": "woman"},
+            steps_completed=500,
+            final_loss=0.031,
+        )
+        self.assertEqual(f1_meta["modelspec.architecture"], "flux1-dev")
+        self.assertEqual(f1_meta["trigger_word"], "mira9k woman")
+        sdxl_meta = build_sdxl_lora_metadata(
+            model_id="stabilityai/stable-diffusion-xl-base-1.0",
+            lora_cfg={"rank": 32, "alpha": 16, "trigger_word": "kairo7", "class_token": "man"},
+            steps_completed=800,
+            final_loss=0.025,
+        )
+        self.assertEqual(sdxl_meta["modelspec.architecture"], "sdxl")
+        self.assertIn("unet.lora_alpha", sdxl_meta["lora_adapter_metadata"])
+
 
 if __name__ == "__main__":
     unittest.main()

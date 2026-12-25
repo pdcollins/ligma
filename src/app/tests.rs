@@ -9086,5 +9086,90 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
         .count();
     assert_eq!(lora_count, 2);
 
+    // 5. Local LLM shot tailoring event patches Stage 2 shots & switches pack to Custom.
+    rt.state.apply_event(AppEvent::CharacterShotsTailored {
+        project_root: dir.clone(),
+        work_item_id: char_id.clone(),
+        result: Ok(vec![crate::prompt_expand::TailoredShotPatch {
+            id: "s2-01".to_owned(),
+            prompt_body: "Tight noir close-up under venetian blind shadows, {outfit}.".to_owned(),
+            caption_template: "{trigger}, noir close-up under blind shadows, {outfit}".to_owned(),
+            outfit_hint: "wearing a 1920s tweed trench coat".to_owned(),
+        }]),
+    });
+    {
+        let char_wi = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == char_id)
+            .unwrap();
+        let s2_01 = char_wi
+            .tuning
+            .character_dataset
+            .shots
+            .iter()
+            .find(|s| s.id == "s2-01")
+            .unwrap();
+        assert!(s2_01.prompt_body.contains("venetian blind shadows"));
+        assert_eq!(s2_01.outfit_hint, "wearing a 1920s tweed trench coat");
+        assert_eq!(
+            char_wi.tuning.character_dataset.pack_size,
+            project::CharacterPackSize::Custom
+        );
+    }
+
+    // 6. Small-face polish event updates candidate path & records polished OutputRecord.
+    std::fs::write(dir.join("outputs/s2_01_b_polished.png"), b"polished").unwrap();
+    let cand_b_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == char_id)
+        .unwrap()
+        .tuning
+        .character_dataset
+        .candidates["s2-01"][1]
+        .output_id
+        .clone();
+    rt.state.apply_event(AppEvent::CharacterFacesPolished {
+        project_root: dir.clone(),
+        work_item_id: char_id.clone(),
+        result: Ok(crate::character_score::PolishFacesReport {
+            engine: "codeformer".to_owned(),
+            polished: vec![crate::character_score::PolishedFaceEntry {
+                output_id: cand_b_id,
+                new_rel_path: "outputs/s2_01_b_polished.png".to_owned(),
+                face_px: 96,
+            }],
+            skipped: 0,
+            warnings: Vec::new(),
+        }),
+    });
+    let updated_rel = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == char_id)
+        .unwrap()
+        .tuning
+        .character_dataset
+        .candidates["s2-01"][1]
+        .rel_path
+        .clone();
+    assert_eq!(updated_rel, "outputs/s2_01_b_polished.png");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
