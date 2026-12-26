@@ -1894,6 +1894,137 @@ class WorkerProtocolTests(unittest.TestCase):
         finally:
             hunyuan_video.export_to_video_atomic = orig_export
 
+    def test_on_progress_syncs_mps_per_step_cancels_and_marks_final_decode(self) -> None:
+        import threading
+        import types
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import worker.main as worker_main
+
+        sync_calls: list[int] = []
+        emitted: list[dict[str, object]] = []
+        cancel_flag = threading.Event()
+
+        class _FakeMps:
+            def synchronize(self) -> None:
+                sync_calls.append(1)
+
+            def empty_cache(self) -> None:
+                pass
+
+        class _FakeBackendsMps:
+            def is_available(self) -> bool:
+                return True
+
+        fake_torch = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+            backends=types.SimpleNamespace(mps=_FakeBackendsMps()),
+            mps=_FakeMps(),
+        )
+
+        class _FakeAdapter:
+            def run_item(
+                self,
+                *,
+                pipe,
+                project_root,
+                item,
+                resolved_inputs,
+                system,
+                is_cancelled,
+                on_progress,
+            ):
+                on_progress(1, 2, "Denoising 1/2")
+                on_progress(2, 2, "Denoising 2/2")
+                out = Path(project_root) / item["output_path"]
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"png")
+                return out
+
+        class _FakeManager:
+            def acquire(self, *_args, **_kwargs):
+                return object()
+
+            def unload(self) -> None:
+                pass
+
+        orig_torch = sys.modules.get("torch")
+        orig_get_adapter = worker_main.get_adapter
+        orig_emit = worker_main.emit_event
+        try:
+            sys.modules["torch"] = fake_torch  # type: ignore[assignment]
+            worker_main.get_adapter = lambda _name: _FakeAdapter()  # type: ignore[assignment]
+            worker_main.emit_event = lambda payload: emitted.append(payload)  # type: ignore[assignment]
+
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                worker_main.execute_run_item(
+                    _FakeManager(),  # type: ignore[arg-type]
+                    {
+                        "id": 42,
+                        "project_root": str(root),
+                        "system": {"device": "auto"},
+                        "item": {
+                            "id": "img-1",
+                            "adapter": "flux2_klein_kv",
+                            "model_id": "black-forest-labs/FLUX.2-klein-base-9B",
+                            "output_path": "outputs/img1.png",
+                            "tuning": {},
+                        },
+                    },
+                    cancel_flag,
+                )
+
+            self.assertEqual(len(sync_calls), 2)
+            progress_events = [e for e in emitted if e.get("event") == "progress"]
+            self.assertEqual(len(progress_events), 2)
+            self.assertEqual(progress_events[0]["message"], "Denoising 1/2")
+            self.assertEqual(progress_events[1]["message"], "Denoising 2/2 — decoding output...")
+
+            # Verify cancellation raised immediately after MPS sync when cancel_flag is set.
+            emitted.clear()
+            sync_calls.clear()
+
+            class _CancellingMps:
+                def synchronize(self) -> None:
+                    sync_calls.append(1)
+                    cancel_flag.set()
+
+                def empty_cache(self) -> None:
+                    pass
+
+            fake_torch.mps = _CancellingMps()
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                worker_main.execute_run_item(
+                    _FakeManager(),  # type: ignore[arg-type]
+                    {
+                        "id": 43,
+                        "project_root": str(root),
+                        "system": {"device": "mps"},
+                        "item": {
+                            "id": "img-2",
+                            "adapter": "flux2_klein_kv",
+                            "model_id": "black-forest-labs/FLUX.2-klein-base-9B",
+                            "output_path": "outputs/img2.png",
+                            "tuning": {},
+                        },
+                    },
+                    cancel_flag,
+                )
+
+            self.assertEqual(len(sync_calls), 1)
+            self.assertTrue(any(e.get("event") == "cancelled" for e in emitted))
+            self.assertFalse(any(e.get("event") == "done" for e in emitted))
+        finally:
+            if orig_torch is None:
+                sys.modules.pop("torch", None)
+            else:
+                sys.modules["torch"] = orig_torch
+            worker_main.get_adapter = orig_get_adapter
+            worker_main.emit_event = orig_emit
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -367,7 +367,7 @@ fn drain_worker_stderr(
 /// drained (never deadlocking on full pipes or blocking cancellation) and the child is killed
 /// and reaped on Drop.
 struct ManagedWorker {
-    child: Child,
+    child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout_rx: std::sync::mpsc::Receiver<String>,
     stderr_status_rx: std::sync::mpsc::Receiver<String>,
@@ -448,13 +448,17 @@ impl ManagedWorker {
         });
 
         Ok(Self {
-            child,
+            child: Some(child),
             stdin: Some(stdin),
             stdout_rx,
             stderr_status_rx,
             stderr_log,
             stderr_done,
         })
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
     fn wait_for_stderr_drain(&self, timeout: Duration) {
@@ -466,8 +470,25 @@ impl ManagedWorker {
 
     fn kill_now(&mut self) {
         self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.kill();
+        // Wait briefly for immediate reaping; if macOS Metal/GPU drivers take longer to
+        // drain an in-flight command buffer after SIGKILL, finish reaping on a detached
+        // background thread so UI cancellation never freezes on "Cancelling...".
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = std::thread::Builder::new()
+            .name("ligma-worker-reap".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
 
     fn stderr_mark(&self) -> usize {
@@ -490,6 +511,9 @@ impl ManagedWorker {
     }
 
     fn shutdown_gracefully(&mut self) {
+        if self.child.is_none() {
+            return;
+        }
         if let Some(mut stdin) = self.stdin.take() {
             let _ = writeln!(stdin, r#"{{"id":0,"op":"shutdown"}}"#);
             let _ = stdin.flush();
@@ -497,30 +521,39 @@ impl ManagedWorker {
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
+            if let Some(child) = self.child.as_mut()
+                && let Ok(Some(_)) = child.try_wait()
+            {
+                self.child = None;
                 return;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_now();
     }
 
     fn exit_code(&mut self) -> Option<i32> {
-        let status = match self.child.try_wait() {
-            Ok(Some(s)) => s,
+        let child = self.child.as_mut()?;
+        let status = match child.try_wait() {
+            Ok(Some(s)) => {
+                self.child = None;
+                s
+            }
             Ok(None) => {
                 // Bound wait so a child that closed pipes without exiting never freezes the coordinator.
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
-                    match self.child.try_wait() {
-                        Ok(Some(s)) => break s,
+                    match child.try_wait() {
+                        Ok(Some(s)) => {
+                            self.child = None;
+                            break s;
+                        }
                         Ok(None) if Instant::now() < deadline => {
                             std::thread::sleep(Duration::from_millis(25));
                         }
                         _ => {
-                            let _ = self.child.kill();
-                            break self.child.wait().ok()?;
+                            self.kill_now();
+                            return None;
                         }
                     }
                 }
@@ -1198,10 +1231,10 @@ pub fn run_queue_blocking_with_control<F>(
                         let _ = sin.flush();
                     }
                 } else if let Some(since) = cancel_sent_at
-                    && since.elapsed() >= Duration::from_millis(400)
+                    && since.elapsed() >= Duration::from_millis(200)
                 {
-                    // Worker is blocked inside model load / heavy GPU step; terminate
-                    // immediately so cancellation is instant.
+                    // Worker is blocked inside model load / heavy GPU step / VAE decode;
+                    // terminate immediately so cancellation is instant.
                     w.kill_now();
                     cancelled = true;
                     worker_crashed = true;
@@ -1221,7 +1254,9 @@ pub fn run_queue_blocking_with_control<F>(
                 break;
             } else if last_ram_check.elapsed() >= Duration::from_millis(500) {
                 last_ram_check = Instant::now();
-                if let Some(sample) = sample_host_and_worker_ram(w.child.id()) {
+                if let Some(pid) = w.pid()
+                    && let Some(sample) = sample_host_and_worker_ram(pid)
+                {
                     if is_ram_critically_low(sample) {
                         low_ram_streak += 1;
                         if low_ram_streak >= 2 {
@@ -1261,7 +1296,7 @@ pub fn run_queue_blocking_with_control<F>(
                 }
             }
 
-            let raw = match w.stdout_rx.recv_timeout(Duration::from_millis(80)) {
+            let raw = match w.stdout_rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(line) => line,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1452,6 +1487,11 @@ pub fn run_queue_blocking_with_control<F>(
         }
     }
 
+    if cancelled && let Some(w) = worker.as_mut() {
+        // Avoid waiting up to 3s in `shutdown_gracefully()` when the user explicitly
+        // cancelled the queue.
+        w.kill_now();
+    }
     drop(worker);
 
     if cancelled {

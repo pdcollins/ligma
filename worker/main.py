@@ -305,13 +305,47 @@ def execute_run_item(
         pipe = manager.acquire(adapter_name, model_id, system, tuning, job_id)
 
         def on_progress(step: int, total: int, message: str) -> None:
+            # On Apple Silicon MPS, PyTorch dispatches Metal kernels asynchronously. Without
+            # synchronizing per step, Python races ahead to step N/N while dozens of GPU steps
+            # remain queued in Metal — making the UI appear stuck at N/N and causing `SIGKILL`
+            # / cancellation to stall until the queued Metal command buffer drains.
+            active_pipe = audio_pipe if audio_pipe is not None else pipe
+            req_device = str(system.get("device", "auto")).strip().lower()
+            torch_mod = sys.modules.get("torch")
+            if (
+                torch_mod is not None
+                and req_device not in ("cpu", "mlx")
+                and type(active_pipe).__name__ != "MlxPipelineHandle"
+                and hasattr(torch_mod, "backends")
+                and hasattr(torch_mod.backends, "mps")
+                and torch_mod.backends.mps.is_available()
+                and hasattr(torch_mod, "mps")
+                and hasattr(torch_mod.mps, "synchronize")
+            ):
+                try:
+                    torch_mod.mps.synchronize()
+                except Exception:
+                    pass
+                if cancel_flag.is_set():
+                    raise CancelledError("cancelled during MPS denoising")
+
+            display_msg = message
+            if (
+                total > 0
+                and step >= total
+                and adapter_name not in ("mock", "video_concat", "video_post_process", "lora_train")
+                and "decod" not in message.lower()
+                and "finish" not in message.lower()
+            ):
+                display_msg = f"{message} — decoding output..."
+
             emit_event(
                 {
                     "id": job_id,
                     "event": "progress",
                     "step": step,
                     "total": total,
-                    "message": message,
+                    "message": display_msg,
                 }
             )
 
