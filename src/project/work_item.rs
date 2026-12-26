@@ -817,6 +817,19 @@ impl VideoAudioConfig {
         parts.join("\n\n")
     }
 
+    /// Returns whether CFG is actively evaluating `negative_prompt` for this audio config.
+    pub fn effective_supports_negative(&self) -> bool {
+        let eff = self.effective_adapter();
+        let caps = eff.capabilities(&self.model_id);
+        if !caps.uses_negative_prompt {
+            return false;
+        }
+        if !caps.uses_guidance_scale {
+            return true;
+        }
+        self.tuning.guidance_scale.unwrap_or(3.5) > 1.0
+    }
+
     pub fn expansion_fingerprint(&self, video_prompt: &str, llm_model_id: &str) -> String {
         let mut h: u64 = super::FNV1A_64_OFFSET_BASIS;
         let mix = super::fnv1a_64_mix_field;
@@ -846,6 +859,20 @@ impl VideoAudioConfig {
         }
         mix(&mut h, self.model_id.as_bytes());
         mix(&mut h, eff.id().as_bytes());
+        if let Some(g) = self.tuning.guidance_scale {
+            mix(&mut h, b"guidance:");
+            mix(&mut h, &g.to_bits().to_le_bytes());
+        }
+        if let Some(dur) = self.tuning.duration_override_s {
+            mix(&mut h, b"dur:");
+            mix(&mut h, &dur.to_bits().to_le_bytes());
+        }
+        if let Some(vp) = self.tuning.voice_preset.as_deref() {
+            mix(&mut h, b"voice:");
+            mix(&mut h, vp.trim().as_bytes());
+        }
+        mix(&mut h, b"mix:");
+        mix(&mut h, self.tuning.mix_mode.label().as_bytes());
         mix(
             &mut h,
             if self.expand_negative_prompt {
@@ -868,9 +895,8 @@ impl VideoAudioConfig {
         if existing.trim().is_empty() {
             return true;
         }
-        let eff = self.effective_adapter();
         if self.expand_negative_prompt
-            && eff.capabilities(&self.model_id).uses_negative_prompt
+            && self.effective_supports_negative()
             && self
                 .expanded_negative_prompt
                 .as_deref()
@@ -1361,7 +1387,8 @@ impl WorkItem {
                         self.input_descriptions = kept_descs;
                         self.input_description_hashes = kept_hashes;
                     }
-                    let timing = crate::workspace::video_timing_spec(next_adapter);
+                    let timing =
+                        crate::workspace::video_timing_spec_for_model(next_adapter, &self.model_id);
                     let (_, _, default_steps) =
                         crate::workspace::steps_range_for_model(next_adapter, &self.model_id);
                     self.tuning.steps = default_steps;
@@ -1369,17 +1396,22 @@ impl WorkItem {
                     self.tuning.fps = Some(timing.default_fps);
                     match next_adapter {
                         ModelAdapter::Wan22 => {
-                            if lower.contains("a14b") || lower.contains("1.3b") {
-                                self.tuning.width = 832;
-                                self.tuning.height = 480;
-                                self.tuning.num_frames = Some(81);
-                                self.tuning.fps = Some(16);
-                            } else {
-                                self.tuning.width = 704;
-                                self.tuning.height = 1280;
-                            }
+                            // Standardize Wan 2.2 (TI2V-5B, I2V-A14B, Wan 2.1) to 1:1 Square
+                            // matching the default image-model orientation for seamless I2V chaining.
+                            self.tuning.width = 704;
+                            self.tuning.height = 704;
                             self.tuning.guidance_scale = Some(3.5);
-                            self.tuning.flow_shift = Some(3.5);
+                            if lower.contains("a14b") || lower.contains("14b") {
+                                self.tuning.guidance_scale_2 = Some(3.5);
+                            }
+                            let (_, _, default_shift) =
+                                crate::workspace::flow_shift_range_for_model(
+                                    next_adapter,
+                                    &self.model_id,
+                                    self.tuning.width,
+                                    self.tuning.height,
+                                );
+                            self.tuning.flow_shift = Some(default_shift);
                             self.tuning.scheduler = Some("unipc".to_owned());
                         }
                         ModelAdapter::MiniMaxH3 => {
@@ -1434,6 +1466,24 @@ impl WorkItem {
                     crate::models::snap_dimension_to_grid(next_adapter, self.tuning.width);
                 self.tuning.height =
                     crate::models::snap_dimension_to_grid(next_adapter, self.tuning.height);
+                let caps = next_adapter.capabilities(&self.model_id);
+                if caps.uses_guidance_scale && next_adapter != ModelAdapter::Ideogram46 {
+                    let (_, _, g_def) =
+                        crate::workspace::guidance_range_for_model(next_adapter, &self.model_id);
+                    self.tuning.guidance_scale = Some(g_def);
+                }
+                if caps.uses_true_cfg_scale {
+                    self.tuning.true_cfg_scale = Some(crate::workspace::true_cfg_range().2);
+                }
+                if caps.uses_flow_shift {
+                    let (_, _, fs_def) = crate::workspace::flow_shift_range_for_model(
+                        next_adapter,
+                        &self.model_id,
+                        self.tuning.width,
+                        self.tuning.height,
+                    );
+                    self.tuning.flow_shift = Some(fs_def);
+                }
             }
             WorkItemKind::VideoConcat => {
                 self.tuning.steps = 1;
@@ -1557,7 +1607,7 @@ impl WorkItem {
                 seed: 42,
                 steps: 30,
                 width: 704,
-                height: 1280,
+                height: 704,
                 guidance_scale: Some(3.5),
                 flow_shift: Some(3.5),
                 scheduler: Some("unipc".to_owned()),
@@ -1905,6 +1955,34 @@ impl WorkItem {
         stored != source_hash
     }
 
+    /// Returns whether Classifier-Free Guidance is actively evaluating `negative_prompt`
+    /// at runtime for this work item's selected model and tuning settings.
+    pub fn effective_supports_negative(&self) -> bool {
+        let effective_adapter = if self.adapter.is_valid_for_kind(self.kind) {
+            self.adapter
+        } else {
+            ModelAdapter::infer_for_model(self.kind, &self.model_id)
+        };
+        let caps = effective_adapter.capabilities(&self.model_id);
+        if !caps.uses_negative_prompt {
+            return false;
+        }
+        if !caps.uses_guidance_scale && !caps.uses_true_cfg_scale && !caps.uses_guidance_scale_2 {
+            // Models like HunyuanVideo-1.5 evaluate `negative_prompt` without a CFG slider.
+            return true;
+        }
+        match effective_adapter {
+            ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => {
+                self.tuning.true_cfg_scale.unwrap_or(4.0) > 1.0
+            }
+            ModelAdapter::Wan22 if caps.uses_guidance_scale_2 => {
+                self.tuning.guidance_scale.unwrap_or(3.5) > 1.0
+                    || self.tuning.guidance_scale_2.unwrap_or(0.0) > 1.0
+            }
+            _ => self.tuning.guidance_scale.unwrap_or(3.5) > 1.0,
+        }
+    }
+
     /// Deterministic fingerprint of all inputs to Local LLM prompt expansion.
     /// Used to auto-skip Phase 1 expansion when the prompt, negative prompt,
     /// reference images/descriptions, and target model/LLM have not changed.
@@ -1931,10 +2009,23 @@ impl WorkItem {
         );
         mix(&mut h, &self.tuning.width.to_le_bytes());
         mix(&mut h, &self.tuning.height.to_le_bytes());
+        mix(&mut h, &self.tuning.steps.to_le_bytes());
         mix(&mut h, &self.tuning.num_frames.unwrap_or(0).to_le_bytes());
         mix(&mut h, &self.tuning.fps.unwrap_or(0).to_le_bytes());
         if let Some(g) = self.tuning.guidance_scale {
             mix(&mut h, &g.to_bits().to_le_bytes());
+        }
+        if let Some(g2) = self.tuning.guidance_scale_2 {
+            mix(&mut h, b"g2:");
+            mix(&mut h, &g2.to_bits().to_le_bytes());
+        }
+        if let Some(tc) = self.tuning.true_cfg_scale {
+            mix(&mut h, b"tcfg:");
+            mix(&mut h, &tc.to_bits().to_le_bytes());
+        }
+        if let Some(st) = self.tuning.strength {
+            mix(&mut h, b"strength:");
+            mix(&mut h, &st.to_bits().to_le_bytes());
         }
         for inp in &self.inputs {
             match inp {
@@ -1986,15 +2077,8 @@ impl WorkItem {
         if existing.trim().is_empty() {
             return true;
         }
-        let effective_adapter = if self.adapter.is_valid_for_kind(self.kind) {
-            self.adapter
-        } else {
-            ModelAdapter::infer_for_model(self.kind, &self.model_id)
-        };
         if self.expand_negative_prompt
-            && effective_adapter
-                .capabilities(&self.model_id)
-                .uses_negative_prompt
+            && self.effective_supports_negative()
             && self
                 .expanded_negative_prompt
                 .as_deref()

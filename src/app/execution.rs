@@ -221,6 +221,7 @@ impl State {
         let project_root = handle.root.clone();
         let project_name = handle.project.name.clone();
         let work_item_name = wi.name.clone();
+        let target_model_id = wi.model_id.clone();
         let lora_train_cfg =
             (wi.kind == WorkItemKind::LoraTrain).then(|| wi.tuning.lora_train.clone());
         let hf_home = self.config.hf_cache_dir.clone();
@@ -242,6 +243,7 @@ impl State {
                     &vision_cfg,
                     &abs_path,
                     adapter,
+                    &target_model_id,
                     input_idx,
                     &role_label,
                     &project_name,
@@ -267,6 +269,7 @@ impl State {
                         hf_token.as_deref(),
                         &abs_path,
                         adapter,
+                        &target_model_id,
                         input_idx,
                         &role_label,
                         &cancel,

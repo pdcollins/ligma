@@ -59,6 +59,7 @@ pub fn remote_describe_reference(
     vision_llm: &crate::project::VisionLlmConfig,
     image_path: &Path,
     adapter: crate::project::ModelAdapter,
+    model_id: &str,
     ref_idx: usize,
     role_label: &str,
     project_name: &str,
@@ -77,6 +78,7 @@ pub fn remote_describe_reference(
     let req = RemoteVisionDescribeRequest {
         vision_llm: vision_llm.clone(),
         adapter,
+        model_id: model_id.to_owned(),
         ref_idx,
         role_label: role_label.to_owned(),
         image_ext,

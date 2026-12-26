@@ -258,6 +258,8 @@ impl Default for LocalNodeSnapshot {
 pub(crate) struct RemoteVisionDescribeRequest {
     pub(crate) vision_llm: crate::project::VisionLlmConfig,
     pub(crate) adapter: crate::project::ModelAdapter,
+    #[serde(default)]
+    pub(crate) model_id: String,
     pub(crate) ref_idx: usize,
     pub(crate) role_label: String,
     pub(crate) image_ext: String,

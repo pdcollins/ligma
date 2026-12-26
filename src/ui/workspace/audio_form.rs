@@ -49,7 +49,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
     let id_for_cb = item.id.clone();
 
     // Read-only inferred video summary (duration & fps are fed automatically from rendered video).
-    let timing_spec = workspace::video_timing_spec(item.adapter);
+    let timing_spec = workspace::video_timing_spec_for_model(item.adapter, &item.model_id);
     let eff_frames = item
         .tuning
         .num_frames

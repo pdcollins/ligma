@@ -53,13 +53,12 @@ Exact top-level key order:\n\
 5. \"style_that_stay_the_same\" (array of {\"type\": \"style_reference\", \"desc\": \"...\"}).";
 
 const RUNTIME_WAN22_RULES: &str = "\
-Wan 2.2 Prompting Rules (UMT5-XXL, 50–85 words, 2–4 concise sentences):\n\
+Wan 2.2 Prompting Rules (UMT5-XXL):\n\
 1. Subject & Visual Anchors (front-loaded — early tokens carry highest weight): name subjects and 2–3 distinct visible wardrobe/appearance details.\n\
 2. Action & Pacing: qualify motion speed clearly (slowly, gently, steadily, naturally) with concrete physical/ocular micro-mechanics rather than broad labels.\n\
 3. Camera & Framing: match the user's requested camera behavior explicitly (use locked-off static tripod phrasing ONLY when a static/fixed shot is requested or implied; if the user requests camera motion such as tracking, panning, dolly, or drone flight, describe one smooth continuous trajectory).\n\
 4. Lighting & Live-Action Realism: concrete light direction, natural textures, authentic fabric/skin detail; zero CGI/SD buzzwords (`8k`, `masterpiece`, `hyperrealistic`).\n\
 - For I2V: anchor key start-frame traits so clothing/identity do not morph.\n\
-- For FLF2V (First Frame + Last Frame): describe a smooth, physically grounded transition evolving from First Frame to Last Frame.\n\
 - For Multi-Clip Continuity (when Prior Clip Prompt is provided): keep subject/wardrobe/lighting/camera phrasing lexically consistent and advance only the next bridged action beat.\n\
 - When CFG <= 1.0 (distilled/Lightning), state key motion/preservation boundaries positively inside the prompt because negative_prompt is bypassed.";
 
@@ -71,16 +70,7 @@ Audio Prompting Rules:\n\
 
 /// Returns whether Classifier-Free Guidance is actively evaluating `negative_prompt` at runtime.
 pub fn effective_supports_negative(item: &WorkItem) -> bool {
-    let caps = item.adapter.capabilities(&item.model_id);
-    if !caps.uses_negative_prompt {
-        return false;
-    }
-    match item.adapter {
-        ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => {
-            item.tuning.true_cfg_scale.unwrap_or(4.0) > 1.0
-        }
-        _ => item.tuning.guidance_scale.unwrap_or(3.5) > 1.0,
-    }
+    item.effective_supports_negative()
 }
 
 /// Returns the optional `response_format` JSON Schema to enforce structured LLM output.
@@ -102,10 +92,7 @@ pub fn expansion_response_format(item: &WorkItem) -> Option<serde_json::Value> {
 /// Returns the optional `response_format` JSON Schema for audio prompt expansion.
 pub fn audio_expansion_response_format(item: &WorkItem) -> Option<serde_json::Value> {
     let audio = &item.audio;
-    let adapter = audio.effective_adapter();
-    let supports_neg = adapter.capabilities(&audio.model_id).uses_negative_prompt
-        && audio.tuning.guidance_scale.unwrap_or(3.5) > 1.0;
-    if supports_neg && audio.expand_negative_prompt {
+    if audio.effective_supports_negative() && audio.expand_negative_prompt {
         Some(prompt_and_negative_response_format())
     } else {
         None
@@ -279,6 +266,7 @@ pub fn build_expansion_messages_with_context(
     project_root: Option<&Path>,
     upstream_prompt: Option<&str>,
 ) -> (String, String) {
+    let caps = item.adapter.capabilities(&item.model_id);
     let supports_neg = effective_supports_negative(item);
     let expand_neg = supports_neg && item.expand_negative_prompt;
     let lower_model = item.model_id.to_ascii_lowercase();
@@ -291,26 +279,76 @@ pub fn build_expansion_messages_with_context(
 
     let (guide_block, output_contract): (&str, String) = match item.adapter {
         ModelAdapter::Flux2KleinKv => {
-            let task = if has_inputs {
-                "Target model: FLUX.2-klein (4–8 step multi-reference image generation & editing, CFG-free).\n\
-                 Write 1–3 crisp sentences of natural prose weaving subjects/attributes from the attached references naturally \
-                 (do NOT emit literal 'Reference 1:' headers). Specify action, materials, lighting, and camera framing."
+            let is_base = lower_model.contains("base");
+            let is_4b = lower_model.contains("4b") && !lower_model.contains("9b");
+            let task = if is_base {
+                let (tier, budget) = if is_4b {
+                    (
+                        "FLUX.2-klein-base-4B (undistilled 4B DiT + Qwen3-4B, ~40–50 steps, true CFG)",
+                        "2–3 clear sentences (~35–75 words)",
+                    )
+                } else {
+                    (
+                        "FLUX.2-klein-base-9B (undistilled 9B DiT + Qwen3-8B, ~40–50 steps, true CFG)",
+                        "2–4 rich sentences (~45–110 words)",
+                    )
+                };
+                if has_inputs {
+                    format!(
+                        "Target model: {tier} — multi-reference image generation & editing.\n\
+                         Write {budget} of vivid natural prose weaving subjects/attributes from the attached references naturally \
+                         (do NOT emit literal 'Reference 1:' headers). Specify action, materials, lighting direction, and camera framing."
+                    )
+                } else {
+                    format!(
+                        "Target model: {tier} — text-to-image.\n\
+                         Write {budget} of vivid natural prose describing subject, composition, setting, materials, lighting direction, and camera framing. \
+                         Preserve any double-quoted signage text verbatim."
+                    )
+                }
             } else {
-                "Target model: FLUX.2-klein (4–8 step text-to-image, CFG-free).\n\
-                 Write 1–3 crisp sentences of natural prose describing subject, action, setting, materials, lighting, and camera framing. \
-                 Preserve any double-quoted signage text verbatim."
+                let (tier, budget, density_rule) = if is_4b {
+                    (
+                        "FLUX.2-klein-4B (step-distilled 4–8 step 4B DiT, CFG-free)",
+                        "1–2 tight, high-signal sentences (~25–55 words)",
+                        "Front-load one clear subject, action, lighting mood, and framing; omit minor secondary background clutter so 4-step convergence stays crisp.",
+                    )
+                } else {
+                    (
+                        "FLUX.2-klein 9B (step-distilled 4–8 step 9B DiT + Qwen3-8B, CFG-free)",
+                        "1–3 crisp, high-signal sentences (~30–75 words)",
+                        "Front-load the primary subject, action, and framing; prioritize 3–4 defining visual details rather than over-packing competing background micro-details that blur in 4 steps. State all constraints positively.",
+                    )
+                };
+                if has_inputs {
+                    format!(
+                        "Target model: {tier} — fast KV-cached multi-reference editing.\n\
+                         Write {budget} of natural prose weaving subjects/attributes from the attached references seamlessly \
+                         (do NOT emit literal 'Reference 1:' headers). {density_rule}"
+                    )
+                } else {
+                    format!(
+                        "Target model: {tier} — fast text-to-image.\n\
+                         Write {budget} of natural prose describing subject, action, setting, materials, lighting, and camera framing. \
+                         {density_rule} Preserve any double-quoted signage text verbatim."
+                    )
+                }
             };
-            ("", wrap_output_format(task, false))
+            ("", wrap_output_format(&task, expand_neg))
         }
         ModelAdapter::Flux2Dev => {
             let task = if has_inputs {
-                "Target model: FLUX.2-dev (32B rectified-flow image generation & multi-ref editing with Mistral 3 encoder, CFG-free).\n\
-                 Write 2–4 sentences of vivid, literal natural prose combining the attached references cleanly while specifying \
-                 composition, materials, lighting, optics, and exact quoted text if requested."
+                "Target model: FLUX.2-dev (flagship 32B rectified-flow DiT + Mistral 3 encoder, 28–50 steps, guidance-distilled / no negative prompt).\n\
+                 Write 2–4 rich, literal sentences (~55–130 words) leveraging Mistral 3's deep spatial and compositional comprehension: \
+                 combine attached references seamlessly (no literal 'Reference 1:' headers), define layered foreground/midground/background layout, \
+                 surface materials, light direction and falloff, lens/depth-of-field optics, exact color fidelity, and verbatim double-quoted text. \
+                 When retuning a detailed prompt, preserve fine spatial and material nuances rather than over-compressing. State all constraints positively."
             } else {
-                "Target model: FLUX.2-dev (32B rectified-flow image generation with Mistral 3 encoder, CFG-free).\n\
-                 Write 2–4 sentences of vivid, literal natural prose describing subject, composition, materials, lighting, \
-                 camera optics, and any exact quoted literal text."
+                "Target model: FLUX.2-dev (flagship 32B rectified-flow DiT + Mistral 3 encoder, 28–50 steps, guidance-distilled / no negative prompt).\n\
+                 Write 2–4 rich, literal sentences (~55–130 words) leveraging Mistral 3's deep spatial and world comprehension: \
+                 specify layered foreground/midground/background composition, subject posture/expression, tactile materials, light direction and falloff, \
+                 camera optics/depth of field, exact color palette cues, and verbatim double-quoted typography when requested. \
+                 When retuning a detailed prompt, preserve fine compositional details rather than over-compressing. State all constraints positively."
             };
             ("", wrap_output_format(task, false))
         }
@@ -368,27 +406,49 @@ pub fn build_expansion_messages_with_context(
             }
         },
         ModelAdapter::QwenImageEdit => {
-            let task = "Target model: Qwen-Image-Edit-2511 (instruction-driven multi-reference editing with True CFG).\n\
+            let cfg_note = if supports_neg {
+                "Active True CFG with negative prompt."
+            } else {
+                "True CFG <= 1.0 (distilled/Lightning mode — negative prompt is inactive; encode all preservation boundaries positively)."
+            };
+            let task = format!(
+                "Target model: Qwen-Image-Edit-2511 (20B instruction-driven multi-reference editing; {cfg_note}).\n\
                  Anchor attached images strictly as `Picture 1`, `Picture 2`, etc. (matching QwenImageEditPlusPipeline's native tokens). \
                  Use Attached Input Analysis only to disambiguate objects — do NOT output a static caption prefix. \
                  Lead with the imperative edit action (Change / Replace / Remove / Add), give concrete material/spatial details, \
-                 and finish with an explicit preservation clause (face, pose, lighting, unchanged background).";
-            ("", wrap_output_format(task, expand_neg))
+                 and finish with an explicit preservation clause (face, pose, lighting, unchanged background)."
+            );
+            ("", wrap_output_format(&task, expand_neg))
         }
         ModelAdapter::QwenImage => {
             let is_21 = lower_model.contains("2.1") || lower_model.contains("2_1");
+            let is_2512 = lower_model.contains("2512");
             let task = if is_21 && has_inputs {
-                "Target model: Qwen-Image-2.1 (unified multi-reference image editing, up to 10 refs).\n\
+                "Target model: Qwen-Image-2.1 (7B unified multi-reference image editing, up to 10 refs, CFG-free).\n\
                  Anchor references using Qwen-Image-2.1's native `<image1>`, `<image2>`, ... tags. \
-                 Write a clear imperative edit + explicit preservation prompt with concrete materials, lighting, and exact quoted typography."
+                 Write a clear imperative edit + explicit preservation prompt (1–3 sentences) with concrete materials, lighting, and exact quoted typography."
+                    .to_owned()
             } else if is_21 {
-                "Target model: Qwen-Image-2.1 (7B unified T2I & bilingual typography).\n\
-                 Write vivid, literal natural prose covering subject, composition, materials, lighting, and exact double-quoted text when requested."
+                "Target model: Qwen-Image-2.1 (7B unified T2I & bilingual typography, CFG-free).\n\
+                 Write vivid, literal natural prose (2–3 sentences, ~40–95 words) covering subject, composition, materials, lighting, and exact double-quoted text when requested."
+                    .to_owned()
             } else {
-                "Target model: Qwen-Image / Qwen-Image-2512 (T2I with True CFG Scale & negative prompt).\n\
-                 Write detailed, literal natural prose covering subject, layout, lighting, textures, and exact double-quoted typography when requested."
+                let tier = if is_2512 {
+                    "Qwen-Image-2512 (20B photorealism, fine texture & bilingual typography specialist)"
+                } else {
+                    "Qwen-Image (20B foundational T2I & bilingual typography)"
+                };
+                let cfg_note = if supports_neg {
+                    "True CFG active with negative prompt."
+                } else {
+                    "True CFG <= 1.0 (negative prompt inactive — state all quality/avoidance rules positively)."
+                };
+                format!(
+                    "Target model: {tier}; {cfg_note}\n\
+                     Write rich, literal natural prose (2–4 sentences, ~50–120 words) detailing subject, layout, fine surface textures, lighting, and exact double-quoted typography when requested."
+                )
             };
-            ("", wrap_output_format(task, expand_neg))
+            ("", wrap_output_format(&task, expand_neg))
         }
         ModelAdapter::ZImage => {
             let is_turbo = lower_model.contains("turbo");
@@ -407,15 +467,27 @@ pub fn build_expansion_messages_with_context(
             ("", wrap_output_format(task, expand_neg))
         }
         ModelAdapter::Sdxl => {
-            let task = "Target model: Stable Diffusion XL (SDXL; dual CLIP 77-token HARD truncation limit).\n\
+            let is_turbo = lower_model.contains("turbo");
+            let task = if is_turbo {
+                "Target model: SDXL-Turbo (1–4 step distilled, CFG-free; dual CLIP 77-token HARD limit).\n\
+                 STRICT LENGTH BUDGET: 20–35 words total. Front-load subject, medium/style, framing, and lighting directly with positive phrasing only."
+            } else {
+                "Target model: Stable Diffusion XL (SDXL; dual CLIP 77-token HARD truncation limit).\n\
                  STRICT LENGTH BUDGET: 30–50 words total (<= 70 tokens including commas). \
-                 Front-load main subject, medium/style, framing, lighting, and key textures concisely. Never exceed 50 words.";
+                 Front-load main subject, medium/style, framing, lighting, and key textures concisely. Never exceed 50 words."
+            };
             ("", wrap_output_format(task, expand_neg))
         }
         ModelAdapter::Sd15 => {
-            let task = "Target model: Stable Diffusion 1.5 (CLIP ViT-L/14 77-token HARD truncation limit).\n\
+            let is_turbo = lower_model.contains("turbo");
+            let task = if is_turbo {
+                "Target model: Stable Diffusion 1.5 Turbo (distilled, CFG-free; CLIP 77-token HARD limit).\n\
+                 STRICT LENGTH BUDGET: 20–35 words total. Front-load subject, style, framing, and lighting directly with positive phrasing only."
+            } else {
+                "Target model: Stable Diffusion 1.5 (CLIP ViT-L/14 77-token HARD truncation limit).\n\
                  STRICT LENGTH BUDGET: 25–45 words total (<= 65 tokens including commas). \
-                 Front-load main subject, medium/style, framing, and lighting compactly. Never exceed 45 words.";
+                 Front-load main subject, medium/style, framing, and lighting compactly. Never exceed 45 words."
+            };
             ("", wrap_output_format(task, expand_neg))
         }
         ModelAdapter::Sd35 => {
@@ -442,17 +514,42 @@ pub fn build_expansion_messages_with_context(
             ("", wrap_output_format(task, expand_neg))
         }
         ModelAdapter::Wan22 => {
-            let mode_note = if has_first && has_last {
+            let is_a14b = lower_model.contains("a14b") || lower_model.contains("14b");
+            let is_13b = lower_model.contains("1.3b");
+            let supports_flf2v = is_a14b || lower_model.contains("flf2v");
+            let mode_note = if has_first && has_last && supports_flf2v {
                 "Mode: First-Last-Frame Video Bridge (FLF2V) — describe a smooth, continuous physical trajectory starting from First Frame and arriving naturally at Last Frame."
             } else if has_first {
                 "Mode: Image-to-Video (I2V) — anchor 2–3 key visible traits from First Frame in Layer 1 and direct exact natural motion."
             } else {
                 "Mode: Text-to-Video (T2V) — establish subject, environment, motion, lighting, and camera behavior vividly."
             };
-            let task = format!(
-                "Target model: Wan 2.2 Video (UMT5-XXL, 50–85 words).\n{mode_note}\n\
-                 Follow the 4-layer formula in order: (1) Subject + anchors, (2) Action & pacing, (3) Camera behavior & framing (respect requested camera movement OR static tripod), (4) Lighting & live-action realism."
-            );
+            let cfg_note = if !supports_neg {
+                " Distilled/Lightning mode (CFG <= 1.0): negative_prompt is bypassed — state key motion stability and wardrobe-preservation boundaries positively in Layer 2."
+            } else {
+                ""
+            };
+            let task = if is_a14b {
+                format!(
+                    "Target model: Wan 2.2 I2V-A14B (flagship 27B MoE: High-Noise macro motion/layout expert + Low-Noise tactile detail expert; UMT5-XXL, 60–110 words).{cfg_note}\n\
+                     {mode_note}\n\
+                     Follow the 4-layer formula in order: (1) Subject + exact wardrobe/appearance anchors, (2) Primary action, pacing, and realistic secondary physics (hair, fabric, water, atmospheric particles), \
+                     (3) Camera behavior & framing (respect requested camera movement OR static tripod), (4) Lighting interaction, fine skin/fabric texture, and live-action realism."
+                )
+            } else if is_13b {
+                format!(
+                    "Target model: Wan 2.1 1.3B (compact 1.3B dense video model; UMT5-XXL, 35–60 words).{cfg_note}\n\
+                     {mode_note}\n\
+                     Follow the 4-layer formula compactly in 2 sentences: one clear subject, simple physically grounded motion, clean background, and straightforward camera/lighting."
+                )
+            } else {
+                format!(
+                    "Target model: Wan 2.2 TI2V-5B (5B dense 720p @ 24 fps video model; UMT5-XXL, 45–80 words).{cfg_note}\n\
+                     {mode_note}\n\
+                     Follow the 4-layer formula in order (2–3 focused sentences): (1) Single clear subject + anchors, (2) One cohesive action beat & pacing, \
+                     (3) Camera behavior & framing (respect requested camera movement OR static tripod), (4) Lighting & live-action realism. Avoid over-choreographing multiple competing subjects."
+                )
+            };
             (RUNTIME_WAN22_RULES, wrap_output_format(&task, expand_neg))
         }
         ModelAdapter::MiniMaxH3 => {
@@ -477,6 +574,9 @@ pub fn build_expansion_messages_with_context(
             let is_ltx2 = lower_model.contains("ltx-2")
                 || lower_model.contains("ltx2")
                 || lower_model.contains("ltx_2");
+            let fps = item.tuning.fps.unwrap_or(24).max(1);
+            let frames = item.tuning.num_frames.unwrap_or(121);
+            let dur_s = frames as f32 / fps as f32;
             let i2v_note = if has_inputs {
                 "For I2V: anchor briefly to First Frame and focus primarily on chronological motion evolving FROM the starting frame."
             } else {
@@ -484,14 +584,14 @@ pub fn build_expansion_messages_with_context(
             };
             let task = if is_ltx2 {
                 format!(
-                    "Target model: Lightricks LTX-2 / LTX-2.3 / LTX-2.5 (synchronized video + stereo audio; 1024-token Gemma encoder).\n\
+                    "Target model: Lightricks LTX-2 / LTX-2.3 / LTX-2.5 (synchronized video + stereo audio, ~{dur_s:.1}s @ {fps} fps; 1024-token Gemma encoder).\n\
                      {i2v_note}\n\
-                     Write one flowing present-tense cinematographer paragraph (60–150 words) covering camera movement, continuous chronological action, \
+                     Write one flowing present-tense cinematographer paragraph (60–150 words) covering camera movement, continuous chronological action paced cleanly for ~{dur_s:.1}s, \
                      lighting/textures, and realistic diegetic audio cues."
                 )
             } else {
                 format!(
-                    "Target model: Lightricks LTX-Video 2B (video-only T2V/I2V; STRICT 128-token T5 encoder cap!).\n\
+                    "Target model: Lightricks LTX-Video 2B (video-only T2V/I2V, ~{dur_s:.1}s; STRICT 128-token T5 encoder cap!).\n\
                      {i2v_note}\n\
                      STRICT LENGTH BUDGET: 45–80 words in one concise present-tense visual paragraph with simple, physically grounded motion and clear camera behavior. \
                      Include ZERO audio or sound cues (this model has no audio decoder)."
@@ -508,7 +608,7 @@ pub fn build_expansion_messages_with_context(
             };
             let task = if is_15 {
                 format!(
-                    "Target model: Tencent HunyuanVideo-1.5 (cinematic video synthesis).\n\
+                    "Target model: Tencent HunyuanVideo-1.5 (cinematic video synthesis with negative prompt).\n\
                      {i2v_note}\n\
                      Write structured cinematic prose (50–120 words) with concrete motion speed, physical textures, and lighting."
                 )
@@ -522,16 +622,25 @@ pub fn build_expansion_messages_with_context(
             ("", wrap_output_format(&task, expand_neg))
         }
         ModelAdapter::CogVideoX => {
+            let is_2b = lower_model.contains("2b");
             let i2v_note = if has_inputs {
                 "For I2V: focus on coherent single-shot motion continuing naturally from First Frame."
             } else {
                 "For T2V: describe one cohesive single-shot scene without jump cuts."
             };
-            let task = format!(
-                "Target model: CogVideoX / CogVideoX1.5 (226-token T5-XXL encoder).\n\
-                 {i2v_note}\n\
-                 Write a detailed single-shot narrative paragraph (40–100 words) with clear subject, coherent motion trajectory, setting, lighting, and camera behavior."
-            );
+            let task = if is_2b {
+                format!(
+                    "Target model: CogVideoX-2B (compact 2B video model; 226-token T5-XXL encoder).\n\
+                     {i2v_note}\n\
+                     Write one concise single-shot paragraph (40–70 words) with a single subject, simple coherent motion, setting, lighting, and steady camera."
+                )
+            } else {
+                format!(
+                    "Target model: CogVideoX-5B / CogVideoX1.5-5B (5B video model; 226-token T5-XXL encoder).\n\
+                     {i2v_note}\n\
+                     Write a detailed single-shot narrative paragraph (50–100 words) with clear subject, coherent motion trajectory, setting, lighting, and camera behavior."
+                )
+            };
             ("", wrap_output_format(&task, expand_neg))
         }
         ModelAdapter::StableAudio
@@ -597,18 +706,39 @@ pub fn build_expansion_messages_with_context(
         )
     };
     if item.kind == crate::project::WorkItemKind::VideoGenerate {
-        let fps = item.tuning.fps.unwrap_or(24).max(1);
-        let frames = item.tuning.num_frames.unwrap_or(121);
+        let timing = crate::workspace::video_timing_spec_for_model(item.adapter, &item.model_id);
+        let fps = item.tuning.fps.unwrap_or(timing.default_fps).max(1);
+        let frames = item.tuning.num_frames.unwrap_or(timing.default_frames);
         let dur_s = frames as f32 / fps as f32;
         user.push_str(&format!(
             "\nVideo Timing: {frames} frames @ {fps} fps (~{dur_s:.1}s)"
         ));
     }
+    if caps.uses_steps && item.tuning.steps > 0 {
+        user.push_str(&format!("\nInference Steps: {}", item.tuning.steps));
+    }
     if has_inputs && let Some(strength) = item.tuning.strength {
         user.push_str(&format!("\nImg2Img Strength: {strength:.2}"));
     }
-    if let Some(cfg) = item.tuning.guidance_scale {
+    if caps.uses_guidance_scale
+        && let Some(cfg) = item.tuning.guidance_scale
+    {
         user.push_str(&format!("\nGuidance Scale (CFG): {cfg:.1}"));
+    }
+    if caps.uses_guidance_scale_2
+        && let Some(cfg2) = item.tuning.guidance_scale_2
+    {
+        user.push_str(&format!("\nLow-Noise Guidance Scale (CFG 2): {cfg2:.1}"));
+    }
+    if caps.uses_true_cfg_scale
+        && let Some(tcfg) = item.tuning.true_cfg_scale
+    {
+        user.push_str(&format!("\nTrue CFG Scale: {tcfg:.1}"));
+    }
+    if caps.uses_negative_prompt && !supports_neg {
+        user.push_str(
+            "\nNegative Prompt: inactive (CFG <= 1.0 — state all avoidance and preservation boundaries positively inside the prompt)",
+        );
     }
     if !lora_triggers.is_empty() {
         user.push_str(&format!(
@@ -707,10 +837,15 @@ fn audio_adapter_contract(
             } else {
                 ""
             };
+            let stereo_note = if lower.contains("stereo") || lower.contains("large") {
+                " Include stereo width, spatial mix placement, and rich dynamic phrasing."
+            } else {
+                ""
+            };
             wrap_output_format(
                 &format!(
                     "Target model: Meta MusicGen (32 kHz instrumental soundtrack & music composition; no negative prompt).\n\
-                     Specify genre, lead & supporting instruments, tempo/BPM, harmonic mood, and production texture tailored to the scene (15–45 words, zero visual camera terms).{melody_note}"
+                     Specify genre, lead & supporting instruments, tempo/BPM, harmonic mood, and production texture tailored to the scene (15–45 words, zero visual camera terms).{stereo_note}{melody_note}"
                 ),
                 false,
             )
@@ -731,13 +866,27 @@ fn audio_adapter_contract(
             )
         }
         ModelAdapter::MlxAudio => {
-            let max_words = ((target_duration_s * 2.4).round() as u32).clamp(6, 40);
-            format!(
-                "Target model: MLX Audio (Apple Silicon native speech/TTS via Kokoro / Qwen3-TTS / Dia / Chatterbox).\n\
-                 STRICT LENGTH BUDGET: <= {max_words} spoken words total so speech fits naturally within ~{target_duration_s:.1}s.\n\
-                 Write clean, natural, well-punctuated spoken dialogue or narration with realistic cadence.\n\
-                 Output ONLY the speakable text without outer quotation marks, stage directions, or commentary."
-            )
+            if lower.contains("music") || lower.contains("musicgen") {
+                wrap_output_format(
+                    "Target model: MLX Audio Music (Apple Silicon native music synthesis via MiniMax-Music / MusicGen MLX).\n\
+                     Specify genre, lead & supporting instruments, tempo/BPM, harmonic mood, stereo mix, and production texture (15–50 words, zero visual camera jargon).",
+                    false,
+                )
+            } else if lower.contains("stable-audio") || lower.contains("sfx") {
+                wrap_output_format(
+                    "Target model: MLX Audio SFX & Ambience (Apple Silicon native Stable Audio MLX).\n\
+                     Describe foreground sound sources, physical materials, acoustic space, and ambient bed clearly (15–45 words, zero visual camera jargon).",
+                    false,
+                )
+            } else {
+                let max_words = ((target_duration_s * 2.4).round() as u32).clamp(6, 40);
+                format!(
+                    "Target model: MLX Audio (Apple Silicon native speech/TTS via Kokoro / Qwen3-TTS / Dia / Chatterbox / F5-TTS).\n\
+                     STRICT LENGTH BUDGET: <= {max_words} spoken words total so speech fits naturally within ~{target_duration_s:.1}s.\n\
+                     Write clean, natural, well-punctuated spoken dialogue or narration with realistic cadence.\n\
+                     Output ONLY the speakable text without outer quotation marks, stage directions, or commentary."
+                )
+            }
         }
         _ => wrap_output_format(
             "Refine and clarify the audio prompt for the target scene while stripping visual-only jargon.",
@@ -751,12 +900,12 @@ fn audio_adapter_contract(
 pub fn build_audio_expansion_messages(item: &WorkItem) -> (String, String) {
     let audio = &item.audio;
     let adapter = audio.effective_adapter();
-    let supports_neg = adapter.capabilities(&audio.model_id).uses_negative_prompt
-        && audio.tuning.guidance_scale.unwrap_or(3.5) > 1.0;
+    let supports_neg = audio.effective_supports_negative();
     let expand_neg = supports_neg && audio.expand_negative_prompt;
 
-    let fps = item.tuning.fps.unwrap_or(24).max(1) as f32;
-    let frames = item.tuning.num_frames.unwrap_or(121) as f32;
+    let timing = crate::workspace::video_timing_spec_for_model(item.adapter, &item.model_id);
+    let fps = item.tuning.fps.unwrap_or(timing.default_fps).max(1) as f32;
+    let frames = item.tuning.num_frames.unwrap_or(timing.default_frames) as f32;
     let inferred_dur = (frames / fps).max(0.5);
     let target_dur = audio
         .tuning
@@ -823,6 +972,16 @@ pub fn build_audio_expansion_messages(item: &WorkItem) -> (String, String) {
         {
             "(Compose a musical cue matching the mood and pacing of the parent video above.)"
                 .to_owned()
+        }
+        ModelAdapter::MlxAudio
+            if lower_audio_model.contains("music") || lower_audio_model.contains("musicgen") =>
+        {
+            "(Compose an instrumental musical score matching the mood, pacing, and atmosphere of the parent video above.)".to_owned()
+        }
+        ModelAdapter::MlxAudio
+            if lower_audio_model.contains("stable-audio") || lower_audio_model.contains("sfx") =>
+        {
+            "(Generate natural, scene-matched foreground Foley and ambient audio for the parent video above.)".to_owned()
         }
         ModelAdapter::Bark | ModelAdapter::MlxAudio => format!(
             "(Write brief, natural spoken narration or dialogue fitting comfortably within ~{target_dur:.1}s that matches the parent video above.)"
@@ -1272,10 +1431,7 @@ pub fn parse_audio_expansion_response(
         return Err("local LLM returned an empty audio prompt expansion".to_owned());
     }
     let audio = &item.audio;
-    let adapter = audio.effective_adapter();
-    let supports_neg = adapter.capabilities(&audio.model_id).uses_negative_prompt
-        && audio.tuning.guidance_scale.unwrap_or(3.5) > 1.0;
-    if audio.expand_negative_prompt && supports_neg {
+    if audio.expand_negative_prompt && audio.effective_supports_negative() {
         return parse_prompt_and_negative_json_or_prose(&cleaned);
     }
     Ok(ExpandedPromptResult {

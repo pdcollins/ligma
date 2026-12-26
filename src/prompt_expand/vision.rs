@@ -183,7 +183,12 @@ fn image_file_to_data_uri(path: &Path) -> Result<String, ExpansionFailure> {
     Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
 }
 
-fn vision_anchor_label(adapter: ModelAdapter, ref_idx: usize, role_label: &str) -> String {
+fn vision_anchor_label(
+    adapter: ModelAdapter,
+    model_id: &str,
+    ref_idx: usize,
+    role_label: &str,
+) -> String {
     let role_lower = role_label.to_ascii_lowercase();
     if role_lower.contains("first") {
         return "First Frame".to_owned();
@@ -191,8 +196,12 @@ fn vision_anchor_label(adapter: ModelAdapter, ref_idx: usize, role_label: &str) 
     if role_lower.contains("last") {
         return "Last Frame".to_owned();
     }
+    let model_lower = model_id.to_ascii_lowercase();
     match adapter {
         ModelAdapter::QwenImageEdit => format!("Picture {}", ref_idx + 1),
+        ModelAdapter::QwenImage if model_lower.contains("2.1") || model_lower.contains("2_1") => {
+            format!("<image{}>", ref_idx + 1)
+        }
         ModelAdapter::Ideogram46 => format!("image {}", ref_idx + 1),
         ModelAdapter::MiniMaxH3 => format!("<Picture {}>", ref_idx + 1),
         _ => format!("Reference {}", ref_idx + 1),
@@ -203,22 +212,33 @@ fn vision_anchor_label(adapter: ModelAdapter, ref_idx: usize, role_label: &str) 
 /// Vision I2T model so generated reference descriptions integrate cleanly downstream.
 pub fn build_vision_describe_messages(
     adapter: ModelAdapter,
+    model_id: &str,
     ref_idx: usize,
     role_label: &str,
 ) -> (String, String) {
-    let anchor = vision_anchor_label(adapter, ref_idx, role_label);
+    let anchor = vision_anchor_label(adapter, model_id, ref_idx, role_label);
+    let lower = model_id.to_ascii_lowercase();
     let model_guidance = match adapter {
         ModelAdapter::Flux2KleinKv => {
-            "Target model: FLUX.2-klein (natural-language photographic/artistic prose & multi-reference editing). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
+            "Target model: FLUX.2-klein (fast natural-language prose & KV-cached multi-reference editing). Describe concise visual identity: subject appearance, face/hair/fur, exact clothing or materials, pose, colors, lighting quality, and key props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–2 crisp sentences."
         }
-        ModelAdapter::Flux2Dev | ModelAdapter::Flux1 => {
-            "Target model: FLUX.1 / FLUX.1-Kontext / FLUX.2-dev (natural-language photographic/artistic prose & surgical editing). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
+        ModelAdapter::Flux2Dev => {
+            "Target model: FLUX.2-dev (flagship 32B DiT + Mistral 3 encoder). Describe rich, literal visual identity: subject appearance, face/hair/clothing textures, spatial foreground/background layout, light direction and falloff, colors, and any visible text in quotes. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 2–3 concrete sentences."
+        }
+        ModelAdapter::Flux1 => {
+            "Target model: FLUX.1 / FLUX.1-Kontext (natural-language photographic/artistic prose & surgical editing). Describe concrete visual identity: subject appearance, face/hair/fur/coat, exact clothing or materials, pose, colors, lighting quality, and notable props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–3 crisp sentences."
         }
         ModelAdapter::Ideogram46 => {
             "Target model: Ideogram 4.6 (high-precision layout, styling, and typography). Describe exact subject identity, color palette, surface materials, spatial framing, and transcribe any visible text or logos verbatim in quotes. Keep to 1–3 clear sentences."
         }
-        ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => {
-            "Target model: Qwen-Image / Qwen-Image-Edit (instruction-driven editing & unified synthesis). Clearly identify the primary subject(s), distinct clothing/colors/attributes, background elements, visible text, and spatial layout so downstream instructions can anchor unambiguously. Keep to 1–3 concise sentences."
+        ModelAdapter::QwenImageEdit => {
+            "Target model: Qwen-Image-Edit (instruction-driven multi-reference editing). Clearly identify the primary subject(s), distinct clothing/colors/attributes, background elements, visible text, and spatial layout so downstream `Picture N` instructions can anchor unambiguously. Keep to 1–3 concise sentences."
+        }
+        ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => {
+            "Target model: Qwen-Image-2.1 (7B unified synthesis & `<imageN>` multi-reference editing). Clearly identify the primary subject(s), distinct clothing/colors/attributes, background elements, visible text in quotes, and spatial layout so downstream `<imageN>` instructions anchor cleanly. Keep to 1–3 concise sentences."
+        }
+        ModelAdapter::QwenImage => {
+            "Target model: Qwen-Image / Qwen-Image-2512 (20B photoreal synthesis & typography). Describe primary subject(s), surface textures, colors, lighting, spatial layout, and visible text in quotes concisely (1–3 sentences)."
         }
         ModelAdapter::ZImage | ModelAdapter::Sd35 | ModelAdapter::HiDreamI1 => {
             "Target model: modern DiT image synthesis (Z-Image / SD 3.5 / HiDream-I1). Describe the main subject, materials, color palette, lighting direction, framing, and any visible text in crisp, literal natural prose (1–3 sentences)."
@@ -226,8 +246,11 @@ pub fn build_vision_describe_messages(
         ModelAdapter::Sdxl | ModelAdapter::Sd15 => {
             "Target model: Stable Diffusion (SDXL / SD 1.5, strict CLIP 77-token budget). Front-load subject, medium/style, clothing/colors, and lighting in 1 ultra-compact descriptive sentence (<= 25 words) without tag-soup buzzwords."
         }
+        ModelAdapter::Wan22 if lower.contains("a14b") || lower.contains("14b") => {
+            "Target model: Wan 2.2 I2V-A14B (27B MoE video synthesis). Describe the subject, exact wardrobe/accessories, tactile textures, environment depth, lighting direction, and camera framing/angle concisely so downstream I2V/FLF2V motion preserves identity and secondary physics accurately. Keep to 2–3 focused sentences."
+        }
         ModelAdapter::Wan22 => {
-            "Target model: Wan 2.2 video synthesis (4-layer scene/subject/lighting/camera formula). Describe the subject, attire/appearance, environment, lighting mood, and camera framing/angle concisely so downstream I2V/FLF2V motion can animate naturally from this keyframe. Keep to 1–3 focused sentences."
+            "Target model: Wan 2.2 video synthesis (4-layer scene/subject/lighting/camera formula). Describe the subject, attire/appearance, environment, lighting mood, and camera framing/angle concisely so downstream I2V motion animates naturally from this keyframe. Keep to 1–2 focused sentences."
         }
         ModelAdapter::HunyuanVideo | ModelAdapter::CogVideoX => {
             "Target model: cinematic video synthesis (HunyuanVideo / CogVideoX). Describe the subject, attire/appearance, environment, lighting mood, and initial camera framing concisely so downstream motion continues naturally from this frame. Keep to 1–2 focused sentences."
@@ -238,8 +261,19 @@ pub fn build_vision_describe_messages(
         ModelAdapter::LtxVideo => {
             "Target model: Lightricks LTX-2 / LTX-Video. Describe the subject, visible materials, setting, lighting, and camera framing concisely (1–2 sentences) in present-tense visual prose so downstream motion builds naturally from this starting frame."
         }
-        ModelAdapter::Bark | ModelAdapter::MlxAudio => {
+        ModelAdapter::Bark => {
             "Target model: Suno Bark (expressive speech & narration). Briefly describe the visible speaker/character, mood, and setting in 1–2 sentences to guide spoken narration tone."
+        }
+        ModelAdapter::MlxAudio
+            if lower.contains("music")
+                || lower.contains("musicgen")
+                || lower.contains("stable-audio")
+                || lower.contains("sfx") =>
+        {
+            "Target model: MLX Audio (Apple Silicon native music & SFX synthesis). Describe the visual scene's implied mood, pacing, acoustic environment, and sound-producing actions in 1–2 concise sentences to guide downstream audio generation."
+        }
+        ModelAdapter::MlxAudio => {
+            "Target model: MLX Audio (Apple Silicon native speech/TTS via Kokoro / Qwen3-TTS / Dia / Chatterbox). Briefly describe the visible speaker/character, mood, and setting in 1–2 sentences to guide natural spoken narration."
         }
         ModelAdapter::StableAudio
         | ModelAdapter::AudioLdm2
@@ -357,6 +391,7 @@ fn request_vision_description(
     cfg: &VisionLlmConfig,
     image_path: &Path,
     adapter: ModelAdapter,
+    model_id: &str,
     ref_idx: usize,
     role_label: &str,
     lora_cfg: Option<&crate::project::LoraTrainConfig>,
@@ -367,7 +402,7 @@ fn request_vision_description(
     let (system_msg, user_msg) = if let Some(lt) = lora_cfg {
         build_lora_caption_messages(lt)
     } else {
-        build_vision_describe_messages(adapter, ref_idx, role_label)
+        build_vision_describe_messages(adapter, model_id, ref_idx, role_label)
     };
     let body = serde_json::json!({
         "model": if cfg.model_id.trim().is_empty() { "local-vision-llm" } else { cfg.model_id.trim() },
@@ -471,6 +506,7 @@ pub fn describe_single_reference_image(
     hf_token: Option<&str>,
     image_path: &Path,
     adapter: ModelAdapter,
+    model_id: &str,
     ref_idx: usize,
     role_label: &str,
     cancel: &Arc<AtomicBool>,
@@ -515,7 +551,7 @@ pub fn describe_single_reference_image(
         });
     }
     let res = request_vision_description(
-        port, cfg, image_path, adapter, ref_idx, role_label, None, &server, cancel,
+        port, cfg, image_path, adapter, model_id, ref_idx, role_label, None, &server, cancel,
     );
     server.shutdown();
     res
@@ -576,6 +612,7 @@ pub fn describe_single_lora_training_image(
         cfg,
         image_path,
         ModelAdapter::LoraTrain,
+        "",
         0,
         "Training Image",
         Some(lora_cfg),
@@ -831,11 +868,13 @@ where
         });
         let lora_cfg_opt = (steps[s_idx].item.kind == crate::project::WorkItemKind::LoraTrain)
             .then(|| steps[s_idx].item.tuning.lora_train.clone());
+        let target_model_id = steps[s_idx].item.model_id.clone();
         match request_vision_description(
             port,
             cfg,
             &abs_path,
             adapter,
+            &target_model_id,
             i_idx,
             &role_label,
             lora_cfg_opt.as_ref(),

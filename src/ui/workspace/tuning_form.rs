@@ -460,14 +460,16 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             let (pw, ph) = workspace::dimensions_for_preset(adapter, aspect, target_size);
             let id_a = id_for_cb.clone();
             let ic = match aspect {
-                AspectPreset::Landscape16x9 => &ICON_LANDSCAPE,
-                AspectPreset::Portrait9x16 => &ICON_PORTRAIT,
+                AspectPreset::Landscape16x9 | AspectPreset::Landscape4x3 => &ICON_LANDSCAPE,
+                AspectPreset::Portrait9x16 | AspectPreset::Portrait3x4 => &ICON_PORTRAIT,
                 AspectPreset::Square1x1 => &ICON_SQUARE,
             };
             let key_name = match aspect {
                 AspectPreset::Landscape16x9 => "wi-aspect-16x9",
-                AspectPreset::Portrait9x16 => "wi-aspect-9x16",
+                AspectPreset::Landscape4x3 => "wi-aspect-4x3",
                 AspectPreset::Square1x1 => "wi-aspect-1x1",
+                AspectPreset::Portrait3x4 => "wi-aspect-3x4",
+                AspectPreset::Portrait9x16 => "wi-aspect-9x16",
             };
             aspect_row = aspect_row.child(tip(
                 el().key(key_name)
@@ -512,7 +514,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             ));
         }
 
-        // Size radio buttons (Small / Medium / Large) (#14, #17)
+        // Size radio buttons (Small / Medium / Large, plus XL (2K) for flagship image models)
         let mut size_row = row()
             .shrink()
             .min_w(0.0)
@@ -520,20 +522,22 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             .items_center()
             .flex_wrap()
             .gap(5.0);
-        for sz in SizePreset::ALL {
+        for &sz in workspace::size_presets_for_adapter(adapter) {
             let selected = active_size == Some(sz);
-            let target_aspect =
-                active_aspect.unwrap_or(if item.kind == WorkItemKind::VideoGenerate {
-                    AspectPreset::Portrait9x16
+            let target_aspect = active_aspect.unwrap_or(
+                if item.kind == WorkItemKind::VideoGenerate && adapter != ModelAdapter::Wan22 {
+                    AspectPreset::Landscape16x9
                 } else {
                     AspectPreset::Square1x1
-                });
+                },
+            );
             let (pw, ph) = workspace::dimensions_for_preset(adapter, target_aspect, sz);
             let id_sz = id_for_cb.clone();
             let key_name = match sz {
                 SizePreset::Small => "wi-size-small",
                 SizePreset::Medium => "wi-size-medium",
                 SizePreset::Large => "wi-size-large",
+                SizePreset::XLarge => "wi-size-xlarge",
             };
             size_row = size_row.child(tip(
                 el().key(key_name)
@@ -939,10 +943,15 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         let out_of_range = !use_def && (cur_tc < tc_min || cur_tc > tc_max);
         let id_tc_set = id_for_cb.clone();
         let id_tc_def = id_for_cb.clone();
+        let tc_tip = if item.adapter == ModelAdapter::QwenImageEdit {
+            "Qwen-Image-Edit true classifier-free guidance scale (recommended ~4.0 alongside negative prompt; set 1.0 for Lightning LoRAs)"
+        } else {
+            "Qwen-Image true classifier-free guidance scale (recommended ~4.0 alongside negative prompt; set 1.0 to disable CFG)"
+        };
         form = form.child(simple_slider_row(
             "wi-true-cfg",
             "True CFG Scale",
-            "Qwen-Image-Edit true classifier-free guidance scale (recommended ~4.0 alongside negative prompt)",
+            tc_tip,
             cur_tc,
             tc_min,
             tc_max,
@@ -968,16 +977,26 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         ));
     }
     if caps.uses_flow_shift {
-        let (fs_min, fs_max, fs_def) = workspace::flow_shift_range(item.adapter);
+        let (fs_min, fs_max, fs_def) = workspace::flow_shift_range_for_model(
+            item.adapter,
+            &item.model_id,
+            item.tuning.width,
+            item.tuning.height,
+        );
         let use_def = workspace::is_default_opt_f32(item.tuning.flow_shift, fs_def);
         let cur_fs = item.tuning.flow_shift.unwrap_or(fs_def);
         let out_of_range = !use_def && (cur_fs < fs_min || cur_fs > fs_max);
         let id_fs_set = id_for_cb.clone();
         let id_fs_def = id_for_cb.clone();
+        let fs_tip = if item.adapter == ModelAdapter::Sd35 {
+            "Stable Diffusion 3.5 FlowMatch timestep shift (default 3.0; higher values spend more steps on global structure)"
+        } else {
+            "Wan 2.2 UniPC/FlowMatch timestep shift (3.0–3.5 for 480p/square/5B, 5.0 recommended for 720p on A14B)"
+        };
         form = form.child(simple_slider_row(
             "wi-flow-shift",
             "Flow Shift",
-            "Wan 2.2 UniPC/FlowMatch timestep shift (3.0–3.5 for 480p/5B, 5.0 for 720p/14B)",
+            fs_tip,
             cur_fs,
             fs_min,
             fs_max,
@@ -1112,14 +1131,15 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     }
     if caps.uses_video_timing {
         let id_drop = id_for_cb.clone();
-        let timing_spec = workspace::video_timing_spec(item.adapter);
+        let timing_spec = workspace::video_timing_spec_for_model(item.adapter, &item.model_id);
         let cur_frames = item.tuning.num_frames.unwrap_or(timing_spec.default_frames);
         let cur_fps = item.tuning.fps.unwrap_or(timing_spec.default_fps);
 
         let mut frame_pills = row().items_center().flex_wrap().gap(5.0);
-        for &(f, dur) in timing_spec.frame_presets {
+        for &(f, _) in timing_spec.frame_presets {
             let active = cur_frames == f;
             let id_f = id_for_cb.clone();
+            let dyn_dur = format!("~{:.1}s", f as f32 / cur_fps.max(1) as f32);
             frame_pills = frame_pills.child(
                 el().key(format!("wi-frames-{f}"))
                     .role("radio")
@@ -1138,7 +1158,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                         });
                     })
                     .child(
-                        text(format!("{f} ({dur})"))
+                        text(format!("{f} ({dyn_dur})"))
                             .font(type_::MONO_CAPTION)
                             .color(if active { Color::WHITE } else { t.text }),
                     ),

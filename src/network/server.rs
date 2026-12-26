@@ -707,6 +707,7 @@ fn handle_http_connection(
                 snap.hf_token.as_deref(),
                 &tmp_img,
                 req.adapter,
+                &req.model_id,
                 req.ref_idx,
                 &req.role_label,
                 &cancel,

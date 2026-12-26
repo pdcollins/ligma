@@ -78,8 +78,9 @@ pub enum VisionDescribeEvent {
 mod tests {
     use super::guides::{
         GUIDE_GENERAL, GUIDE_IDEOGRAM_JSON, GUIDE_WAN22, build_audio_expansion_messages,
-        build_expansion_messages, clean_llm_output, parse_chat_completion_body,
-        parse_expansion_response, reference_tag_for_input,
+        build_expansion_messages, clean_llm_output, effective_supports_negative,
+        expansion_response_format, parse_chat_completion_body, parse_expansion_response,
+        reference_tag_for_input,
     };
     use super::vision::{build_vision_describe_messages, encode_base64};
     use crate::project::{InputRole, ModelAdapter, PromptFormat, WorkInput, WorkItem};
@@ -384,13 +385,47 @@ mod tests {
     fn vision_describe_messages_base64_and_unchanged_expansion_skip_work() {
         assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
         assert_eq!(encode_base64(b"hi"), "aGk=");
-        let (sys_flux, usr_flux) =
-            build_vision_describe_messages(ModelAdapter::Flux2KleinKv, 0, "Reference");
+        let (sys_flux, usr_flux) = build_vision_describe_messages(
+            ModelAdapter::Flux2KleinKv,
+            "black-forest-labs/FLUX.2-klein-9b-kv",
+            0,
+            "Reference",
+        );
         assert!(sys_flux.contains("FLUX.2-klein"));
         assert!(usr_flux.contains("Reference #1"));
-        let (sys_wan, _) = build_vision_describe_messages(ModelAdapter::Wan22, 1, "First Frame");
+        let (sys_f2dev, _) = build_vision_describe_messages(
+            ModelAdapter::Flux2Dev,
+            "black-forest-labs/FLUX.2-dev",
+            0,
+            "Reference",
+        );
+        assert!(sys_f2dev.contains("FLUX.2-dev"));
+        assert!(sys_f2dev.contains("Mistral 3"));
+        let (sys_q21, _) = build_vision_describe_messages(
+            ModelAdapter::QwenImage,
+            "Qwen/Qwen-Image-2.1",
+            0,
+            "Reference",
+        );
+        assert!(sys_q21.contains("<image1>:"));
+        let (sys_wan, _) = build_vision_describe_messages(
+            ModelAdapter::Wan22,
+            "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+            1,
+            "First Frame",
+        );
         assert!(sys_wan.contains("Wan 2.2"));
+        assert!(sys_wan.contains("A14B"));
         assert!(sys_wan.contains("First Frame:"));
+        let (sys_mlx_mus, _) = build_vision_describe_messages(
+            ModelAdapter::MlxAudio,
+            "mlx-community/MiniMax-Music-1.5",
+            0,
+            "Reference",
+        );
+        assert!(sys_mlx_mus.contains("MLX Audio"));
+        assert!(sys_mlx_mus.contains("music"));
+        assert!(!sys_mlx_mus.contains("Suno Bark"));
 
         let mut wi = WorkItem::new_image("wi-skip", "Skip Test");
         wi.expand_prompt = true;
@@ -469,6 +504,112 @@ mod tests {
         wan.expand_negative_prompt = true;
         let _ = parse_expansion_response(&wan, r#"{"negative": "prompt": "cat"}"#);
         let _ = parse_expansion_response(&wan, r#"{"prompt": "negative": "blurry"}"#);
+    }
+
+    #[test]
+    fn model_tier_prompt_contracts_and_negative_gating_stay_aligned() {
+        // 1. FLUX.2-klein-base-9B (undistilled) aligns system prompt with JSON schema + negative prompt,
+        //    whereas distilled 9b-kv and 4B stay plain-text CFG-free with distinct budgets.
+        let mut base = WorkItem::new_image("wi-f2base", "Klein Base");
+        base.select_model("black-forest-labs/FLUX.2-klein-base-9B".to_owned(), None);
+        base.expand_prompt = true;
+        base.expand_negative_prompt = true;
+        assert_eq!(base.tuning.steps, 40);
+        assert_eq!(base.tuning.guidance_scale, Some(4.0));
+        assert!(effective_supports_negative(&base));
+        assert!(expansion_response_format(&base).is_some());
+        let (sys_base, usr_base) = build_expansion_messages(&base);
+        assert!(sys_base.contains("FLUX.2-klein-base-9B"));
+        assert!(sys_base.contains("negative_prompt"));
+        assert!(usr_base.contains("Guidance Scale (CFG): 4.0"));
+
+        let mut kv = WorkItem::new_image("wi-f2kv", "Klein KV");
+        kv.select_model("black-forest-labs/FLUX.2-klein-9b-kv".to_owned(), None);
+        kv.expand_negative_prompt = true;
+        assert_eq!(kv.tuning.steps, 4);
+        assert!(!effective_supports_negative(&kv));
+        assert!(expansion_response_format(&kv).is_none());
+        let (sys_kv, _) = build_expansion_messages(&kv);
+        assert!(sys_kv.contains("step-distilled"));
+        assert!(!sys_kv.contains("negative_prompt"));
+
+        let mut f2dev = WorkItem::new_image("wi-f2dev", "FLUX2 Dev");
+        f2dev.select_model("black-forest-labs/FLUX.2-dev".to_owned(), None);
+        assert_eq!(f2dev.tuning.steps, 28);
+        assert_eq!(f2dev.tuning.guidance_scale, Some(4.0));
+        let (sys_dev, _) = build_expansion_messages(&f2dev);
+        assert!(sys_dev.contains("Mistral 3"));
+        assert!(sys_dev.contains("55–130 words"));
+
+        // 2. Wan 2.2 A14B vs TI2V-5B: both standardize to 704x704 Square; A14B supports dual CFG,
+        //    16 fps timing, FLF2V, and Lightning CFG=1.0 without infinite re-expansion.
+        let mut a14b = WorkItem::new_video("vid-a14b", "Wan A14B");
+        a14b.select_model("Wan-AI/Wan2.2-I2V-A14B-Diffusers".to_owned(), None);
+        assert_eq!((a14b.tuning.width, a14b.tuning.height), (704, 704));
+        assert_eq!(a14b.tuning.num_frames, Some(81));
+        assert_eq!(a14b.tuning.fps, Some(16));
+        assert_eq!(a14b.tuning.guidance_scale_2, Some(3.5));
+        a14b.expand_prompt = true;
+        a14b.expand_negative_prompt = true;
+        let (sys_a14b, usr_a14b) = build_expansion_messages(&a14b);
+        assert!(sys_a14b.contains("27B MoE"));
+        assert!(usr_a14b.contains("Low-Noise Guidance Scale (CFG 2): 3.5"));
+
+        // Asymmetric dual CFG (guidance_scale=1.0, guidance_scale_2=3.5) still supports negative prompt.
+        a14b.tuning.guidance_scale = Some(1.0);
+        assert!(effective_supports_negative(&a14b));
+        // Lightning mode (both CFGs=1.0) disables negative prompt and does NOT cause infinite re-expansion.
+        a14b.tuning.guidance_scale_2 = Some(1.0);
+        assert!(!effective_supports_negative(&a14b));
+        let (sys_lightning, usr_lightning) = build_expansion_messages(&a14b);
+        assert!(sys_lightning.contains("Lightning"));
+        assert!(usr_lightning.contains("Negative Prompt: inactive"));
+        a14b.expanded_prompt = Some("Expanded lightning prompt.".to_owned());
+        a14b.expanded_negative_prompt = None;
+        a14b.expanded_source_hash = Some(a14b.expansion_fingerprint("llm-a"));
+        assert!(!a14b.needs_prompt_expansion("llm-a"));
+
+        let mut ti2v = WorkItem::new_video("vid-5b", "Wan 5B");
+        assert_eq!((ti2v.tuning.width, ti2v.tuning.height), (704, 704));
+        ti2v.inputs.push(WorkInput::AssetFile {
+            path: "assets/a.png".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        ti2v.inputs.push(WorkInput::AssetFile {
+            path: "assets/b.png".to_owned(),
+            role: InputRole::LastFrame,
+        });
+        let (sys_5b, _) = build_expansion_messages(&ti2v);
+        assert!(sys_5b.contains("TI2V-5B"));
+        assert!(!sys_5b.contains("FLF2V"));
+
+        // 3. HunyuanVideo-1.5 supports negative prompt even if guidance_scale was 1.0.
+        let mut hv15 = WorkItem::new_video("vid-hv15", "Hunyuan 1.5");
+        hv15.select_model(
+            "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v".to_owned(),
+            None,
+        );
+        hv15.tuning.guidance_scale = Some(1.0);
+        assert!(effective_supports_negative(&hv15));
+
+        // 4. MlxAudio music repo gets music prompt contract (not TTS speech).
+        let mut vid = WorkItem::new_video("vid-mlx-mus", "MLX Music");
+        vid.audio.enabled = true;
+        vid.audio
+            .select_model("mlx-community/MiniMax-Music-1.5".to_owned());
+        let (sys_mus, usr_mus) = build_audio_expansion_messages(&vid);
+        assert!(sys_mus.contains("MLX Audio Music"));
+        assert!(!sys_mus.contains("speakable text"));
+        assert!(usr_mus.contains("musical score"));
+
+        // 5. true_cfg_scale and strength changes invalidate expansion_fingerprint.
+        let mut qedit = WorkItem::new_image("wi-qedit", "Qwen Edit");
+        qedit.select_model("Qwen/Qwen-Image-Edit-2511".to_owned(), None);
+        let fp1 = qedit.expansion_fingerprint("llm-a");
+        qedit.tuning.true_cfg_scale = Some(1.0);
+        let fp2 = qedit.expansion_fingerprint("llm-a");
+        assert_ne!(fp1, fp2);
+        assert!(!effective_supports_negative(&qedit));
     }
 
     #[test]

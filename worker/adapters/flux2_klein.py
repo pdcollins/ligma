@@ -68,7 +68,10 @@ def run_item(
     ref_paths = inputs_by_role(project_root, resolved_inputs, "reference")
     references = [load_reference_image(p, max_dim=max_dim, align=16) for p in ref_paths]
 
-    steps = opt_int(tuning, "steps", 4)
+    model_lower = str(item.get("model_id", "")).lower()
+    is_base_model = "base" in model_lower and "kv" not in model_lower
+    default_steps = 40 if is_base_model else 4
+    steps = opt_int(tuning, "steps", default_steps)
     width = opt_int(tuning, "width", 1024)
     height = opt_int(tuning, "height", 1024)
     seed = opt_int(tuning, "seed", 42)
@@ -92,8 +95,7 @@ def run_item(
         "callback_on_step_end": step_cb,
         "callback_on_step_end_tensor_inputs": ["latents"],
     }
-    model_lower = str(item.get("model_id", "")).lower()
-    if "base" in model_lower and "kv" not in model_lower:
+    if is_base_model:
         if tuning.get("guidance_scale") is not None:
             call_kwargs["guidance_scale"] = opt_float(tuning, "guidance_scale", 4.0)
         neg = str(item.get("negative_prompt", "")).strip()
