@@ -60,6 +60,7 @@ def run_item(
 ) -> Path | list[Path]:
     if isinstance(pipe, MlxPipelineHandle):
         return run_mflux_image(pipe, project_root, item, resolved_inputs, system, is_cancelled, on_progress)
+    import inspect
     import torch
 
     tuning = item.get("tuning", {})
@@ -95,14 +96,32 @@ def run_item(
         "callback_on_step_end": step_cb,
         "callback_on_step_end_tensor_inputs": ["latents"],
     }
-    if is_base_model:
-        if tuning.get("guidance_scale") is not None:
-            call_kwargs["guidance_scale"] = opt_float(tuning, "guidance_scale", 4.0)
-        neg = str(item.get("negative_prompt", "")).strip()
-        if neg:
-            call_kwargs["negative_prompt"] = neg
+    call_params: set[str] = set()
+    try:
+        call_params = set(inspect.signature(pipe.__call__).parameters.keys())
+    except (TypeError, ValueError):
+        pass
+
+    guidance_val = opt_float(tuning, "guidance_scale", 4.0)
+    neg = str(item.get("negative_prompt", "")).strip()
+    if is_base_model and tuning.get("guidance_scale") is not None:
+        if not call_params or "guidance_scale" in call_params:
+            call_kwargs["guidance_scale"] = guidance_val
 
     with torch.inference_mode():
+        if is_base_model and neg and guidance_val > 1.0:
+            if "negative_prompt" in call_params:
+                call_kwargs["negative_prompt"] = neg
+            elif "negative_prompt_embeds" in call_params and hasattr(pipe, "encode_prompt"):
+                # Flux2KleinPipeline takes pre-encoded `negative_prompt_embeds` (not raw
+                # `negative_prompt` text) and repeats them by `num_images_per_prompt` internally.
+                exec_device = getattr(pipe, "_execution_device", None)
+                neg_embeds, _ = pipe.encode_prompt(
+                    prompt=neg,
+                    device=exec_device,
+                    num_images_per_prompt=1,
+                )
+                call_kwargs["negative_prompt_embeds"] = neg_embeds
         result = pipe(**call_kwargs)
 
     out_path = project_root / str(item["output_path"])

@@ -1599,6 +1599,97 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(len(err_events), 1)
             self.assertIn("escapes", err_events[0]["message"])
 
+    def test_flux2_klein_base_encodes_negative_prompt_embeds_instead_of_raw_kwarg(self) -> None:
+        """Flux2KleinPipeline accepts `negative_prompt_embeds` (not `negative_prompt`) and repeats
+        embeds internally by `num_images_per_prompt`, so pre-encoding must pass `num_images_per_prompt=1`."""
+        try:
+            import torch  # noqa: F401
+            from PIL import Image
+        except Exception:
+            self.skipTest("requires torch + Pillow")
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.adapters import flux2_klein
+
+        encode_calls: list[dict[str, object]] = []
+        pipe_calls: list[dict[str, object]] = []
+
+        class _FakeOut:
+            def __init__(self, n: int) -> None:
+                self.images = [Image.new("RGB", (16, 16), (12, 34, 56)) for _ in range(n)]
+
+        class _FakeFlux2KleinPipe:
+            _execution_device = "cpu"
+
+            def encode_prompt(self, prompt, device=None, num_images_per_prompt=1):
+                encode_calls.append(
+                    {
+                        "prompt": prompt,
+                        "device": device,
+                        "num_images_per_prompt": num_images_per_prompt,
+                    }
+                )
+                return f"embeds:{prompt}", "ids"
+
+            def __call__(
+                self,
+                image=None,
+                prompt=None,
+                height=None,
+                width=None,
+                num_inference_steps=50,
+                guidance_scale=4.0,
+                num_images_per_prompt=1,
+                generator=None,
+                negative_prompt_embeds=None,
+                callback_on_step_end=None,
+                callback_on_step_end_tensor_inputs=None,
+            ):
+                pipe_calls.append(
+                    {
+                        "prompt": prompt,
+                        "num_inference_steps": num_inference_steps,
+                        "guidance_scale": guidance_scale,
+                        "num_images_per_prompt": num_images_per_prompt,
+                        "negative_prompt_embeds": negative_prompt_embeds,
+                    }
+                )
+                return _FakeOut(num_images_per_prompt)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            item = {
+                "id": "klein-base-1",
+                "model_id": "black-forest-labs/FLUX.2-klein-base-9B",
+                "prompt": "editorial portrait",
+                "negative_prompt": "blurry, deformed hands",
+                "output_path": "outputs/base.png",
+                "tuning": {
+                    "width": 512,
+                    "height": 512,
+                    "guidance_scale": 4.0,
+                    "num_images_per_prompt": 2,
+                },
+            }
+            out = flux2_klein.run_item(
+                _FakeFlux2KleinPipe(),
+                root,
+                item,
+                [],
+                {},
+                lambda: False,
+                lambda *_a: None,
+            )
+            self.assertIsInstance(out, list)
+            self.assertEqual(len(encode_calls), 1)
+            self.assertEqual(encode_calls[0]["prompt"], "blurry, deformed hands")
+            self.assertEqual(encode_calls[0]["num_images_per_prompt"], 1)
+            self.assertEqual(len(pipe_calls), 1)
+            self.assertEqual(pipe_calls[0]["num_inference_steps"], 40)
+            self.assertEqual(pipe_calls[0]["guidance_scale"], 4.0)
+            self.assertEqual(pipe_calls[0]["negative_prompt_embeds"], "embeds:blurry, deformed hands")
+
 
 if __name__ == "__main__":
     unittest.main()
