@@ -127,14 +127,14 @@ def run_item(
         on_progress(step_idx + 1, steps, f"HunyuanVideo step {step_idx + 1}/{steps}")
         return cb_kwargs
 
+    import inspect
+
     gen = torch.Generator("cpu").manual_seed(seed)
     call_kwargs: dict[str, Any] = {
         "prompt": prompt,
         "num_frames": num_frames,
         "num_inference_steps": steps,
         "generator": gen,
-        "callback_on_step_end": step_cb,
-        "callback_on_step_end_tensor_inputs": ["latents"],
     }
     if not is_15:
         call_kwargs["width"] = width
@@ -157,6 +157,17 @@ def run_item(
         )
         if not isinstance(pipe, HunyuanVideo15ImageToVideoPipeline):
             active_pipe = switch_pipeline_class(HunyuanVideo15ImageToVideoPipeline, pipe)
+
+    # HunyuanVideo15Pipeline does not expose `callback_on_step_end`; only pass step callbacks
+    # when the active pipeline's `__call__` signature accepts them.
+    try:
+        sig_params = inspect.signature(active_pipe.__call__).parameters
+    except (TypeError, ValueError):
+        sig_params = {}
+    if "callback_on_step_end" in sig_params:
+        call_kwargs["callback_on_step_end"] = step_cb
+        if "callback_on_step_end_tensor_inputs" in sig_params:
+            call_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
 
     with torch.inference_mode():
         raw_frames = active_pipe(**call_kwargs).frames[0]

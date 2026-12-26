@@ -1690,6 +1690,210 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(pipe_calls[0]["guidance_scale"], 4.0)
             self.assertEqual(pipe_calls[0]["negative_prompt_embeds"], "embeds:blurry, deformed hands")
 
+    def test_mps_staged_offload_prefers_model_cpu_offload_and_hardens_manual_fallback(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import enable_mps_staged_offload, release_pipeline_hooks
+
+        # 1. Diffusers pipelines with `model_cpu_offload_seq` use native
+        #    `enable_model_cpu_offload(device="mps")` so `_execution_device` is `mps:0`.
+        offload_calls: list[str] = []
+
+        class _DiffusersLikePipe:
+            model_cpu_offload_seq = "text_encoder->transformer->vae"
+            text_encoder = object()
+            transformer = object()
+            vae = object()
+
+            def enable_model_cpu_offload(self, device=None):
+                offload_calls.append(str(device))
+
+        staged = enable_mps_staged_offload(_DiffusersLikePipe(), object())
+        self.assertEqual(offload_calls, ["mps"])
+        self.assertEqual(staged, ["text_encoder", "transformer", "vae"])
+
+        # 2. Custom pipelines without `model_cpu_offload_seq` fall back to manual hooks
+        #    that set `_hf_hook.execution_device = mps`, move incoming CPU tensors to mps,
+        #    and hook `vae.decoder` for `vae.decode()`.
+        class _FakeTensor:
+            def __init__(self, device: str = "cpu") -> None:
+                self.device = device
+
+            def to(self, dev: str) -> "_FakeTensor":
+                return _FakeTensor(str(dev))
+
+        class _FakeTorch:
+            Tensor = _FakeTensor
+
+            @staticmethod
+            def device(name: str) -> str:
+                return name
+
+            class mps:
+                clears = 0
+
+                @classmethod
+                def empty_cache(cls) -> None:
+                    cls.clears += 1
+
+        class _FakeMod:
+            def __init__(self) -> None:
+                self.device = "cpu"
+                self.hooks: list[tuple[object, bool]] = []
+
+            def to(self, dev: str) -> "_FakeMod":
+                self.device = str(dev)
+                return self
+
+            def register_forward_pre_hook(self, fn, with_kwargs: bool = False):
+                self.hooks.append((fn, with_kwargs))
+
+                class _H:
+                    def remove(self_h) -> None:
+                        pass
+
+                return _H()
+
+        class _FakeVae(_FakeMod):
+            def __init__(self) -> None:
+                super().__init__()
+                self.encoder = _FakeMod()
+                self.decoder = _FakeMod()
+
+        class _CustomPipe:
+            def __init__(self) -> None:
+                self.text_encoder = _FakeMod()
+                self.vae = _FakeVae()
+
+        cp = _CustomPipe()
+        staged2 = enable_mps_staged_offload(cp, _FakeTorch)
+        self.assertEqual(staged2, ["text_encoder", "vae"])
+        self.assertEqual(cp.text_encoder._hf_hook.execution_device, "mps")
+        # Calling text_encoder pre-hook stages it to mps AND moves CPU tensors to mps.
+        te_hook, te_kw = cp.text_encoder.hooks[0]
+        self.assertTrue(te_kw)
+        new_args, new_kwargs = te_hook(cp.text_encoder, (_FakeTensor("cpu"),), {"mask": _FakeTensor("cpu")})
+        self.assertEqual(cp.text_encoder.device, "mps")
+        self.assertEqual(new_args[0].device, "mps")
+        self.assertEqual(new_kwargs["mask"].device, "mps")
+        # Calling vae.decoder pre-hook unloads text_encoder -> cpu, clears mps cache, stages vae -> mps.
+        dec_hook, _ = cp.vae.decoder.hooks[0]
+        dec_args, _ = dec_hook(cp.vae.decoder, (_FakeTensor("cpu"),), {})
+        self.assertEqual(cp.text_encoder.device, "cpu")
+        self.assertEqual(cp.vae.device, "mps")
+        self.assertEqual(dec_args[0].device, "mps")
+        self.assertGreaterEqual(_FakeTorch.mps.clears, 1)
+        release_pipeline_hooks(cp)
+        self.assertFalse(hasattr(cp.text_encoder, "_hf_hook"))
+
+    def test_hunyuan15_and_stable_audio_callback_signature_guards(self) -> None:
+        try:
+            import numpy as np
+            import torch  # noqa: F401
+        except Exception:
+            self.skipTest("requires numpy + torch")
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.adapters import hunyuan_video, stable_audio
+
+        # 1. StableAudioPipeline uses legacy `callback` + `callback_steps` (NOT `callback_on_step_end`).
+        sa_calls: list[dict[str, object]] = []
+
+        class _FakeAudioOut:
+            audios = [np.zeros((2, 441), dtype=np.float32)]
+
+        class _FakeStableAudioPipe:
+            class vae:
+                sampling_rate = 44100
+
+            def __call__(
+                self,
+                prompt=None,
+                audio_end_in_s=None,
+                num_inference_steps=100,
+                guidance_scale=7.0,
+                negative_prompt=None,
+                num_waveforms_per_prompt=1,
+                generator=None,
+                callback=None,
+                callback_steps=1,
+            ):
+                sa_calls.append({"callback": callback, "callback_steps": callback_steps})
+                if callable(callback):
+                    callback(0, 0, None)
+                return _FakeAudioOut()
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_out = Path(td) / "sa.wav"
+            progress_events: list[tuple[int, int, str]] = []
+            res = stable_audio.run_audio(
+                _FakeStableAudioPipe(),
+                Path(td),
+                {"prompt": "rain"},
+                {"model_id": "stabilityai/stable-audio-open-1.0", "prompt": "rain", "tuning": {"steps": 10}},
+                None,
+                {"duration_s": 2.0},
+                [],
+                {},
+                lambda: False,
+                lambda s, t, m: progress_events.append((s, t, m)),
+                wav_out,
+            )
+            self.assertTrue(res.is_file())
+            self.assertEqual(len(sa_calls), 1)
+            self.assertTrue(callable(sa_calls[0]["callback"]))
+            self.assertEqual(sa_calls[0]["callback_steps"], 1)
+            self.assertEqual(len(progress_events), 1)
+
+        # 2. HunyuanVideo15Pipeline omits `callback_on_step_end` completely.
+        hv_calls: list[dict[str, object]] = []
+
+        class _FakeHvOut:
+            frames = [[np.zeros((16, 16, 3), dtype=np.uint8) for _ in range(5)]]
+
+        class _FakeHunyuan15Pipe:
+            def __call__(
+                self,
+                prompt=None,
+                negative_prompt=None,
+                height=None,
+                width=None,
+                num_frames=61,
+                num_inference_steps=30,
+                generator=None,
+            ):
+                hv_calls.append({"prompt": prompt, "negative_prompt": negative_prompt, "width": width})
+                return _FakeHvOut()
+
+        orig_export = hunyuan_video.export_to_video_atomic
+        try:
+            hunyuan_video.export_to_video_atomic = lambda frames, path, fps=24: path.write_bytes(b"mp4")
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "outputs").mkdir()
+                out = hunyuan_video.run_item(
+                    _FakeHunyuan15Pipe(),
+                    root,
+                    {
+                        "id": "hv15",
+                        "model_id": "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v",
+                        "prompt": "ocean waves",
+                        "negative_prompt": "blurry",
+                        "output_path": "outputs/hv15.mp4",
+                        "tuning": {"width": 848, "height": 480, "num_frames": 5, "steps": 10},
+                    },
+                    [],
+                    {},
+                    lambda: False,
+                    lambda *_a: None,
+                )
+                self.assertTrue(out.is_file())
+                self.assertEqual(len(hv_calls), 1)
+                self.assertEqual(hv_calls[0]["negative_prompt"], "blurry")
+        finally:
+            hunyuan_video.export_to_video_atomic = orig_export
+
 
 if __name__ == "__main__":
     unittest.main()

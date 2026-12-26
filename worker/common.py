@@ -209,14 +209,60 @@ _MPS_STAGE_COMPONENT_NAMES = (
 )
 
 
+def _move_tensors_to_device(obj: Any, target_device: Any, torch_mod: Any) -> Any:
+    """Recursively moves PyTorch tensors in nested args/kwargs to `target_device`."""
+    tensor_cls = getattr(torch_mod, "Tensor", None)
+    if tensor_cls is not None and isinstance(obj, tensor_cls):
+        if str(obj.device).split(":")[0] != str(target_device).split(":")[0]:
+            return obj.to(target_device)
+        return obj
+    if isinstance(obj, tuple):
+        return tuple(_move_tensors_to_device(v, target_device, torch_mod) for v in obj)
+    if isinstance(obj, list):
+        return [_move_tensors_to_device(v, target_device, torch_mod) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _move_tensors_to_device(v, target_device, torch_mod) for k, v in obj.items()}
+    return obj
+
+
+class _LigmaMpsExecutionHook:
+    """Minimal Accelerate-compatible `_hf_hook` shim so `DiffusionPipeline._execution_device`
+    returns `mps` (instead of `cpu`) when manual MPS staging hooks are active."""
+
+    def __init__(self, execution_device: Any) -> None:
+        self.execution_device = execution_device
+
+
 def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
     """Unified-memory component staging for Apple Silicon MPS (`OffloadMode::StagedUnload`).
 
     Keeps inactive heavy components in pageable CPU memory (0 Metal wired bytes) and stages
-    only the active component onto `mps` via lightweight forward pre-hooks, calling
-    `torch.mps.empty_cache()` whenever swapping stages (e.g. Text Encoder -> DiT -> VAE, or
-    Wan 2.2 High-Noise -> Low-Noise MoE expert).
+    only the active component onto `mps`, clearing Metal cache between stages (e.g.
+    Text Encoder -> DiT -> VAE, or Wan 2.2 High-Noise -> Low-Noise MoE expert).
+
+    Prefers Diffusers/Accelerate's native `pipe.enable_model_cpu_offload(device="mps")`
+    when available (which sets `_execution_device` to `mps:0`, moves incoming tensors, and
+    hooks `vae.encode`/`vae.decode`), falling back to hardened manual pre-hooks for custom
+    pipelines that lack `model_cpu_offload_seq`.
     """
+    if (
+        hasattr(pipe, "enable_model_cpu_offload")
+        and callable(pipe.enable_model_cpu_offload)
+        and getattr(pipe, "model_cpu_offload_seq", None)
+    ):
+        try:
+            pipe.enable_model_cpu_offload(device="mps")
+            staged = [
+                name
+                for name in _MPS_STAGE_COMPONENT_NAMES
+                if getattr(pipe, name, None) is not None
+            ]
+            return staged
+        except Exception as exc:
+            sys.stderr.write(
+                f"[ligma-worker] enable_model_cpu_offload(device='mps') fallback to manual staging: {exc}\n"
+            )
+
     components: list[tuple[str, Any]] = []
     for name in _MPS_STAGE_COMPONENT_NAMES:
         comp = getattr(pipe, name, None)
@@ -227,9 +273,47 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
             pipe.to("mps")
         return []
 
+    mps_device = torch_mod.device("mps") if hasattr(torch_mod, "device") else "mps"
     state: dict[str, Any] = {"active_name": None, "active_mod": None}
     handles: list[Any] = []
+    hook_comps: list[Any] = []
     staged_names: list[str] = []
+
+    def _activate_stage(comp_name: str, comp_mod: Any) -> None:
+        prev_name = state["active_name"]
+        prev_mod = state["active_mod"]
+        if prev_name == comp_name:
+            return
+        if prev_mod is not None:
+            try:
+                prev_mod.to("cpu")
+            except Exception:
+                pass
+            if hasattr(torch_mod, "mps") and hasattr(torch_mod.mps, "empty_cache"):
+                try:
+                    torch_mod.mps.empty_cache()
+                except Exception:
+                    pass
+        comp_mod.to("mps")
+        state["active_name"] = comp_name
+        state["active_mod"] = comp_mod
+
+    def _attach_pre_hook(target_mod: Any, comp_name: str, comp_mod: Any) -> None:
+        def _pre_hook_kw(_mod: Any, args: Any, kwargs: Any) -> tuple[Any, Any]:
+            _activate_stage(comp_name, comp_mod)
+            return (
+                _move_tensors_to_device(args, mps_device, torch_mod),
+                _move_tensors_to_device(kwargs, mps_device, torch_mod),
+            )
+
+        def _pre_hook_pos(_mod: Any, args: Any) -> Any:
+            _activate_stage(comp_name, comp_mod)
+            return _move_tensors_to_device(args, mps_device, torch_mod)
+
+        try:
+            handles.append(target_mod.register_forward_pre_hook(_pre_hook_kw, with_kwargs=True))
+        except TypeError:
+            handles.append(target_mod.register_forward_pre_hook(_pre_hook_pos))
 
     for name, comp in components:
         try:
@@ -237,33 +321,24 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
         except Exception:
             continue
         staged_names.append(name)
-
-        def _make_pre_hook(comp_name: str, comp_mod: Any) -> Callable[..., None]:
-            def _pre_hook(_mod: Any, _args: Any) -> None:
-                prev_name = state["active_name"]
-                prev_mod = state["active_mod"]
-                if prev_name == comp_name:
-                    return
-                if prev_mod is not None:
-                    try:
-                        prev_mod.to("cpu")
-                    except Exception:
-                        pass
-                    if hasattr(torch_mod, "mps") and hasattr(torch_mod.mps, "empty_cache"):
-                        try:
-                            torch_mod.mps.empty_cache()
-                        except Exception:
-                            pass
-                comp_mod.to("mps")
-                state["active_name"] = comp_name
-                state["active_mod"] = comp_mod
-
-            return _pre_hook
-
-        handles.append(comp.register_forward_pre_hook(_make_pre_hook(name, comp)))
+        if not hasattr(comp, "_hf_hook"):
+            try:
+                setattr(comp, "_hf_hook", _LigmaMpsExecutionHook(mps_device))
+                hook_comps.append(comp)
+            except Exception:
+                pass
+        _attach_pre_hook(comp, name, comp)
+        # Pipelines invoke `vae.encode(...)` / `vae.decode(...)` rather than `vae.__call__`;
+        # hook encoder/decoder submodules too so parent `vae` stages onto MPS cleanly.
+        if name == "vae":
+            for sub_attr in ("encoder", "decoder"):
+                sub = getattr(comp, sub_attr, None)
+                if sub is not None and hasattr(sub, "register_forward_pre_hook"):
+                    _attach_pre_hook(sub, name, comp)
 
     setattr(pipe, "_ligma_mps_stage_handles", handles)
     setattr(pipe, "_ligma_mps_stage_state", state)
+    setattr(pipe, "_ligma_mps_hook_comps", hook_comps)
     return staged_names
 
 
@@ -347,6 +422,15 @@ def release_pipeline_hooks(pipe: Any) -> None:
     mps_state = getattr(pipe, "_ligma_mps_stage_state", None)
     if isinstance(mps_state, dict):
         mps_state.clear()
+    mps_hook_comps = getattr(pipe, "_ligma_mps_hook_comps", None)
+    if isinstance(mps_hook_comps, list):
+        for comp in mps_hook_comps:
+            if isinstance(getattr(comp, "_hf_hook", None), _LigmaMpsExecutionHook):
+                try:
+                    delattr(comp, "_hf_hook")
+                except Exception:
+                    pass
+        mps_hook_comps.clear()
     if hasattr(pipe, "remove_all_hooks") and callable(pipe.remove_all_hooks):
         try:
             pipe.remove_all_hooks()

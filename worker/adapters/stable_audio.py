@@ -88,6 +88,13 @@ def run_audio(
         on_progress(step_idx + 1, steps, f"Audio (Stable Audio) step {step_idx + 1}/{steps}")
         return cb_kwargs
 
+    def legacy_cb(step_idx: int, _timestep: Any, _latents: Any) -> None:
+        if is_cancelled():
+            raise CancelledError("cancelled during Stable Audio denoising")
+        on_progress(step_idx + 1, steps, f"Audio (Stable Audio) step {step_idx + 1}/{steps}")
+
+    import inspect
+
     gen = torch.Generator("cpu").manual_seed(seed)
     call_kwargs: dict[str, Any] = {
         "prompt": prompt,
@@ -96,8 +103,17 @@ def run_audio(
         "audio_end_in_s": float(duration_s),
         "num_waveforms_per_prompt": 1,
         "generator": gen,
-        "callback_on_step_end": step_cb,
     }
+    try:
+        sig_params = inspect.signature(pipe.__call__).parameters
+    except (TypeError, ValueError):
+        sig_params = {}
+    if "callback_on_step_end" in sig_params:
+        call_kwargs["callback_on_step_end"] = step_cb
+    elif "callback" in sig_params:
+        call_kwargs["callback"] = legacy_cb
+        if "callback_steps" in sig_params:
+            call_kwargs["callback_steps"] = 1
     if neg:
         call_kwargs["negative_prompt"] = neg
 

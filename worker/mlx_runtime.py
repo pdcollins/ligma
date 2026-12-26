@@ -390,10 +390,13 @@ def load_mflux_pipeline(
     is_custom_or_mlx_repo = is_mlx_repo_id(model_id) or Path(model_id).exists()
 
     def _build_model(cls: Any, model_cfg: Any) -> Any:
+        repo_path = model_id if is_custom_or_mlx_repo else None
         init_kwargs: dict[str, Any] = {
             "model_config": model_cfg,
             "quantize": quant_bits,
-            "local_path": model_id if is_custom_or_mlx_repo else None,
+            # Modern mflux uses `model_path`; older versions used `local_path`.
+            "model_path": repo_path,
+            "local_path": repo_path,
             "lora_paths": lora_paths or None,
             "lora_scales": lora_scales or None,
             "low_ram": low_ram,
@@ -408,11 +411,25 @@ def load_mflux_pipeline(
                 ("mflux.flux2", "Flux2Klein"),
             ]
         )
-        cfg_fn = (
-            getattr(ModelConfig, "flux2_klein_4b", None)
-            if "4b" in lower
-            else getattr(ModelConfig, "flux2_klein_9b", None)
-        )
+        is_base = "base" in lower
+        is_4b = "4b" in lower and "9b" not in lower
+        is_kv = "kv" in lower
+        if is_base and is_4b:
+            cfg_fn = getattr(ModelConfig, "flux2_klein_base_4b", None) or getattr(
+                ModelConfig, "flux2_klein_4b", None
+            )
+        elif is_base:
+            cfg_fn = getattr(ModelConfig, "flux2_klein_base_9b", None) or getattr(
+                ModelConfig, "flux2_klein_9b", None
+            )
+        elif is_4b:
+            cfg_fn = getattr(ModelConfig, "flux2_klein_4b", None)
+        elif is_kv:
+            cfg_fn = getattr(ModelConfig, "flux2_klein_9b_kv", None) or getattr(
+                ModelConfig, "flux2_klein_9b", None
+            )
+        else:
+            cfg_fn = getattr(ModelConfig, "flux2_klein_9b", None)
         model_cfg = cfg_fn() if callable(cfg_fn) else ModelConfig.from_name(model_id)
         model = _build_model(Flux2Klein, model_cfg)
     elif family == "flux1":
@@ -466,13 +483,19 @@ def load_mflux_pipeline(
                 ("mflux.models.qwen.variants.txt2img.qwen_image", "QwenImage"),
             ]
         )
-        cfg_fn = getattr(ModelConfig, "qwen_image_edit", None) or getattr(ModelConfig, "qwen_image", None)
+        cfg_fn = (
+            (getattr(ModelConfig, "qwen_image_edit_2511", None) if "2511" in lower else None)
+            or getattr(ModelConfig, "qwen_image_edit", None)
+            or getattr(ModelConfig, "qwen_image", None)
+        )
         model_cfg = cfg_fn() if callable(cfg_fn) else None
         model = _build_model(QwenEditCls, model_cfg)
     elif family == "z_image":
         ZImgCls = _import_first(
             [
+                ("mflux.models.z_image.variants.z_image", "ZImage"),
                 ("mflux.models.z_image", "ZImageTurbo" if "turbo" in lower else "ZImage"),
+                ("mflux.models.z_image", "ZImage"),
                 ("mflux.models.z_image", "ZImageTurbo"),
             ]
         )
@@ -526,7 +549,13 @@ def run_mflux_image(
     neg = str(item.get("negative_prompt", "")).strip()
     width = opt_int(tuning, "width", 1024)
     height = opt_int(tuning, "height", 1024)
-    default_steps = 4 if handle.family == "flux2_klein_kv" else (8 if "turbo" in handle.model_id.lower() else 20)
+    model_lower = handle.model_id.lower()
+    if handle.family == "flux2_klein_kv":
+        default_steps = 40 if ("base" in model_lower and "kv" not in model_lower) else 4
+    elif "turbo" in model_lower:
+        default_steps = 8
+    else:
+        default_steps = 20
     steps = opt_int(tuning, "steps", default_steps)
     seed = opt_int(tuning, "seed", 42)
     num_images = max(1, opt_int(tuning, "num_images_per_prompt", 1))
@@ -578,13 +607,16 @@ def run_mflux_image(
                 gen_kwargs: dict[str, Any] = {
                     "seed": cur_seed,
                     "prompt": prompt,
-                    "negative_prompt": neg or None,
                     "num_inference_steps": steps,
                     "width": width,
                     "height": height,
-                    "guidance": guidance,
-                    "image_strength": strength,
                 }
+                if neg:
+                    gen_kwargs["negative_prompt"] = neg
+                if guidance is not None:
+                    gen_kwargs["guidance"] = guidance
+                if strength is not None:
+                    gen_kwargs["image_strength"] = strength
                 if prepared_ref_strs:
                     if len(prepared_ref_strs) > 1:
                         gen_kwargs["image_paths"] = prepared_ref_strs
@@ -946,10 +978,12 @@ class MlxSeedVr2Upscaler:
         model_cfg = cfg_fn() if callable(cfg_fn) else None
         if on_status:
             on_status(f"Loading native MLX SeedVR2 upscaler ({self.repo_id})...")
+        repo_path = self.repo_id if is_mlx_repo_id(self.repo_id) else None
         init_kwargs = {
             "model_config": model_cfg,
             "quantize": resolve_mlx_quant_bits(self.repo_id, system),
-            "local_path": self.repo_id if is_mlx_repo_id(self.repo_id) else None,
+            "model_path": repo_path,
+            "local_path": repo_path,
         }
         self.model = SeedVR2(**_filter_kwargs(SeedVR2.__init__, init_kwargs))
 
