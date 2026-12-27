@@ -4,12 +4,14 @@
 pub mod guides;
 pub mod ideogram_json;
 pub(crate) mod server;
+pub mod story;
 pub mod vision;
 
 pub use server::{
     TailoredShotPatch, expand_batch_prompts, expand_single_audio_prompt,
     expand_single_work_item_prompt, tailor_character_shots_with_llm,
 };
+pub use story::synthesize_character_from_story;
 pub use vision::{
     CharacterHeroAnalysis, analyze_character_hero_image, describe_batch_references,
     describe_single_lora_training_image, describe_single_reference_image,

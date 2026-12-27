@@ -433,12 +433,14 @@ struct ChatMessage {
     content: String,
 }
 
-fn post_chat_completion(
+pub(super) fn post_chat_completion_with_limits(
     port: u16,
     cfg: &LocalLlmConfig,
     system_prompt: String,
     user_prompt: String,
     response_format: Option<serde_json::Value>,
+    temperature: f32,
+    max_tokens: u32,
     server: &ManagedServer,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, ExpansionFailure> {
@@ -448,11 +450,11 @@ fn post_chat_completion(
     let send_once = |rf: Option<serde_json::Value>| -> Result<(u16, String), ExpansionFailure> {
         let req_body = ChatRequest {
             model: "local".to_owned(),
-            temperature: cfg.temperature,
+            temperature,
             top_p: 0.9,
             min_p: 0.05,
             repeat_penalty: 1.05,
-            max_tokens: cfg.max_tokens.max(64),
+            max_tokens: max_tokens.max(64),
             chat_template_kwargs: ChatTemplateKwargs {
                 enable_thinking: false,
             },
@@ -513,6 +515,28 @@ fn post_chat_completion(
         });
     }
     Ok(text)
+}
+
+fn post_chat_completion(
+    port: u16,
+    cfg: &LocalLlmConfig,
+    system_prompt: String,
+    user_prompt: String,
+    response_format: Option<serde_json::Value>,
+    server: &ManagedServer,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, ExpansionFailure> {
+    post_chat_completion_with_limits(
+        port,
+        cfg,
+        system_prompt,
+        user_prompt,
+        response_format,
+        cfg.temperature,
+        cfg.max_tokens.max(64),
+        server,
+        cancel,
+    )
 }
 
 fn request_chat_expansion(
