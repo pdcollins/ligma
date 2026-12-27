@@ -328,6 +328,7 @@ impl State {
                         if let Some(wi_id) = work_item_id {
                             let mut last_idx = None;
                             let mut target_is_post_process = false;
+                            let mut target_is_character = false;
                             let mut rejected_non_video = false;
                             let mut rejected_non_image = false;
                             let mut attached_count = 0usize;
@@ -337,6 +338,8 @@ impl State {
                                     handle.project.work_items.iter_mut().find(|w| w.id == wi_id)
                             {
                                 target_is_post_process = item.is_video_post_process();
+                                target_is_character =
+                                    item.kind == crate::project::WorkItemKind::CharacterDataset;
                                 for rel in &rels {
                                     if is_audio {
                                         let input = WorkInput::AssetFile {
@@ -383,6 +386,28 @@ impl State {
                                         last_idx = item.inputs.len().checked_sub(1);
                                         attached_count += 1;
                                         last_attached_rel = Some(rel.clone());
+                                    } else if target_is_character {
+                                        let is_img = crate::project::is_image_path(rel);
+                                        let is_lora = crate::project::is_safetensors_path(rel);
+                                        if !is_img && !is_lora {
+                                            rejected_non_image = true;
+                                            continue;
+                                        }
+                                        let role = if is_lora {
+                                            crate::project::InputRole::Lora
+                                        } else {
+                                            workspace::default_chain_role(item)
+                                        };
+                                        let input = WorkInput::AssetFile {
+                                            path: rel.clone(),
+                                            role,
+                                        };
+                                        if !item.inputs.contains(&input) {
+                                            item.inputs.push(input);
+                                        }
+                                        last_idx = item.inputs.len().checked_sub(1);
+                                        attached_count += 1;
+                                        last_attached_rel = Some(rel.clone());
                                     } else {
                                         let role = workspace::default_chain_role(item);
                                         let input = WorkInput::AssetFile {
@@ -409,8 +434,8 @@ impl State {
                                         work_item_id: wi_id,
                                         input_idx: idx,
                                     });
-                                } else if target_is_post_process {
-                                    // Keep the Post-Process Tuning form focused after picking a video.
+                                } else if target_is_post_process || target_is_character {
+                                    // Keep the Post-Process / Character Simple Settings form focused after picking media.
                                     self.select_tree_node(TreeSelection::WorkItemConfig(wi_id));
                                 } else {
                                     self.select_tree_node(TreeSelection::WorkItemInput {
@@ -429,9 +454,13 @@ impl State {
                                     "Video Post-Process requires a video file (.mp4, .mov, .mkv, .webm, .avi, .m4v)"
                                         .to_owned();
                             } else if rejected_non_image {
-                                self.status_text =
+                                self.status_text = if target_is_character {
+                                    "Character Dataset requires an image file (.png, .jpg, .jpeg, .webp) or LoRA (.safetensors)"
+                                        .to_owned()
+                                } else {
                                     "LoRA Trainer requires an image file (.png, .jpg, .jpeg, .webp)"
-                                        .to_owned();
+                                        .to_owned()
+                                };
                             } else {
                                 self.status_text =
                                     format!("Imported {count} reference file(s) into project");
@@ -578,7 +607,14 @@ impl State {
                                 });
                             }
                             handle.project.outputs_tree.display_names.clear();
+                            for wi in &mut handle.project.work_items {
+                                if wi.kind == crate::project::WorkItemKind::CharacterDataset {
+                                    wi.tuning.character_dataset.candidates.clear();
+                                    wi.tuning.character_dataset.manually_curated_shots.clear();
+                                }
+                            }
                         }
+                        self.inspected_character_candidates.clear();
                         self.preview_image_lru
                             .retain(|e| !e.abs_path.starts_with(project_root.join(&output_dir)));
                         let preview_is_output = match &self.preview {
@@ -728,6 +764,13 @@ impl State {
                 target_folder_id,
                 character_shot,
             } => {
+                if self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root)
+                {
+                    self.flush_active_editor_into_project();
+                }
                 let mut changed = false;
                 if let Some(handle) = self.active_project.as_mut()
                     && handle.root == project_root
@@ -768,8 +811,7 @@ impl State {
                     changed = true;
                 }
                 if changed {
-                    self.sync_simple_edits_from_selection();
-                    self.sync_json_editor_from_selection();
+                    self.sync_json_editor_if_clean();
                     self.spawn_scan_project_files();
                 }
                 changed
@@ -999,6 +1041,7 @@ impl State {
                 }
                 match result {
                     Ok(report) => {
+                        self.flush_active_editor_into_project();
                         let mut scored_count = 0usize;
                         let mut kept_count = 0usize;
                         let mut mutated = false;
@@ -1045,8 +1088,7 @@ impl State {
                             mutated = true;
                         }
                         if mutated {
-                            self.sync_simple_edits_from_selection();
-                            self.sync_json_editor_from_selection();
+                            self.sync_json_editor_if_clean();
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
@@ -1119,8 +1161,8 @@ impl State {
                             mutated = true;
                         }
                         if mutated {
-                            self.sync_simple_edits_from_selection();
-                            self.sync_json_editor_from_selection();
+                            self.sync_simple_edits_from_selection_preserving();
+                            self.sync_json_editor_if_clean();
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
@@ -1153,6 +1195,7 @@ impl State {
                 }
                 match result {
                     Ok(panels) => {
+                        self.flush_active_editor_into_project();
                         let mut recorded = 0usize;
                         let mut auto_score = false;
                         if let Some(handle) = self.active_project.as_mut()
@@ -1211,8 +1254,7 @@ impl State {
                             }
                         }
                         if recorded > 0 {
-                            self.sync_simple_edits_from_selection();
-                            self.sync_json_editor_from_selection();
+                            self.sync_json_editor_if_clean();
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
@@ -1284,8 +1326,7 @@ impl State {
                             }
                         }
                         if applied > 0 {
-                            self.sync_simple_edits_from_selection();
-                            self.sync_json_editor_from_selection();
+                            self.sync_json_editor_if_clean();
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }
@@ -1319,6 +1360,7 @@ impl State {
                 }
                 match result {
                     Ok(report) => {
+                        self.flush_active_editor_into_project();
                         let polished_count = report.polished.len();
                         let mut auto_score = false;
                         if let Some(handle) = self.active_project.as_mut()
@@ -1366,14 +1408,21 @@ impl State {
                                         if c.output_id == entry.output_id {
                                             c.output_id = rec.id.clone();
                                             c.rel_path = entry.new_rel_path.clone();
+                                            c.polished = true;
                                         }
+                                    }
+                                }
+                                for inspected_oid in
+                                    self.inspected_character_candidates.values_mut()
+                                {
+                                    if *inspected_oid == entry.output_id {
+                                        *inspected_oid = rec.id.clone();
                                     }
                                 }
                             }
                         }
                         if polished_count > 0 {
-                            self.sync_simple_edits_from_selection();
-                            self.sync_json_editor_from_selection();
+                            self.sync_json_editor_if_clean();
                             self.mark_project_dirty();
                             self.spawn_save_project_inner(true);
                         }

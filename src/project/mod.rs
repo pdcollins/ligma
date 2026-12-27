@@ -1399,8 +1399,14 @@ impl Project {
             cfg.character_name.trim().to_owned()
         };
 
-        // Special path: Stage 1 2x2 turnaround grid auto-split mode.
-        if *mode == CharacterRunMode::Stage1Anchors && cfg.use_turnaround_grid_stage1 {
+        // Special path: Stage 1 2x2 turnaround grid auto-split mode (for Stage1Anchors and AllEnabled).
+        let use_grid_stage1 = cfg.use_turnaround_grid_stage1
+            && matches!(
+                mode,
+                CharacterRunMode::Stage1Anchors | CharacterRunMode::AllEnabled
+            );
+        let mut pre_grid_entry: Option<QueuedWorkItem> = None;
+        if use_grid_stage1 {
             let mut grid_item = source.clone();
             grid_item.kind = WorkItemKind::ImageGenerate;
             grid_item.name = format!("{clean_char_name} — Turnaround 2x2");
@@ -1450,15 +1456,18 @@ impl Project {
                 id: new_uuid_v4(),
                 source_work_item_id: source.id.clone(),
                 item: grid_item,
-                upstream_snapshots,
-                linked_queue_deps,
+                upstream_snapshots: upstream_snapshots.clone(),
+                linked_queue_deps: linked_queue_deps.clone(),
                 variation_of: Some(source.id.clone()),
-                variation_batch_id: Some(batch_id),
+                variation_batch_id: Some(batch_id.clone()),
                 variation_index: Some((1, 1)),
                 character_shot_id: Some("__turnaround_grid__".to_owned()),
             };
-            self.queued_items.push(entry.clone());
-            return Ok(vec![entry]);
+            if *mode == CharacterRunMode::Stage1Anchors {
+                self.queued_items.push(entry.clone());
+                return Ok(vec![entry]);
+            }
+            pre_grid_entry = Some(entry);
         }
 
         // Collect target shots.
@@ -1475,9 +1484,14 @@ impl Project {
                 .filter(|s| s.stage == CharacterStage::Stage2Dataset && s.enabled)
                 .cloned()
                 .collect(),
-            CharacterRunMode::AllEnabled => {
-                cfg.shots.iter().filter(|s| s.enabled).cloned().collect()
-            }
+            CharacterRunMode::AllEnabled => cfg
+                .shots
+                .iter()
+                .filter(|s| {
+                    s.enabled && !(use_grid_stage1 && s.stage == CharacterStage::Stage1Anchor)
+                })
+                .cloned()
+                .collect(),
             CharacterRunMode::SingleShot { shot_id, .. } => cfg
                 .shots
                 .iter()
@@ -1485,7 +1499,7 @@ impl Project {
                 .cloned()
                 .collect(),
         };
-        if target_shots.is_empty() {
+        if target_shots.is_empty() && pre_grid_entry.is_none() {
             return Err("No enabled shots match the selected stage.".to_owned());
         }
 
@@ -1508,9 +1522,16 @@ impl Project {
                 stage2_k
             }
         };
-        let total_jobs: usize = target_shots.iter().map(k_for_shot).sum();
+        let total_jobs: usize = usize::from(pre_grid_entry.is_some())
+            + target_shots.iter().map(k_for_shot).sum::<usize>();
         let mut added = Vec::with_capacity(total_jobs);
         let mut job_idx = 0usize;
+        if let Some(mut grid_entry) = pre_grid_entry {
+            job_idx += 1;
+            grid_entry.variation_index = Some((job_idx, total_jobs));
+            self.queued_items.push(grid_entry.clone());
+            added.push(grid_entry);
+        }
 
         for shot in &mut target_shots {
             let shot_k = k_for_shot(shot);

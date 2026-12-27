@@ -171,6 +171,118 @@ class CharacterIdentityTests(unittest.TestCase):
             # Ensure JSON serializable
             json.dumps(split_resp)
 
+    def test_score_candidates_no_stage1_self_scoring_and_no_intragroup_dups(self) -> None:
+        try:
+            import cv2 as _cv2  # noqa: F401
+            import numpy as np
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("cv2/numpy/Pillow not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            hero = root / "hero.png"
+            s1_a = root / "s1_a.png"
+            s1_b = root / "s1_b.png"
+            s2_a = root / "s2_a.png"
+
+            im = Image.new("RGB", (128, 128), (120, 130, 140))
+            ImageDraw.Draw(im).rectangle([20, 20, 108, 108], fill=(200, 180, 160))
+            for p in (hero, s1_a, s1_b, s2_a):
+                im.save(p)
+
+            # Distinct unit embeddings: hero=[1,0], anchor s1_a=[0.6,0.8], s1_b=[0.9,0.4359], s2_a=[0.6,0.8].
+            # If s1_a were self-scored against itself in anchor_refs it would score 0.96 (> 0.90),
+            # wrongly beating s1_b; with Stage 1 strictly scored against hero only, s1_a scores 0.60 < s1_b 0.90.
+            # Meanwhile Stage 2 s2_a compares against both hero (0.60) and anchor s1_a (0.96) -> 0.96.
+            emb_by_name = {
+                "hero.png": np.array([1.0, 0.0], dtype=np.float32),
+                "s1_a.png": np.array([0.6, 0.8], dtype=np.float32),
+                "s1_b.png": np.array([0.9, math.sqrt(1.0 - 0.81)], dtype=np.float32),
+                "s2_a.png": np.array([0.6, 0.8], dtype=np.float32),
+            }
+
+            class _FakeDetector:
+                def setInputSize(self, _sz: Any) -> None:
+                    pass
+
+                def detect(self, bgr: Any) -> tuple[int, Any]:
+                    # Encode marker byte into row so recognizer knows which file it came from.
+                    marker = int(bgr[0, 0, 2])
+                    return (
+                        1,
+                        np.array(
+                            [[10, 10, 80, 80, 30, 35, 70, 35, 50, 50, 35, 70, 65, 70, marker]],
+                            dtype=np.float32,
+                        ),
+                    )
+
+            class _FakeRecognizer:
+                def alignCrop(self, _bgr: Any, face_row: Any) -> int:
+                    return int(face_row[14])
+
+                def feature(self, marker: int) -> Any:
+                    names = ["hero.png", "s1_a.png", "s1_b.png", "s2_a.png"]
+                    return emb_by_name[names[marker]]
+
+            def _fake_load_bgr(path: Path) -> tuple[Any, Any]:
+                names = ["hero.png", "s1_a.png", "s1_b.png", "s2_a.png"]
+                marker = names.index(path.name)
+                bgr = np.zeros((128, 128, 3), dtype=np.uint8)
+                bgr[0, 0, 2] = marker
+                return im.copy(), bgr
+
+            with (
+                mock.patch(
+                    "worker.character.identity._resolve_face_models",
+                    return_value=(root / "y.onnx", root / "s.onnx", None, []),
+                ),
+                mock.patch("cv2.FaceDetectorYN.create", return_value=_FakeDetector()),
+                mock.patch("cv2.FaceRecognizerSF.create", return_value=_FakeRecognizer()),
+                mock.patch("worker.character.identity._load_bgr", side_effect=_fake_load_bgr),
+            ):
+                resp = score_candidates(
+                    hero_paths=[hero],
+                    anchor_refs=[{"output_id": "out-s1-a", "abs_path": str(s1_a)}],
+                    candidates=[
+                        {
+                            "output_id": "out-s1-a",
+                            "abs_path": str(s1_a),
+                            "shot_id": "s1-front",
+                            "stage": "stage1",
+                            "selected": False,
+                        },
+                        {
+                            "output_id": "out-s1-b",
+                            "abs_path": str(s1_b),
+                            "shot_id": "s1-front",
+                            "stage": "stage1",
+                            "selected": True,
+                        },
+                        {
+                            "output_id": "out-s2-a",
+                            "abs_path": str(s2_a),
+                            "shot_id": "s2-01",
+                            "stage": "stage2",
+                            "selected": True,
+                        },
+                    ],
+                    offline=True,
+                )
+
+            self.assertTrue(resp["ok"])
+            by_id = {r["output_id"]: r for r in resp["results"]}
+            # Stage 1 promoted anchor s1_a must NOT self-score 0.96; must score 0.60 against hero.
+            self.assertAlmostEqual(by_id["out-s1-a"]["identity_score"], 0.6, places=3)
+            self.assertAlmostEqual(by_id["out-s1-b"]["identity_score"], 0.9, places=3)
+            # Stage 2 candidate DOES benefit from promoted anchor (0.96).
+            self.assertAlmostEqual(by_id["out-s2-a"]["identity_score"], 0.96, places=3)
+            # Intra-shot candidates (s1_a and s1_b share shot_id="s1-front") must NOT flag each other as duplicates.
+            self.assertIsNone(by_id["out-s1-a"]["duplicate_of"])
+            self.assertIsNone(by_id["out-s1-b"]["duplicate_of"])
+            # Cross-shot identical image (s2_a vs selected s1_b) IS flagged as duplicate of selected shot.
+            self.assertEqual(by_id["out-s2-a"]["duplicate_of"], "out-s1-b")
+
     def test_arcface_fallback_and_ip_adapter_hook_and_extra_trainers(self) -> None:
         from worker.common import maybe_load_ip_adapter
         from worker.lora_train.dit_extra import dit_target_modules

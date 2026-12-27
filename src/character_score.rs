@@ -112,8 +112,26 @@ struct CliPolishRaw {
     warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct CharacterScoreCandidateInput {
+    pub output_id: String,
+    pub rel_path: String,
+    pub shot_id: String,
+    pub is_stage1: bool,
+    pub selected: bool,
+}
+
 #[derive(Serialize)]
 struct CliScoreCand<'a> {
+    output_id: &'a str,
+    rel_path: &'a str,
+    shot_id: &'a str,
+    stage: &'a str,
+    selected: bool,
+}
+
+#[derive(Serialize)]
+struct CliAnchorRef<'a> {
     output_id: &'a str,
     rel_path: &'a str,
 }
@@ -234,7 +252,8 @@ pub fn run_character_score_blocking(
     python_bin: &str,
     project_root: &Path,
     hero_rel_paths: &[String],
-    candidates: &[(String, String)],
+    anchor_refs: &[(String, String)],
+    candidates: &[CharacterScoreCandidateInput],
     engine: CharacterScoringEngine,
     vision_cfg: &VisionLlmConfig,
     hf_hub_dir: &Path,
@@ -258,7 +277,17 @@ pub fn run_character_score_blocking(
         }
         let cand_objs: Vec<CliScoreCand<'_>> = candidates
             .iter()
-            .map(|(oid, rel)| CliScoreCand {
+            .map(|c| CliScoreCand {
+                output_id: c.output_id.as_str(),
+                rel_path: c.rel_path.as_str(),
+                shot_id: c.shot_id.as_str(),
+                stage: if c.is_stage1 { "stage1" } else { "stage2" },
+                selected: c.selected,
+            })
+            .collect();
+        let anchor_objs: Vec<CliAnchorRef<'_>> = anchor_refs
+            .iter()
+            .map(|(oid, rel)| CliAnchorRef {
                 output_id: oid.as_str(),
                 rel_path: rel.as_str(),
             })
@@ -267,6 +296,7 @@ pub fn run_character_score_blocking(
             "op": "score",
             "project_root": project_root.to_string_lossy(),
             "hero_paths": hero_rel_paths,
+            "anchor_refs": anchor_objs,
             "candidates": cand_objs,
             "offline": offline,
             "prefer_arcface": engine == CharacterScoringEngine::ArcFace,
@@ -318,8 +348,8 @@ pub fn run_character_score_blocking(
     if report.results.is_empty() {
         report.results = candidates
             .iter()
-            .map(|(oid, _)| CharacterScoreEntry {
-                output_id: oid.clone(),
+            .map(|c| CharacterScoreEntry {
+                output_id: c.output_id.clone(),
                 identity_score: None,
                 face_detected: false,
                 face_px: 0,
@@ -367,7 +397,7 @@ pub fn run_character_score_blocking(
                 .map_err(|e| format!("Invalid hero reference path `{first_hero}`: {e}"))?;
             let rel_map: std::collections::HashMap<&str, &str> = candidates
                 .iter()
-                .map(|(oid, rel)| (oid.as_str(), rel.as_str()))
+                .map(|c| (c.output_id.as_str(), c.rel_path.as_str()))
                 .collect();
             let targets: Vec<(String, PathBuf)> = report
                 .results

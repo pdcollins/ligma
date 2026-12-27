@@ -9322,3 +9322,268 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn character_simple_settings_preserves_curation_inspection_and_typing_across_background_events() {
+    let dir =
+        std::env::temp_dir().join(format!("ligma-char-state-reset-{}", project::new_uuid_v4()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::create_dir_all(dir.join("outputs")).unwrap();
+    std::fs::write(dir.join("assets/hero.png"), b"hero").unwrap();
+    std::fs::write(dir.join("outputs/s1_a.png"), b"a").unwrap();
+    std::fs::write(dir.join("outputs/s1_b.png"), b"b").unwrap();
+    std::fs::write(dir.join("outputs/s1_c.png"), b"c").unwrap();
+    std::fs::write(dir.join("outputs/s2_a.png"), b"d").unwrap();
+
+    let mut proj = Project::new("Character Curation Regression");
+    let mut ch = WorkItem::new_character_dataset("char-1", "Mira");
+    ch.select_model(
+        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        Some(project::ModelAdapter::Flux2KleinKv),
+    );
+    ch.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: project::InputRole::Reference,
+    });
+    let r_a = proj.record_output(
+        "outputs/s1_a.png".to_owned(),
+        10,
+        WorkItem::new_image("s1a", "s1a"),
+        Vec::new(),
+    );
+    let r_b = proj.record_output(
+        "outputs/s1_b.png".to_owned(),
+        10,
+        WorkItem::new_image("s1b", "s1b"),
+        Vec::new(),
+    );
+    let r_c = proj.record_output(
+        "outputs/s1_c.png".to_owned(),
+        10,
+        WorkItem::new_image("s1c", "s1c"),
+        Vec::new(),
+    );
+    let r_s2 = proj.record_output(
+        "outputs/s2_a.png".to_owned(),
+        10,
+        WorkItem::new_image("s2a", "s2a"),
+        Vec::new(),
+    );
+    ch.tuning
+        .character_dataset
+        .record_candidate("s1-front", r_a.id.clone(), r_a.path.clone(), 101);
+    ch.tuning
+        .character_dataset
+        .record_candidate("s1-front", r_b.id.clone(), r_b.path.clone(), 102);
+    ch.tuning
+        .character_dataset
+        .record_candidate("s1-front", r_c.id.clone(), r_c.path.clone(), 103);
+    ch.tuning
+        .character_dataset
+        .record_candidate("s2-01", r_s2.id.clone(), r_s2.path.clone(), 201);
+    // Promote #1 as anchor, then manually select #2.
+    ch.tuning
+        .character_dataset
+        .toggle_anchor_promotion("s1-front", &r_a.id);
+    ch.tuning
+        .character_dataset
+        .set_candidate_selected("s1-front", &r_b.id, true);
+    proj.work_items.push(ch);
+
+    let mut state = State {
+        active_project: Some(ProjectHandle {
+            root: dir.clone(),
+            project: proj,
+        }),
+        ..State::default()
+    };
+    state.expanded_items.insert("char-1".to_owned());
+    state.select_tree_node(TreeSelection::WorkItemConfig("char-1".to_owned()));
+    state.set_editor_config_mode(ConfigEditMode::Simple);
+    state
+        .inspected_character_candidates
+        .insert(("char-1".to_owned(), "s1-front".to_owned()), r_b.id.clone());
+
+    // 1. User is typing with a trailing space when CharacterScoringFinished arrives with #1 scoring 0.96 > #2 0.78.
+    state.simple_tuning.char_name = TextEdit::new("Mira ");
+    state.apply_event(AppEvent::CharacterScoringFinished {
+        project_root: dir.clone(),
+        work_item_id: "char-1".to_owned(),
+        uses_gpu: false,
+        result: Ok(crate::character_score::CharacterScoreReport {
+            engine: "opencv_sface".to_owned(),
+            hero_faces_detected: 1,
+            warnings: Vec::new(),
+            results: vec![
+                crate::character_score::CharacterScoreEntry {
+                    output_id: r_a.id.clone(),
+                    identity_score: Some(0.96),
+                    face_detected: true,
+                    face_px: 260,
+                    sharpness: 0.8,
+                    yaw_bucket: Some("front".to_owned()),
+                    duplicate_of: None,
+                    vision_score: None,
+                    vision_note: None,
+                },
+                crate::character_score::CharacterScoreEntry {
+                    output_id: r_b.id.clone(),
+                    identity_score: Some(0.78),
+                    face_detected: true,
+                    face_px: 260,
+                    sharpness: 0.75,
+                    yaw_bucket: Some("front".to_owned()),
+                    duplicate_of: None,
+                    vision_score: None,
+                    vision_note: None,
+                },
+                crate::character_score::CharacterScoreEntry {
+                    output_id: r_s2.id.clone(),
+                    identity_score: Some(0.84),
+                    face_detected: true,
+                    face_px: 220,
+                    sharpness: 0.7,
+                    yaw_bucket: Some("front".to_owned()),
+                    duplicate_of: None,
+                    vision_score: None,
+                    vision_note: None,
+                },
+            ],
+        }),
+    });
+
+    // Trailing space & text edit must survive untouched, and #2 must remain selected (NOT reset to #1).
+    assert_eq!(state.simple_tuning.char_name.text, "Mira ");
+    {
+        let cfg = &state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset;
+        assert!(!cfg.candidates["s1-front"][0].selected);
+        assert!(cfg.candidates["s1-front"][0].promoted_anchor);
+        assert!(cfg.candidates["s1-front"][1].selected);
+        assert!(cfg.candidates["s2-01"][0].selected);
+    }
+
+    // 2. Render Simple Character form in Rune Runtime, toggle Skip on #2, and confirm active candidate stays pinned on #2 (not jumping to #3).
+    state.workspace_editor_split_frac = 0.05;
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1280.0, 2200.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    rt.frame(0.0);
+    // Toggle Skip on #2 via UI button
+    let (kx, ky) = rt
+        .find("char-keep-s1-front")
+        .expect("char-keep-s1-front should render in viewport");
+    rt.pointer_down(kx, ky);
+    rt.pointer_up(kx, ky);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .inspected_character_candidates
+            .get(&("char-1".to_owned(), "s1-front".to_owned()))
+            .map(String::as_str),
+        Some(r_b.id.as_str()),
+        "toggling Skip must keep active candidate pinned on #2 instead of jumping to #3"
+    );
+    assert!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"]
+            .iter()
+            .all(|c| !c.selected)
+    );
+
+    // Explicitly promote #2 via Anchor button -> cleanly moves anchor from #1 to #2.
+    let (ax, ay) = rt
+        .find("char-promote-s1-front")
+        .expect("char-promote-s1-front should render");
+    rt.pointer_down(ax, ay);
+    rt.pointer_up(ax, ay);
+    rt.frame(1.0 / 60.0);
+    {
+        let cands = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"];
+        assert!(!cands[0].promoted_anchor);
+        assert!(cands[1].promoted_anchor);
+    }
+
+    // Dismiss #2 directly via the in-form remove button (`×`) without deleting the file from Outputs.
+    let (rx, ry) = rt
+        .find("char-cand-rm-s1-front")
+        .expect("char-cand-rm-s1-front should render");
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.frame(1.0 / 60.0);
+    {
+        let cands = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"];
+        assert_eq!(cands.len(), 2);
+        assert!(!cands.iter().any(|c| c.output_id == r_b.id));
+    }
+    assert!(
+        dir.join("outputs/s1_b.png").is_file(),
+        "dismissing a candidate in Character Studio must keep the image file on disk"
+    );
+
+    // 3. Importing a Hero image keeps WorkItemConfig active (never kicks out to WorkItemInput) and rejects video.
+    rt.state.apply_event(AppEvent::AssetImported {
+        project_root: dir.clone(),
+        work_item_id: Some("char-1".to_owned()),
+        is_audio: false,
+        target_folder_id: None,
+        result: Ok(vec!["assets/clip.mp4".to_owned()]),
+    });
+    assert!(
+        rt.state.status_text.contains("image file"),
+        "non-image file should be rejected on CharacterDataset"
+    );
+    rt.state.apply_event(AppEvent::AssetImported {
+        project_root: dir.clone(),
+        work_item_id: Some("char-1".to_owned()),
+        is_audio: false,
+        target_folder_id: None,
+        result: Ok(vec!["assets/hero2.png".to_owned()]),
+    });
+    assert_eq!(
+        rt.state.tree_selection,
+        TreeSelection::WorkItemConfig("char-1".to_owned()),
+        "importing a hero image must keep Character Simple Settings open"
+    );
+
+    // 4. SimpleTuningEdits::apply_to ignores hidden non-character fields like empty output_path/seed.
+    rt.state.simple_tuning.output_path = TextEdit::new("");
+    rt.state.simple_tuning.seed = TextEdit::new("not-a-number");
+    rt.state.simple_tuning.char_trigger_word = TextEdit::new("mira7x");
+    assert!(rt.state.flush_simple_edits_into_project(true).is_ok());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .trigger_word,
+        "mira7x"
+    );
+
+    // 5. Deleting an output prunes the matching candidate & inspected reference.
+    rt.state
+        .execute_delete_output(r_c.path.clone(), Some(r_c.id.clone()), false);
+    {
+        let cands = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"];
+        assert!(!cands.iter().any(|c| c.output_id == r_c.id));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

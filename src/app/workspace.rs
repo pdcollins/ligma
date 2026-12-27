@@ -124,6 +124,7 @@ impl State {
         self.queue_new_folder_edit = TextEdit::default();
         self.queue_new_folder_error = None;
         self.editor_text = TextEdit::default();
+        self.last_synced_editor_text.clear();
         self.editor_error = None;
         self.prompt_file_loaded_text.clear();
         self.report_text_edit = TextEdit::default();
@@ -152,6 +153,7 @@ impl State {
         self.restore_output_modal = None;
         self.variations_modal = None;
         self.expanded_character_shot_id = None;
+        self.inspected_character_candidates.clear();
         self.project_files = ProjectFilesSnapshot::default();
         self.project_dirty = false;
     }
@@ -254,12 +256,40 @@ impl State {
         }
     }
 
+    /// Syncs Simple Tuning edits without rebuilding `TextEdit`s whose trimmed value already
+    /// matches the model, preserving cursor/selection/trailing whitespace while typing.
+    pub(crate) fn sync_simple_edits_from_selection_preserving(&mut self) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        match &self.tree_selection {
+            TreeSelection::WorkItemConfig(id) => {
+                if let Some(item) = handle.project.work_items.iter().find(|w| w.id == *id) {
+                    self.simple_tuning.sync_from_item_preserving_edits(item);
+                }
+            }
+            _ => self.sync_simple_edits_from_selection(),
+        }
+    }
+
     pub(crate) fn sync_json_editor_from_selection(&mut self) {
         if let Some(handle) = &self.active_project
             && let Some(text) =
                 workspace::serialize_selection_for_editor(&handle.project, &self.tree_selection)
         {
+            self.last_synced_editor_text = text.clone();
             self.editor_text = TextEdit::new(&text);
+        }
+    }
+
+    /// Refreshes `editor_text` from the live project only when the user does not have uncommitted
+    /// edits in Advanced JSON mode.
+    pub(crate) fn sync_json_editor_if_clean(&mut self) {
+        let editing_dirty_advanced_json = self.tree_selection.supports_simple_mode()
+            && self.editor_config_mode == ConfigEditMode::Advanced
+            && self.editor_text.text != self.last_synced_editor_text;
+        if !editing_dirty_advanced_json {
+            self.sync_json_editor_from_selection();
         }
     }
 
@@ -395,6 +425,7 @@ impl State {
         });
 
         if let Some((text, out_path)) = editor_and_preview {
+            self.last_synced_editor_text = text.clone();
             self.editor_text = TextEdit::new(&text);
             self.sync_simple_edits_from_selection();
             if !matches!(
@@ -1761,6 +1792,39 @@ impl State {
                 return;
             }
         }
+        let target_is_character = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == target_work_item_id)
+            .is_some_and(|w| w.kind == WorkItemKind::CharacterDataset);
+        if target_is_character {
+            let valid_char_input = match dragged {
+                LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
+                    project::is_image_path(rel_path) || project::is_safetensors_path(rel_path)
+                }
+                LigmaDragItem::WorkItem { work_item_id } => handle
+                    .project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *work_item_id)
+                    .is_some_and(|w| {
+                        matches!(
+                            w.kind,
+                            WorkItemKind::ImageGenerate | WorkItemKind::LoraTrain
+                        )
+                    }),
+                LigmaDragItem::Folder { .. }
+                | LigmaDragItem::MultiAssets { .. }
+                | LigmaDragItem::MultiOutputs { .. } => false,
+            };
+            if !valid_char_input {
+                self.status_text =
+                    "Character Dataset only accepts image files, LoRAs (.safetensors), or Image/LoRA work items"
+                        .to_owned();
+                return;
+            }
+        }
         let dragged_is_lora = match dragged {
             LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
                 project::is_safetensors_path(rel_path)
@@ -2340,6 +2404,22 @@ impl State {
                 self.restore_output_modal = None;
             }
         }
+        let mut all_removed_ids = removed_ids.clone();
+        if let Some(oid) = output_record_id.as_deref()
+            && !all_removed_ids.iter().any(|id| id == oid)
+        {
+            all_removed_ids.push(oid.to_owned());
+        }
+        let removed_paths = [rel_path.clone()];
+        for wi in &mut handle.project.work_items {
+            if wi.kind == WorkItemKind::CharacterDataset {
+                wi.tuning
+                    .character_dataset
+                    .prune_missing_outputs(&all_removed_ids, &removed_paths);
+            }
+        }
+        self.inspected_character_candidates
+            .retain(|_, oid| !all_removed_ids.iter().any(|r| r == oid));
         handle.project.assets_tree.remove_item(&rel_path);
         self.selected_assets.remove(&rel_path);
         self.preview_image_lru.retain(|e| e.abs_path != abs);

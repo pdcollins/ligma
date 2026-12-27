@@ -32,6 +32,16 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
     if op == "score":
         hero_rels = list(req.get("hero_paths") or [])
         hero_paths = [resolve_safe_project_file(project_root, str(r)) for r in hero_rels if str(r).strip()]
+        raw_anchors = list(req.get("anchor_refs") or [])
+        anchor_refs: list[dict[str, Any]] = []
+        for entry in raw_anchors:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("rel_path") or "").strip()
+            if not rel:
+                continue
+            abs_p = resolve_safe_project_file(project_root, rel)
+            anchor_refs.append({"output_id": str(entry.get("output_id") or ""), "abs_path": str(abs_p)})
         raw_cands = list(req.get("candidates") or [])
         cands: list[dict[str, Any]] = []
         for entry in raw_cands:
@@ -41,9 +51,18 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
             if not rel:
                 continue
             abs_p = resolve_safe_project_file(project_root, rel)
-            cands.append({"output_id": str(entry.get("output_id") or ""), "abs_path": str(abs_p)})
+            cands.append(
+                {
+                    "output_id": str(entry.get("output_id") or ""),
+                    "abs_path": str(abs_p),
+                    "shot_id": str(entry.get("shot_id") or ""),
+                    "stage": str(entry.get("stage") or ""),
+                    "selected": bool(entry.get("selected", False)),
+                }
+            )
         return score_candidates(
             hero_paths=hero_paths,
+            anchor_refs=anchor_refs,
             candidates=cands,
             offline=bool(req.get("offline", False)),
             prefer_arcface=bool(req.get("prefer_arcface", False)),

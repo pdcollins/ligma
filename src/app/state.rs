@@ -412,9 +412,53 @@ impl SimpleTuningEdits {
         }
     }
 
+    /// Updates only text fields whose trimmed value differs from `item`, preserving cursor
+    /// position, text selection, and in-progress trailing spaces on fields the user is editing.
+    pub(crate) fn sync_from_item_preserving_edits(&mut self, item: &WorkItem) {
+        let fresh = Self::from_item(item);
+        let sync_field = |dst: &mut TextEdit, src: TextEdit| {
+            if dst.text.trim() != src.text.trim() {
+                *dst = src;
+            }
+        };
+        sync_field(&mut self.seed, fresh.seed);
+        sync_field(&mut self.width, fresh.width);
+        sync_field(&mut self.height, fresh.height);
+        sync_field(&mut self.num_images, fresh.num_images);
+        sync_field(&mut self.output_path, fresh.output_path);
+        if self.lora_triggers.len() != fresh.lora_triggers.len() {
+            self.lora_triggers = fresh.lora_triggers;
+        } else {
+            for (dst, src) in self.lora_triggers.iter_mut().zip(fresh.lora_triggers) {
+                sync_field(dst, src);
+            }
+        }
+        sync_field(&mut self.pp_custom_model_repo, fresh.pp_custom_model_repo);
+        sync_field(&mut self.pp_lut_path, fresh.pp_lut_path);
+        sync_field(&mut self.lora_trigger_word, fresh.lora_trigger_word);
+        sync_field(&mut self.lora_class_token, fresh.lora_class_token);
+        sync_field(&mut self.lora_default_caption, fresh.lora_default_caption);
+        sync_field(&mut self.lora_sample_prompt, fresh.lora_sample_prompt);
+        sync_field(&mut self.char_name, fresh.char_name);
+        sync_field(&mut self.char_trigger_word, fresh.char_trigger_word);
+        sync_field(&mut self.char_class_token, fresh.char_class_token);
+        sync_field(&mut self.char_identity_summary, fresh.char_identity_summary);
+        sync_field(&mut self.char_removable_traits, fresh.char_removable_traits);
+        sync_field(&mut self.char_theme_hint, fresh.char_theme_hint);
+    }
+
     /// Fast allocation-free check returning `true` when all Simple Tuning text edits
     /// already match `item`, keeping `poll` idle-quiet when the user isn't typing.
     pub(crate) fn matches_item(&self, item: &WorkItem) -> bool {
+        if item.kind == crate::project::WorkItemKind::CharacterDataset {
+            let ch = &item.tuning.character_dataset;
+            return self.char_name.text.trim() == ch.character_name.trim()
+                && self.char_trigger_word.text.trim() == ch.trigger_word.trim()
+                && self.char_class_token.text.trim() == ch.class_token.trim()
+                && self.char_identity_summary.text.trim() == ch.identity_summary.trim()
+                && self.char_removable_traits.text.trim() == ch.removable_traits.trim()
+                && self.char_theme_hint.text.trim() == ch.theme_hint.trim();
+        }
         let caps = item.adapter.capabilities(&item.model_id);
         if self.output_path.text.trim() != item.output_path {
             return false;
@@ -500,22 +544,26 @@ impl SimpleTuningEdits {
                 return false;
             }
         }
-        if item.kind == crate::project::WorkItemKind::CharacterDataset {
-            let ch = &item.tuning.character_dataset;
-            if self.char_name.text.trim() != ch.character_name.trim()
-                || self.char_trigger_word.text.trim() != ch.trigger_word.trim()
-                || self.char_class_token.text.trim() != ch.class_token.trim()
-                || self.char_identity_summary.text.trim() != ch.identity_summary.trim()
-                || self.char_removable_traits.text.trim() != ch.removable_traits.trim()
-                || self.char_theme_hint.text.trim() != ch.theme_hint.trim()
-            {
-                return false;
-            }
-        }
         true
     }
 
     pub(crate) fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
+        // CharacterDataset renders its own 6 text fields and never exposes generic
+        // seed/dimensions/output_path text inputs, so apply only its character fields.
+        if item.kind == crate::project::WorkItemKind::CharacterDataset {
+            item.tuning.character_dataset.character_name = self.char_name.text.trim().to_owned();
+            item.tuning.character_dataset.trigger_word =
+                self.char_trigger_word.text.trim().to_owned();
+            item.tuning.character_dataset.class_token =
+                self.char_class_token.text.trim().to_owned();
+            item.tuning.character_dataset.identity_summary =
+                self.char_identity_summary.text.trim().to_owned();
+            item.tuning.character_dataset.removable_traits =
+                self.char_removable_traits.text.trim().to_owned();
+            item.tuning.character_dataset.theme_hint = self.char_theme_hint.text.trim().to_owned();
+            item.tuning.character_dataset.sanitize();
+            return Ok(());
+        }
         // Only apply fields that are actually edited via TextEdit in Simple Tuning.
         // Model selection lives in the work item tree (locked here), and slider/radio/pill
         // fields mutate `item.tuning` directly via `mutate_work_item_autosave`.
@@ -605,19 +653,6 @@ impl SimpleTuningEdits {
             item.tuning.lora_train.sample_prompt = self.lora_sample_prompt.text.trim().to_owned();
             item.tuning.lora_train.sanitize();
             item.tuning.steps = item.tuning.lora_train.steps;
-        }
-        if item.kind == crate::project::WorkItemKind::CharacterDataset {
-            item.tuning.character_dataset.character_name = self.char_name.text.trim().to_owned();
-            item.tuning.character_dataset.trigger_word =
-                self.char_trigger_word.text.trim().to_owned();
-            item.tuning.character_dataset.class_token =
-                self.char_class_token.text.trim().to_owned();
-            item.tuning.character_dataset.identity_summary =
-                self.char_identity_summary.text.trim().to_owned();
-            item.tuning.character_dataset.removable_traits =
-                self.char_removable_traits.text.trim().to_owned();
-            item.tuning.character_dataset.theme_hint = self.char_theme_hint.text.trim().to_owned();
-            item.tuning.character_dataset.sanitize();
         }
         Ok(())
     }
@@ -1002,6 +1037,8 @@ pub(crate) struct State {
     pub(crate) editor_config_mode: ConfigEditMode,
     pub(crate) open_dropdown: Option<String>,
     pub(crate) editor_text: TextEdit,
+    /// Last serialized editor snapshot so background events never overwrite uncommitted JSON edits.
+    pub(crate) last_synced_editor_text: String,
     pub(crate) editor_error: Option<String>,
     pub(crate) simple_sys: SimpleSystemEdits,
     pub(crate) simple_tuning: SimpleTuningEdits,
@@ -1036,6 +1073,9 @@ pub(crate) struct State {
     pub(crate) active_character_scoring: BTreeSet<(PathBuf, String)>,
     /// Optional expanded shot ID in the Character Dataset Simple form for inline prompt editing.
     pub(crate) expanded_character_shot_id: Option<String>,
+    /// Tracks which candidate `output_id` is currently focused/inspected per `(work_item_id, shot_id)`
+    /// so toggling `Kept` -> `Skip` keeps the row pinned instead of jumping to the last candidate.
+    pub(crate) inspected_character_candidates: BTreeMap<(String, String), String>,
     /// Maps active execution step IDs (`QueuedWorkItem::id` or `::dep::`) back to their
     /// original project `WorkItem::id` for output history attribution and tree status badges.
     pub(crate) active_queue_source_map: BTreeMap<String, String>,
@@ -1222,6 +1262,7 @@ impl Default for State {
             editor_config_mode: ConfigEditMode::Simple,
             open_dropdown: None,
             editor_text: TextEdit::default(),
+            last_synced_editor_text: String::new(),
             editor_error: None,
             simple_sys: SimpleSystemEdits::from_system(&SystemConfig::default()),
             simple_tuning: SimpleTuningEdits::default(),
@@ -1250,6 +1291,7 @@ impl Default for State {
             pending_character_autoscore: BTreeSet::new(),
             active_character_scoring: BTreeSet::new(),
             expanded_character_shot_id: None,
+            inspected_character_candidates: BTreeMap::new(),
             active_queue_source_map: BTreeMap::new(),
             active_queue_snapshots: BTreeMap::new(),
             failed_queue_snapshots: BTreeMap::new(),

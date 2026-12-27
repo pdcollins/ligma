@@ -246,11 +246,18 @@ def score_candidates(
     hero_paths: list[Path],
     candidates: list[dict[str, Any]],
     *,
+    anchor_refs: list[dict[str, Any]] | None = None,
     offline: bool = False,
     prefer_arcface: bool = False,
     dup_hamming_threshold: int = 6,
 ) -> dict[str, Any]:
-    """Scores candidate images against `hero_paths` (first entry = primary Hero, rest = anchors).
+    """Scores candidate images against primary `hero_paths` (and optional `anchor_refs` for Stage 2).
+
+    Stage 1 anchor candidates are compared strictly against `hero_paths` (never against promoted
+    anchors or themselves). Stage 2 candidates compare against both `hero_paths` (weight 1.0) and
+    `anchor_refs` (weight 0.96, skipping any self-match). Perceptual dHash deduplication only flags
+    duplicates across distinct `shot_id`s when `shot_id` is supplied, seeding selected candidates
+    ahead of unselected alternatives.
 
     Returns:
         {
@@ -332,9 +339,10 @@ def score_candidates(
             return recognizer.feature(aligned)
         return None
 
-    hero_embeddings: list[tuple[Any, float]] = []
+    hero_embeddings: list[tuple[Any, float, Path]] = []
+    anchor_embeddings: list[tuple[Any, float, str, Path]] = []
     if detector is not None and (arcface_embedder is not None or recognizer is not None):
-        for idx, hp in enumerate(hero_paths):
+        for hp in hero_paths:
             if not hp.is_file():
                 continue
             try:
@@ -343,23 +351,39 @@ def score_candidates(
                 if face is not None:
                     feat = _extract_embedding(bgr, face)
                     if feat is not None:
-                        # Primary hero keeps weight 1.0; promoted Stage 1 anchors get 0.96 so hero stays authoritative.
-                        weight = 1.0 if idx == 0 else 0.96
-                        hero_embeddings.append((feat, weight))
+                        hero_embeddings.append((feat, 1.0, hp.resolve()))
             except Exception as exc:
                 warnings.append(f"Could not extract hero face from {hp.name}: {exc}")
+
+        for aref in anchor_refs or []:
+            ap = Path(str(aref.get("abs_path") or ""))
+            aoid = str(aref.get("output_id") or "")
+            if not ap.is_file():
+                continue
+            try:
+                _, bgr = _load_bgr(ap)
+                face = _detect_largest_face(detector, bgr)
+                if face is not None:
+                    feat = _extract_embedding(bgr, face)
+                    if feat is not None:
+                        anchor_embeddings.append((feat, 0.96, aoid, ap.resolve()))
+            except Exception as exc:
+                warnings.append(f"Could not extract anchor face from {ap.name}: {exc}")
 
     if engine in ("opencv_sface", "arcface_r50") and not hero_embeddings:
         warnings.append(
             "No human face was detected in the hero reference image (normal for stylized, anime, or non-human characters). Consider using Vision LLM scoring."
         )
 
-    seen_hashes: list[tuple[str, int]] = []
     results: list[dict[str, Any]] = []
+    cand_hashes: list[tuple[int, str, str, bool, int]] = []
 
-    for cand in candidates:
+    for idx, cand in enumerate(candidates):
         out_id = str(cand.get("output_id") or "")
         path = Path(str(cand.get("abs_path") or ""))
+        shot_id = str(cand.get("shot_id") or "")
+        stage = str(cand.get("stage") or "").strip().lower()
+        is_selected = bool(cand.get("selected", False))
         entry: dict[str, Any] = {
             "output_id": out_id,
             "identity_score": None,
@@ -381,12 +405,7 @@ def score_candidates(
             continue
 
         dh = compute_dhash(rgb_pil)
-        for prev_id, prev_hash in seen_hashes:
-            if hamming_distance(dh, prev_hash) <= dup_hamming_threshold:
-                entry["duplicate_of"] = prev_id
-                break
-        if entry["duplicate_of"] is None:
-            seen_hashes.append((out_id, dh))
+        cand_hashes.append((idx, out_id, shot_id, is_selected, dh))
 
         if detector is not None:
             face = _detect_largest_face(detector, bgr)
@@ -404,20 +423,52 @@ def score_candidates(
                 )
                 entry["yaw_bucket"] = yaw_bucket
 
-                if hero_embeddings:
+                if hero_embeddings or (stage != "stage1" and anchor_embeddings):
                     try:
                         feat = _extract_embedding(bgr, face)
                         if feat is not None:
+                            resolved_cand = path.resolve()
                             best_sim = 0.0
-                            for ref_feat, weight in hero_embeddings:
+                            compared = False
+                            for ref_feat, weight, _ref_p in hero_embeddings:
                                 sim = cosine_similarity(ref_feat, feat) * weight
+                                compared = True
                                 if sim > best_sim:
                                     best_sim = sim
-                            entry["identity_score"] = round(max(0.0, min(1.0, best_sim)), 4)
+                            # Stage 1 anchors are scored strictly against primary Hero reference(s)
+                            # so promoted anchors never self-score at 0.96.
+                            if stage != "stage1":
+                                for ref_feat, weight, aoid, apath in anchor_embeddings:
+                                    if (aoid and aoid == out_id) or apath == resolved_cand:
+                                        continue
+                                    sim = cosine_similarity(ref_feat, feat) * weight
+                                    compared = True
+                                    if sim > best_sim:
+                                        best_sim = sim
+                            if compared:
+                                entry["identity_score"] = round(max(0.0, min(1.0, best_sim)), 4)
                     except Exception as exc:
                         warnings.append(f"Face identity comparison failed for {path.name}: {exc}")
 
         results.append(entry)
+
+    # Cross-shot dHash deduplication: seed selected candidates ahead of unselected alternatives
+    # so abandoned re-rolls never poison another shot, and never mark candidates of the same
+    # `shot_id` as duplicates of each other.
+    seen_hashes: list[tuple[str, str, int]] = []
+    ordered_hashes = sorted(cand_hashes, key=lambda item: (not item[3], item[0]))
+    for idx, out_id, shot_id, _is_sel, dh in ordered_hashes:
+        dup_of: str | None = None
+        for prev_id, prev_shot_id, prev_hash in seen_hashes:
+            if shot_id and prev_shot_id and shot_id == prev_shot_id:
+                continue
+            if hamming_distance(dh, prev_hash) <= dup_hamming_threshold:
+                dup_of = prev_id
+                break
+        if dup_of is not None:
+            results[idx]["duplicate_of"] = dup_of
+        else:
+            seen_hashes.append((out_id, shot_id, dh))
 
     return {
         "ok": True,

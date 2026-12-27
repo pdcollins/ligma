@@ -1925,3 +1925,133 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
     );
     assert!(crate::models::lora_train_target_adapter("Qwen/Qwen-Image-2.1").is_none());
 }
+
+#[test]
+fn character_dataset_manual_curation_anchors_presets_and_pruning() {
+    let mut wi = WorkItem::new_character_dataset("char-curate", "Curate");
+    wi.select_model(
+        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        Some(ModelAdapter::Flux2KleinKv),
+    );
+    let cfg = &mut wi.tuning.character_dataset;
+    cfg.min_identity_score = 0.45;
+
+    // 1. Single-anchor-per-shot enforcement + manual curation lock survives apply_best_of_k_selection.
+    cfg.record_candidate("s1-front", "a1".to_owned(), "outputs/a1.png".to_owned(), 1);
+    cfg.record_candidate("s1-front", "a2".to_owned(), "outputs/a2.png".to_owned(), 2);
+    assert!(cfg.toggle_anchor_promotion("s1-front", "a1"));
+    assert!(cfg.candidates["s1-front"][0].promoted_anchor);
+    // Explicitly picking #2 keeps #1 anchored until user explicitly moves anchor to #2.
+    cfg.set_candidate_selected("s1-front", "a2", true);
+    assert!(cfg.candidates["s1-front"][0].promoted_anchor);
+    assert!(!cfg.candidates["s1-front"][0].selected);
+    assert!(cfg.candidates["s1-front"][1].selected);
+    // Higher score on #1 must NOT reset manual pick #2 during Best-of-K.
+    if let Some(list) = cfg.candidates.get_mut("s1-front") {
+        list[0].identity_score = Some(0.95);
+        list[1].identity_score = Some(0.72);
+    }
+    cfg.apply_best_of_k_selection();
+    assert!(!cfg.candidates["s1-front"][0].selected);
+    assert!(cfg.candidates["s1-front"][1].selected);
+    // Explicitly promoting #2 cleanly un-anchors #1 (at most 1 anchor per shot).
+    assert!(cfg.toggle_anchor_promotion("s1-front", "a2"));
+    assert!(!cfg.candidates["s1-front"][0].promoted_anchor);
+    assert!(cfg.candidates["s1-front"][1].promoted_anchor);
+
+    // 2. Manual Skip survives Best-of-K and new background candidates; unlocked shot still auto-picks.
+    cfg.record_candidate("s2-01", "b1".to_owned(), "outputs/b1.png".to_owned(), 10);
+    cfg.set_candidate_selected("s2-01", "b1", false);
+    cfg.record_candidate("s2-01", "b2".to_owned(), "outputs/b2.png".to_owned(), 11);
+    assert!(
+        !cfg.candidates["s2-01"][1].selected,
+        "new candidate must not un-skip a manually skipped shot"
+    );
+    if let Some(list) = cfg.candidates.get_mut("s2-01") {
+        list[0].identity_score = Some(0.88);
+        list[1].identity_score = Some(0.91);
+    }
+    cfg.record_candidate("s2-02", "c1".to_owned(), "outputs/c1.png".to_owned(), 20);
+    cfg.record_candidate("s2-02", "c2".to_owned(), "outputs/c2.png".to_owned(), 21);
+    if let Some(list) = cfg.candidates.get_mut("s2-02") {
+        list[0].identity_score = Some(0.60);
+        list[1].identity_score = Some(0.86);
+    }
+    cfg.apply_best_of_k_selection();
+    assert!(cfg.candidates["s2-01"].iter().all(|c| !c.selected));
+    assert!(!cfg.candidates["s2-02"][0].selected);
+    assert!(cfg.candidates["s2-02"][1].selected);
+
+    // 3. Disabling a generated shot never causes stage*_generated > stage*_enabled.
+    if let Some(s1) = cfg.shots.iter_mut().find(|s| s.id == "s1-front") {
+        s1.enabled = false;
+    }
+    let cov = cfg.coverage_summary();
+    assert!(cov.stage1_generated <= cov.stage1_enabled);
+    if let Some(s1) = cfg.shots.iter_mut().find(|s| s.id == "s1-front") {
+        s1.enabled = true;
+    }
+
+    // 4. Small-face eligibility excludes unscored and already-polished candidates.
+    assert!(cfg.small_face_eligible_candidates().is_empty());
+    if let Some(list) = cfg.candidates.get_mut("s2-02") {
+        list[1].face_detected = true;
+        list[1].face_px = 92;
+    }
+    assert_eq!(cfg.small_face_eligible_candidates().len(), 1);
+    if let Some(list) = cfg.candidates.get_mut("s2-02") {
+        list[1].polished = true;
+    }
+    assert!(cfg.small_face_eligible_candidates().is_empty());
+
+    // 5. Pack & domain presets preserve customized shots & no-op on re-click.
+    cfg.keep_signature_outfit = true;
+    cfg.apply_domain_preset(CharacterDomainPreset::Photorealistic); // already active -> no-op
+    assert!(cfg.keep_signature_outfit);
+    if let Some(s2) = cfg.shots.iter_mut().find(|s| s.id == "s2-01") {
+        s2.prompt_body = "Custom tailored prompt".to_owned();
+    }
+    cfg.apply_pack_preset(CharacterPackSize::Compact12);
+    assert_eq!(
+        cfg.shots
+            .iter()
+            .find(|s| s.id == "s2-01")
+            .unwrap()
+            .prompt_body,
+        "Custom tailored prompt"
+    );
+
+    // 6. Candidate removal, custom shot deletion, and deleted-output pruning.
+    assert!(cfg.remove_candidate("s1-front", "a1"));
+    assert_eq!(cfg.candidates["s1-front"].len(), 1);
+    assert!(cfg.prune_missing_outputs(&["c2".to_owned()], &[]));
+    assert_eq!(cfg.candidates["s2-02"].len(), 1);
+    cfg.shots.push(CharacterShotSpec {
+        id: "s2-custom-1".to_owned(),
+        label: "Custom Shot 1".to_owned(),
+        ..CharacterShotSpec::default()
+    });
+    assert!(cfg.remove_custom_shot("s2-custom-1"));
+    assert!(!cfg.shots.iter().any(|s| s.id == "s2-custom-1"));
+
+    // 7. AllEnabled honors use_turnaround_grid_stage1 (1 grid job + enabled Stage 2 shots).
+    let mut proj = Project::new("Grid AllEnabled");
+    wi.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    wi.tuning.character_dataset.use_turnaround_grid_stage1 = true;
+    proj.work_items.push(wi);
+    let all_q = proj
+        .enqueue_character_shots_with_active(
+            "char-curate",
+            &CharacterRunMode::AllEnabled,
+            &BTreeMap::new(),
+        )
+        .expect("AllEnabled with 2x2 grid should succeed");
+    assert_eq!(all_q.len(), 1 + 12);
+    assert_eq!(
+        all_q[0].character_shot_id.as_deref(),
+        Some("__turnaround_grid__")
+    );
+}

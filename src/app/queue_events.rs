@@ -1137,6 +1137,9 @@ impl State {
                 }
                 let char_shot_meta = self.active_character_shot_map.get(&work_item_id).cloned();
                 let mut turnaround_split_req: Option<(String, String, u64)> = None;
+                if char_shot_meta.is_some() && !skipped {
+                    self.flush_active_editor_into_project();
+                }
                 if let Some(handle) = self.active_project.as_mut() {
                     if !skipped {
                         if is_queued_snapshot || var_base_id.is_some() {
@@ -1220,8 +1223,7 @@ impl State {
                                 .or_insert(rec.id);
                         }
                         if char_mutated {
-                            self.sync_simple_edits_from_selection();
-                            self.sync_json_editor_from_selection();
+                            self.sync_json_editor_if_clean();
                         }
                         self.mark_project_dirty();
                         self.spawn_save_project_inner(true);
@@ -1469,7 +1471,8 @@ impl State {
                 if !self.queue_running {
                     self.reset_active_work_item_states();
                 }
-                // Auto-score CharacterDataset items in this project whose active jobs have completed.
+                // Auto-score CharacterDataset items in this project once all active (and in
+                // Continuous mode, pending queued) jobs for that character have finished.
                 let candidate_autoscore: Vec<(PathBuf, String)> = self
                     .pending_character_autoscore
                     .iter()
@@ -1477,10 +1480,41 @@ impl State {
                     .cloned()
                     .collect();
                 for key in candidate_autoscore {
-                    if !self.sync_work_item_state_from_active_jobs(&key.1) {
-                        self.pending_character_autoscore.remove(&key);
-                        self.spawn_score_character_dataset(key.1);
+                    if self.sync_work_item_state_from_active_jobs(&key.1) {
+                        continue;
                     }
+                    let more_queued_will_autostart = self.config.queue_behavior
+                        == QueueBehavior::Continuous
+                        && self.active_project.as_ref().is_some_and(|h| {
+                            h.project
+                                .queued_items
+                                .iter()
+                                .any(|q| q.source_work_item_id == key.1)
+                        });
+                    if more_queued_will_autostart {
+                        continue;
+                    }
+                    let score_needs_gpu = self.active_project.as_ref().is_some_and(|h| {
+                        let vision_ready = h.project.system.vision_llm.enabled
+                            && !h.project.system.vision_llm.model_id.trim().is_empty();
+                        h.project
+                            .work_items
+                            .iter()
+                            .find(|w| w.id == key.1)
+                            .is_some_and(|w| {
+                                matches!(
+                                    w.tuning.character_dataset.scoring_engine,
+                                    crate::project::CharacterScoringEngine::VisionLlm
+                                ) || (w.tuning.character_dataset.scoring_engine
+                                    == crate::project::CharacterScoringEngine::Auto
+                                    && vision_ready)
+                            })
+                    });
+                    if score_needs_gpu && self.is_gpu_busy() {
+                        continue;
+                    }
+                    self.pending_character_autoscore.remove(&key);
+                    self.spawn_score_character_dataset(key.1);
                 }
                 // Stream any deferred LAN chained items unblocked by this completed job.
                 self.try_stream_unblocked_deferred_lan_items();

@@ -4,6 +4,7 @@
 //! Stage 2 multi-reference diverse dataset -> automated identity & yaw curation -> 1-click
 //! handoff into `WorkItemKind::LoraTrain`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use rune::tok::{Theme, radius, type_};
@@ -13,8 +14,9 @@ use crate::models::{ReferenceSupport, character_reference_support};
 use crate::project::{
     CharacterDatasetConfig, CharacterDomainPreset, CharacterPackSize, CharacterRunMode,
     CharacterScoringEngine, CharacterShotSpec, CharacterStage, DatasetCoverageSummary, InputRole,
-    ProjectHandle, WorkInput, WorkItem, is_image_path,
+    ProjectHandle, WorkInput, WorkItem, is_image_path, is_safetensors_path,
 };
+use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{
     SemanticColors, pill_row as shared_pill_row, radio_pill, secondary_button_tx,
     section_header_with_help, semantic_colors, simple_field_row, simple_slider_row,
@@ -22,6 +24,78 @@ use crate::ui::widgets::{
 };
 use crate::workspace::TreeSelection;
 use crate::{DragHoverTarget, LigmaDragItem, State};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShotLiveStatus {
+    Queued,
+    Running,
+}
+
+fn collect_shot_live_statuses(
+    s: &State,
+    handle: &ProjectHandle,
+    item_id: &str,
+) -> BTreeMap<String, ShotLiveStatus> {
+    let mut statuses: BTreeMap<String, ShotLiveStatus> = BTreeMap::new();
+    for q in &handle.project.queued_items {
+        if q.source_work_item_id == item_id
+            && let Some(sid) = &q.character_shot_id
+        {
+            statuses
+                .entry(sid.clone())
+                .or_insert(ShotLiveStatus::Queued);
+        }
+    }
+    let mut step_states: BTreeMap<&str, ShotLiveStatus> = BTreeMap::new();
+    for job in s.coordinator_queue.iter().chain(s.remote_queue.iter()) {
+        if !job.phase.is_active() {
+            continue;
+        }
+        for it in &job.items {
+            match it.state {
+                WorkItemRunState::Running { .. } => {
+                    step_states.insert(it.item_id.as_str(), ShotLiveStatus::Running);
+                }
+                WorkItemRunState::Queued => {
+                    step_states
+                        .entry(it.item_id.as_str())
+                        .or_insert(ShotLiveStatus::Queued);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (step_id, cs) in &s.active_character_shot_map {
+        if cs.char_work_item_id != item_id {
+            continue;
+        }
+        let st = step_states
+            .get(step_id.as_str())
+            .copied()
+            .unwrap_or(ShotLiveStatus::Queued);
+        match statuses.get(&cs.shot_id).copied() {
+            Some(ShotLiveStatus::Running) => {}
+            _ => {
+                statuses.insert(cs.shot_id.clone(), st);
+            }
+        }
+    }
+    statuses
+}
+
+fn resolve_work_input_preview_path(handle: &ProjectHandle, inp: &WorkInput) -> Option<String> {
+    match inp {
+        WorkInput::AssetFile { path, .. } => Some(path.clone()),
+        WorkInput::OutputRef { output_id, .. } => handle
+            .project
+            .output_record_by_id(output_id)
+            .map(|r| r.path.clone()),
+        WorkInput::WorkItemOutput { work_item_id, .. } => handle
+            .project
+            .latest_output_for_work_item(work_item_id)
+            .map(|r| r.path.clone()),
+    }
+}
 
 const LABEL_W: f32 = 108.0;
 
@@ -122,19 +196,6 @@ fn format_yaw_label(raw: &str) -> &str {
     }
 }
 
-fn small_face_eligible_count(cfg: &CharacterDatasetConfig) -> usize {
-    cfg.candidates
-        .values()
-        .flatten()
-        .filter(|c| {
-            c.selected
-                && !c.rel_path.trim().is_empty()
-                && ((c.face_detected && c.face_px >= 24 && c.face_px < 140)
-                    || (!c.face_detected && c.identity_score.is_none() && c.face_px == 0))
-        })
-        .count()
-}
-
 pub(super) fn simple_character_dataset_view(
     s: &State,
     item_id: &str,
@@ -164,22 +225,46 @@ pub(super) fn simple_character_dataset_view(
         .contains(&(handle.root.clone(), item.id.clone()));
     let score_uses_gpu = cfg.scoring_engine == CharacterScoringEngine::VisionLlm
         || (cfg.scoring_engine == CharacterScoringEngine::Auto && vision_ready);
-    let small_face_count = small_face_eligible_count(cfg);
+    let small_face_count = cfg.small_face_eligible_candidates().len();
     let hero_ref_count = item
         .inputs
         .iter()
         .filter(|i| matches!(i.role(), InputRole::Reference | InputRole::Anchor))
         .count();
+    let lora_input_count = item
+        .inputs
+        .iter()
+        .filter(|i| i.role() == InputRole::Lora)
+        .count();
     let has_hero = hero_ref_count > 0;
     let model_selected = !item.model_id.trim().is_empty();
-    let has_any_generated = cov.stage1_generated + cov.stage2_generated > 0;
+    let has_any_generated = cfg.candidates.values().any(|v| !v.is_empty());
     let can_run = has_hero && model_selected;
+    let can_run_stage1 = can_run && (cfg.use_turnaround_grid_stage1 || cov.stage1_enabled > 0);
+    let can_run_stage2 = can_run && cov.stage2_enabled > 0;
     let can_score = has_hero && has_any_generated && !is_scoring && !(score_uses_gpu && gpu_busy);
+    let score_tip = if !has_hero {
+        "Attach a Hero reference image before scoring consistency."
+    } else if !has_any_generated {
+        "Generate at least one Stage 1 or Stage 2 shot before scoring consistency."
+    } else if is_scoring {
+        "Character consistency scoring is currently running."
+    } else if score_uses_gpu && gpu_busy {
+        "Waiting for active GPU task to finish (switch Scoring Engine to SFace or ArcFace for CPU-only scoring while generating)."
+    } else {
+        "Score identity consistency & head yaw across all generated shots using the selected Scoring Engine (preserves your manual picks)"
+    };
+    let max_stage2_anchors = match ref_support {
+        ReferenceSupport::MultiRef => 4usize.saturating_sub(hero_ref_count.min(2)),
+        ReferenceSupport::SingleRef => 4,
+        ReferenceSupport::Img2ImgOnly => 0,
+    };
     let total_for_lora = cov.selected_count + hero_ref_count;
     let eff_phrase = cfg.effective_trigger_phrase();
+    let shot_statuses = collect_shot_live_statuses(s, handle, &id_base);
 
     let mut form = col()
-        .key("simple-character-dataset-config")
+        .key(format!("simple-character-dataset-scroll-{}", item.id))
         .grow(1.0)
         .w_full()
         .min_h(0.0)
@@ -214,6 +299,8 @@ pub(super) fn simple_character_dataset_view(
         item,
         &id_base,
         &cov,
+        hero_ref_count,
+        lora_input_count,
         has_hero,
         vision_ready,
         gpu_busy,
@@ -227,8 +314,10 @@ pub(super) fn simple_character_dataset_view(
         cfg,
         &id_base,
         &cov,
-        can_run,
+        can_run_stage1,
+        can_run_stage2,
         can_score,
+        score_tip,
         is_scoring,
         total_for_lora,
         tips,
@@ -252,7 +341,22 @@ pub(super) fn simple_character_dataset_view(
     );
 
     form = render_stage1_section(
-        form, s, item, cfg, &id_base, &cov, can_run, tips, t, accent, sem,
+        form,
+        s,
+        item,
+        cfg,
+        &id_base,
+        &cov,
+        ref_support,
+        hero_ref_count,
+        max_stage2_anchors,
+        can_run,
+        can_run_stage1,
+        &shot_statuses,
+        tips,
+        t,
+        accent,
+        sem,
     );
 
     form = render_stage2_section(
@@ -262,11 +366,16 @@ pub(super) fn simple_character_dataset_view(
         cfg,
         &id_base,
         &cov,
+        ref_support,
+        hero_ref_count,
         can_run,
+        can_run_stage2,
         can_score,
+        score_tip,
         is_scoring,
         small_face_count,
         gpu_busy,
+        &shot_statuses,
         tips,
         t,
         accent,
@@ -280,6 +389,7 @@ pub(super) fn simple_character_dataset_view(
             cfg,
             &id_base,
             &cov,
+            hero_ref_count,
             total_for_lora,
             &eff_phrase,
             tips,
@@ -287,7 +397,12 @@ pub(super) fn simple_character_dataset_view(
             accent,
         ));
 
-    form
+    col()
+        .key("simple-character-dataset-config")
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .child(form)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -373,9 +488,9 @@ fn render_model_and_ip_adapter(
             .border(1.0, sem.warn.alpha(0.45))
             .child(
                 text(if supports_ip_adapter {
-                    "IP-Adapter FaceID / Reference conditioning is available for this SDXL / FLUX.1 checkpoint so pose & framing stay free while holding character identity. (For highest multi-angle consistency, FLUX.2-klein-9b-kv or Qwen-Image-Edit-2511 are also recommended.)"
+                    "IP-Adapter FaceID / Reference conditioning is available for this SDXL / FLUX.1 checkpoint so pose & framing stay free while holding character identity. (For highest multi-angle consistency, FLUX.3-Image-Klein, FLUX.2-klein-9b-kv, or Qwen-Image-Edit-2511 are also recommended.)"
                 } else {
-                    "Tip: For strongest facial consistency across angles and scenes, switch the model above to FLUX.2-klein-9b-kv, Qwen-Image-Edit-2511, Qwen-Image-2.1, FLUX.1-Kontext-dev, FLUX.2-dev, or Ideogram-4.6."
+                    "Tip: For strongest facial consistency across angles and scenes, switch the model above to FLUX.3-Image-Klein, FLUX.2-klein-9b-kv, Qwen-Image-Edit-2511, Qwen-Image-2.1, FLUX.1-Kontext-dev, FLUX.2-dev, or Ideogram-4.6."
                 })
                 .max_w_full()
                 .font(type_::MONO_CAPTION)
@@ -432,6 +547,8 @@ fn render_hero_reference_card(
     item: &WorkItem,
     id_base: &str,
     cov: &DatasetCoverageSummary,
+    hero_ref_count: usize,
+    lora_input_count: usize,
     has_hero: bool,
     vision_ready: bool,
     gpu_busy: bool,
@@ -450,17 +567,25 @@ fn render_hero_reference_card(
     let id_analyze = id_base.to_owned();
 
     let mut hero_actions = row().flex_wrap().max_w_full().items_center().gap(6.0);
-    if has_hero && vision_ready {
+    if has_hero {
+        let can_analyze = vision_ready && !gpu_busy;
+        let analyze_tip = if !vision_ready {
+            "Enable Vision LLM (Image-to-Text) in System Config to analyze Hero character traits."
+        } else if gpu_busy {
+            "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
+        } else {
+            "Inspect the Hero image once with your Vision LLM to separate immutable facial/hair traits from removable hero clothing & background"
+        };
         hero_actions = hero_actions.child(tip(
             char_secondary_btn(
                 "char-analyze-hero",
                 "Analyze Hero (VLM)",
-                !gpu_busy,
+                can_analyze,
                 t,
                 move |s| s.spawn_analyze_character_hero(id_analyze.clone()),
             ),
             tips,
-            "Inspect the Hero image once with your Vision LLM to separate immutable facial/hair traits from removable hero clothing & background",
+            analyze_tip,
         ));
     }
     hero_actions = hero_actions.child(secondary_button_tx(
@@ -470,6 +595,20 @@ fn render_hero_reference_card(
         accent,
         move |s, tx| s.open_reference_file_picker(id_browse.clone(), tx),
     ));
+
+    let hero_header_label = if lora_input_count > 0 {
+        format!(
+            "HERO REFERENCE ({hero_ref_count} attached · {} promoted anchor{} · {lora_input_count} LoRA)",
+            cov.promoted_anchors,
+            if cov.promoted_anchors == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "HERO REFERENCE ({hero_ref_count} attached · {} promoted anchor{})",
+            cov.promoted_anchors,
+            if cov.promoted_anchors == 1 { "" } else { "s" }
+        )
+    };
 
     let mut hero_card = col()
         .key("char-hero-dropzone")
@@ -488,14 +627,14 @@ fn render_hero_reference_card(
                 .downcast_ref::<LigmaDragItem>()
                 .is_some_and(|d| match d {
                     LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
-                        is_image_path(rel_path)
+                        is_image_path(rel_path) || is_safetensors_path(rel_path)
                     }
-                    LigmaDragItem::MultiAssets { rel_paths } => {
-                        rel_paths.iter().any(|p| is_image_path(p))
-                    }
-                    LigmaDragItem::MultiOutputs { items } => {
-                        items.iter().any(|(_, p)| is_image_path(p))
-                    }
+                    LigmaDragItem::MultiAssets { rel_paths } => rel_paths
+                        .iter()
+                        .any(|p| is_image_path(p) || is_safetensors_path(p)),
+                    LigmaDragItem::MultiOutputs { items } => items
+                        .iter()
+                        .any(|(_, p)| is_image_path(p) || is_safetensors_path(p)),
                     LigmaDragItem::WorkItem { .. } => true,
                     LigmaDragItem::Folder { .. } => false,
                 })
@@ -535,17 +674,12 @@ fn render_hero_reference_card(
                 .items_center()
                 .gap(6.0)
                 .child(
-                    text(format!(
-                        "HERO REFERENCE ({} attached · {} promoted anchor{})",
-                        item.inputs.len(),
-                        cov.promoted_anchors,
-                        if cov.promoted_anchors == 1 { "" } else { "s" }
-                    ))
-                    .shrink()
-                    .min_w(0.0)
-                    .font(type_::SECTION)
-                    .color(t.text_secondary)
-                    .truncate(),
+                    text(hero_header_label)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(type_::SECTION)
+                        .color(t.text_secondary)
+                        .truncate(),
                 )
                 .child(hero_actions),
         );
@@ -558,86 +692,94 @@ fn render_hero_reference_card(
                 .color(sem.warn)
                 .wrap(),
         );
-    } else {
-        for (inp_idx, inp) in item.inputs.iter().enumerate() {
-            let name = match inp {
-                WorkInput::AssetFile { path, .. } => {
-                    if crate::project::is_preserved_input_path(path) {
-                        crate::project::display_name_for_input_path(path).to_owned()
-                    } else {
-                        handle.project.asset_display_name(path)
-                    }
+    }
+    for (inp_idx, inp) in item.inputs.iter().enumerate() {
+        let name = match inp {
+            WorkInput::AssetFile { path, .. } => {
+                if crate::project::is_preserved_input_path(path) {
+                    crate::project::display_name_for_input_path(path).to_owned()
+                } else {
+                    handle.project.asset_display_name(path)
                 }
-                WorkInput::OutputRef { output_id, .. } => handle
-                    .project
-                    .output_record_by_id(output_id)
-                    .map(|r| handle.project.output_display_name(r))
-                    .unwrap_or_else(|| "missing output".to_owned()),
-                WorkInput::WorkItemOutput { work_item_id, .. } => handle
-                    .project
-                    .work_items
-                    .iter()
-                    .find(|w| w.id == *work_item_id)
-                    .map(|w| format!("Upstream: {}", w.name))
-                    .unwrap_or_else(|| format!("Upstream: {work_item_id}")),
-            };
-            let id_sel = id_base.to_owned();
-            let id_rm = id_base.to_owned();
-            hero_card = hero_card.child(
-                row()
-                    .w_full()
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(radius::SM)
-                    .fill(t.bg.alpha(0.55))
-                    .border(1.0, t.card_border)
-                    .items_center()
-                    .justify_between()
-                    .gap(6.0)
-                    .child(
-                        el().key(format!("char-hero-preview-{inp_idx}"))
-                            .role("button")
-                            .label(format!("Preview hero input {name}"))
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .on_press(move |s: &mut State| {
-                                s.expanded_items.insert(id_sel.clone());
-                                s.select_tree_node(TreeSelection::WorkItemInput {
-                                    work_item_id: id_sel.clone(),
-                                    input_idx: inp_idx,
-                                });
-                            })
-                            .child(
-                                text(format!("[{}] {name}", inp.role().label()))
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        el().key(format!("char-hero-rm-{inp_idx}"))
-                            .role("button")
-                            .label("Remove hero reference")
-                            .focusable(true)
-                            .cursor(Cursor::Pointer)
-                            .size(18.0, 18.0)
-                            .radius(4.0)
-                            .center()
-                            .hover_fill(sem.danger.alpha(0.25))
-                            .on_press(move |s: &mut State| {
-                                s.mutate_work_item_autosave(&id_rm, |wi| {
-                                    wi.remove_input(inp_idx);
-                                });
-                                s.spawn_prune_provenance_and_rescan();
-                            })
-                            .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
-                    ),
+            }
+            WorkInput::OutputRef { output_id, .. } => handle
+                .project
+                .output_record_by_id(output_id)
+                .map(|r| handle.project.output_display_name(r))
+                .unwrap_or_else(|| "missing output".to_owned()),
+            WorkInput::WorkItemOutput { work_item_id, .. } => handle
+                .project
+                .work_items
+                .iter()
+                .find(|w| w.id == *work_item_id)
+                .map(|w| format!("Upstream: {}", w.name))
+                .unwrap_or_else(|| format!("Upstream: {work_item_id}")),
+        };
+        let preview_path = resolve_work_input_preview_path(handle, inp);
+        let id_rm = id_base.to_owned();
+        let is_lora_inp = inp.role() == InputRole::Lora;
+        let preview_btn = el()
+            .key(format!("char-hero-preview-{inp_idx}"))
+            .role("button")
+            .label(format!("Preview {} {}", inp.role().label(), name))
+            .focusable(preview_path.is_some())
+            .cursor(if preview_path.is_some() {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .grow(1.0)
+            .min_w(0.0)
+            .child(
+                text(format!("[{}] {name}", inp.role().label()))
+                    .shrink()
+                    .min_w(0.0)
+                    .font(type_::MONO_CAPTION)
+                    .color(if is_lora_inp { accent } else { t.text })
+                    .truncate(),
             );
-        }
+        let preview_btn = if let Some(rel) = preview_path {
+            preview_btn.on_press(move |s: &mut State| {
+                s.spawn_load_preview(rel.clone());
+            })
+        } else {
+            preview_btn
+        };
+        hero_card = hero_card.child(
+            row()
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .radius(radius::SM)
+                .fill(t.bg.alpha(0.55))
+                .border(1.0, t.card_border)
+                .items_center()
+                .justify_between()
+                .gap(6.0)
+                .child(tip(
+                    preview_btn,
+                    tips,
+                    "Click to inspect this reference in the Preview pane without leaving Character Studio",
+                ))
+                .child(
+                    el().key(format!("char-hero-rm-{inp_idx}"))
+                        .role("button")
+                        .label("Remove hero reference")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(18.0, 18.0)
+                        .radius(4.0)
+                        .center()
+                        .hover_fill(sem.danger.alpha(0.25))
+                        .on_press(move |s: &mut State| {
+                            s.mutate_work_item_autosave(&id_rm, |wi| {
+                                wi.remove_input(inp_idx);
+                            });
+                            s.spawn_prune_provenance_and_rescan();
+                        })
+                        .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                ),
+        );
     }
     hero_card
 }
@@ -647,8 +789,10 @@ fn render_quick_workflow_card(
     cfg: &CharacterDatasetConfig,
     id_base: &str,
     cov: &DatasetCoverageSummary,
-    can_run: bool,
+    can_run_stage1: bool,
+    can_run_stage2: bool,
     can_score: bool,
+    score_tip: &'static str,
     is_scoring: bool,
     total_for_lora: usize,
     tips: bool,
@@ -669,6 +813,25 @@ fn render_quick_workflow_card(
             .map(|y| format_yaw_label(y))
             .collect::<Vec<_>>()
             .join(", ")
+    };
+
+    let s1_tip = if !can_run_stage1 {
+        if !cfg.use_turnaround_grid_stage1 && cov.stage1_enabled == 0 {
+            "Enable at least one Stage 1 anchor shot below (or turn on 2x2 Sheet Auto-Split)."
+        } else {
+            "Select a reference-capable model and attach a Hero image first."
+        }
+    } else {
+        "Stage 1: Generate 4 canonical studio anchor views from your Hero image"
+    };
+    let s2_tip = if !can_run_stage2 {
+        if cov.stage2_enabled == 0 {
+            "Enable at least one Stage 2 shot below before running the dataset."
+        } else {
+            "Select a reference-capable model and attach a Hero image first."
+        }
+    } else {
+        "Stage 2: Generate diverse dataset shots using Hero + promoted Stage 1 anchors"
     };
 
     let mut card = col()
@@ -728,7 +891,7 @@ fn render_quick_workflow_card(
                         } else {
                             "1. Run Anchors"
                         },
-                        can_run,
+                        can_run_stage1,
                         t,
                         accent,
                         move |s| {
@@ -740,13 +903,13 @@ fn render_quick_workflow_card(
                         },
                     ),
                     tips,
-                    "Stage 1: Generate 4 canonical studio anchor views from your Hero image",
+                    s1_tip,
                 ))
                 .child(tip(
                     char_primary_btn(
                         "char-quick-stage2",
                         "2. Run Dataset",
-                        can_run,
+                        can_run_stage2,
                         t,
                         accent,
                         move |s| {
@@ -758,7 +921,7 @@ fn render_quick_workflow_card(
                         },
                     ),
                     tips,
-                    "Stage 2: Generate diverse dataset shots using Hero + promoted Stage 1 anchors",
+                    s2_tip,
                 ))
                 .child(tip(
                     char_secondary_btn(
@@ -769,7 +932,7 @@ fn render_quick_workflow_card(
                         move |s| s.spawn_score_character_dataset(id_q_score.clone()),
                     ),
                     tips,
-                    "Score identity consistency & head yaw across all generated shots using the selected Scoring Engine (SFace, ArcFace ONNX, or Vision LLM)",
+                    score_tip,
                 ))
                 .child(tip(
                     char_secondary_btn(
@@ -1021,14 +1184,14 @@ fn render_identity_profile_section(
         .child(simple_slider_row(
             "char-min-id-score",
             "Min Identity Score",
-            "Minimum similarity score required for automatic LoRA inclusion (side profiles automatically relax by -0.10)",
+            "Minimum similarity score required for automatic LoRA inclusion on unlocked shots (side profiles automatically relax by -0.10; manual picks are preserved)",
             cfg.min_identity_score,
-            0.20,
-            0.80,
+            0.15,
+            0.90,
             0.02,
             false,
             false,
-            false,
+            !(0.15..=0.90).contains(&cfg.min_identity_score),
             "0.42".to_owned(),
             tips,
             t,
@@ -1046,7 +1209,7 @@ fn render_identity_profile_section(
             "char-auto-score",
             "char-auto-score-knob",
             "Auto-Score After Run",
-            "Automatically run identity & yaw verification (using the selected Scoring Engine) when a batch of character shots completes",
+            "Automatically run identity & yaw verification (using the selected Scoring Engine) when a batch of character shots completes (never overwrites manual picks)",
             cfg.auto_score_after_run,
             tips,
             t,
@@ -1075,36 +1238,45 @@ fn render_identity_profile_section(
             |s| &mut s.simple_tuning.char_theme_hint,
         ));
 
-    if local_llm_ready {
-        let id_tailor = id_base.to_owned();
-        form = form.child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .justify_between()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text("Rewrite Stage 2 environments & outfits to match Scene Theme while keeping camera angles balanced.")
-                        .shrink()
-                        .min_w(0.0)
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .wrap(),
-                )
-                .child(tip(
-                    char_secondary_btn(
-                        "char-tailor-shots",
-                        "Tailor Shots (LLM)",
-                        !gpu_busy,
-                        t,
-                        move |s| s.spawn_tailor_character_shots(id_tailor.clone()),
-                    ),
-                    tips,
-                    "Use your Local LLM to adapt all enabled Stage 2 prompts, outfits, and anti-bleed captions to the Scene Theme above",
-                )),
-        );
-    }
+    let id_tailor = id_base.to_owned();
+    let has_theme = !s.simple_tuning.char_theme_hint.text.trim().is_empty();
+    let can_tailor = local_llm_ready && has_theme && !gpu_busy;
+    let tailor_tip = if !local_llm_ready {
+        "Enable Local LLM in System Config to tailor Stage 2 shots to a theme."
+    } else if !has_theme {
+        "Enter a Scene Theme above before clicking Tailor Shots."
+    } else if gpu_busy {
+        "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
+    } else {
+        "Use your Local LLM to adapt all enabled Stage 2 prompts, outfits, and anti-bleed captions to the Scene Theme above"
+    };
+    form = form.child(
+        row()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text("Rewrite Stage 2 environments & outfits to match Scene Theme while keeping camera angles balanced.")
+                    .shrink()
+                    .min_w(0.0)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            )
+            .child(tip(
+                char_secondary_btn(
+                    "char-tailor-shots",
+                    "Tailor Shots (LLM)",
+                    can_tailor,
+                    t,
+                    move |s| s.spawn_tailor_character_shots(id_tailor.clone()),
+                ),
+                tips,
+                tailor_tip,
+            )),
+    );
 
     form
 }
@@ -1117,7 +1289,12 @@ fn render_stage1_section(
     cfg: &CharacterDatasetConfig,
     id_base: &str,
     cov: &DatasetCoverageSummary,
+    ref_support: ReferenceSupport,
+    hero_ref_count: usize,
+    max_stage2_anchors: usize,
     can_run: bool,
+    can_run_stage1: bool,
+    shot_statuses: &BTreeMap<String, ShotLiveStatus>,
     tips: bool,
     t: Theme,
     accent: Color,
@@ -1125,6 +1302,35 @@ fn render_stage1_section(
 ) -> El {
     let id_run_s1 = id_base.to_owned();
     let id_grid = id_base.to_owned();
+    let grid_status = shot_statuses.get("__turnaround_grid__").copied();
+    let s1_btn_tip = if !can_run_stage1 {
+        if !cfg.use_turnaround_grid_stage1 && cov.stage1_enabled == 0 {
+            "Enable at least one Stage 1 anchor shot below (or turn on 2x2 Sheet Auto-Split)."
+        } else {
+            "Select a reference-capable model and attach a Hero image first."
+        }
+    } else {
+        "Generate clean neutral studio angles from your Hero image, then promote your best 1–3 views as multi-reference anchors for Stage 2"
+    };
+
+    let mut header_left = row().shrink().min_w(0.0).items_center().gap(6.0).child(
+        text(format!(
+            "STAGE 1 · CANONICAL ANCHORS ({}/{} generated)",
+            cov.stage1_generated, cov.stage1_enabled
+        ))
+        .shrink()
+        .min_w(0.0)
+        .font(type_::SECTION)
+        .color(t.text_secondary)
+        .truncate(),
+    );
+    if let Some(st) = grid_status {
+        let (lbl, col_fg, col_bg) = match st {
+            ShotLiveStatus::Running => ("2x2 Running", accent, accent.alpha(0.18)),
+            ShotLiveStatus::Queued => ("2x2 Queued", t.text_secondary, t.control_track),
+        };
+        header_left = header_left.child(status_badge(lbl, col_fg, col_bg));
+    }
 
     form = form
         .child(hairline(t.separator))
@@ -1135,17 +1341,7 @@ fn render_stage1_section(
                 .justify_between()
                 .items_center()
                 .gap(8.0)
-                .child(
-                    text(format!(
-                        "STAGE 1 · CANONICAL ANCHORS ({}/{} generated)",
-                        cov.stage1_generated, cov.stage1_enabled
-                    ))
-                    .shrink()
-                    .min_w(0.0)
-                    .font(type_::SECTION)
-                    .color(t.text_secondary)
-                    .truncate(),
-                )
+                .child(header_left)
                 .child(tip(
                     char_primary_btn(
                         "char-run-stage1",
@@ -1154,7 +1350,7 @@ fn render_stage1_section(
                         } else {
                             "Run Stage 1 (Anchors)"
                         },
-                        can_run,
+                        can_run_stage1,
                         t,
                         accent,
                         move |s| {
@@ -1166,7 +1362,7 @@ fn render_stage1_section(
                         },
                     ),
                     tips,
-                    "Generate clean neutral studio angles from your Hero image, then promote your best 1–3 views as multi-reference anchors for Stage 2",
+                    s1_btn_tip,
                 )),
         )
         .child(simple_toggle_row(
@@ -1185,6 +1381,29 @@ fn render_stage1_section(
             },
         ));
 
+    if cfg.use_turnaround_grid_stage1 {
+        form = form.child(
+            text("2x2 Auto-Split renders all 4 canonical views in one 1536×1536 sheet and splits them into the slots below (individual Stage 1 enable checkboxes are bypassed).")
+                .max_w_full()
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    }
+    if ref_support == ReferenceSupport::MultiRef && cov.promoted_anchors > max_stage2_anchors {
+        form = form.child(
+            text(format!(
+                "! {0} anchors promoted — Stage 2 MultiRef uses the first {max_stage2_anchors} alongside {1} Hero reference(s) (4 total max).",
+                cov.promoted_anchors,
+                hero_ref_count.min(2)
+            ))
+            .max_w_full()
+            .font(type_::MONO_CAPTION)
+            .color(sem.warn)
+            .wrap(),
+        );
+    }
+
     let mut stage1_col = col().w_full().gap(4.0);
     for shot in cfg
         .shots
@@ -1192,7 +1411,20 @@ fn render_stage1_section(
         .filter(|sh| sh.stage == CharacterStage::Stage1Anchor)
     {
         stage1_col = stage1_col.child(render_shot_row(
-            s, item, shot, cfg, id_base, true, can_run, tips, t, accent, sem,
+            s,
+            item,
+            shot,
+            cfg,
+            id_base,
+            true,
+            ref_support,
+            hero_ref_count,
+            can_run,
+            shot_statuses.get(&shot.id).copied(),
+            tips,
+            t,
+            accent,
+            sem,
         ));
     }
     form.child(stage1_col)
@@ -1206,11 +1438,16 @@ fn render_stage2_section(
     cfg: &CharacterDatasetConfig,
     id_base: &str,
     cov: &DatasetCoverageSummary,
+    ref_support: ReferenceSupport,
+    hero_ref_count: usize,
     can_run: bool,
+    can_run_stage2: bool,
     can_score: bool,
+    score_tip: &'static str,
     is_scoring: bool,
     small_face_count: usize,
     gpu_busy: bool,
+    shot_statuses: &BTreeMap<String, ShotLiveStatus>,
     tips: bool,
     t: Theme,
     accent: Color,
@@ -1220,6 +1457,22 @@ fn render_stage2_section(
     let id_score_all = id_base.to_owned();
     let id_polish = id_base.to_owned();
     let id_add_shot = id_base.to_owned();
+    let polish_tip = if gpu_busy {
+        "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
+    } else if small_face_count == 0 {
+        "Score shots first to detect faces smaller than 140 px, or no selected shots currently need small-face restoration."
+    } else {
+        "Run YuNet + CodeFormer/GFPGAN detail restoration on selected full-body/wide shots whose detected face is smaller than 140 px"
+    };
+    let s2_btn_tip = if !can_run_stage2 {
+        if cov.stage2_enabled == 0 {
+            "Enable at least one Stage 2 shot below before running the dataset."
+        } else {
+            "Select a reference-capable model and attach a Hero image first."
+        }
+    } else {
+        "Queue all enabled Stage 2 shots anchored on Hero + promoted Stage 1 anchors"
+    };
 
     form = form.child(hairline(t.separator)).child(
         row()
@@ -1260,7 +1513,7 @@ fn render_stage2_section(
                             },
                         ),
                         tips,
-                        "Run identity & yaw diversity scoring on all generated shots using the selected Scoring Engine (auto-selects Best-of-K)",
+                        score_tip,
                     ))
                     .child(tip(
                         char_secondary_btn(
@@ -1275,33 +1528,27 @@ fn render_stage2_section(
                             move |s| s.spawn_polish_character_faces(id_polish.clone()),
                         ),
                         tips,
-                        "Run YuNet + CodeFormer/GFPGAN detail restoration on selected full-body/wide shots whose face is smaller than 140 px",
+                        polish_tip,
                     ))
                     .child(tip(
-                        char_secondary_btn(
-                            "char-add-custom-shot",
-                            "+ Shot",
-                            true,
-                            t,
-                            move |s| {
-                                mutate_char_cfg(s, &id_add_shot, |c| {
-                                    let next_n = (1usize..)
-                                        .find(|n| {
-                                            let cand_id = format!("s2-custom-{n}");
-                                            !c.shots.iter().any(|sh| sh.id == cand_id)
-                                        })
-                                        .unwrap_or(c.shots.len() + 1);
-                                    let spec = CharacterShotSpec {
-                                        id: format!("s2-custom-{next_n}"),
-                                        label: format!("Custom Shot {next_n}"),
-                                        seed: 300 + next_n as u64,
-                                        ..CharacterShotSpec::default()
-                                    };
-                                    c.pack_size = CharacterPackSize::Custom;
-                                    c.shots.push(spec);
-                                });
-                            },
-                        ),
+                        char_secondary_btn("char-add-custom-shot", "+ Shot", true, t, move |s| {
+                            mutate_char_cfg(s, &id_add_shot, |c| {
+                                let next_n = (1usize..)
+                                    .find(|n| {
+                                        let cand_id = format!("s2-custom-{n}");
+                                        !c.shots.iter().any(|sh| sh.id == cand_id)
+                                    })
+                                    .unwrap_or(c.shots.len() + 1);
+                                let spec = CharacterShotSpec {
+                                    id: format!("s2-custom-{next_n}"),
+                                    label: format!("Custom Shot {next_n}"),
+                                    seed: 300 + next_n as u64,
+                                    ..CharacterShotSpec::default()
+                                };
+                                c.pack_size = CharacterPackSize::Custom;
+                                c.shots.push(spec);
+                            });
+                        }),
                         tips,
                         "Append a custom Stage 2 shot slot (editable in Advanced JSON)",
                     ))
@@ -1309,7 +1556,7 @@ fn render_stage2_section(
                         char_primary_btn(
                             "char-run-stage2",
                             "Run Stage 2 (Dataset)",
-                            can_run,
+                            can_run_stage2,
                             t,
                             accent,
                             move |s| {
@@ -1321,7 +1568,7 @@ fn render_stage2_section(
                             },
                         ),
                         tips,
-                        "Queue all enabled Stage 2 shots anchored on Hero + promoted Stage 1 anchors",
+                        s2_btn_tip,
                     )),
             ),
     );
@@ -1333,7 +1580,20 @@ fn render_stage2_section(
         .filter(|sh| sh.stage == CharacterStage::Stage2Dataset)
     {
         stage2_col = stage2_col.child(render_shot_row(
-            s, item, shot, cfg, id_base, false, can_run, tips, t, accent, sem,
+            s,
+            item,
+            shot,
+            cfg,
+            id_base,
+            false,
+            ref_support,
+            hero_ref_count,
+            can_run,
+            shot_statuses.get(&shot.id).copied(),
+            tips,
+            t,
+            accent,
+            sem,
         ));
     }
     form.child(stage2_col)
@@ -1345,6 +1605,7 @@ fn render_lora_handoff_card(
     cfg: &CharacterDatasetConfig,
     id_base: &str,
     cov: &DatasetCoverageSummary,
+    hero_ref_count: usize,
     total_for_lora: usize,
     eff_phrase: &str,
     tips: bool,
@@ -1387,6 +1648,12 @@ fn render_lora_handoff_card(
         ));
     }
 
+    let hero_prefix = match hero_ref_count {
+        0 => "0 Hero refs".to_owned(),
+        1 => "Hero".to_owned(),
+        n => format!("{n} Hero refs"),
+    };
+
     col()
         .key("char-lora-handoff-card")
         .w_full()
@@ -1402,7 +1669,7 @@ fn render_lora_handoff_card(
         )
         .child(
             text(format!(
-                "Exports Hero + {} curated shot(s) with anti-bleed captions bound to \"{}\" into a Character-preset +LoRA work item ready for FLUX.2-klein, FLUX.1, Z-Image, Qwen-Image, or SDXL training.",
+                "Exports {hero_prefix} + {} curated shot(s) with anti-bleed captions bound to \"{}\" into a Character-preset +LoRA work item ready for FLUX.2-klein, FLUX.1, Z-Image, Qwen-Image, or SDXL training.",
                 cov.selected_count,
                 if eff_phrase.is_empty() {
                     "ohwx person"
@@ -1426,7 +1693,10 @@ fn render_shot_row(
     cfg: &CharacterDatasetConfig,
     item_id: &str,
     is_stage1: bool,
+    ref_support: ReferenceSupport,
+    hero_ref_count: usize,
     can_run: bool,
+    live_status: Option<ShotLiveStatus>,
     tips: bool,
     t: Theme,
     accent: Color,
@@ -1435,16 +1705,34 @@ fn render_shot_row(
     let is_expanded = s.expanded_character_shot_id.as_deref() == Some(shot.id.as_str());
     let sid_expand = shot.id.clone();
     let cands = cfg.candidates.get(&shot.id);
-    let active_cand =
-        cands.and_then(|list| list.iter().find(|c| c.selected).or_else(|| list.last()));
+    let inspected_oid = s
+        .inspected_character_candidates
+        .get(&(item_id.to_owned(), shot.id.clone()))
+        .map(String::as_str);
+    let active_cand = cands.and_then(|list| {
+        inspected_oid
+            .and_then(|oid| list.iter().find(|c| c.output_id == oid))
+            .or_else(|| list.iter().find(|c| c.selected))
+            .or_else(|| list.iter().find(|c| c.promoted_anchor))
+            .or_else(|| list.last())
+    });
     let thresh = cfg.effective_threshold_for_shot(shot);
 
     let id_toggle = item_id.to_owned();
     let sid_toggle = shot.id.clone();
     let id_reroll = item_id.to_owned();
     let sid_reroll = shot.id.clone();
+    let is_custom_shot = shot.id.starts_with("s2-custom-");
 
     let mut right_controls = row().flex_wrap().max_w_full().items_center().gap(4.0);
+
+    if let Some(st) = live_status {
+        let (lbl, col_fg, col_bg) = match st {
+            ShotLiveStatus::Running => ("Running", accent, accent.alpha(0.18)),
+            ShotLiveStatus::Queued => ("Queued", t.text_secondary, t.control_track),
+        };
+        right_controls = right_controls.child(status_badge(lbl, col_fg, col_bg));
+    }
 
     if let Some(cand) = active_cand {
         if let Some(sc) = cand.effective_score() {
@@ -1480,7 +1768,7 @@ fn render_shot_row(
             right_controls = right_controls.child(tip(
                 status_badge("Dup", sem.warn, sem.warn.alpha(0.20)),
                 tips,
-                "Near-duplicate perceptual hash detected — consider re-rolling with a new seed",
+                "Near-duplicate of another shot detected — consider re-rolling with a new seed",
             ));
         }
 
@@ -1505,6 +1793,8 @@ fn render_shot_row(
                         t.hover
                     })
                     .on_press(move |s: &mut State| {
+                        s.inspected_character_candidates
+                            .insert((id_anc.clone(), sid_anc.clone()), oid_anc.clone());
                         mutate_char_cfg(s, &id_anc, |c| {
                             c.toggle_anchor_promotion(&sid_anc, &oid_anc);
                         });
@@ -1515,7 +1805,7 @@ fn render_shot_row(
                             .color(if promoted { t.knob } else { t.text }),
                     ),
                 tips,
-                "Promote this Stage 1 view as an active multi-reference anchor for all Stage 2 shots",
+                "Promote this Stage 1 candidate as the active multi-reference anchor for this angle in Stage 2 (replaces any prior anchor on this shot)",
             ));
         }
 
@@ -1539,6 +1829,8 @@ fn render_shot_row(
                 })
                 .hover_fill(accent.alpha(0.32))
                 .on_press(move |s: &mut State| {
+                    s.inspected_character_candidates
+                        .insert((id_keep.clone(), sid_keep.clone()), oid_keep.clone());
                     mutate_char_cfg(s, &id_keep, |c| {
                         c.set_candidate_selected(&sid_keep, &oid_keep, !is_kept);
                     });
@@ -1549,10 +1841,13 @@ fn render_shot_row(
                         .color(if is_kept { accent } else { t.text_secondary }),
                 ),
             tips,
-            "Include or exclude this generated shot when exporting to the +LoRA trainer",
+            "Include or exclude this generated candidate when exporting to the +LoRA trainer",
         ));
 
         let rel_prev = cand.rel_path.clone();
+        let id_prev = item_id.to_owned();
+        let sid_prev = shot.id.clone();
+        let oid_prev = cand.output_id.clone();
         right_controls = right_controls.child(tip(
             el().key(format!("char-preview-{}", shot.id))
                 .role("button")
@@ -1565,11 +1860,54 @@ fn render_shot_row(
                 .fill(t.control_track)
                 .hover_fill(t.hover)
                 .on_press(move |s: &mut State| {
+                    s.inspected_character_candidates
+                        .insert((id_prev.clone(), sid_prev.clone()), oid_prev.clone());
                     s.spawn_load_preview(rel_prev.clone());
                 })
                 .child(text("View").font(type_::MONO_CAPTION).color(t.text)),
             tips,
-            "Preview this generated shot in the right Preview pane",
+            "Preview this generated candidate in the right Preview pane",
+        ));
+
+        let id_rm_cand = item_id.to_owned();
+        let sid_rm_cand = shot.id.clone();
+        let oid_rm_cand = cand.output_id.clone();
+        right_controls = right_controls.child(tip(
+            el().key(format!("char-cand-rm-{}", shot.id))
+                .role("button")
+                .label(format!("Remove active candidate from {}", shot.label))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .center()
+                .fill(t.control_track)
+                .hover_fill(sem.danger.alpha(0.28))
+                .on_press(move |s: &mut State| {
+                    let next_oid = s
+                        .active_project
+                        .as_ref()
+                        .and_then(|h| h.project.work_items.iter().find(|w| w.id == id_rm_cand))
+                        .and_then(|w| w.tuning.character_dataset.candidates.get(&sid_rm_cand))
+                        .and_then(|list| {
+                            let pos = list.iter().position(|c| c.output_id == oid_rm_cand)?;
+                            list.get(pos + 1)
+                                .or_else(|| pos.checked_sub(1).and_then(|i| list.get(i)))
+                                .map(|c| c.output_id.clone())
+                        });
+                    mutate_char_cfg(s, &id_rm_cand, |c| {
+                        c.remove_candidate(&sid_rm_cand, &oid_rm_cand);
+                    });
+                    let key = (id_rm_cand.clone(), sid_rm_cand.clone());
+                    if let Some(next) = next_oid {
+                        s.inspected_character_candidates.insert(key, next);
+                    } else {
+                        s.inspected_character_candidates.remove(&key);
+                    }
+                })
+                .child(text("×").font(type_::MONO_CAPTION).color(t.text_secondary)),
+            tips,
+            "Remove this candidate from the shot's candidate list (keeps the image file in Outputs)",
         ));
     }
 
@@ -1612,6 +1950,36 @@ fn render_shot_row(
         "Generate a fresh random-seed candidate for just this shot",
     ));
 
+    if is_custom_shot {
+        let id_del_shot = item_id.to_owned();
+        let sid_del_shot = shot.id.clone();
+        right_controls = right_controls.child(tip(
+            el().key(format!("char-shot-del-{}", shot.id))
+                .role("button")
+                .label(format!("Delete custom shot {}", shot.label))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .center()
+                .hover_fill(sem.danger.alpha(0.28))
+                .on_press(move |s: &mut State| {
+                    s.inspected_character_candidates
+                        .remove(&(id_del_shot.clone(), sid_del_shot.clone()));
+                    if s.expanded_character_shot_id.as_deref() == Some(sid_del_shot.as_str()) {
+                        s.expanded_character_shot_id = None;
+                    }
+                    mutate_char_cfg(s, &id_del_shot, |c| {
+                        c.remove_custom_shot(&sid_del_shot);
+                    });
+                })
+                .child(text("x").font(type_::MONO_CAPTION).color(t.text_secondary)),
+            tips,
+            "Delete this custom Stage 2 shot slot",
+        ));
+    }
+
+    let grid_bypasses_en = is_stage1 && cfg.use_turnaround_grid_stage1;
     let mut card = col()
         .key(format!("char-shot-row-{}", shot.id))
         .w_full()
@@ -1619,7 +1987,11 @@ fn render_shot_row(
         .py(5.0)
         .gap(4.0)
         .radius(radius::SM)
-        .fill(t.bg.alpha(if shot.enabled { 0.58 } else { 0.28 }))
+        .fill(t.bg.alpha(if shot.enabled || grid_bypasses_en {
+            0.58
+        } else {
+            0.28
+        }))
         .border(1.0, t.card_border)
         .child(
             row()
@@ -1644,10 +2016,16 @@ fn render_shot_row(
                                 .size(16.0, 16.0)
                                 .radius(3.0)
                                 .center()
+                                .opacity(if grid_bypasses_en { 0.45 } else { 1.0 })
                                 .fill(if shot.enabled {
                                     accent
                                 } else {
                                     t.control_track
+                                })
+                                .hover_fill(if shot.enabled {
+                                    accent.mix(Color::WHITE, 0.14)
+                                } else {
+                                    t.hover
                                 })
                                 .on_press(move |s: &mut State| {
                                     mutate_char_cfg(s, &id_toggle, |c| {
@@ -1695,7 +2073,7 @@ fn render_shot_row(
                                     .shrink()
                                     .min_w(0.0)
                                     .font(type_::LABEL)
-                                    .color(if shot.enabled {
+                                    .color(if shot.enabled || grid_bypasses_en {
                                         t.text
                                     } else {
                                         t.text_secondary
@@ -1712,6 +2090,7 @@ fn render_shot_row(
     if let Some(list) = cands
         && list.len() > 1
     {
+        let active_oid = active_cand.map(|c| c.output_id.as_str());
         let mut pills = row().w_full().flex_wrap().items_center().gap(4.0).child(
             text("Candidates:")
                 .font(type_::MONO_CAPTION)
@@ -1722,45 +2101,90 @@ fn render_shot_row(
             let sid_pick = shot.id.clone();
             let oid_pick = cand.output_id.clone();
             let rel_pick = cand.rel_path.clone();
+            let is_active = active_oid == Some(cand.output_id.as_str());
+            let star = if cand.promoted_anchor { " ★" } else { "" };
             let lbl = match cand.effective_score() {
-                Some(sc) => format!("#{} ({sc:.2})", c_idx + 1),
-                None => format!("#{}", c_idx + 1),
+                Some(sc) => format!("#{}{star} ({sc:.2})", c_idx + 1),
+                None => format!("#{}{star}", c_idx + 1),
             };
-            pills = pills.child(
-                el().key(format!("char-cand-{}-{c_idx}", shot.id))
-                    .role("button")
-                    .label(format!("Select candidate {} for {}", c_idx + 1, shot.label))
-                    .focusable(true)
-                    .cursor(Cursor::Pointer)
-                    .px(6.0)
-                    .py(1.0)
-                    .radius(3.0)
-                    .fill(if cand.selected {
-                        accent
-                    } else {
-                        t.control_track
-                    })
-                    .on_press(move |s: &mut State| {
-                        mutate_char_cfg(s, &id_pick, |c| {
-                            c.set_candidate_selected(&sid_pick, &oid_pick, true);
-                        });
-                        s.spawn_load_preview(rel_pick.clone());
-                    })
-                    .child(text(lbl).font(type_::MONO_CAPTION).color(if cand.selected {
-                        t.knob
-                    } else {
-                        t.text
-                    })),
-            );
+            let pill_fill = if cand.selected {
+                accent
+            } else if is_active {
+                accent.alpha(0.18)
+            } else if cand.promoted_anchor {
+                sem.ok.alpha(0.18)
+            } else {
+                t.control_track
+            };
+            let pill_hover = if cand.selected {
+                accent.mix(Color::WHITE, 0.12)
+            } else {
+                t.hover
+            };
+            let mut pill = el()
+                .key(format!("char-cand-{}-{c_idx}", shot.id))
+                .role("button")
+                .label(format!("Select candidate {} for {}", c_idx + 1, shot.label))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .py(1.0)
+                .radius(3.0)
+                .fill(pill_fill)
+                .hover_fill(pill_hover)
+                .on_press(move |s: &mut State| {
+                    s.inspected_character_candidates
+                        .insert((id_pick.clone(), sid_pick.clone()), oid_pick.clone());
+                    mutate_char_cfg(s, &id_pick, |c| {
+                        c.set_candidate_selected(&sid_pick, &oid_pick, true);
+                    });
+                    s.spawn_load_preview(rel_pick.clone());
+                })
+                .child(text(lbl).font(type_::MONO_CAPTION).color(if cand.selected {
+                    t.knob
+                } else if cand.promoted_anchor {
+                    sem.ok
+                } else {
+                    t.text
+                }));
+            if is_active && !cand.selected {
+                pill = pill.border(1.0, accent);
+            } else if cand.promoted_anchor && !cand.selected {
+                pill = pill.border(1.0, sem.ok.alpha(0.7));
+            }
+            let pill_tip = if cand.promoted_anchor {
+                format!(
+                    "Candidate #{} (seed {}) — promoted Stage 1 anchor. Click to select & preview.",
+                    c_idx + 1,
+                    cand.seed
+                )
+            } else {
+                format!(
+                    "Candidate #{} (seed {}) — click to select for LoRA & preview (locks against auto-score reset).",
+                    c_idx + 1,
+                    cand.seed
+                )
+            };
+            pills = pills.child(tip(pill, tips, pill_tip));
         }
         card = card.child(pills);
     }
 
     if is_expanded {
         let anchor_cnt = if is_stage1 {
-            1
+            hero_ref_count.clamp(1, 2)
         } else {
-            1 + cfg.promoted_anchor_outputs().len().min(3)
+            match ref_support {
+                ReferenceSupport::MultiRef => {
+                    let h = hero_ref_count.min(2);
+                    let a = cfg
+                        .promoted_anchor_outputs()
+                        .len()
+                        .min(4usize.saturating_sub(h));
+                    (h + a).max(1)
+                }
+                ReferenceSupport::SingleRef | ReferenceSupport::Img2ImgOnly => 1,
+            }
         };
         let composed = cfg.compose_shot_prompt(item.adapter, &item.model_id, shot, anchor_cnt);
         let caption = cfg.build_anti_bleed_caption(shot);

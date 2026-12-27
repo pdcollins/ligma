@@ -338,6 +338,9 @@ pub struct CharacterCandidateMetrics {
     pub selected: bool,
     /// Whether this Stage 1 candidate is promoted as a multi-reference anchor for Stage 2.
     pub promoted_anchor: bool,
+    /// Whether this candidate has already passed small-face detail restoration.
+    #[serde(default)]
+    pub polished: bool,
 }
 
 impl CharacterCandidateMetrics {
@@ -405,7 +408,8 @@ pub struct CharacterDatasetConfig {
     pub scoring_engine: CharacterScoringEngine,
     /// Optional genre/setting theme for 1-click Local LLM Stage 2 shot tailoring (e.g. "1920s noir detective").
     pub theme_hint: String,
-    /// Optional small-face (<140 px) CodeFormer/GFPGAN polish on wide & full-body shots.
+    /// Legacy unused toggle kept for backwards-compatible deserialization of older manifests.
+    #[serde(default, skip_serializing)]
     pub polish_small_faces: bool,
     /// Enable Diffusers IP-Adapter FaceID/Reference conditioning when using SDXL or non-Kontext FLUX.1 T2I.
     pub use_ip_adapter: bool,
@@ -419,6 +423,10 @@ pub struct CharacterDatasetConfig {
     pub shots: Vec<CharacterShotSpec>,
     /// Generated candidates indexed by `CharacterShotSpec::id`.
     pub candidates: BTreeMap<String, Vec<CharacterCandidateMetrics>>,
+    /// Shot IDs whose selection (`Kept`/`Skip`, candidate pick, or anchor promotion) was explicitly
+    /// curated by the user and must never be overwritten by automatic Best-of-K scoring.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub manually_curated_shots: BTreeSet<String>,
 }
 
 impl Default for CharacterDatasetConfig {
@@ -465,6 +473,7 @@ impl CharacterDatasetConfig {
             linked_lora_work_item_id: None,
             shots,
             candidates: BTreeMap::new(),
+            manually_curated_shots: BTreeSet::new(),
         }
     }
 
@@ -492,31 +501,61 @@ impl CharacterDatasetConfig {
         }
     }
 
-    /// Rebuilds the Stage 1 + Stage 2 preset shot list while preserving any existing candidates
-    /// whose shot IDs still exist in the rebuilt list.
+    /// Rebuilds the Stage 1 + Stage 2 preset shot list while preserving any existing shot
+    /// customizations (enabled toggle, prompts/captions, seeds), candidates, and curation locks
+    /// for shot IDs shared with the target preset.
     pub fn apply_pack_preset(&mut self, pack_size: CharacterPackSize) {
+        if self.pack_size == pack_size {
+            return;
+        }
         self.pack_size = pack_size;
         if pack_size == CharacterPackSize::Custom {
             return;
         }
-        let rebuilt = build_default_shots(self.domain, pack_size, self.keep_signature_outfit);
+        let existing_by_id: BTreeMap<String, CharacterShotSpec> = self
+            .shots
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
+        let mut rebuilt = build_default_shots(self.domain, pack_size, self.keep_signature_outfit);
+        for shot in &mut rebuilt {
+            if let Some(prev) = existing_by_id.get(&shot.id) {
+                *shot = prev.clone();
+            }
+        }
         let valid_ids: BTreeSet<String> = rebuilt.iter().map(|s| s.id.clone()).collect();
         self.shots = rebuilt;
         self.candidates.retain(|id, _| valid_ids.contains(id));
+        self.manually_curated_shots
+            .retain(|id| valid_ids.contains(id));
     }
 
-    /// Updates the domain preset and adjusts default `keep_signature_outfit` if unchanged.
+    /// Updates the domain preset and adjusts `keep_signature_outfit` only when switching between
+    /// stylized/anime and photographic/cinematic families.
     pub fn apply_domain_preset(&mut self, domain: CharacterDomainPreset) {
+        if self.domain == domain {
+            return;
+        }
+        let was_stylized = matches!(
+            self.domain,
+            CharacterDomainPreset::Stylized3d | CharacterDomainPreset::Anime
+        );
+        let was_photo = matches!(
+            self.domain,
+            CharacterDomainPreset::Photorealistic | CharacterDomainPreset::Cinematic
+        );
         self.domain = domain;
         if matches!(
             domain,
             CharacterDomainPreset::Stylized3d | CharacterDomainPreset::Anime
-        ) {
+        ) && !was_stylized
+        {
             self.keep_signature_outfit = true;
         } else if matches!(
             domain,
             CharacterDomainPreset::Photorealistic | CharacterDomainPreset::Cinematic
-        ) {
+        ) && !was_photo
+        {
             self.keep_signature_outfit = false;
         }
     }
@@ -725,7 +764,7 @@ impl CharacterDatasetConfig {
     }
 
     /// Records a newly generated candidate output for `shot_id` (marking it selected by default
-    /// if no candidate is currently selected for that shot).
+    /// only if no candidate is currently selected and the user hasn't manually skipped the shot).
     pub fn record_candidate(
         &mut self,
         shot_id: &str,
@@ -733,6 +772,7 @@ impl CharacterDatasetConfig {
         rel_path: String,
         seed: u64,
     ) {
+        let is_curated = self.manually_curated_shots.contains(shot_id);
         let list = self.candidates.entry(shot_id.to_owned()).or_default();
         if list.iter().any(|c| c.output_id == output_id) {
             return;
@@ -742,34 +782,131 @@ impl CharacterDatasetConfig {
             output_id,
             rel_path,
             seed,
-            selected: !has_selected,
+            selected: !has_selected && !is_curated,
             ..CharacterCandidateMetrics::default()
         });
     }
 
     /// Selects a specific candidate for `shot_id` (mutually exclusive within a shot so LoRA
-    /// datasets don't get unbalanced duplicate slots unless toggled manually).
+    /// datasets don't get unbalanced duplicate slots unless toggled manually) and locks the shot
+    /// against automatic Best-of-K overwrites.
     pub fn set_candidate_selected(&mut self, shot_id: &str, output_id: &str, selected: bool) {
         if let Some(list) = self.candidates.get_mut(shot_id) {
             if selected {
                 for cand in list.iter_mut() {
                     cand.selected = cand.output_id == output_id;
                 }
+                self.manually_curated_shots.insert(shot_id.to_owned());
             } else if let Some(cand) = list.iter_mut().find(|c| c.output_id == output_id) {
                 cand.selected = false;
+                self.manually_curated_shots.insert(shot_id.to_owned());
             }
         }
     }
 
-    /// Toggles Stage 1 anchor promotion for a candidate output.
+    /// Toggles Stage 1 anchor promotion for a candidate output, enforcing at most one promoted
+    /// anchor per shot and locking the shot against automatic Best-of-K overwrites.
     pub fn toggle_anchor_promotion(&mut self, shot_id: &str, output_id: &str) -> bool {
         if let Some(list) = self.candidates.get_mut(shot_id)
-            && let Some(cand) = list.iter_mut().find(|c| c.output_id == output_id)
+            && let Some(idx) = list.iter().position(|c| c.output_id == output_id)
         {
-            cand.promoted_anchor = !cand.promoted_anchor;
-            return cand.promoted_anchor;
+            let next = !list[idx].promoted_anchor;
+            if next {
+                for cand in list.iter_mut() {
+                    cand.promoted_anchor = false;
+                }
+            }
+            list[idx].promoted_anchor = next;
+            self.manually_curated_shots.insert(shot_id.to_owned());
+            return next;
         }
         false
+    }
+
+    /// Removes a single candidate from `shot_id`'s candidate list (without deleting the file from
+    /// Outputs). Returns `true` if a candidate was removed.
+    pub fn remove_candidate(&mut self, shot_id: &str, output_id: &str) -> bool {
+        let Some(list) = self.candidates.get_mut(shot_id) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|c| c.output_id != output_id);
+        if list.len() == before {
+            return false;
+        }
+        if list.is_empty() {
+            self.candidates.remove(shot_id);
+            self.manually_curated_shots.remove(shot_id);
+        } else {
+            self.manually_curated_shots.insert(shot_id.to_owned());
+        }
+        true
+    }
+
+    /// Removes a user-added custom Stage 2 shot (`s2-custom-*`) along with its candidates.
+    pub fn remove_custom_shot(&mut self, shot_id: &str) -> bool {
+        if !shot_id.starts_with("s2-custom-") {
+            return false;
+        }
+        let before = self.shots.len();
+        self.shots.retain(|s| s.id != shot_id);
+        if self.shots.len() == before {
+            return false;
+        }
+        self.candidates.remove(shot_id);
+        self.manually_curated_shots.remove(shot_id);
+        true
+    }
+
+    /// Prunes any candidates referencing deleted output records or file paths so deleted outputs
+    /// never linger as ghost candidates or broken promoted anchors.
+    pub fn prune_missing_outputs(
+        &mut self,
+        removed_ids: &[String],
+        removed_paths: &[String],
+    ) -> bool {
+        let mut changed = false;
+        let mut empty_shots = Vec::new();
+        for (shot_id, list) in &mut self.candidates {
+            let before = list.len();
+            list.retain(|c| {
+                !removed_ids.iter().any(|id| id == &c.output_id)
+                    && !removed_paths.iter().any(|p| p == &c.rel_path)
+            });
+            if list.len() != before {
+                changed = true;
+            }
+            if list.is_empty() {
+                empty_shots.push(shot_id.clone());
+            }
+        }
+        for sid in empty_shots {
+            self.candidates.remove(&sid);
+            self.manually_curated_shots.remove(&sid);
+        }
+        changed
+    }
+
+    /// Returns `(output_id, rel_path, face_px)` for selected, unpolished candidates with a
+    /// detected small face (`24 <= face_px < 140`) eligible for CodeFormer/GFPGAN restoration.
+    pub fn small_face_eligible_candidates(&self) -> Vec<(String, String, u32)> {
+        let mut out = Vec::new();
+        for shot in &self.shots {
+            if let Some(list) = self.candidates.get(&shot.id) {
+                for c in list {
+                    if c.selected
+                        && !c.polished
+                        && !c.rel_path.trim().is_empty()
+                        && c.face_detected
+                        && c.face_px >= 24
+                        && c.face_px < 140
+                    {
+                        out.push((c.output_id.clone(), c.rel_path.clone(), c.face_px));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Returns `(output_id, rel_path, yaw, category)` for all promoted Stage 1 anchors in shot order.
@@ -809,8 +946,9 @@ impl CharacterDatasetConfig {
         out
     }
 
-    /// Applies Best-of-K automatic selection across all shots using angle-aware thresholds
-    /// and duplicate filtering after scoring completes.
+    /// Applies Best-of-K automatic selection across unlocked shots using angle-aware thresholds
+    /// and duplicate filtering after scoring completes. Shots explicitly curated by the user or
+    /// carrying a promoted anchor are never overwritten.
     pub fn apply_best_of_k_selection(&mut self) {
         let thresholds: BTreeMap<String, f32> = self
             .shots
@@ -820,6 +958,11 @@ impl CharacterDatasetConfig {
 
         for (shot_id, list) in &mut self.candidates {
             if list.is_empty() {
+                continue;
+            }
+            if self.manually_curated_shots.contains(shot_id)
+                || list.iter().any(|c| c.promoted_anchor)
+            {
                 continue;
             }
             let thresh = thresholds
@@ -867,17 +1010,17 @@ impl CharacterDatasetConfig {
                 CharacterStage::Stage1Anchor => {
                     if shot.enabled {
                         sum.stage1_enabled += 1;
-                    }
-                    if has_gen {
-                        sum.stage1_generated += 1;
+                        if has_gen {
+                            sum.stage1_generated += 1;
+                        }
                     }
                 }
                 CharacterStage::Stage2Dataset => {
                     if shot.enabled {
                         sum.stage2_enabled += 1;
-                    }
-                    if has_gen {
-                        sum.stage2_generated += 1;
+                        if has_gen {
+                            sum.stage2_generated += 1;
+                        }
                     }
                 }
             }

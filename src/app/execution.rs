@@ -872,8 +872,8 @@ impl State {
         };
 
         let count_added = entries.len();
-        self.sync_simple_edits_from_selection();
-        self.sync_json_editor_from_selection();
+        self.sync_simple_edits_from_selection_preserving();
+        self.sync_json_editor_if_clean();
         self.mark_project_dirty();
         self.spawn_save_project_inner(true);
 
@@ -969,30 +969,37 @@ impl State {
                 }
             }
         }
-        let anchor_rels: Vec<String> = wi
+        let anchor_refs: Vec<(String, String)> = wi
             .tuning
             .character_dataset
             .promoted_anchor_outputs()
             .into_iter()
-            .map(|(_, rel, _, _)| rel)
-            .filter(|rel| !hero_rels.contains(rel))
+            .filter(|(_, rel, _, _)| !hero_rels.contains(rel))
+            .map(|(oid, rel, _, _)| (oid, rel))
             .collect();
-        if hero_rels.is_empty() && anchor_rels.is_empty() {
+        if hero_rels.is_empty() && anchor_refs.is_empty() {
             self.status_text =
                 "Attach a Hero character reference image before scoring consistency.".to_owned();
             return;
         }
-        let mut cand_pairs: Vec<(String, String)> = Vec::new();
+        let mut cand_inputs: Vec<crate::character_score::CharacterScoreCandidateInput> = Vec::new();
         for shot in &wi.tuning.character_dataset.shots {
+            let is_stage1 = shot.stage == project::CharacterStage::Stage1Anchor;
             if let Some(list) = wi.tuning.character_dataset.candidates.get(&shot.id) {
                 for c in list {
                     if !c.rel_path.trim().is_empty() {
-                        cand_pairs.push((c.output_id.clone(), c.rel_path.clone()));
+                        cand_inputs.push(crate::character_score::CharacterScoreCandidateInput {
+                            output_id: c.output_id.clone(),
+                            rel_path: c.rel_path.clone(),
+                            shot_id: shot.id.clone(),
+                            is_stage1,
+                            selected: c.selected,
+                        });
                     }
                 }
             }
         }
-        if cand_pairs.is_empty() {
+        if cand_inputs.is_empty() {
             self.status_text = "No generated character shots to score yet.".to_owned();
             return;
         }
@@ -1011,27 +1018,30 @@ impl State {
         if uses_gpu {
             self.on_demand_gpu_task = Some(format!(
                 "Scoring {} character shot(s) with Vision LLM...",
-                cand_pairs.len()
+                cand_inputs.len()
             ));
             self.on_demand_gpu_cancel = Some(cancel.clone());
         }
         self.status_text = format!(
             "Scoring consistency across {} character shot(s)...",
-            cand_pairs.len()
+            cand_inputs.len()
         );
 
         let _ = rune::task::spawn("character-score", move || {
             let python_bin = crate::worker::resolve_python_bin(&configured_python);
-            let mut all_heroes = hero_rels;
-            for rel in anchor_rels {
-                if !all_heroes.contains(&rel) && project_root.join(&rel).is_file() {
-                    all_heroes.push(rel);
-                }
-            }
-            let existing_cands: Vec<(String, String)> = cand_pairs
+            let existing_heroes: Vec<String> = hero_rels
+                .into_iter()
+                .filter(|rel| project_root.join(rel).is_file())
+                .collect();
+            let existing_anchors: Vec<(String, String)> = anchor_refs
                 .into_iter()
                 .filter(|(_, rel)| project_root.join(rel).is_file())
                 .collect();
+            let existing_cands: Vec<crate::character_score::CharacterScoreCandidateInput> =
+                cand_inputs
+                    .into_iter()
+                    .filter(|c| project_root.join(&c.rel_path).is_file())
+                    .collect();
             let result = if existing_cands.is_empty() {
                 Err("No generated character shot files were found on disk.".to_owned())
             } else {
@@ -1041,7 +1051,8 @@ impl State {
                 crate::character_score::run_character_score_blocking(
                     &python_bin,
                     &project_root,
-                    &all_heroes,
+                    &existing_heroes,
+                    &existing_anchors,
                     &existing_cands,
                     engine,
                     &vision_cfg,
@@ -1280,18 +1291,7 @@ impl State {
         else {
             return;
         };
-        let mut cands: Vec<(String, String, u32)> = Vec::new();
-        for list in wi.tuning.character_dataset.candidates.values() {
-            for c in list {
-                let eligible = c.selected
-                    && !c.rel_path.trim().is_empty()
-                    && ((c.face_detected && c.face_px >= 24 && c.face_px < 140)
-                        || (!c.face_detected && c.identity_score.is_none() && c.face_px == 0));
-                if eligible {
-                    cands.push((c.output_id.clone(), c.rel_path.clone(), c.face_px));
-                }
-            }
-        }
+        let cands = wi.tuning.character_dataset.small_face_eligible_candidates();
         if cands.is_empty() {
             self.status_text =
                 "No selected shots with small (<140 px) faces need polishing.".to_owned();
@@ -2677,7 +2677,7 @@ impl State {
             && let Some(wi) = h.project.work_items.iter_mut().find(|w| w.id == item_id)
         {
             f(wi);
-            self.sync_simple_edits_from_selection();
+            self.sync_simple_edits_from_selection_preserving();
             self.sync_json_editor_from_selection();
             self.mark_project_dirty();
             self.spawn_save_project();
