@@ -10,6 +10,7 @@ from ..common import (
     apply_offload,
     apply_vae_memory_opts,
     configure_torch_runtime,
+    emit_active_status,
     export_to_video_atomic,
     inputs_by_role,
     is_cuda_device,
@@ -85,6 +86,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     if not is_15:
         maybe_load_lora(pipe, tuning, system)
     if use_bnb_nf4 and not is_15 and is_cuda_device(device):
+        emit_active_status("Configuring 4-bit model CPU offload...")
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)
@@ -168,6 +170,8 @@ def run_item(
         call_kwargs["callback_on_step_end"] = step_cb
         if "callback_on_step_end_tensor_inputs" in sig_params:
             call_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
+    else:
+        on_progress(0, steps, f"HunyuanVideo-1.5 denoising ({steps} steps)...")
 
     with torch.inference_mode():
         raw_frames = active_pipe(**call_kwargs).frames[0]
@@ -177,5 +181,6 @@ def run_item(
         frames = frames[1:]
 
     out_path = project_root / str(item["output_path"])
+    on_progress(steps, steps, f"Encoding MP4 video ({len(frames)} frames @ {fps} fps)...")
     export_to_video_atomic(frames, out_path, fps=fps)
     return out_path

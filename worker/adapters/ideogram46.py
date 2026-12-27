@@ -11,6 +11,7 @@ from ..common import (
     apply_offload,
     apply_vae_memory_opts,
     configure_torch_runtime,
+    emit_active_status,
     inputs_by_role,
     is_cuda_device,
     load_reference_image,
@@ -58,6 +59,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     pipe = Ideogram46Pipeline.from_pretrained(model_id, **load_kwargs)
     maybe_load_lora(pipe, tuning, system, fuse_if_unquantized=True)
     if use_bnb_nf4 and is_cuda_device(device):
+        emit_active_status("Configuring 4-bit model CPU offload...")
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)

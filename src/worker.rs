@@ -1199,7 +1199,11 @@ pub fn run_queue_blocking_with_control<F>(
 
         let mut cancel_sent_at: Option<Instant> = None;
         let mut worker_crashed = false;
-        let mut denoising_started = false;
+        // Allow `stderr` tqdm loading progress (`Loading pipeline components`, `Downloading ...`)
+        // only while the worker is actively inside a model-loading phase; once stdout reports a
+        // post-load stage or denoising step, ignore late buffered `stderr` lines so they never
+        // overwrite live stage/progress updates.
+        let mut allow_stderr_loading = true;
         let mut last_stderr_emit: Option<Instant> = None;
         let mut last_stderr_msg = String::new();
         let mut last_ram_check = Instant::now();
@@ -1212,7 +1216,7 @@ pub fn run_queue_blocking_with_control<F>(
             while let Ok(msg) = w.stderr_status_rx.try_recv() {
                 latest_stderr = Some(msg);
             }
-            if !denoising_started
+            if allow_stderr_loading
                 && let Some(msg) = latest_stderr
                 && msg != last_stderr_msg
                 && last_stderr_emit.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250))
@@ -1360,6 +1364,9 @@ pub fn run_queue_blocking_with_control<F>(
                             .and_then(|v| v.as_str())
                             .unwrap_or("Working...")
                             .to_owned();
+                        let lower_msg = msg.to_ascii_lowercase();
+                        allow_stderr_loading = lower_msg.starts_with("loading ")
+                            || lower_msg.starts_with("downloading ");
                         on_event(QueueRunEvent::ItemStatus {
                             work_item_id: item_id.clone(),
                             message: msg,
@@ -1368,14 +1375,15 @@ pub fn run_queue_blocking_with_control<F>(
                     "progress" => {
                         let cur = val.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                         let tot = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        if cur > 0 {
-                            denoising_started = true;
-                        }
                         let msg = val
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_owned();
+                        let lower_msg = msg.to_ascii_lowercase();
+                        allow_stderr_loading = cur == 0
+                            && (lower_msg.starts_with("loading ")
+                                || lower_msg.starts_with("downloading "));
                         on_event(QueueRunEvent::ItemProgress {
                             work_item_id: item_id.clone(),
                             step: cur,

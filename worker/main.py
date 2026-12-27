@@ -398,9 +398,17 @@ def execute_run_item(
                 is_cancelled=cancel_flag.is_set,
                 on_progress=on_progress,
             )
-            # Release local strong reference BEFORE acquiring the audio pipeline so
-            # `manager.unload()` actually frees 100% of video model VRAM!
+            # Release local strong reference & stage hooks BEFORE acquiring the audio pipeline
+            # so `manager.unload()` actually frees 100% of video model VRAM!
+            for sh in stage_handles:
+                try:
+                    sh.remove()
+                except Exception:
+                    pass
+            stage_handles.clear()
             pipe = None
+            last_progress[0] = 0
+            last_progress[1] = 0
 
             if cancel_flag.is_set():
                 raise CancelledError("cancelled before audio generation")
@@ -415,12 +423,17 @@ def execute_run_item(
                 {
                     "id": job_id,
                     "event": "status",
-                    "message": f"Generating audio ({audio_model_id}, ~{video_meta['duration_s']:.1f}s)...",
+                    "message": f"Loading audio model ({audio_model_id}, ~{video_meta['duration_s']:.1f}s)...",
                 }
             )
             audio_pipe = manager.acquire(
                 audio_adapter_name, audio_model_id, system, audio_tuning, job_id
             )
+            if audio_adapter_name != "mock":
+                emit_active_status(
+                    f"Generating audio ({audio_model_id}, ~{video_meta['duration_s']:.1f}s)..."
+                )
+                stage_handles = attach_stage_status_hooks(audio_pipe, on_stage)
             audio_tmp_wav = output_abs.with_name(f".{output_abs.stem}.audio_only.wav")
             audio_adapter.run_audio(
                 pipe=audio_pipe,
@@ -435,6 +448,12 @@ def execute_run_item(
                 on_progress=on_progress,
                 out_wav_path=audio_tmp_wav,
             )
+            for sh in stage_handles:
+                try:
+                    sh.remove()
+                except Exception:
+                    pass
+            stage_handles.clear()
             audio_pipe = None
 
             if cancel_flag.is_set():

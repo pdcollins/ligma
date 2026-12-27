@@ -8,6 +8,7 @@ from typing import Any, Callable
 from ..common import (
     CancelledError,
     configure_torch_runtime,
+    emit_active_status,
     opt_int,
     pick_device,
     pick_dtype,
@@ -28,6 +29,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     processor = AutoProcessor.from_pretrained(model_id)
     model = BarkModel.from_pretrained(model_id, torch_dtype=dtype)
+    emit_active_status(f"Moving Bark to {device}...")
     model.to(device)
     return {"processor": processor, "model": model, "device": device}
 

@@ -10,8 +10,10 @@ from ..common import (
     CancelledError,
     apply_offload,
     apply_vae_memory_opts,
+    attach_stage_status_hooks,
     cleanup_gpu,
     configure_torch_runtime,
+    emit_active_status,
     inputs_by_role,
     is_cuda_device,
     load_reference_image,
@@ -80,15 +82,16 @@ class _Flux2DevStagedHandle:
         text_encoder = None
         embeds = None
         try:
-            on_progress(0, steps, "Loading FLUX.2-dev Mistral-3 text encoder...")
+            emit_active_status("Loading FLUX.2-dev Mistral-3 text encoder...")
             tokenizer = AutoProcessor.from_pretrained(self.model_id, subfolder="tokenizer")
             text_encoder = Mistral3ForConditionalGeneration.from_pretrained(
                 self.model_id,
                 subfolder="text_encoder",
                 torch_dtype=self.dtype,
             )
+            emit_active_status("Moving Mistral-3 text encoder to device...")
             text_encoder.to(self.device)
-            on_progress(0, steps, "Encoding prompt with Mistral-3 (staged)...")
+            emit_active_status("Encoding prompt with Mistral-3 (staged)...")
             with torch.inference_mode():
                 embeds = Flux2Pipeline._get_mistral_3_small_prompt_embeds(
                     text_encoder=text_encoder,
@@ -121,7 +124,7 @@ class _Flux2DevStagedHandle:
         import torch
         from diffusers import Flux2Pipeline
 
-        on_progress(0, steps, "Loading FLUX.2-dev 32B transformer & VAE...")
+        emit_active_status("Loading FLUX.2-dev 32B transformer & VAE...")
         pipe = Flux2Pipeline.from_pretrained(
             self.model_id,
             text_encoder=None,
@@ -186,6 +189,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     pipe = Flux2Pipeline.from_pretrained(model_id, **load_kwargs)
     maybe_load_lora(pipe, tuning, system)
     if (use_bnb_nf4 or pre_4bit) and is_cuda_device(device):
+        emit_active_status("Configuring 4-bit model CPU offload...")
         pipe.enable_model_cpu_offload()
     else:
         apply_offload(pipe, torch, system, device)
@@ -237,6 +241,7 @@ def run_item(
     if references:
         call_kwargs["image"] = references[0] if len(references) == 1 else references
 
+    local_stage_handles: list[Any] = []
     if isinstance(pipe, _Flux2DevStagedHandle):
         if is_cancelled():
             raise CancelledError("cancelled before FLUX.2-dev text encoding")
@@ -247,12 +252,25 @@ def run_item(
         exec_device = getattr(active_pipe, "_execution_device", None) or torch.device(pipe.device)
         call_kwargs["prompt"] = None
         call_kwargs["prompt_embeds"] = embeds_cpu.to(device=exec_device, dtype=pipe.dtype)
+        local_stage_handles = attach_stage_status_hooks(
+            active_pipe,
+            lambda kind, msg: on_progress(steps if kind == "progress" else 0, steps, msg)
+            if kind == "progress"
+            else emit_active_status(msg),
+        )
     else:
         active_pipe = pipe
         call_kwargs["prompt"] = prompt
 
-    with torch.inference_mode():
-        result = active_pipe(**call_kwargs)
+    try:
+        with torch.inference_mode():
+            result = active_pipe(**call_kwargs)
+    finally:
+        for sh in local_stage_handles:
+            try:
+                sh.remove()
+            except Exception:
+                pass
 
     out_path = project_root / str(item["output_path"])
     saved = save_generated_images(list(result.images), out_path, tuning)

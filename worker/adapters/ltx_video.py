@@ -169,6 +169,7 @@ def run_item(
         if audio_arr is not None:
             import numpy as np
 
+            on_progress(steps, steps, f"Encoding & muxing LTX-2 MP4 ({len(frames)} frames @ {fps} fps)...")
             sample_rate = getattr(getattr(active_pipe, "vocoder", None), "config", None)
             sr = int(getattr(sample_rate, "output_sampling_rate", 24000))
             if not drop_first:
@@ -228,6 +229,7 @@ def run_item(
                     except OSError:
                         pass
 
+        on_progress(steps, steps, f"Encoding MP4 video ({len(frames)} frames @ {fps} fps)...")
         export_to_video_atomic(frames, out_path, fps=fps)
         return out_path
 
@@ -237,6 +239,7 @@ def run_item(
     frames = [to_uint8_pil(f) for f in raw_frames]
     if tuning.get("drop_first_frame", False) and len(frames) > 1:
         frames = frames[1:]
+    on_progress(steps, steps, f"Encoding MP4 video ({len(frames)} frames @ {fps} fps)...")
     export_to_video_atomic(frames, out_path, fps=fps)
     return out_path
 

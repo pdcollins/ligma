@@ -8,6 +8,7 @@ from typing import Any, Callable
 from ..common import (
     CancelledError,
     configure_torch_runtime,
+    emit_active_status,
     inputs_by_role,
     load_reference_audio,
     opt_int,
@@ -39,6 +40,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         model = MusicgenMelodyForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype)
     else:
         model = MusicgenForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype)
+    emit_active_status(f"Moving MusicGen to {device}...")
     model.to(device)
     return {"processor": processor, "model": model, "device": device, "model_id": model_id}
 

@@ -7,8 +7,10 @@ from typing import Any, Callable
 
 from ..common import (
     CancelledError,
+    attach_stage_status_hooks,
     cleanup_gpu,
     configure_torch_runtime,
+    emit_active_status,
     export_to_video_atomic,
     inputs_by_role,
     is_cuda_device,
@@ -87,10 +89,12 @@ class _MiniMaxH3Handle:
             cm.enable_auto_cpu_offload(device=device)
             load_kwargs["components_manager"] = cm
 
+        emit_active_status(f"Loading MiniMax-H3 ({workflow}) components...")
         pipe = ModularPipeline.from_pretrained(self.model_id, **load_kwargs)
         pipe.load_components(dtype=dtype)
         maybe_load_lora(pipe, self.tuning, self.system)
         if not use_auto_offload and hasattr(pipe, "to"):
+            emit_active_status(f"Moving MiniMax-H3 ({workflow}) to {device}...")
             pipe.to(device)
         self.pipe = pipe
         self.workflow = workflow
@@ -210,6 +214,7 @@ def run_item(
     )
     on_progress(0, steps, f"MiniMax-H3 ({workflow}) preparing...")
     active_pipe = pipe.get_pipe(workflow) if isinstance(pipe, _MiniMaxH3Handle) else pipe
+    on_progress(0, steps, f"MiniMax-H3 ({workflow}) running ({steps} steps)...")
 
     gen = torch.Generator("cpu").manual_seed(seed)
     call_kwargs: dict[str, Any] = {
@@ -232,8 +237,21 @@ def run_item(
         if last_paths:
             call_kwargs["last_image"] = load_image_or_video_frame(last_paths[0], which="first")
 
-    with torch.inference_mode():
-        out = active_pipe(**call_kwargs)
+    stage_handles = attach_stage_status_hooks(
+        active_pipe,
+        lambda kind, msg: on_progress(steps, steps, msg)
+        if kind == "progress"
+        else emit_active_status(msg),
+    )
+    try:
+        with torch.inference_mode():
+            out = active_pipe(**call_kwargs)
+    finally:
+        for sh in stage_handles:
+            try:
+                sh.remove()
+            except Exception:
+                pass
 
     if is_cancelled():
         raise CancelledError("cancelled after MiniMax-H3 generation")
@@ -256,6 +274,7 @@ def run_item(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if audio is not None:
+        on_progress(steps, steps, f"Encoding & muxing MiniMax-H3 MP4 ({len(frames)} frames)...")
         tmp_vid = out_path.with_name(f".{out_path.stem}.h3_vid.mp4")
         tmp_wav = out_path.with_name(f".{out_path.stem}.h3_aud.wav")
         try:
@@ -281,6 +300,7 @@ def run_item(
                 except OSError:
                     pass
 
+    on_progress(steps, steps, f"Encoding MiniMax-H3 MP4 ({len(frames)} frames)...")
     export_to_video_atomic(frames, out_path, fps=MINIMAX_H3_FPS)
     return out_path
 

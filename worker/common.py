@@ -78,8 +78,14 @@ def attach_stage_status_hooks(
         except Exception:
             pass
 
-    for te_name in ("text_encoder", "text_encoder_2", "text_encoder_3"):
+    for te_name in ("text_encoder", "text_encoder_2", "text_encoder_3", "text_encoder_4"):
         _hook_module(getattr(pipe, te_name, None), "text_encoder", "status", "Encoding prompt...")
+    _hook_module(
+        getattr(pipe, "language_model", None),
+        "language_model",
+        "status",
+        "Encoding prompt (language model)...",
+    )
     _hook_module(
         getattr(pipe, "image_encoder", None),
         "image_encoder",
@@ -114,6 +120,22 @@ def attach_stage_status_hooks(
             "Decoding output (VAE)...",
             require_denoised=True,
         )
+    audio_vae = getattr(pipe, "audio_vae", None)
+    if audio_vae is not None:
+        _hook_module(
+            getattr(audio_vae, "decoder", None),
+            "audio_vae_decode",
+            "progress",
+            "Decoding audio (VAE)...",
+            require_denoised=True,
+        )
+    _hook_module(
+        getattr(pipe, "vocoder", None),
+        "vocoder",
+        "progress",
+        "Synthesizing audio waveform (vocoder)...",
+        require_denoised=True,
+    )
     return handles
 
 

@@ -115,5 +115,6 @@ def run_item(
         frames = frames[1:]
 
     out_path = project_root / str(item["output_path"])
+    on_progress(steps, steps, f"Encoding MP4 video ({len(frames)} frames @ {fps} fps)...")
     export_to_video_atomic(frames, out_path, fps=fps)
     return out_path
