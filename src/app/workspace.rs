@@ -149,6 +149,7 @@ impl State {
         self.delete_asset_confirm = None;
         self.delete_folder_confirm = None;
         self.delete_multi_confirm = None;
+        self.delete_unlinked_outputs_confirm = None;
         self.model_change_confirm = None;
         self.restore_output_modal = None;
         self.variations_modal = None;
@@ -3095,6 +3096,105 @@ impl State {
         } else {
             self.spawn_scan_project_files();
         }
+    }
+
+    /// Scans either all Outputs (`folder_id == None`) or a specific Outputs virtual folder and
+    /// its nested subfolders (`folder_id == Some(fid)`) for outputs not tied to any live or
+    /// queued work item, and prompts the user with a confirmation modal before deleting them.
+    pub(crate) fn request_delete_unlinked_outputs(&mut self, folder_id: Option<String>) {
+        self.context_menu = None;
+        self.flush_active_editor_into_project();
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let scope_label = match folder_id.as_deref() {
+            Some(fid) => {
+                let Some(folder) = handle.project.outputs_tree.folder(fid) else {
+                    self.status_text = "Selected Outputs folder no longer exists.".to_owned();
+                    return;
+                };
+                format!("folder \"{}\"", folder.name)
+            }
+            None => "Outputs".to_owned(),
+        };
+        let (unlinked, linked_kept_count) = handle.project.find_unlinked_outputs(
+            folder_id.as_deref(),
+            &self.project_files.outputs,
+            &self.active_queue_snapshots,
+            &self.completed_queue_outputs,
+        );
+        if unlinked.is_empty() {
+            self.status_text = if folder_id.is_some() {
+                format!(
+                    "No unlinked outputs found in {scope_label} ({linked_kept_count} linked output(s) kept)"
+                )
+            } else {
+                format!(
+                    "No unlinked outputs found — all {linked_kept_count} output(s) are tied to work items"
+                )
+            };
+            return;
+        }
+        let mut targets = Vec::with_capacity(unlinked.len());
+        let mut display_names = Vec::with_capacity(unlinked.len());
+        let mut total_bytes: u64 = 0;
+        for entry in unlinked {
+            let sz = self
+                .project_files
+                .file_sizes
+                .get(&entry.rel_path)
+                .copied()
+                .unwrap_or(entry.size_bytes);
+            total_bytes = total_bytes.saturating_add(sz);
+            targets.push((entry.rel_path, entry.output_record_id));
+            display_names.push(entry.display_name);
+        }
+        self.delete_unlinked_outputs_confirm = Some(crate::DeleteUnlinkedOutputsConfirmState {
+            scope_label,
+            targets,
+            display_names,
+            total_bytes,
+            linked_kept_count,
+        });
+    }
+
+    /// Executes a confirmed bulk deletion of all unlinked outputs in the selected scope.
+    pub(crate) fn execute_delete_unlinked_outputs(&mut self) {
+        let Some(confirm) = self.delete_unlinked_outputs_confirm.take() else {
+            return;
+        };
+        let mut deleted_count = 0usize;
+        let mut errors = Vec::new();
+        for (rel, oid) in confirm.targets {
+            match self.execute_delete_output_inner(rel, oid, true) {
+                Ok(_) => deleted_count += 1,
+                Err(e) => errors.push(e),
+            }
+        }
+        let freed_str = if confirm.total_bytes > 0 {
+            format!(
+                " ({} freed)",
+                crate::hf::cache::format_bytes(confirm.total_bytes)
+            )
+        } else {
+            String::new()
+        };
+        self.status_text = if errors.is_empty() {
+            format!(
+                "Deleted {deleted_count} unlinked output(s){freed_str} from {}",
+                confirm.scope_label
+            )
+        } else {
+            format!(
+                "Deleted {deleted_count} unlinked output(s) from {} ({} failed: {})",
+                confirm.scope_label,
+                errors.len(),
+                errors[0]
+            )
+        };
+        self.mark_project_dirty();
+        self.spawn_save_project();
+        self.spawn_prune_provenance_and_rescan();
     }
 
     pub(crate) fn dragged_entries_for_section(

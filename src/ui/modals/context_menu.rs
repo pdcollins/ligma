@@ -20,8 +20,8 @@ pub(crate) fn context_menu_overlay(
         ContextMenuTarget::ReferenceInput { .. } => 4,
         ContextMenuTarget::PreviewArea => 2,
         ContextMenuTarget::Asset { .. } => 11,
-        ContextMenuTarget::Folder { .. } => 10,
-        ContextMenuTarget::SectionHeader { .. } => 3,
+        ContextMenuTarget::Folder { .. } => 11,
+        ContextMenuTarget::SectionHeader { .. } => 4,
         ContextMenuTarget::HfModel { .. } => 5,
         ContextMenuTarget::ErrorReport { .. } => 3,
         ContextMenuTarget::MultiSelection { .. } => 5,
@@ -773,7 +773,18 @@ pub(crate) fn context_menu_overlay(
                         move |s| s.set_all_folders_collapsed(sec, Some(&fid_col), true),
                     ));
             }
-            c.child(hairline(t.separator)).child(context_menu_item(
+            c = c.child(hairline(t.separator));
+            if sec == TreeSectionKind::Outputs {
+                let fid_unlinked = folder_id.clone();
+                c = c.child(context_menu_item(
+                    "ctx-folder-delete-unlinked",
+                    "Delete Unlinked Outputs...",
+                    danger,
+                    danger.alpha(0.18),
+                    move |s| s.request_delete_unlinked_outputs(Some(fid_unlinked.clone())),
+                ));
+            }
+            c.child(context_menu_item(
                 "ctx-folder-delete",
                 "Delete Folder...",
                 danger,
@@ -830,6 +841,15 @@ pub(crate) fn context_menu_overlay(
                         t.hover,
                         move |s| s.set_all_folders_collapsed(sec, None, true),
                     ));
+            }
+            if sec == TreeSectionKind::Outputs {
+                c = c.child(hairline(t.separator)).child(context_menu_item(
+                    "ctx-section-delete-unlinked",
+                    "Delete Unlinked Outputs...",
+                    danger,
+                    danger.alpha(0.18),
+                    |s| s.request_delete_unlinked_outputs(None),
+                ));
             }
             c
         }

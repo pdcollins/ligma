@@ -8,8 +8,8 @@ mod workflows;
 pub(crate) use confirm::{
     clear_outputs_confirm_modal, delete_asset_confirm_modal, delete_folder_confirm_modal,
     delete_multi_confirm_modal, delete_output_confirm_modal, delete_project_confirm_modal,
-    delete_work_item_confirm_modal, hf_delete_confirm_modal, hf_delete_variant_confirm_modal,
-    model_change_confirm_modal, restore_output_modal,
+    delete_unlinked_outputs_confirm_modal, delete_work_item_confirm_modal, hf_delete_confirm_modal,
+    hf_delete_variant_confirm_modal, model_change_confirm_modal, restore_output_modal,
 };
 pub(crate) use context_menu::context_menu_overlay;
 pub(crate) use tour::welcome_tour_modal;
@@ -106,7 +106,7 @@ pub(super) fn modal_footer_with_esc(right_actions: El, t: Theme) -> El {
 /// Consistent destructive confirmation action button.
 pub(super) fn danger_button<F>(
     key: &'static str,
-    label_text: &'static str,
+    label_text: impl Into<String>,
     a11y_label: &'static str,
     danger: Color,
     fg: Color,
@@ -129,7 +129,7 @@ where
         .press_fill(danger.mix(Color::BLACK, 0.14))
         .motion(motion::SNAPPY)
         .on_press(on_press)
-        .child(text(label_text).font(type_::LABEL).color(fg))
+        .child(text(label_text.into()).font(type_::LABEL).color(fg))
 }
 
 pub(crate) fn notice_modal(title: &str, message: &str, t: Theme, accent: Color) -> El {

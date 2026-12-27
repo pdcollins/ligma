@@ -230,7 +230,7 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
                 body: "1. Start from any generated Output or imported Asset via right-click → **Build Character Dataset...** (or click **+ Character** in Work Items).\n\
 2. Review the **WORKFLOW & COVERAGE** card (aim for 12–25 kept images spanning Front, 3/4, Profile, and Full-Body) and **Re-roll** any weak shot in 1 click.\n\
 3. Click **Create / Update LoRA Trainer ->** to build a linked `+ LoRA` (`Character` preset) item pre-loaded with Hero + approved shots, anti-bleed training captions, and your matching cached trainable base checkpoint (**FLUX.2-klein**, **FLUX.1**, **Z-Image**, **Qwen-Image**, or **SDXL**).\n\
-4. Once trained, right-click the `.safetensors` output → **Use LoRA in New Image...** to reuse your character reliably across any future scene. (You can also select multiple images or a folder in Outputs/Assets and right-click → **Train LoRA from Selected...**.)",
+4. Once trained, right-click the `.safetensors` output → **Use LoRA in New Image...** to reuse your character reliably across any future scene. (You can also select multiple images or a folder in Outputs/Assets and right-click → **Train LoRA from Selected...**, or right-click **Outputs** or any Outputs folder → **Delete Unlinked Outputs...** to bulk-delete rejected candidates and unused renders while keeping every output tied to a work item.)",
             },
         ],
         related: &["story-studio", "loras", "models", "local-llm", "work-items"],

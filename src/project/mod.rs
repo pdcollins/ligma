@@ -222,6 +222,15 @@ impl From<serde_json::Error> for ProjectError {
     }
 }
 
+/// One unlinked output candidate eligible for bulk cleanup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnlinkedOutputEntry {
+    pub rel_path: String,
+    pub output_record_id: Option<String>,
+    pub display_name: String,
+    pub size_bytes: u64,
+}
+
 impl Project {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
@@ -793,6 +802,206 @@ impl Project {
             }
         }
         live
+    }
+
+    /// Collects `(linked_output_ids, linked_rel_paths)` for every output currently tied to any
+    /// live work item, pending queued item, or in-flight active snapshot:
+    /// - Current latest output of every live non-`CharacterDataset` / non-`Story` work item
+    ///   (falling back to `wi.output_path` only when no `OutputRecord` exists for that item).
+    /// - Selected (`In LoRA`) and promoted (`Anchored`) candidates on live `CharacterDataset`
+    ///   work items (unselected, unpromoted candidates remain unlinked for cleanup).
+    /// - Direct inputs (`OutputRef`, `AssetFile`, `WorkItemOutput`) on primary & audio inputs,
+    ///   plus local LoRA weights, LUT paths, and `prompt_file` across live, queued, and active items.
+    /// - Outputs referenced by `completed_queue_outputs` during in-flight chained batches.
+    pub fn collect_linked_output_refs(
+        &self,
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+        completed_queue_outputs: &BTreeMap<String, String>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        let mut linked_ids: HashSet<String> = HashSet::new();
+        let mut linked_paths: HashSet<String> = HashSet::new();
+
+        let record_by_id: BTreeMap<&str, &OutputRecord> = self
+            .output_history
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+
+        let mark_id = |oid: &str, ids: &mut HashSet<String>, paths: &mut HashSet<String>| {
+            let trimmed = oid.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            ids.insert(trimmed.to_owned());
+            if let Some(rec) = record_by_id.get(trimmed) {
+                paths.insert(rec.path.clone());
+            }
+        };
+
+        let mark_path = |rel: &str, ids: &mut HashSet<String>, paths: &mut HashSet<String>| {
+            let trimmed = rel.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            paths.insert(trimmed.to_owned());
+            for rec in &self.output_history {
+                if rec.path == trimmed {
+                    ids.insert(rec.id.clone());
+                }
+            }
+        };
+
+        let collect_item_inputs =
+            |wi: &WorkItem, ids: &mut HashSet<String>, paths: &mut HashSet<String>| {
+                for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                    match inp {
+                        WorkInput::OutputRef { output_id, .. } => mark_id(output_id, ids, paths),
+                        WorkInput::AssetFile { path, .. } => mark_path(path, ids, paths),
+                        WorkInput::WorkItemOutput { work_item_id, .. } => {
+                            if let Some(latest) = self.latest_output_for_work_item(work_item_id) {
+                                ids.insert(latest.id.clone());
+                                paths.insert(latest.path.clone());
+                            } else if let Some(up) =
+                                self.work_items.iter().find(|w| w.id == *work_item_id)
+                            {
+                                mark_path(&up.output_path, ids, paths);
+                            }
+                        }
+                    }
+                }
+                for lora in wi.tuning.effective_loras() {
+                    mark_path(&lora.repo_id, ids, paths);
+                }
+                if let Some(lut) = wi.tuning.post_process.polish.lut_path.as_deref() {
+                    mark_path(lut, ids, paths);
+                }
+                if let Some(pf) = wi.prompt_file.as_deref() {
+                    mark_path(pf, ids, paths);
+                }
+            };
+
+        for wi in &self.work_items {
+            collect_item_inputs(wi, &mut linked_ids, &mut linked_paths);
+            match wi.kind {
+                WorkItemKind::CharacterDataset => {
+                    for cands in wi.tuning.character_dataset.candidates.values() {
+                        for cand in cands {
+                            if cand.selected || cand.promoted_anchor {
+                                mark_id(&cand.output_id, &mut linked_ids, &mut linked_paths);
+                                mark_path(&cand.rel_path, &mut linked_ids, &mut linked_paths);
+                            }
+                        }
+                    }
+                }
+                WorkItemKind::Story => {}
+                _ => {
+                    if let Some(latest) = self.latest_output_for_work_item(&wi.id) {
+                        linked_ids.insert(latest.id.clone());
+                        linked_paths.insert(latest.path.clone());
+                    } else {
+                        mark_path(&wi.output_path, &mut linked_ids, &mut linked_paths);
+                    }
+                }
+            }
+        }
+
+        for q in self.queued_items.iter().chain(active_snapshots.values()) {
+            collect_item_inputs(&q.item, &mut linked_ids, &mut linked_paths);
+            mark_path(&q.item.output_path, &mut linked_ids, &mut linked_paths);
+            for up in &q.upstream_snapshots {
+                collect_item_inputs(up, &mut linked_ids, &mut linked_paths);
+                mark_path(&up.output_path, &mut linked_ids, &mut linked_paths);
+            }
+        }
+
+        for rec_id in completed_queue_outputs.values() {
+            mark_id(rec_id, &mut linked_ids, &mut linked_paths);
+        }
+
+        (linked_ids, linked_paths)
+    }
+
+    /// Scans either all Outputs (`folder_id == None`) or a specific Outputs virtual folder and
+    /// its nested subfolders (`folder_id == Some(fid)`) and returns
+    /// `(unlinked_entries, linked_kept_count)`.
+    pub fn find_unlinked_outputs(
+        &self,
+        folder_id: Option<&str>,
+        disk_outputs: &[String],
+        active_snapshots: &BTreeMap<String, QueuedWorkItem>,
+        completed_queue_outputs: &BTreeMap<String, String>,
+    ) -> (Vec<UnlinkedOutputEntry>, usize) {
+        let (linked_ids, linked_paths) =
+            self.collect_linked_output_refs(active_snapshots, completed_queue_outputs);
+
+        let mut candidates: Vec<UnlinkedOutputEntry> = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        if let Some(fid) = folder_id {
+            let keys = self.outputs_tree.collect_descendant_items(fid);
+            for key in keys {
+                if let Some(rec) = self.output_record_by_id(&key) {
+                    if seen_ids.insert(rec.id.clone()) {
+                        seen_paths.insert(rec.path.clone());
+                        candidates.push(UnlinkedOutputEntry {
+                            rel_path: rec.path.clone(),
+                            output_record_id: Some(rec.id.clone()),
+                            display_name: self.output_display_name(rec),
+                            size_bytes: rec.size_bytes,
+                        });
+                    }
+                } else if seen_paths.insert(key.clone()) {
+                    let display_name = self.output_display_name_for_path(&key);
+                    candidates.push(UnlinkedOutputEntry {
+                        rel_path: key,
+                        output_record_id: None,
+                        display_name,
+                        size_bytes: 0,
+                    });
+                }
+            }
+        } else {
+            // Newest-first OutputRecords first, then any untracked files currently in `outputs/`.
+            for rec in self.output_history.iter().rev() {
+                if seen_ids.insert(rec.id.clone()) {
+                    seen_paths.insert(rec.path.clone());
+                    candidates.push(UnlinkedOutputEntry {
+                        rel_path: rec.path.clone(),
+                        output_record_id: Some(rec.id.clone()),
+                        display_name: self.output_display_name(rec),
+                        size_bytes: rec.size_bytes,
+                    });
+                }
+            }
+            for rel in disk_outputs {
+                if seen_paths.insert(rel.clone()) {
+                    let display_name = self.output_display_name_for_path(rel);
+                    candidates.push(UnlinkedOutputEntry {
+                        rel_path: rel.clone(),
+                        output_record_id: None,
+                        display_name,
+                        size_bytes: 0,
+                    });
+                }
+            }
+        }
+
+        let mut unlinked = Vec::new();
+        let mut linked_kept = 0usize;
+        for entry in candidates {
+            let is_linked = entry
+                .output_record_id
+                .as_deref()
+                .is_some_and(|oid| linked_ids.contains(oid))
+                || linked_paths.contains(&entry.rel_path);
+            if is_linked {
+                linked_kept += 1;
+            } else {
+                unlinked.push(entry);
+            }
+        }
+        (unlinked, linked_kept)
     }
 
     /// Returns the transitive list of work item IDs (in project order) that depend on

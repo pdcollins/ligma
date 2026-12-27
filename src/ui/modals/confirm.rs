@@ -9,7 +9,8 @@ use crate::ui::widgets::{primary_button, secondary_button, secondary_button_tx, 
 use crate::{
     DeleteAssetConfirmState, DeleteFolderConfirmState, DeleteHfVariantConfirmState,
     DeleteMultiConfirmState, DeleteOutputConfirmState, DeleteProjectConfirmState,
-    DeleteWorkItemConfirmState, ModelChangeConfirmState, RestoreOutputModalState, State,
+    DeleteUnlinkedOutputsConfirmState, DeleteWorkItemConfirmState, ModelChangeConfirmState,
+    RestoreOutputModalState, State,
 };
 
 pub(crate) fn delete_project_confirm_modal(
@@ -378,6 +379,106 @@ pub(crate) fn delete_folder_confirm_modal(
         .child(modal_footer_with_esc(actions, t));
 
     modal_backdrop("delete-folder-confirm-backdrop", dialog)
+}
+
+pub(crate) fn delete_unlinked_outputs_confirm_modal(
+    confirm: &DeleteUnlinkedOutputsConfirmState,
+    dark: bool,
+    t: Theme,
+    accent: Color,
+) -> El {
+    let danger = tok::accent(2, dark);
+    let count = confirm.targets.len();
+    let size_suffix = if confirm.total_bytes > 0 {
+        format!(" ({})", cache::format_bytes(confirm.total_bytes))
+    } else {
+        String::new()
+    };
+    let btn_label = format!("Delete {count} Unlinked");
+
+    let max_preview = 6usize;
+    let mut preview_lines: Vec<String> = confirm
+        .display_names
+        .iter()
+        .take(max_preview)
+        .map(|name| format!("• {name}"))
+        .collect();
+    if confirm.display_names.len() > max_preview {
+        preview_lines.push(format!(
+            "…and {} more",
+            confirm.display_names.len() - max_preview
+        ));
+    }
+
+    let actions = row()
+        .gap(8.0)
+        .child(secondary_button(
+            "delete-unlinked-cancel",
+            "Cancel",
+            t,
+            accent,
+            |s: &mut State| s.delete_unlinked_outputs_confirm = None,
+        ))
+        .child(danger_button(
+            "delete-unlinked-confirm",
+            &btn_label,
+            "Confirm delete unlinked outputs",
+            danger,
+            Color::WHITE,
+            |s: &mut State| s.execute_delete_unlinked_outputs(),
+        ));
+
+    let kept_note = if confirm.linked_kept_count > 0 {
+        format!(
+            "{} linked output(s) in {} will be preserved (latest work item outputs, chained/referenced inputs, selected or anchored Character shots, LoRA weights, and active/queued runs).",
+            confirm.linked_kept_count, confirm.scope_label
+        )
+    } else {
+        "Only outputs not tied to any live or queued work item are included (latest outputs, chained/referenced inputs, selected or anchored Character shots, and LoRA weights are always preserved).".to_owned()
+    };
+
+    let mut dialog = modal_card("delete-unlinked-confirm-modal", 480.0, danger.alpha(0.55), t)
+        .child(
+            text(format!("Delete {count} Unlinked Output(s)?"))
+                .font(type_::TITLE)
+                .color(danger),
+        )
+        .child(
+            text(format!(
+                "Permanently delete {count} unlinked output file(s){size_suffix} from {} and remove them from Outputs history?",
+                confirm.scope_label
+            ))
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap(),
+        );
+    if !preview_lines.is_empty() {
+        dialog = dialog.child(
+            col()
+                .w_full()
+                .padding(8.0)
+                .radius(radius::SM)
+                .fill(danger.alpha(0.08))
+                .border(1.0, danger.alpha(0.28))
+                .child(
+                    text(preview_lines.join("\n"))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text)
+                        .wrap(),
+                ),
+        );
+    }
+    dialog = dialog
+        .child(
+            text(kept_note)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(hairline(t.separator))
+        .child(modal_footer_with_esc(actions, t));
+
+    modal_backdrop("delete-unlinked-confirm-backdrop", dialog)
 }
 
 pub(crate) fn delete_multi_confirm_modal(

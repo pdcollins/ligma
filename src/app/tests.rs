@@ -10009,3 +10009,159 @@ fn story_work_item_ui_workflow_synthesis_hero_prompt_and_1to1_update() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn delete_unlinked_outputs_context_menu_modal_and_cleanup_flow() {
+    let dir = std::env::temp_dir().join(format!(
+        "ligma_unlinked_ui_{}_{}",
+        std::process::id(),
+        project::new_uuid_v4()
+    ));
+    let mut handle = Project::create(&dir, "Unlinked Cleanup UI").expect("create project");
+    let folder_id = handle
+        .project
+        .outputs_tree
+        .create_folder(None, "Char Candidates");
+
+    let img_wi = WorkItem::new_image("img-1", "Main Image");
+    let mut char_wi = WorkItem::new_character_dataset("char-1", "Elena");
+
+    std::fs::write(dir.join("outputs/root_unlinked.png"), vec![1u8; 64]).unwrap();
+    std::fs::write(dir.join("outputs/root_latest.png"), vec![2u8; 64]).unwrap();
+    std::fs::write(dir.join("outputs/folder_kept.png"), vec![3u8; 64]).unwrap();
+    std::fs::write(dir.join("outputs/folder_reject.png"), vec![4u8; 128]).unwrap();
+
+    let rec_root_old = handle.project.record_output(
+        "outputs/root_unlinked.png".to_owned(),
+        64,
+        img_wi.clone(),
+        vec![],
+    );
+    let rec_root_latest = handle.project.record_output(
+        "outputs/root_latest.png".to_owned(),
+        64,
+        img_wi.clone(),
+        vec![],
+    );
+    let rec_folder_kept = handle.project.record_output_into_folder(
+        "outputs/folder_kept.png".to_owned(),
+        64,
+        char_wi.clone(),
+        vec![],
+        vec![],
+        None,
+        Some(&folder_id),
+    );
+    let rec_folder_reject = handle.project.record_output_into_folder(
+        "outputs/folder_reject.png".to_owned(),
+        128,
+        char_wi.clone(),
+        vec![],
+        vec![],
+        None,
+        Some(&folder_id),
+    );
+    char_wi.tuning.character_dataset.record_candidate(
+        "s2-01",
+        rec_folder_kept.id.clone(),
+        rec_folder_kept.path.clone(),
+        1,
+    );
+    char_wi.tuning.character_dataset.record_candidate(
+        "s2-01",
+        rec_folder_reject.id.clone(),
+        rec_folder_reject.path.clone(),
+        2,
+    );
+    handle.project.work_items = vec![img_wi, char_wi];
+    handle.project.save(&dir).expect("save project");
+
+    // 1. Open Outputs folder context menu -> click "Delete Unlinked Outputs..." -> confirmation modal renders.
+    let mut state = State {
+        active_project: Some(handle),
+        ..State::default()
+    };
+    state.context_menu = Some(ContextMenuState {
+        target: ContextMenuTarget::Folder {
+            section: project::TreeSectionKind::Outputs,
+            folder_id: folder_id.clone(),
+        },
+        x: 120.0,
+        y: 220.0,
+    });
+    let mut rt = rune::Runtime::new(state, view, (1280.0, 900.0), Env::default());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("ctx-folder-delete-unlinked").is_some());
+    rt.click("ctx-folder-delete-unlinked");
+    assert!(rt.find("delete-unlinked-confirm-modal").is_some());
+    assert!(crate::has_blocking_modal(&rt.state));
+    assert_eq!(
+        rt.state
+            .delete_unlinked_outputs_confirm
+            .as_ref()
+            .unwrap()
+            .targets
+            .len(),
+        1
+    );
+
+    // Confirm deletion: deletes `folder_reject.png`, preserves `folder_kept.png`, `root_unlinked.png`, `root_latest.png`, and the folder itself.
+    rt.click("delete-unlinked-confirm");
+    assert!(rt.state.delete_unlinked_outputs_confirm.is_none());
+    assert!(!dir.join("outputs/folder_reject.png").exists());
+    assert!(dir.join("outputs/folder_kept.png").exists());
+    assert!(dir.join("outputs/root_unlinked.png").exists());
+    assert!(dir.join("outputs/root_latest.png").exists());
+    {
+        let proj = &rt.state.active_project.as_ref().unwrap().project;
+        assert!(proj.outputs_tree.folder(&folder_id).is_some());
+        let cands = &proj.work_items[1].tuning.character_dataset.candidates["s2-01"];
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].output_id, rec_folder_kept.id);
+    }
+
+    // 2. Open Outputs section header context menu -> click "Delete Unlinked Outputs..." -> deletes `root_unlinked.png` only.
+    let mut state2 = rt.state;
+    state2.context_menu = Some(ContextMenuState {
+        target: ContextMenuTarget::SectionHeader {
+            section: project::TreeSectionKind::Outputs,
+        },
+        x: 120.0,
+        y: 220.0,
+    });
+    let mut rt = rune::Runtime::new(state2, view, (1280.0, 900.0), Env::default());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("ctx-section-delete-unlinked").is_some());
+    rt.click("ctx-section-delete-unlinked");
+    assert!(rt.find("delete-unlinked-confirm-modal").is_some());
+    assert_eq!(
+        rt.state
+            .delete_unlinked_outputs_confirm
+            .as_ref()
+            .unwrap()
+            .targets[0]
+            .1
+            .as_deref(),
+        Some(rec_root_old.id.as_str())
+    );
+    rt.click("delete-unlinked-confirm");
+    assert!(!dir.join("outputs/root_unlinked.png").exists());
+    assert!(dir.join("outputs/root_latest.png").exists());
+    assert!(dir.join("outputs/folder_kept.png").exists());
+    assert!(
+        rt.state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .output_record_by_id(&rec_root_latest.id)
+            .is_some()
+    );
+
+    // 3. Running cleanup again with zero unlinked outputs opens no modal and reports status.
+    rt.state.request_delete_unlinked_outputs(None);
+    assert!(rt.state.delete_unlinked_outputs_confirm.is_none());
+    assert!(rt.state.status_text.contains("No unlinked outputs found"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

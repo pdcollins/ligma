@@ -2375,3 +2375,190 @@ fn story_work_item_schema_gap_fallbacks_and_1to1_character_updates() {
             .any(|s| s.id == "s2-01" && s.label == "Fearful Hallway Close-Up")
     );
 }
+
+#[test]
+fn find_unlinked_outputs_protects_all_work_item_links_and_scopes_to_folders() {
+    let mut proj = Project::new("Unlinked Cleanup");
+
+    // 1. Live Image work item with 3 runs:
+    //    - run 1: referenced by Video work item via OutputRef -> LINKED
+    //    - run 2: superseded and unreferenced -> UNLINKED
+    //    - run 3: latest output of img-1 -> LINKED
+    let img_wi = WorkItem::new_image("img-1", "Hero Base");
+    let rec_img_1 = proj.record_output("outputs/img1.png".to_owned(), 100, img_wi.clone(), vec![]);
+    let rec_img_2 = proj.record_output("outputs/img2.png".to_owned(), 200, img_wi.clone(), vec![]);
+    let rec_img_3 = proj.record_output("outputs/img3.png".to_owned(), 300, img_wi.clone(), vec![]);
+
+    let mut vid_wi = WorkItem::new_video("vid-1", "Clip");
+    vid_wi.inputs.push(WorkInput::OutputRef {
+        output_id: rec_img_1.id.clone(),
+        role: InputRole::FirstFrame,
+    });
+
+    // 2. Trained LoRA `.safetensors` attached via `tuning.loras` on another Image item -> LINKED.
+    let lora_wi = WorkItem::new_lora_train("lora-1", "Style LoRA");
+    let rec_lora_old = proj.record_output(
+        "outputs/lora_v1.safetensors".to_owned(),
+        400,
+        lora_wi.clone(),
+        vec![],
+    );
+    let rec_lora_latest = proj.record_output(
+        "outputs/lora_v2.safetensors".to_owned(),
+        500,
+        lora_wi.clone(),
+        vec![],
+    );
+    let mut img_using_lora = WorkItem::new_image("img-lora", "Styled");
+    img_using_lora
+        .tuning
+        .loras
+        .push(LoraConfig::new(&rec_lora_old.path));
+
+    // 3. CharacterDataset work item with promoted anchor (LINKED), selected candidate (LINKED),
+    //    and 2 unselected/unpromoted rejected candidates (UNLINKED) filed in a folder + subfolder.
+    let folder_id = proj.outputs_tree.create_folder(None, "Char Dataset");
+    let sub_folder_id = proj.outputs_tree.create_folder(Some(&folder_id), "Stage 2");
+    let mut char_wi = WorkItem::new_character_dataset("char-1", "Elena");
+    let rec_s1_anchor = proj.record_output_into_folder(
+        "outputs/s1_anchor.png".to_owned(),
+        111,
+        char_wi.clone(),
+        vec![],
+        vec![],
+        None,
+        Some(&folder_id),
+    );
+    let rec_s2_kept = proj.record_output_into_folder(
+        "outputs/s2_kept.png".to_owned(),
+        222,
+        char_wi.clone(),
+        vec![],
+        vec![],
+        None,
+        Some(&sub_folder_id),
+    );
+    let rec_s2_reject_1 = proj.record_output_into_folder(
+        "outputs/s2_reject1.png".to_owned(),
+        333,
+        char_wi.clone(),
+        vec![],
+        vec![],
+        None,
+        Some(&sub_folder_id),
+    );
+    let rec_s2_reject_2 = proj.record_output_into_folder(
+        "outputs/s2_reject2.png".to_owned(),
+        444,
+        char_wi.clone(),
+        vec![],
+        vec![],
+        None,
+        Some(&folder_id),
+    );
+    char_wi.tuning.character_dataset.record_candidate(
+        "s1-front",
+        rec_s1_anchor.id.clone(),
+        rec_s1_anchor.path.clone(),
+        1,
+    );
+    // Explicitly unselect `s1-front` from LoRA while promoting it as an anchor -> still LINKED!
+    char_wi
+        .tuning
+        .character_dataset
+        .set_candidate_selected("s1-front", &rec_s1_anchor.id, false);
+    char_wi
+        .tuning
+        .character_dataset
+        .toggle_anchor_promotion("s1-front", &rec_s1_anchor.id);
+
+    char_wi.tuning.character_dataset.record_candidate(
+        "s2-01",
+        rec_s2_kept.id.clone(),
+        rec_s2_kept.path.clone(),
+        10,
+    );
+    char_wi.tuning.character_dataset.record_candidate(
+        "s2-01",
+        rec_s2_reject_1.id.clone(),
+        rec_s2_reject_1.path.clone(),
+        11,
+    );
+    char_wi.tuning.character_dataset.record_candidate(
+        "s2-02",
+        rec_s2_reject_2.id.clone(),
+        rec_s2_reject_2.path.clone(),
+        12,
+    );
+    char_wi
+        .tuning
+        .character_dataset
+        .set_candidate_selected("s2-02", &rec_s2_reject_2.id, false);
+
+    // 4. Orphaned output from a deleted work item + untracked disk file + queued input output.
+    let deleted_wi = WorkItem::new_image("deleted-wi", "Old");
+    let rec_orphan = proj.record_output(
+        "outputs/orphan.png".to_owned(),
+        600,
+        deleted_wi.clone(),
+        vec![],
+    );
+    let rec_queued_ref =
+        proj.record_output("outputs/queued_ref.png".to_owned(), 700, deleted_wi, vec![]);
+    let mut queued_wi = WorkItem::new_image("img-q", "Queued");
+    queued_wi.inputs.push(WorkInput::OutputRef {
+        output_id: rec_queued_ref.id.clone(),
+        role: InputRole::Reference,
+    });
+    proj.queued_items.push(QueuedWorkItem {
+        id: "q-1".to_owned(),
+        source_work_item_id: "img-q".to_owned(),
+        item: queued_wi,
+        upstream_snapshots: Vec::new(),
+        linked_queue_deps: BTreeMap::new(),
+        variation_of: None,
+        variation_batch_id: None,
+        variation_index: None,
+        character_shot_id: None,
+    });
+
+    proj.work_items = vec![img_wi, vid_wi, lora_wi, img_using_lora, char_wi];
+    let disk_outputs = vec!["outputs/untracked.png".to_owned()];
+
+    // Whole Outputs scan: finds img2, s2_reject1, s2_reject2, orphan, untracked (5 unlinked)
+    // and preserves img1, img3, lora_v1, lora_v2, s1_anchor, s2_kept, queued_ref (7 linked).
+    let (all_unlinked, all_linked_kept) =
+        proj.find_unlinked_outputs(None, &disk_outputs, &BTreeMap::new(), &BTreeMap::new());
+    let all_paths: Vec<&str> = all_unlinked.iter().map(|u| u.rel_path.as_str()).collect();
+    assert_eq!(all_linked_kept, 7);
+    assert_eq!(all_paths.len(), 5);
+    assert!(all_paths.contains(&rec_img_2.path.as_str()));
+    assert!(all_paths.contains(&rec_s2_reject_1.path.as_str()));
+    assert!(all_paths.contains(&rec_s2_reject_2.path.as_str()));
+    assert!(all_paths.contains(&rec_orphan.path.as_str()));
+    assert!(all_paths.contains(&"outputs/untracked.png"));
+    assert!(!all_paths.contains(&rec_img_1.path.as_str()));
+    assert!(!all_paths.contains(&rec_img_3.path.as_str()));
+    assert!(!all_paths.contains(&rec_lora_old.path.as_str()));
+    assert!(!all_paths.contains(&rec_lora_latest.path.as_str()));
+    assert!(!all_paths.contains(&rec_s1_anchor.path.as_str()));
+    assert!(!all_paths.contains(&rec_s2_kept.path.as_str()));
+    assert!(!all_paths.contains(&rec_queued_ref.path.as_str()));
+
+    // Folder scan (`Char Dataset`, including nested `Stage 2` subfolder):
+    // finds ONLY s2_reject1 + s2_reject2 (2 unlinked) and preserves s1_anchor + s2_kept (2 linked).
+    let (folder_unlinked, folder_linked_kept) = proj.find_unlinked_outputs(
+        Some(&folder_id),
+        &disk_outputs,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    let folder_paths: Vec<&str> = folder_unlinked
+        .iter()
+        .map(|u| u.rel_path.as_str())
+        .collect();
+    assert_eq!(folder_linked_kept, 2);
+    assert_eq!(folder_paths.len(), 2);
+    assert!(folder_paths.contains(&rec_s2_reject_1.path.as_str()));
+    assert!(folder_paths.contains(&rec_s2_reject_2.path.as_str()));
+}

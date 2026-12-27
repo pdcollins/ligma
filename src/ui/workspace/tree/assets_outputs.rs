@@ -419,7 +419,7 @@ pub(super) fn render_outputs_section(
                         }),
                 ),
             tips,
-            "Expand or collapse Outputs. Drop nested items here to move to root; right-click for New Folder.",
+            "Expand or collapse Outputs. Drop nested items here to move to root; right-click for New Folder or Delete Unlinked Outputs.",
         ))
         .child(outputs_right);
 

@@ -817,6 +817,15 @@ pub(crate) struct DeleteFolderConfirmState {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct DeleteUnlinkedOutputsConfirmState {
+    pub(crate) scope_label: String,
+    pub(crate) targets: Vec<(String, Option<String>)>,
+    pub(crate) display_names: Vec<String>,
+    pub(crate) total_bytes: u64,
+    pub(crate) linked_kept_count: usize,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct DeleteMultiConfirmState {
     pub(crate) section: crate::project::TreeSectionKind,
     pub(crate) keys: Vec<String>,
@@ -1035,6 +1044,7 @@ pub(crate) struct State {
     pub(crate) delete_output_confirm: Option<DeleteOutputConfirmState>,
     pub(crate) delete_folder_confirm: Option<DeleteFolderConfirmState>,
     pub(crate) delete_multi_confirm: Option<DeleteMultiConfirmState>,
+    pub(crate) delete_unlinked_outputs_confirm: Option<DeleteUnlinkedOutputsConfirmState>,
     pub(crate) delete_project_confirm: Option<DeleteProjectConfirmState>,
     pub(crate) model_change_confirm: Option<ModelChangeConfirmState>,
     pub(crate) restore_output_modal: Option<RestoreOutputModalState>,
@@ -1258,6 +1268,7 @@ impl Default for State {
             delete_output_confirm: None,
             delete_folder_confirm: None,
             delete_multi_confirm: None,
+            delete_unlinked_outputs_confirm: None,
             delete_project_confirm: None,
             model_change_confirm: None,
             restore_output_modal: None,

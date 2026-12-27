@@ -257,6 +257,7 @@ pub(crate) fn has_blocking_modal(s: &State) -> bool {
         || s.delete_asset_confirm.is_some()
         || s.delete_folder_confirm.is_some()
         || s.delete_multi_confirm.is_some()
+        || s.delete_unlinked_outputs_confirm.is_some()
         || s.model_change_confirm.is_some()
         || s.restore_output_modal.is_some()
         || s.variations_modal.is_some()
@@ -358,6 +359,10 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.delete_multi_confirm.is_some() {
             s.delete_multi_confirm = None;
+            return true;
+        }
+        if s.delete_unlinked_outputs_confirm.is_some() {
+            s.delete_unlinked_outputs_confirm = None;
             return true;
         }
         if s.model_change_confirm.is_some() {
