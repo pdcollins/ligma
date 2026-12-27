@@ -911,9 +911,24 @@ impl State {
         );
     }
 
-    /// Runs lightweight CPU identity consistency scoring (OpenCV YuNet + SFace/ArcFace ONNX, with
-    /// optional Vision LLM fallback/override) on all generated candidates of `work_item_id`.
+    /// Re-scores all generated candidates of `work_item_id` (invoked by the manual `Score` button).
     pub(crate) fn spawn_score_character_dataset(&mut self, work_item_id: String) {
+        self.spawn_score_character_dataset_inner(work_item_id, true);
+    }
+
+    /// Incrementally scores only newly generated / unscored candidates of `work_item_id`
+    /// (invoked by `Auto-Score After Run` so unrelated already-scored anchors are never rescored).
+    pub(crate) fn spawn_auto_score_character_dataset(&mut self, work_item_id: String) {
+        self.spawn_score_character_dataset_inner(work_item_id, false);
+    }
+
+    /// Runs lightweight CPU identity consistency scoring (OpenCV YuNet + SFace/ArcFace ONNX, with
+    /// optional Vision LLM fallback/override) on candidates of `work_item_id`.
+    fn spawn_score_character_dataset_inner(
+        &mut self,
+        work_item_id: String,
+        force_rescore_all: bool,
+    ) {
         let Some(handle) = self.active_project.as_ref() else {
             return;
         };
@@ -983,11 +998,15 @@ impl State {
             return;
         }
         let mut cand_inputs: Vec<crate::character_score::CharacterScoreCandidateInput> = Vec::new();
+        let mut dedup_peers: Vec<crate::character_score::CharacterDedupPeerInput> = Vec::new();
         for shot in &wi.tuning.character_dataset.shots {
             let is_stage1 = shot.stage == project::CharacterStage::Stage1Anchor;
             if let Some(list) = wi.tuning.character_dataset.candidates.get(&shot.id) {
                 for c in list {
-                    if !c.rel_path.trim().is_empty() {
+                    if c.rel_path.trim().is_empty() {
+                        continue;
+                    }
+                    if force_rescore_all || !c.is_scored_for(engine) {
                         cand_inputs.push(crate::character_score::CharacterScoreCandidateInput {
                             output_id: c.output_id.clone(),
                             rel_path: c.rel_path.clone(),
@@ -995,12 +1014,20 @@ impl State {
                             is_stage1,
                             selected: c.selected,
                         });
+                    } else if c.selected {
+                        dedup_peers.push(crate::character_score::CharacterDedupPeerInput {
+                            output_id: c.output_id.clone(),
+                            shot_id: shot.id.clone(),
+                            rel_path: c.rel_path.clone(),
+                        });
                     }
                 }
             }
         }
         if cand_inputs.is_empty() {
-            self.status_text = "No generated character shots to score yet.".to_owned();
+            if force_rescore_all {
+                self.status_text = "No generated character shots to score yet.".to_owned();
+            }
             return;
         }
 
@@ -1042,6 +1069,10 @@ impl State {
                     .into_iter()
                     .filter(|c| project_root.join(&c.rel_path).is_file())
                     .collect();
+            let existing_peers: Vec<crate::character_score::CharacterDedupPeerInput> = dedup_peers
+                .into_iter()
+                .filter(|p| project_root.join(&p.rel_path).is_file())
+                .collect();
             let result = if existing_cands.is_empty() {
                 Err("No generated character shot files were found on disk.".to_owned())
             } else {
@@ -1054,6 +1085,7 @@ impl State {
                     &existing_heroes,
                     &existing_anchors,
                     &existing_cands,
+                    &existing_peers,
                     engine,
                     &vision_cfg,
                     &hf_hub_dir,

@@ -1514,7 +1514,7 @@ impl State {
                         continue;
                     }
                     self.pending_character_autoscore.remove(&key);
-                    self.spawn_score_character_dataset(key.1);
+                    self.spawn_auto_score_character_dataset(key.1);
                 }
                 // Stream any deferred LAN chained items unblocked by this completed job.
                 self.try_stream_unblocked_deferred_lan_items();

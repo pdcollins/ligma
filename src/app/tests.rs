@@ -8999,6 +8999,7 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
         rt.state.sync_simple_edits_from_selection();
         let report = crate::character_score::CharacterScoreReport {
             engine: "opencv_sface".to_owned(),
+            requested_engine: project::CharacterScoringEngine::Auto,
             hero_faces_detected: 1,
             warnings: Vec::new(),
             results: vec![
@@ -9412,6 +9413,7 @@ fn character_simple_settings_preserves_curation_inspection_and_typing_across_bac
         uses_gpu: false,
         result: Ok(crate::character_score::CharacterScoreReport {
             engine: "opencv_sface".to_owned(),
+            requested_engine: project::CharacterScoringEngine::Auto,
             hero_faces_detected: 1,
             warnings: Vec::new(),
             results: vec![
@@ -9622,6 +9624,64 @@ fn character_simple_settings_preserves_curation_inspection_and_typing_across_bac
         assert!(!cfg.candidates.contains_key("s2-01"));
         assert_eq!(cfg.candidates["s1-front"].len(), 1);
         assert_eq!(cfg.candidates["s1-front"][0].output_id, r_b.id);
+    }
+
+    // 6. Incremental auto-score (`spawn_auto_score_character_dataset`) is a no-op when all
+    //    existing candidates are already scored under the current engine (never re-scores anchors).
+    rt.state.status_text.clear();
+    rt.state
+        .spawn_auto_score_character_dataset("char-1".to_owned());
+    assert!(
+        rt.state.status_text.is_empty(),
+        "incremental auto-score must skip when all candidates are already scored for the active engine"
+    );
+
+    // Switching to FaceEmbedding clears stale Vision LLM scores when CharacterScoringFinished arrives.
+    {
+        let c = &mut rt.state.active_project.as_mut().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates
+            .get_mut("s1-front")
+            .unwrap()[0];
+        c.vision_score = Some(0.91);
+        c.vision_note = Some("old vlm note".to_owned());
+    }
+    rt.state.apply_event(AppEvent::CharacterScoringFinished {
+        project_root: dir.clone(),
+        work_item_id: "char-1".to_owned(),
+        uses_gpu: false,
+        result: Ok(crate::character_score::CharacterScoreReport {
+            engine: "opencv_sface".to_owned(),
+            requested_engine: project::CharacterScoringEngine::FaceEmbedding,
+            hero_faces_detected: 1,
+            warnings: Vec::new(),
+            results: vec![crate::character_score::CharacterScoreEntry {
+                output_id: r_b.id.clone(),
+                identity_score: None,
+                face_detected: false,
+                face_px: 0,
+                sharpness: 0.0,
+                yaw_bucket: None,
+                duplicate_of: None,
+                vision_score: None,
+                vision_note: None,
+            }],
+        }),
+    });
+    {
+        let c = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"][0];
+        assert!(c.vision_score.is_none());
+        assert!(c.vision_note.is_none());
+        assert_eq!(
+            c.scored_engine,
+            Some(project::CharacterScoringEngine::FaceEmbedding)
+        );
+        assert!(c.is_scored_for(project::CharacterScoringEngine::FaceEmbedding));
+        assert!(!c.is_scored_for(project::CharacterScoringEngine::VisionLlm));
     }
 
     let _ = std::fs::remove_dir_all(&dir);

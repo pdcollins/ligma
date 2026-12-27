@@ -1069,11 +1069,27 @@ impl State {
                                         cand.sharpness = entry.sharpness;
                                         cand.yaw_bucket = entry.yaw_bucket.clone();
                                         cand.duplicate_of = entry.duplicate_of.clone();
-                                        if entry.vision_score.is_some() {
-                                            cand.vision_score = entry.vision_score;
-                                        }
-                                        if entry.vision_note.is_some() {
-                                            cand.vision_note = entry.vision_note.clone();
+                                        cand.scored_engine = Some(report.requested_engine);
+                                        if matches!(
+                                            report.requested_engine,
+                                            crate::project::CharacterScoringEngine::FaceEmbedding
+                                                | crate::project::CharacterScoringEngine::ArcFace
+                                        ) {
+                                            cand.vision_score = None;
+                                            cand.vision_note = None;
+                                        } else {
+                                            if entry.vision_score.is_some()
+                                                || report.requested_engine
+                                                    == crate::project::CharacterScoringEngine::VisionLlm
+                                            {
+                                                cand.vision_score = entry.vision_score;
+                                            }
+                                            if entry.vision_note.is_some()
+                                                || report.requested_engine
+                                                    == crate::project::CharacterScoringEngine::VisionLlm
+                                            {
+                                                cand.vision_note = entry.vision_note.clone();
+                                            }
                                         }
                                         scored_count += 1;
                                     }
@@ -1267,7 +1283,7 @@ impl State {
                                 self.pending_character_autoscore
                                     .insert((project_root, work_item_id));
                             } else {
-                                self.spawn_score_character_dataset(work_item_id);
+                                self.spawn_auto_score_character_dataset(work_item_id);
                             }
                         }
                     }
@@ -1409,6 +1425,10 @@ impl State {
                                             c.output_id = rec.id.clone();
                                             c.rel_path = entry.new_rel_path.clone();
                                             c.polished = true;
+                                            c.identity_score = None;
+                                            c.vision_score = None;
+                                            c.vision_note = None;
+                                            c.scored_engine = None;
                                         }
                                     }
                                 }
@@ -1445,7 +1465,7 @@ impl State {
                                 self.pending_character_autoscore
                                     .insert((project_root, work_item_id));
                             } else {
-                                self.spawn_score_character_dataset(work_item_id);
+                                self.spawn_auto_score_character_dataset(work_item_id);
                             }
                         }
                     }

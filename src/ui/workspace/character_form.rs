@@ -252,7 +252,7 @@ pub(super) fn simple_character_dataset_view(
     } else if score_uses_gpu && gpu_busy {
         "Waiting for active GPU task to finish (switch Scoring Engine to SFace or ArcFace for CPU-only scoring while generating)."
     } else {
-        "Score identity consistency & head yaw across all generated shots using the selected Scoring Engine (preserves your manual picks)"
+        "Re-score all generated shots using the selected Scoring Engine (Stage 1 anchors compare against Hero only; Stage 2 compares against Hero + promoted anchors; preserves manual picks)"
     };
     let max_stage2_anchors = match ref_support {
         ReferenceSupport::MultiRef => 4usize.saturating_sub(hero_ref_count.min(2)),
@@ -1209,7 +1209,7 @@ fn render_identity_profile_section(
             "char-auto-score",
             "char-auto-score-knob",
             "Auto-Score After Run",
-            "Automatically run identity & yaw verification (using the selected Scoring Engine) when a batch of character shots completes (never overwrites manual picks)",
+            "Automatically score newly generated shots when a batch completes (Stage 1 anchors compare strictly against Hero; already-scored shots and manual picks are untouched)",
             cfg.auto_score_after_run,
             tips,
             t,

@@ -1262,7 +1262,8 @@ Return ONLY a compact JSON object: {\"score\": <float 0.00 to 1.00>, \"note\": \
         };
         let body = serde_json::json!({
             "model": if cfg.model_id.trim().is_empty() { "local-vision-llm" } else { cfg.model_id.trim() },
-            "temperature": 0.1,
+            "temperature": 0.0,
+            "seed": 42,
             "max_tokens": cfg.max_tokens.max(128),
             "chat_template_kwargs": { "enable_thinking": false },
             "messages": [

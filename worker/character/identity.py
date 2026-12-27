@@ -247,6 +247,7 @@ def score_candidates(
     candidates: list[dict[str, Any]],
     *,
     anchor_refs: list[dict[str, Any]] | None = None,
+    dedup_peers: list[dict[str, Any]] | None = None,
     offline: bool = False,
     prefer_arcface: bool = False,
     dup_hamming_threshold: int = 6,
@@ -452,10 +453,21 @@ def score_candidates(
 
         results.append(entry)
 
-    # Cross-shot dHash deduplication: seed selected candidates ahead of unselected alternatives
-    # so abandoned re-rolls never poison another shot, and never mark candidates of the same
-    # `shot_id` as duplicates of each other.
+    # Cross-shot dHash deduplication: seed already-scored peers from other shots first (for
+    # incremental scoring), then selected candidates ahead of unselected alternatives, and never
+    # mark candidates of the same `shot_id` as duplicates of each other.
     seen_hashes: list[tuple[str, str, int]] = []
+    for peer in dedup_peers or []:
+        p_oid = str(peer.get("output_id") or "")
+        p_sid = str(peer.get("shot_id") or "")
+        p_path = Path(str(peer.get("abs_path") or ""))
+        if not p_path.is_file():
+            continue
+        try:
+            rgb_pil, _ = _load_bgr(p_path)
+            seen_hashes.append((p_oid, p_sid, compute_dhash(rgb_pil)))
+        except Exception:
+            continue
     ordered_hashes = sorted(cand_hashes, key=lambda item: (not item[3], item[0]))
     for idx, out_id, shot_id, _is_sel, dh in ordered_hashes:
         dup_of: str | None = None

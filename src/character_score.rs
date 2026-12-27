@@ -37,6 +37,7 @@ pub struct CharacterScoreEntry {
 #[derive(Clone, Debug, Default)]
 pub struct CharacterScoreReport {
     pub engine: String,
+    pub requested_engine: CharacterScoringEngine,
     pub hero_faces_detected: usize,
     pub warnings: Vec<String>,
     pub results: Vec<CharacterScoreEntry>,
@@ -130,9 +131,23 @@ struct CliScoreCand<'a> {
     selected: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct CharacterDedupPeerInput {
+    pub output_id: String,
+    pub shot_id: String,
+    pub rel_path: String,
+}
+
 #[derive(Serialize)]
 struct CliAnchorRef<'a> {
     output_id: &'a str,
+    rel_path: &'a str,
+}
+
+#[derive(Serialize)]
+struct CliDedupPeer<'a> {
+    output_id: &'a str,
+    shot_id: &'a str,
     rel_path: &'a str,
 }
 
@@ -254,6 +269,7 @@ pub fn run_character_score_blocking(
     hero_rel_paths: &[String],
     anchor_refs: &[(String, String)],
     candidates: &[CharacterScoreCandidateInput],
+    dedup_peers: &[CharacterDedupPeerInput],
     engine: CharacterScoringEngine,
     vision_cfg: &VisionLlmConfig,
     hf_hub_dir: &Path,
@@ -264,11 +280,15 @@ pub fn run_character_score_blocking(
     if candidates.is_empty() {
         return Ok(CharacterScoreReport {
             engine: "none".to_owned(),
+            requested_engine: engine,
             ..CharacterScoreReport::default()
         });
     }
 
-    let mut report = CharacterScoreReport::default();
+    let mut report = CharacterScoreReport {
+        requested_engine: engine,
+        ..CharacterScoreReport::default()
+    };
 
     // 1. Run CPU OpenCV YuNet + SFace + dHash pass unless user forced VisionLlm-only.
     if engine != CharacterScoringEngine::VisionLlm {
@@ -292,12 +312,21 @@ pub fn run_character_score_blocking(
                 rel_path: rel.as_str(),
             })
             .collect();
+        let peer_objs: Vec<CliDedupPeer<'_>> = dedup_peers
+            .iter()
+            .map(|p| CliDedupPeer {
+                output_id: p.output_id.as_str(),
+                shot_id: p.shot_id.as_str(),
+                rel_path: p.rel_path.as_str(),
+            })
+            .collect();
         let req = serde_json::json!({
             "op": "score",
             "project_root": project_root.to_string_lossy(),
             "hero_paths": hero_rel_paths,
             "anchor_refs": anchor_objs,
             "candidates": cand_objs,
+            "dedup_peers": peer_objs,
             "offline": offline,
             "prefer_arcface": engine == CharacterScoringEngine::ArcFace,
         });

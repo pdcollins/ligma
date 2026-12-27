@@ -60,10 +60,27 @@ def _handle_request(req: dict[str, Any]) -> dict[str, Any]:
                     "selected": bool(entry.get("selected", False)),
                 }
             )
+        raw_peers = list(req.get("dedup_peers") or [])
+        dedup_peers: list[dict[str, Any]] = []
+        for entry in raw_peers:
+            if not isinstance(entry, dict):
+                continue
+            rel = str(entry.get("rel_path") or "").strip()
+            if not rel:
+                continue
+            abs_p = resolve_safe_project_file(project_root, rel)
+            dedup_peers.append(
+                {
+                    "output_id": str(entry.get("output_id") or ""),
+                    "shot_id": str(entry.get("shot_id") or ""),
+                    "abs_path": str(abs_p),
+                }
+            )
         return score_candidates(
             hero_paths=hero_paths,
             anchor_refs=anchor_refs,
             candidates=cands,
+            dedup_peers=dedup_peers,
             offline=bool(req.get("offline", False)),
             prefer_arcface=bool(req.get("prefer_arcface", False)),
             dup_hamming_threshold=int(req.get("dup_hamming_threshold", 6)),

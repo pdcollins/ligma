@@ -341,9 +341,31 @@ pub struct CharacterCandidateMetrics {
     /// Whether this candidate has already passed small-face detail restoration.
     #[serde(default)]
     pub polished: bool,
+    /// Scoring engine that produced the stored metrics (used to skip re-scoring already-scored
+    /// candidates during incremental post-run auto-scoring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scored_engine: Option<CharacterScoringEngine>,
 }
 
 impl CharacterCandidateMetrics {
+    /// Returns `true` when this candidate has already been evaluated under `engine`.
+    pub fn is_scored_for(&self, engine: CharacterScoringEngine) -> bool {
+        if self.scored_engine == Some(engine) {
+            return true;
+        }
+        // Backwards compatibility for manifests saved before `scored_engine` existed.
+        if self.scored_engine.is_none() {
+            return match engine {
+                CharacterScoringEngine::VisionLlm => self.vision_score.is_some(),
+                CharacterScoringEngine::FaceEmbedding | CharacterScoringEngine::ArcFace => {
+                    self.identity_score.is_some()
+                }
+                CharacterScoringEngine::Auto => self.effective_score().is_some(),
+            };
+        }
+        false
+    }
+
     /// Returns the best available consistency score in `[0.0, 1.0]` (preferring face embedding,
     /// falling back to Vision LLM rating when no human face was detected).
     pub fn effective_score(&self) -> Option<f32> {

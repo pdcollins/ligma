@@ -283,6 +283,39 @@ class CharacterIdentityTests(unittest.TestCase):
             # Cross-shot identical image (s2_a vs selected s1_b) IS flagged as duplicate of selected shot.
             self.assertEqual(by_id["out-s2-a"]["duplicate_of"], "out-s1-b")
 
+            # Incremental scoring with `dedup_peers`: only the new candidate is scored/returned,
+            # while cross-shot duplicates against already-scored peers are still detected.
+            with (
+                mock.patch(
+                    "worker.character.identity._resolve_face_models",
+                    return_value=(root / "y.onnx", root / "s.onnx", None, []),
+                ),
+                mock.patch("cv2.FaceDetectorYN.create", return_value=_FakeDetector()),
+                mock.patch("cv2.FaceRecognizerSF.create", return_value=_FakeRecognizer()),
+                mock.patch("worker.character.identity._load_bgr", side_effect=_fake_load_bgr),
+            ):
+                inc = score_candidates(
+                    hero_paths=[hero],
+                    anchor_refs=[{"output_id": "out-s1-a", "abs_path": str(s1_a)}],
+                    dedup_peers=[
+                        {"output_id": "out-s1-b", "shot_id": "s1-front", "abs_path": str(s1_b)}
+                    ],
+                    candidates=[
+                        {
+                            "output_id": "out-s2-a",
+                            "abs_path": str(s2_a),
+                            "shot_id": "s2-01",
+                            "stage": "stage2",
+                            "selected": True,
+                        }
+                    ],
+                    offline=True,
+                )
+            self.assertTrue(inc["ok"])
+            self.assertEqual(len(inc["results"]), 1)
+            self.assertEqual(inc["results"][0]["output_id"], "out-s2-a")
+            self.assertEqual(inc["results"][0]["duplicate_of"], "out-s1-b")
+
     def test_arcface_fallback_and_ip_adapter_hook_and_extra_trainers(self) -> None:
         from worker.common import maybe_load_ip_adapter
         from worker.lora_train.dit_extra import dit_target_modules
