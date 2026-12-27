@@ -1199,6 +1199,7 @@ pub fn run_queue_blocking_with_control<F>(
 
         let mut cancel_sent_at: Option<Instant> = None;
         let mut worker_crashed = false;
+        let mut denoising_started = false;
         let mut last_stderr_emit: Option<Instant> = None;
         let mut last_stderr_msg = String::new();
         let mut last_ram_check = Instant::now();
@@ -1211,7 +1212,8 @@ pub fn run_queue_blocking_with_control<F>(
             while let Ok(msg) = w.stderr_status_rx.try_recv() {
                 latest_stderr = Some(msg);
             }
-            if let Some(msg) = latest_stderr
+            if !denoising_started
+                && let Some(msg) = latest_stderr
                 && msg != last_stderr_msg
                 && last_stderr_emit.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250))
             {
@@ -1366,6 +1368,9 @@ pub fn run_queue_blocking_with_control<F>(
                     "progress" => {
                         let cur = val.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                         let tot = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        if cur > 0 {
+                            denoising_started = true;
+                        }
                         let msg = val
                             .get("message")
                             .and_then(|v| v.as_str())

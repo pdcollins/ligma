@@ -13,6 +13,7 @@ from ..common import (
     CancelledError,
     apply_vae_memory_opts,
     configure_torch_runtime,
+    emit_active_status,
     enable_mps_staged_offload,
     export_to_video_atomic,
     inputs_by_role,
@@ -370,6 +371,11 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     maybe_load_lora(pipe, tuning, system)
 
     offload_mode = str(system.get("offload_mode", "group_leaf")).lower()
+    emit_active_status(
+        "Configuring Wan 2.2 offload & device staging..."
+        if offload_mode != "none"
+        else f"Moving Wan 2.2 pipeline to {device}..."
+    )
     if is_cuda_device(device) and offload_mode in ("group_leaf", "sequential_cpu"):
         # Always set `low_cpu_mem_usage=True` so Diffusers keeps zero-copy CPU tensor
         # references (`keep_cpu_copies=True`) instead of copying weights back GPU->CPU
@@ -510,6 +516,7 @@ def run_item(
         frames = frames[1:]
 
     out_path = project_root / str(item["output_path"])
+    on_progress(steps, steps, f"Encoding MP4 video ({len(frames)} frames @ {fps} fps)...")
     export_to_video_atomic(frames, out_path, fps=fps)
     del frames
     return out_path

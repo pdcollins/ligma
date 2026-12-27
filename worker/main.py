@@ -28,14 +28,17 @@ if str(_REPO_ROOT) not in sys.path:
 from worker.adapters import get_adapter
 from worker.common import (
     CancelledError,
+    attach_stage_status_hooks,
     cleanup_gpu,
     configure_cuda_env,
+    emit_active_status,
     emit_event,
     init_protocol_stdout,
     mux_video_and_audio,
     probe_video_metadata,
     read_safetensors_trigger_word,
     release_pipeline_hooks,
+    set_active_status_job_id,
 )
 
 
@@ -301,11 +304,38 @@ def execute_run_item(
     pipe: Any = None
     audio_pipe: Any = None
     extra_output_paths: list[str] = []
+    stage_handles: list[Any] = []
     t0 = time.monotonic()
+    set_active_status_job_id(job_id)
     try:
         pipe = manager.acquire(adapter_name, model_id, system, tuning, job_id)
+        if adapter_name not in ("mock", "video_concat", "video_post_process", "lora_train"):
+            emit_active_status("Preparing inputs & starting generation...")
+
+        last_progress = [0, 0]
+
+        def on_stage(kind: str, msg: str) -> None:
+            if (kind == "progress" and last_progress[1] > 0) or (
+                last_progress[0] > 0 and last_progress[1] > 0
+            ):
+                emit_event(
+                    {
+                        "id": job_id,
+                        "event": "progress",
+                        "step": last_progress[0],
+                        "total": last_progress[1],
+                        "message": msg,
+                    }
+                )
+            else:
+                emit_active_status(msg)
+
+        if adapter_name not in ("mock", "video_concat", "video_post_process", "lora_train"):
+            stage_handles = attach_stage_status_hooks(pipe, on_stage)
 
         def on_progress(step: int, total: int, message: str) -> None:
+            last_progress[0] = step
+            last_progress[1] = total
             # On Apple Silicon MPS, PyTorch dispatches Metal kernels asynchronously. Without
             # synchronizing per step, Python races ahead to step N/N while dozens of GPU steps
             # remain queued in Metal — making the UI appear stuck at N/N and causing `SIGKILL`
@@ -509,6 +539,13 @@ def execute_run_item(
             )
         emit_event({"id": job_id, "event": "error", "message": msg, "details": tb})
     finally:
+        set_active_status_job_id(None)
+        for sh in stage_handles:
+            try:
+                sh.remove()
+            except Exception:
+                pass
+        stage_handles.clear()
         for tmp_p in (video_tmp_abs, audio_tmp_wav):
             if tmp_p is not None and tmp_p.exists():
                 try:

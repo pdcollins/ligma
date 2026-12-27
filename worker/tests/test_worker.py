@@ -2190,6 +2190,77 @@ class WorkerProtocolTests(unittest.TestCase):
             transformers.Mistral3ForConditionalGeneration = orig_mistral  # type: ignore[misc]
             transformers.AutoProcessor = orig_proc  # type: ignore[misc]
 
+    def test_attach_stage_status_hooks_reports_wan_phases_once_and_cleans_up(self) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import attach_stage_status_hooks
+
+        class _Hookable:
+            def __init__(self) -> None:
+                self.hooks: list[object] = []
+
+            def register_forward_pre_hook(self, fn):
+                self.hooks.append(fn)
+
+                class _Handle:
+                    def remove(self_h) -> None:
+                        if fn in self.hooks:
+                            self.hooks.remove(fn)
+
+                return _Handle()
+
+            def run(self) -> None:
+                for fn in list(self.hooks):
+                    fn(self, ())
+
+        class _FakeVae:
+            def __init__(self) -> None:
+                self.encoder = _Hookable()
+                self.decoder = _Hookable()
+
+        class _FakeWanPipe:
+            def __init__(self) -> None:
+                self.text_encoder = _Hookable()
+                self.transformer = _Hookable()
+                self.transformer_2 = _Hookable()
+                self.vae = _FakeVae()
+
+        pipe = _FakeWanPipe()
+        stages: list[tuple[str, str]] = []
+        handles = attach_stage_status_hooks(pipe, lambda k, m: stages.append((k, m)))
+        self.assertEqual(len(handles), 5)
+
+        # Simulate Wan 2.2 A14B I2V flow: text -> vae.encode -> 3 transformer steps ->
+        # 2 transformer_2 steps -> vae.decode.
+        pipe.text_encoder.run()
+        pipe.text_encoder.run()
+        pipe.vae.encoder.run()
+        pipe.transformer.run()
+        pipe.transformer.run()
+        pipe.transformer.run()
+        pipe.transformer_2.run()
+        pipe.transformer_2.run()
+        pipe.vae.decoder.run()
+
+        self.assertEqual(
+            stages,
+            [
+                ("status", "Encoding prompt..."),
+                ("status", "Encoding input frames (VAE)..."),
+                ("status", "Starting denoising (staging model & compiling GPU kernels)..."),
+                ("progress", "Switching to Low-Noise expert..."),
+                ("progress", "Decoding output (VAE)..."),
+            ],
+        )
+
+        for h in handles:
+            h.remove()
+        self.assertEqual(pipe.text_encoder.hooks, [])
+        self.assertEqual(pipe.transformer.hooks, [])
+        self.assertEqual(pipe.transformer_2.hooks, [])
+        self.assertEqual(pipe.vae.encoder.hooks, [])
+        self.assertEqual(pipe.vae.decoder.hooks, [])
+
 
 if __name__ == "__main__":
     unittest.main()

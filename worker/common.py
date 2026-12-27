@@ -20,6 +20,101 @@ _PROTO_LOCK = threading.Lock()
 _PROTO_OUT: Any = None
 _MALLOC_TRIM_FN: Any = None
 _MALLOC_TRIM_CHECKED = False
+_ACTIVE_STATUS_JOB_ID: int | None = None
+
+
+def set_active_status_job_id(job_id: int | None) -> None:
+    """Tracks the currently executing worker `job_id` for stage status notifications."""
+    global _ACTIVE_STATUS_JOB_ID
+    _ACTIVE_STATUS_JOB_ID = job_id
+
+
+def emit_active_status(message: str) -> None:
+    """Emits a `status` protocol event for the active job (no-op when invoked outside a job)."""
+    if _ACTIVE_STATUS_JOB_ID is None:
+        return
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    emit_event({"id": _ACTIVE_STATUS_JOB_ID, "event": "status", "message": message})
+
+
+def attach_stage_status_hooks(
+    pipe: Any,
+    on_stage: Callable[[str, str], None],
+) -> list[Any]:
+    """Attaches lightweight temporary `forward_pre_hook`s to report major pipeline phases
+    (`text_encoder`, `vae.encoder`, `transformer`/`unet`, `transformer_2`, `vae.decoder`)
+    immediately BEFORE offload hooks transfer multi-GB weights or compile GPU kernels.
+
+    Each stage fires only on transitions (never per denoising step), and all returned handles
+    must be removed in a `finally:` block so no references persist on cached pipelines.
+    """
+    if pipe is None or type(pipe).__name__ == "MlxPipelineHandle":
+        return []
+
+    handles: list[Any] = []
+    state: dict[str, Any] = {"stage": None, "denoised": False}
+
+    def _hook_module(
+        mod: Any, stage_key: str, kind: str, msg: str, require_denoised: bool = False
+    ) -> None:
+        if mod is None or not hasattr(mod, "register_forward_pre_hook"):
+            return
+
+        def _pre(_m: Any, _args: Any) -> None:
+            if require_denoised and not state["denoised"]:
+                return
+            if state["stage"] == stage_key:
+                return
+            state["stage"] = stage_key
+            if stage_key in ("transformer", "transformer_2"):
+                state["denoised"] = True
+            on_stage(kind, msg)
+
+        try:
+            handles.append(mod.register_forward_pre_hook(_pre))
+        except Exception:
+            pass
+
+    for te_name in ("text_encoder", "text_encoder_2", "text_encoder_3"):
+        _hook_module(getattr(pipe, te_name, None), "text_encoder", "status", "Encoding prompt...")
+    _hook_module(
+        getattr(pipe, "image_encoder", None),
+        "image_encoder",
+        "status",
+        "Encoding reference image...",
+    )
+    vae = getattr(pipe, "vae", None)
+    if vae is not None:
+        _hook_module(
+            getattr(vae, "encoder", None),
+            "vae_encode",
+            "status",
+            "Encoding input frames (VAE)...",
+        )
+    _hook_module(
+        getattr(pipe, "transformer", None) or getattr(pipe, "unet", None),
+        "transformer",
+        "status",
+        "Starting denoising (staging model & compiling GPU kernels)...",
+    )
+    _hook_module(
+        getattr(pipe, "transformer_2", None),
+        "transformer_2",
+        "progress",
+        "Switching to Low-Noise expert...",
+    )
+    if vae is not None:
+        _hook_module(
+            getattr(vae, "decoder", None),
+            "vae_decode",
+            "progress",
+            "Decoding output (VAE)...",
+            require_denoised=True,
+        )
+    return handles
 
 
 class CancelledError(RuntimeError):
@@ -344,6 +439,11 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
 
 def apply_offload(pipe: Any, torch_mod: Any, system: dict[str, Any], device: str) -> None:
     mode = str(system.get("offload_mode", "sequential_cpu")).lower()
+    emit_active_status(
+        "Configuring model offload & device staging..."
+        if mode != "none"
+        else f"Moving pipeline to {device}..."
+    )
     if not is_cuda_device(device):
         if device.lower() == "mps" and mode != "none":
             enable_mps_staged_offload(pipe, torch_mod)
