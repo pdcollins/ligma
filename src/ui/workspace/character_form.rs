@@ -1813,21 +1813,33 @@ fn render_shot_row(
         let sid_keep = shot.id.clone();
         let oid_keep = cand.output_id.clone();
         let is_kept = cand.selected;
+        let keep_label = if is_kept {
+            "In LoRA"
+        } else if is_stage1 {
+            "LoRA"
+        } else {
+            "Pick LoRA"
+        };
+        let keep_tip = if is_kept {
+            "This candidate is picked for the +LoRA training dataset — click to exclude this shot from LoRA"
+        } else {
+            "Pick this candidate for the +LoRA training dataset for this shot (replaces any prior LoRA pick on this shot)"
+        };
         right_controls = right_controls.child(tip(
             el().key(format!("char-keep-{}", shot.id))
                 .role("button")
-                .label(format!("Toggle LoRA inclusion for {}", shot.label))
+                .label(format!("Toggle LoRA dataset pick for {}", shot.label))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .px(6.0)
                 .py(2.0)
                 .radius(4.0)
-                .fill(if is_kept {
-                    accent.alpha(0.22)
+                .fill(if is_kept { accent } else { t.control_track })
+                .hover_fill(if is_kept {
+                    accent.mix(Color::WHITE, 0.12)
                 } else {
-                    t.control_track
+                    t.hover
                 })
-                .hover_fill(accent.alpha(0.32))
                 .on_press(move |s: &mut State| {
                     s.inspected_character_candidates
                         .insert((id_keep.clone(), sid_keep.clone()), oid_keep.clone());
@@ -1836,12 +1848,12 @@ fn render_shot_row(
                     });
                 })
                 .child(
-                    text(if is_kept { "Kept" } else { "Skip" })
+                    text(keep_label)
                         .font(type_::MONO_CAPTION)
-                        .color(if is_kept { accent } else { t.text_secondary }),
+                        .color(if is_kept { t.knob } else { t.text }),
                 ),
             tips,
-            "Include or exclude this generated candidate when exporting to the +LoRA trainer",
+            keep_tip,
         ));
 
         let rel_prev = cand.rel_path.clone();
@@ -2065,27 +2077,44 @@ fn render_shot_row(
             let oid_rm = cand.output_id.clone();
             let rel_rm = cand.rel_path.clone();
             let is_active = active_oid == Some(cand.output_id.as_str());
-            let star = if cand.promoted_anchor { " ★" } else { "" };
-            let lbl = match cand.effective_score() {
-                Some(sc) => format!("#{}{star} ({sc:.2})", c_idx + 1),
-                None => format!("#{}{star}", c_idx + 1),
+            let mut badges = String::new();
+            if cand.promoted_anchor {
+                badges.push('★');
+            }
+            if cand.selected {
+                badges.push('✓');
+            }
+            let badge_suffix = if badges.is_empty() {
+                String::new()
+            } else {
+                format!(" {badges}")
             };
-            let pill_fill = if cand.selected {
+            let lbl = match cand.effective_score() {
+                Some(sc) => format!("#{}{badge_suffix} ({sc:.2})", c_idx + 1),
+                None => format!("#{}{badge_suffix}", c_idx + 1),
+            };
+            let pill_fill = if is_active && cand.selected {
                 accent
+            } else if cand.selected {
+                accent.alpha(0.24)
             } else if is_active {
-                accent.alpha(0.18)
+                t.hover
             } else if cand.promoted_anchor {
                 sem.ok.alpha(0.18)
             } else {
                 t.control_track
             };
-            let pill_hover = if cand.selected {
+            let pill_hover = if is_active && cand.selected {
                 accent.mix(Color::WHITE, 0.12)
+            } else if cand.selected {
+                accent.alpha(0.34)
             } else {
                 t.hover
             };
-            let pill_fg = if cand.selected {
+            let pill_fg = if is_active && cand.selected {
                 t.knob
+            } else if cand.selected {
+                accent
             } else if cand.promoted_anchor {
                 sem.ok
             } else {
@@ -2094,7 +2123,11 @@ fn render_shot_row(
             let pill_btn = el()
                 .key(format!("char-cand-{}-{c_idx}", shot.id))
                 .role("button")
-                .label(format!("Select candidate {} for {}", c_idx + 1, shot.label))
+                .label(format!(
+                    "Inspect candidate {} for {}",
+                    c_idx + 1,
+                    shot.label
+                ))
                 .focusable(true)
                 .cursor(Cursor::Pointer)
                 .px(6.0)
@@ -2105,83 +2138,90 @@ fn render_shot_row(
                 .on_press(move |s: &mut State| {
                     s.inspected_character_candidates
                         .insert((id_pick.clone(), sid_pick.clone()), oid_pick.clone());
-                    mutate_char_cfg(s, &id_pick, |c| {
-                        c.set_candidate_selected(&sid_pick, &oid_pick, true);
-                    });
                     s.spawn_load_preview(rel_pick.clone());
                 })
                 .child(text(lbl).font(type_::MONO_CAPTION).color(pill_fg));
-            let pill_tip = if cand.promoted_anchor {
+            let mut role_notes: Vec<&str> = Vec::new();
+            if cand.promoted_anchor {
+                role_notes.push("promoted Stage 1 anchor");
+            }
+            if cand.selected {
+                role_notes.push("picked for LoRA training");
+            }
+            let pill_tip = if role_notes.is_empty() {
                 format!(
-                    "Candidate #{} (seed {}) — promoted Stage 1 anchor. Click to select & preview.",
+                    "Candidate #{} (seed {}) — click to inspect & preview without changing your Anchor or LoRA pick.",
                     c_idx + 1,
                     cand.seed
                 )
             } else {
                 format!(
-                    "Candidate #{} (seed {}) — click to select for LoRA & preview (locks against auto-score reset).",
+                    "Candidate #{} (seed {}) — {}. Click to inspect & preview without changing your Anchor or LoRA pick.",
                     c_idx + 1,
-                    cand.seed
+                    cand.seed,
+                    role_notes.join(", ")
                 )
             };
-            let rm_btn = el()
-                .key(format!("char-cand-rm-{}-{c_idx}", shot.id))
-                .role("button")
-                .label(format!(
-                    "Remove candidate {} from {}",
-                    c_idx + 1,
-                    shot.label
-                ))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(4.0)
-                .py(1.0)
-                .radius(3.0)
-                .fill(pill_fill)
-                .hover_fill(sem.danger.alpha(0.35))
-                .on_press(move |s: &mut State| {
-                    let key = (id_rm.clone(), sid_rm.clone());
-                    let was_inspected = s
-                        .inspected_character_candidates
-                        .get(&key)
-                        .is_some_and(|oid| oid == &oid_rm);
-                    let was_previewed = matches!(
-                        &s.preview,
-                        crate::workspace::PreviewContent::Image { rel_path, .. }
-                            if rel_path == &rel_rm
-                    );
-                    mutate_char_cfg(s, &id_rm, |c| {
-                        c.remove_candidate(&sid_rm, &oid_rm);
-                    });
-                    let fallback = s
-                        .active_project
-                        .as_ref()
-                        .and_then(|h| h.project.work_items.iter().find(|w| w.id == id_rm))
-                        .and_then(|w| w.tuning.character_dataset.candidates.get(&sid_rm))
-                        .and_then(|remaining| {
-                            remaining
-                                .iter()
-                                .find(|c| c.selected)
-                                .or_else(|| remaining.iter().find(|c| c.promoted_anchor))
-                                .or_else(|| remaining.get(c_idx.min(remaining.len() - 1)))
-                                .map(|c| (c.output_id.clone(), c.rel_path.clone()))
+            let rm_btn =
+                el().key(format!("char-cand-rm-{}-{c_idx}", shot.id))
+                    .role("button")
+                    .label(format!(
+                        "Remove candidate {} from {}",
+                        c_idx + 1,
+                        shot.label
+                    ))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(4.0)
+                    .py(1.0)
+                    .radius(3.0)
+                    .fill(pill_fill)
+                    .hover_fill(sem.danger.alpha(0.35))
+                    .on_press(move |s: &mut State| {
+                        let key = (id_rm.clone(), sid_rm.clone());
+                        let was_inspected = s
+                            .inspected_character_candidates
+                            .get(&key)
+                            .is_some_and(|oid| oid == &oid_rm);
+                        let was_previewed = matches!(
+                            &s.preview,
+                            crate::workspace::PreviewContent::Image { rel_path, .. }
+                                if rel_path == &rel_rm
+                        );
+                        mutate_char_cfg(s, &id_rm, |c| {
+                            c.remove_candidate(&sid_rm, &oid_rm);
                         });
-                    if let Some((next_oid, next_rel)) = fallback {
-                        if was_inspected {
-                            s.inspected_character_candidates.insert(key, next_oid);
+                        let fallback = s
+                            .active_project
+                            .as_ref()
+                            .and_then(|h| h.project.work_items.iter().find(|w| w.id == id_rm))
+                            .and_then(|w| w.tuning.character_dataset.candidates.get(&sid_rm))
+                            .and_then(|remaining| {
+                                remaining
+                                    .iter()
+                                    .find(|c| c.selected)
+                                    .or_else(|| remaining.iter().find(|c| c.promoted_anchor))
+                                    .or_else(|| remaining.get(c_idx.min(remaining.len() - 1)))
+                                    .map(|c| (c.output_id.clone(), c.rel_path.clone()))
+                            });
+                        if let Some((next_oid, next_rel)) = fallback {
+                            if was_inspected {
+                                s.inspected_character_candidates.insert(key, next_oid);
+                            }
+                            if was_previewed {
+                                s.spawn_load_preview(next_rel);
+                            }
+                        } else {
+                            s.inspected_character_candidates.remove(&key);
                         }
-                        if was_previewed {
-                            s.spawn_load_preview(next_rel);
-                        }
-                    } else {
-                        s.inspected_character_candidates.remove(&key);
-                    }
-                })
-                .child(text("×").font(type_::MONO_CAPTION).color(if cand.selected {
-                    t.knob
-                } else {
-                    t.text_secondary
-                }));
+                    })
+                    .child(text("×").font(type_::MONO_CAPTION).color(
+                        if is_active && cand.selected {
+                            t.knob
+                        } else {
+                            t.text_secondary
+                        },
+                    ));
             let mut chip = row()
                 .items_center()
                 .gap(1.0)
@@ -2195,9 +2235,11 @@ fn render_shot_row(
                         c_idx + 1
                     ),
                 ));
-            if is_active && !cand.selected {
+            if is_active {
+                chip = chip.border(1.5, t.text.alpha(0.75));
+            } else if cand.selected {
                 chip = chip.border(1.0, accent);
-            } else if cand.promoted_anchor && !cand.selected {
+            } else if cand.promoted_anchor {
                 chip = chip.border(1.0, sem.ok.alpha(0.7));
             }
             pills = pills.child(chip);

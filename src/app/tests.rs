@@ -9518,13 +9518,65 @@ fn character_simple_settings_preserves_curation_inspection_and_typing_across_bac
         assert!(cands[1].promoted_anchor);
     }
 
-    // Re-select #2 so [c1, c2 (anchored & kept), c3] matches the 3-candidate anchored-#2 flow.
+    // Re-pick #2 explicitly for LoRA via the `LoRA` / `In LoRA` button (clicking a pill only inspects/previews!).
+    let (p1x, p1y) = rt
+        .find("char-cand-s1-front-0")
+        .expect("char-cand-s1-front-0 should render");
+    rt.pointer_down(p1x, p1y);
+    rt.pointer_up(p1x, p1y);
+    rt.frame(1.0 / 60.0);
+    // Inspecting #1 must NOT change LoRA selection (`selected` stays false across all).
+    assert!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"]
+            .iter()
+            .all(|c| !c.selected),
+        "clicking a candidate pill must only inspect/preview without changing LoRA selection"
+    );
+
     let (p2x, p2y) = rt
         .find("char-cand-s1-front-1")
         .expect("char-cand-s1-front-1 should render");
     rt.pointer_down(p2x, p2y);
     rt.pointer_up(p2x, p2y);
     rt.frame(1.0 / 60.0);
+    let (k2x, k2y) = rt
+        .find("char-keep-s1-front")
+        .expect("char-keep-s1-front should render");
+    rt.pointer_down(k2x, k2y);
+    rt.pointer_up(k2x, k2y);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"][1]
+            .selected,
+        "clicking LoRA button must explicitly mark the inspected candidate as picked for LoRA"
+    );
+
+    // Clicking #3 to inspect/preview it must leave #2 picked for LoRA!
+    let (p3x, p3y) = rt
+        .find("char-cand-s1-front-2")
+        .expect("char-cand-s1-front-2 should render");
+    rt.pointer_down(p3x, p3y);
+    rt.pointer_up(p3x, p3y);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"][1]
+            .selected
+            && !rt.state.active_project.as_ref().unwrap().project.work_items[0]
+                .tuning
+                .character_dataset
+                .candidates["s1-front"][2]
+                .selected,
+        "inspecting #3 must leave #2 picked for LoRA"
+    );
 
     // Delete #3 directly via its per-pill remove button -> [c1, c2 ★] remain.
     let (r3x, r3y) = rt
