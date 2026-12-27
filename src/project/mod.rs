@@ -846,7 +846,8 @@ impl Project {
             .cloned()
             .ok_or_else(|| format!("Output record `{record_id}` not found"))?;
 
-        let mut item = record.work_item_snapshot.clone();
+        let orig_snapshot = record.work_item_snapshot.clone();
+        let mut item = orig_snapshot.clone();
         let final_id = self.next_work_item_id("wi");
         let ext = Path::new(&item.output_path)
             .extension()
@@ -1005,6 +1006,13 @@ impl Project {
             );
             item.prompt_file = Some(restored_pf);
         }
+        let llm_model = record
+            .system_snapshot
+            .as_ref()
+            .map(|s| s.local_llm.model_id.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.system.local_llm.model_id.as_str());
+        refresh_restored_expansion_hashes(&orig_snapshot, &mut item, llm_model);
 
         self.work_items.push(item);
         Ok(outcome)
@@ -1707,7 +1715,15 @@ impl Project {
             missing_files: Vec::new(),
         };
 
+        let llm_model = record
+            .system_snapshot
+            .as_ref()
+            .map(|s| s.local_llm.model_id.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.system.local_llm.model_id.as_str());
+
         for mut item in snapshots {
+            let orig_snapshot = item.clone();
             let old_id = item.id.clone();
             let final_id = self.next_work_item_id("wi");
             let ext = Path::new(&item.output_path)
@@ -1821,6 +1837,7 @@ impl Project {
                 );
                 item.prompt_file = Some(restored_pf);
             }
+            refresh_restored_expansion_hashes(&orig_snapshot, &mut item, llm_model);
 
             self.work_items.push(item);
             outcome.restored_work_item_ids.push(final_id);
@@ -2153,5 +2170,31 @@ impl Project {
     pub fn to_export_json(&self) -> Result<String, ProjectError> {
         self.validate()?;
         Ok(serde_json::to_string_pretty(self)?)
+    }
+}
+
+/// Preserves prompt-expansion cache freshness across output restoration when input links are
+/// remapped (e.g. `WorkItemOutput` -> `OutputRef` or remapped upstream IDs) without altering the
+/// prompt, model, or visual reference content.
+fn refresh_restored_expansion_hashes(orig: &WorkItem, restored: &mut WorkItem, llm_model_id: &str) {
+    if restored.expanded_prompt.is_some()
+        && orig.expanded_source_hash.as_deref()
+            == Some(orig.expansion_fingerprint(llm_model_id).as_str())
+    {
+        restored.expanded_source_hash = Some(restored.expansion_fingerprint(llm_model_id));
+    }
+    if restored.audio.expanded_prompt.is_some() {
+        let orig_ctx = orig.composite_prompt();
+        if orig.audio.expanded_source_hash.as_deref()
+            == Some(
+                orig.audio
+                    .expansion_fingerprint(&orig_ctx, llm_model_id)
+                    .as_str(),
+            )
+        {
+            let new_ctx = restored.composite_prompt();
+            restored.audio.expanded_source_hash =
+                Some(restored.audio.expansion_fingerprint(&new_ctx, llm_model_id));
+        }
     }
 }

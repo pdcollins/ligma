@@ -644,11 +644,13 @@ where
         return Vec::new();
     }
 
-    let regenerating_ids: std::collections::HashSet<&str> = steps
-        .iter()
-        .filter(|s| s.skip_unchanged_output.is_none())
-        .map(|s| s.item.id.as_str())
-        .collect();
+    let mut regenerating_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for s in steps.iter().filter(|s| s.skip_unchanged_output.is_none()) {
+        regenerating_ids.insert(s.item.id.as_str());
+        if let Some(src) = s.source_work_item_id.as_deref() {
+            regenerating_ids.insert(src);
+        }
+    }
 
     let mut targets: Vec<(usize, usize, PathBuf, String, String)> = Vec::new();
     for (s_idx, step) in steps.iter().enumerate() {
@@ -666,6 +668,14 @@ where
         for (i_idx, inp) in step.item.inputs.iter().enumerate() {
             // Do not read a stale upstream output file on disk when that upstream item is
             // about to be regenerated in Phase 2 of this same batch.
+            let resolved_from_regenerating = step
+                .resolved_inputs
+                .get(i_idx)
+                .and_then(|r| r.from_work_item.as_deref())
+                .is_some_and(|up| regenerating_ids.contains(up));
+            if resolved_from_regenerating {
+                continue;
+            }
             if let crate::project::WorkInput::WorkItemOutput { work_item_id, .. } = inp
                 && regenerating_ids.contains(work_item_id.as_str())
             {

@@ -839,7 +839,9 @@ pub fn apply_editor_text(
                 .iter_mut()
                 .find(|w| w.id == *work_item_id)
                 .ok_or_else(|| format!("Work item `{work_item_id}` not found"))?;
-            item.set_input_description(*input_idx, text.to_owned());
+            if item.input_description(*input_idx) != text {
+                item.set_input_description(*input_idx, text.to_owned());
+            }
             Ok(())
         }
         TreeSelection::WorkItemAudioPrompt(id) => {
@@ -894,8 +896,10 @@ pub fn apply_editor_text(
                 .iter_mut()
                 .find(|w| w.id == *work_item_id)
                 .ok_or_else(|| format!("Work item `{work_item_id}` not found"))?;
-            item.audio
-                .set_input_description(*input_idx, text.to_owned());
+            if item.audio.input_description(*input_idx) != text {
+                item.audio
+                    .set_input_description(*input_idx, text.to_owned());
+            }
             Ok(())
         }
         TreeSelection::None

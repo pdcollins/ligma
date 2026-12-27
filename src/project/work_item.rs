@@ -859,17 +859,28 @@ impl VideoAudioConfig {
         }
         mix(&mut h, self.model_id.as_bytes());
         mix(&mut h, eff.id().as_bytes());
-        if let Some(g) = self.tuning.guidance_scale {
-            mix(&mut h, b"guidance:");
-            mix(&mut h, &g.to_bits().to_le_bytes());
-        }
-        if let Some(dur) = self.tuning.duration_override_s {
+        mix(
+            &mut h,
+            if self.effective_supports_negative() {
+                b"neg_active:1"
+            } else {
+                b"neg_active:0"
+            },
+        );
+        if let Some(dur) = self.tuning.duration_override_s.filter(|&d| d > 0.2) {
+            let tenths = (dur * 10.0).round() as u32;
             mix(&mut h, b"dur:");
-            mix(&mut h, &dur.to_bits().to_le_bytes());
+            mix(&mut h, &tenths.to_le_bytes());
         }
-        if let Some(vp) = self.tuning.voice_preset.as_deref() {
+        if let Some(vp) = self
+            .tuning
+            .voice_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             mix(&mut h, b"voice:");
-            mix(&mut h, vp.trim().as_bytes());
+            mix(&mut h, vp.as_bytes());
         }
         mix(&mut h, b"mix:");
         mix(&mut h, self.tuning.mix_mode.label().as_bytes());
@@ -893,15 +904,6 @@ impl VideoAudioConfig {
             return true;
         };
         if existing.trim().is_empty() {
-            return true;
-        }
-        if self.expand_negative_prompt
-            && self.effective_supports_negative()
-            && self
-                .expanded_negative_prompt
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-        {
             return true;
         }
         let fp = self.expansion_fingerprint(video_prompt, llm_model_id);
@@ -1985,7 +1987,13 @@ impl WorkItem {
 
     /// Deterministic fingerprint of all inputs to Local LLM prompt expansion.
     /// Used to auto-skip Phase 1 expansion when the prompt, negative prompt,
-    /// reference images/descriptions, and target model/LLM have not changed.
+    /// reference images/descriptions, and prompt-affecting model settings have not changed.
+    ///
+    /// Tuning values are normalized to prompt-semantic buckets (aspect orientation, normalized
+    /// video timing defaults, active-CFG vs. CFG-free/Lightning regime, distilled <=8 step
+    /// regime) so minor slider tweaks (e.g. `steps 30 -> 25`, `CFG 3.5 -> 4.0`, `Some(default)`
+    /// vs `None`, or scaling `480p -> 720p` within the same aspect ratio) do not spuriously
+    /// discard and re-expand an already-expanded prompt.
     pub fn expansion_fingerprint(&self, llm_model_id: &str) -> String {
         let mut h: u64 = super::FNV1A_64_OFFSET_BASIS;
         let mix = super::fnv1a_64_mix_field;
@@ -1994,10 +2002,16 @@ impl WorkItem {
         } else {
             ModelAdapter::infer_for_model(self.kind, &self.model_id)
         };
+        let caps = effective_adapter.capabilities(&self.model_id);
         mix(&mut h, self.composite_prompt().as_bytes());
         mix(&mut h, self.negative_prompt.as_bytes());
         mix(&mut h, self.description.trim().as_bytes());
-        if let Some(pf) = &self.prompt_file {
+        if let Some(pf) = self
+            .prompt_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             mix(&mut h, pf.as_bytes());
         }
         mix(
@@ -2007,25 +2021,49 @@ impl WorkItem {
                 PromptFormat::IdeogramJson => b"ideogram_json",
             },
         );
-        mix(&mut h, &self.tuning.width.to_le_bytes());
-        mix(&mut h, &self.tuning.height.to_le_bytes());
-        mix(&mut h, &self.tuning.steps.to_le_bytes());
-        mix(&mut h, &self.tuning.num_frames.unwrap_or(0).to_le_bytes());
-        mix(&mut h, &self.tuning.fps.unwrap_or(0).to_le_bytes());
-        if let Some(g) = self.tuning.guidance_scale {
-            mix(&mut h, &g.to_bits().to_le_bytes());
+        let orientation: &[u8] = if self.tuning.width > self.tuning.height {
+            b"landscape"
+        } else if self.tuning.height > self.tuning.width {
+            b"portrait"
+        } else {
+            b"square"
+        };
+        mix(&mut h, orientation);
+        let low_step_regime = caps.uses_steps && self.tuning.steps > 0 && self.tuning.steps <= 8;
+        mix(
+            &mut h,
+            if low_step_regime {
+                b"steps_fast"
+            } else {
+                b"steps_std"
+            },
+        );
+        if self.kind == WorkItemKind::VideoGenerate {
+            let timing =
+                crate::workspace::video_timing_spec_for_model(effective_adapter, &self.model_id);
+            let frames = self.tuning.num_frames.unwrap_or(timing.default_frames);
+            let fps = self.tuning.fps.unwrap_or(timing.default_fps);
+            mix(&mut h, &frames.to_le_bytes());
+            mix(&mut h, &fps.to_le_bytes());
+        } else if self.kind == WorkItemKind::AudioGenerate {
+            let (_, _, def_dur) =
+                crate::workspace::audio_duration_range(effective_adapter, &self.model_id);
+            let dur_tenths = (self.tuning.duration_s.unwrap_or(def_dur) * 10.0).round() as u32;
+            mix(&mut h, b"adur:");
+            mix(&mut h, &dur_tenths.to_le_bytes());
         }
-        if let Some(g2) = self.tuning.guidance_scale_2 {
-            mix(&mut h, b"g2:");
-            mix(&mut h, &g2.to_bits().to_le_bytes());
-        }
-        if let Some(tc) = self.tuning.true_cfg_scale {
-            mix(&mut h, b"tcfg:");
-            mix(&mut h, &tc.to_bits().to_le_bytes());
-        }
-        if let Some(st) = self.tuning.strength {
+        mix(
+            &mut h,
+            if self.effective_supports_negative() {
+                b"neg_active:1"
+            } else {
+                b"neg_active:0"
+            },
+        );
+        if !self.inputs.is_empty() && caps.uses_strength {
+            let st_tenths = (self.tuning.strength.unwrap_or(0.75) * 10.0).round() as u32;
             mix(&mut h, b"strength:");
-            mix(&mut h, &st.to_bits().to_le_bytes());
+            mix(&mut h, &st_tenths.to_le_bytes());
         }
         for inp in &self.inputs {
             match inp {
@@ -2065,8 +2103,7 @@ impl WorkItem {
     }
 
     /// Returns true if this work item still needs Local LLM expansion (either never
-    /// expanded, missing an expected expanded negative prompt, or its source
-    /// prompt/negative prompt/references/model changed).
+    /// expanded or its source prompt/negative prompt/references/model/regime changed).
     pub fn needs_prompt_expansion(&self, llm_model_id: &str) -> bool {
         if !self.expand_prompt {
             return false;
@@ -2075,15 +2112,6 @@ impl WorkItem {
             return true;
         };
         if existing.trim().is_empty() {
-            return true;
-        }
-        if self.expand_negative_prompt
-            && self.effective_supports_negative()
-            && self
-                .expanded_negative_prompt
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-        {
             return true;
         }
         let fp = self.expansion_fingerprint(llm_model_id);

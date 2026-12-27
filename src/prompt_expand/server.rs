@@ -762,22 +762,24 @@ where
         return failed_ids;
     }
 
-    // Track effective prompt per work item ID in topological order so chained video clips
-    // (Clip N -> Clip N+1) receive Clip N's prompt for lexical continuity.
-    let mut prompt_by_id: HashMap<String, String> = steps
-        .iter()
-        .map(|s| {
-            let p = s
-                .item
-                .expanded_prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| s.item.composite_prompt());
-            (s.item.id.clone(), p)
-        })
-        .collect();
+    // Track effective prompt per work item ID (both step ID and canonical source ID) in
+    // topological order so chained video clips (Clip N -> Clip N+1) receive Clip N's prompt
+    // for lexical continuity even when queued as immutable snapshots.
+    let mut prompt_by_id: HashMap<String, String> = HashMap::new();
+    for s in steps.iter() {
+        let p = s
+            .item
+            .expanded_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| s.item.composite_prompt());
+        prompt_by_id.insert(s.item.id.clone(), p.clone());
+        if let Some(src) = s.source_work_item_id.as_ref() {
+            prompt_by_id.insert(src.clone(), p);
+        }
+    }
 
     // Deduplicate expansions across base + seed variations of the same work item that share
     // an identical expansion fingerprint so `llama-server` runs once per distinct prompt.
@@ -799,6 +801,9 @@ where
         if let Some(ref key) = dedup_key {
             if let Some(cached) = primary_var_cache.get(key) {
                 prompt_by_id.insert(item_id.clone(), cached.prompt.clone());
+                if let Some(src) = steps[idx].source_work_item_id.as_ref() {
+                    prompt_by_id.insert(src.clone(), cached.prompt.clone());
+                }
                 steps[idx].item.expanded_prompt = Some(cached.prompt.clone());
                 steps[idx].item.expanded_negative_prompt = cached.negative_prompt.clone();
                 steps[idx].item.expanded_source_hash = Some(fp);
@@ -815,12 +820,23 @@ where
         }
         let upstream_prompt = if steps[idx].item.kind == crate::project::WorkItemKind::VideoGenerate
         {
-            steps[idx].item.inputs.iter().find_map(|inp| match inp {
-                WorkInput::WorkItemOutput { work_item_id, .. } => {
-                    prompt_by_id.get(work_item_id).cloned()
-                }
-                _ => None,
-            })
+            steps[idx]
+                .resolved_inputs
+                .iter()
+                .find_map(|r| {
+                    r.from_work_item
+                        .as_deref()
+                        .and_then(|id| prompt_by_id.get(id))
+                        .cloned()
+                })
+                .or_else(|| {
+                    steps[idx].item.inputs.iter().find_map(|inp| match inp {
+                        WorkInput::WorkItemOutput { work_item_id, .. } => {
+                            prompt_by_id.get(work_item_id).cloned()
+                        }
+                        _ => None,
+                    })
+                })
         } else {
             None
         };
@@ -852,6 +868,9 @@ where
                     primary_var_cache.insert(key, result.clone());
                 }
                 prompt_by_id.insert(item_id.clone(), result.prompt.clone());
+                if let Some(src) = steps[idx].source_work_item_id.as_ref() {
+                    prompt_by_id.insert(src.clone(), result.prompt.clone());
+                }
                 steps[idx].item.expanded_prompt = Some(result.prompt.clone());
                 steps[idx].item.expanded_negative_prompt = result.negative_prompt.clone();
                 steps[idx].item.expanded_source_hash = Some(fp);

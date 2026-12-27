@@ -402,6 +402,8 @@ pub fn plan_queued_items_with_history(
     let mut source_by_step_id: HashMap<String, String> = HashMap::new();
     let mut variation_by_step_id: HashMap<String, String> = HashMap::new();
     let mut character_shot_by_step_id: HashMap<String, String> = HashMap::new();
+    let mut canonical_inputs_by_step_id: HashMap<String, (Vec<WorkInput>, Vec<WorkInput>)> =
+        HashMap::new();
     let mut seen_scoped_deps: HashSet<String> = HashSet::new();
 
     for q in queued_items {
@@ -411,6 +413,10 @@ pub fn plan_queued_items_with_history(
             if !seen_scoped_deps.insert(scoped_id.clone()) {
                 continue;
             }
+            canonical_inputs_by_step_id.insert(
+                scoped_id.clone(),
+                (snap.inputs.clone(), snap.audio.inputs.clone()),
+            );
             let mut dep_item = snap.clone();
             dep_item.id = scoped_id.clone();
             dep_item.inputs = rewrite_inputs(q, &snap.inputs);
@@ -421,6 +427,10 @@ pub fn plan_queued_items_with_history(
             virtual_items.push(dep_item);
         }
 
+        canonical_inputs_by_step_id.insert(
+            q.id.clone(),
+            (q.item.inputs.clone(), q.item.audio.inputs.clone()),
+        );
         let mut q_item = q.item.clone();
         q_item.id = q.id.clone();
         q_item.inputs = rewrite_inputs(q, &q.item.inputs);
@@ -439,22 +449,22 @@ pub fn plan_queued_items_with_history(
     }
 
     let mut steps = plan_execution_with_history(&virtual_items, output_history, &target_ids, true)?;
-    let restore_canonical_inputs = |inputs: &mut [WorkInput]| {
-        for inp in inputs.iter_mut() {
-            if let WorkInput::WorkItemOutput { work_item_id, .. } = inp
-                && let Some(canon_id) = source_by_step_id.get(work_item_id.as_str())
-            {
-                *work_item_id = canon_id.clone();
-            }
-        }
-    };
     for step in &mut steps {
         step.source_work_item_id = source_by_step_id.get(&step.item.id).cloned();
         step.variation_of = variation_by_step_id.get(&step.item.id).cloned();
         step.character_shot_id = character_shot_by_step_id.get(&step.item.id).cloned();
-        restore_canonical_inputs(&mut step.item.inputs);
-        if step.item.audio.enabled {
-            restore_canonical_inputs(&mut step.item.audio.inputs);
+        // Restore original canonical inputs (including WorkItemOutput links temporarily rewritten
+        // to OutputRef via `completed_queue_outputs` or scoped `::dep::` IDs) now that
+        // `step.resolved_inputs` holds the exact file paths. This keeps `expansion_fingerprint`
+        // and `matches_prior_run` aligned with the live work item so already-expanded prompts
+        // are never spuriously re-expanded on chained runs.
+        if let Some((canon_inputs, canon_audio_inputs)) =
+            canonical_inputs_by_step_id.remove(&step.item.id)
+        {
+            step.item.inputs = canon_inputs;
+            if step.item.audio.enabled {
+                step.item.audio.inputs = canon_audio_inputs;
+            }
         }
     }
     Ok(steps)
@@ -1044,10 +1054,14 @@ mod tests {
         let mut img = WorkItem::new_image("img-1", "Base");
         img.output_path = "outputs/base.png".to_owned();
         let mut vid = WorkItem::new_video("vid-1", "Clip");
+        vid.expand_prompt = true;
         vid.inputs.push(WorkInput::WorkItemOutput {
             work_item_id: "img-1".to_owned(),
             role: InputRole::FirstFrame,
         });
+        vid.expanded_prompt = Some("Already expanded Wan 2.2 prompt.".to_owned());
+        vid.expanded_negative_prompt = Some("blurry, jitter".to_owned());
+        vid.expanded_source_hash = Some(vid.expansion_fingerprint("llm-a"));
         vid.output_path = "outputs/clip.mp4".to_owned();
         proj.work_items = vec![img.clone(), vid];
 
@@ -1071,6 +1085,16 @@ mod tests {
         assert_eq!(steps[0].resolved_inputs.len(), 1);
         assert_eq!(steps[0].resolved_inputs[0].path, "outputs/base_r1.png");
         assert_eq!(steps[0].resolved_inputs[0].from_work_item, None);
+        // Canonical `WorkItemOutput` input must be preserved so `expansion_fingerprint` matches
+        // and the already-expanded Wan 2.2 prompt is NOT re-auto-expanded.
+        assert!(matches!(
+            steps[0].item.inputs.first(),
+            Some(WorkInput::WorkItemOutput { work_item_id, .. }) if work_item_id == "img-1"
+        ));
+        assert!(
+            !steps[0].item.needs_prompt_expansion("llm-a"),
+            "cross-batch completed upstream must not invalidate already-expanded Wan 2.2 prompt"
+        );
 
         // Chained queued steps in the same batch must preserve canonical `work_item_id`
         // in `step.item.inputs` while keeping ephemeral step IDs in `resolved_inputs`,

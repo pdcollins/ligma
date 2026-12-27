@@ -931,6 +931,11 @@ impl State {
                 let target_name = self.display_name_for_step(&work_item_id, &target_id);
                 if let Some(handle) = self.active_project.as_mut() {
                     let llm_model = handle.project.system.local_llm.model_id.clone();
+                    let snap_fp = queued_snap
+                        .as_ref()
+                        .map(|snap| snap.item.expansion_fingerprint(&llm_model));
+                    let mut saved_live = false;
+                    let mut synced_fp = snap_fp.clone();
                     if let Some(item) = handle
                         .project
                         .work_items
@@ -938,25 +943,37 @@ impl State {
                         .find(|w| w.id == target_id)
                     {
                         let live_fp = item.expansion_fingerprint(&llm_model);
-                        let still_matches = queued_snap.as_ref().is_none_or(|snap| {
-                            snap.item.expansion_fingerprint(&llm_model) == live_fp
-                        });
+                        let still_matches = snap_fp.as_deref().is_none_or(|s| s == live_fp);
                         if still_matches {
-                            item.expanded_prompt = Some(expanded_prompt);
-                            item.expanded_negative_prompt = expanded_negative_prompt;
-                            item.expanded_source_hash = Some(live_fp);
-                            if self.tree_selection
-                                == TreeSelection::WorkItemExpandedPrompt(target_id.clone())
-                                || self.tree_selection
-                                    == TreeSelection::WorkItemExpandedNegativePrompt(
-                                        target_id.clone(),
-                                    )
-                            {
-                                self.sync_json_editor_from_selection();
-                            }
-                            self.mark_project_dirty();
-                            self.spawn_save_project_inner(true);
+                            item.expanded_prompt = Some(expanded_prompt.clone());
+                            item.expanded_negative_prompt = expanded_negative_prompt.clone();
+                            item.expanded_source_hash = Some(live_fp.clone());
+                            synced_fp = Some(live_fp);
+                            saved_live = true;
                         }
+                    }
+                    if let Some(ref fp) = synced_fp {
+                        for q in &mut handle.project.queued_items {
+                            if q.source_work_item_id == target_id
+                                && q.item.expanded_prompt.is_none()
+                                && q.item.expansion_fingerprint(&llm_model) == *fp
+                            {
+                                q.item.expanded_prompt = Some(expanded_prompt.clone());
+                                q.item.expanded_negative_prompt = expanded_negative_prompt.clone();
+                                q.item.expanded_source_hash = Some(fp.clone());
+                            }
+                        }
+                    }
+                    if saved_live {
+                        if self.tree_selection
+                            == TreeSelection::WorkItemExpandedPrompt(target_id.clone())
+                            || self.tree_selection
+                                == TreeSelection::WorkItemExpandedNegativePrompt(target_id.clone())
+                        {
+                            self.sync_json_editor_from_selection();
+                        }
+                        self.mark_project_dirty();
+                        self.spawn_save_project_inner(true);
                     }
                 }
                 self.status_text = format!("Expanded prompt saved for {target_name}");
@@ -976,6 +993,12 @@ impl State {
                 let target_name = self.display_name_for_step(&work_item_id, &target_id);
                 if let Some(handle) = self.active_project.as_mut() {
                     let llm_model = handle.project.system.local_llm.model_id.clone();
+                    let snap_fp = queued_snap.as_ref().map(|snap| {
+                        let snap_ctx = snap.item.composite_prompt();
+                        snap.item.audio.expansion_fingerprint(&snap_ctx, &llm_model)
+                    });
+                    let mut saved_live = false;
+                    let mut synced_fp = snap_fp.clone();
                     if let Some(item) = handle
                         .project
                         .work_items
@@ -984,26 +1007,42 @@ impl State {
                     {
                         let video_ctx = item.composite_prompt();
                         let live_fp = item.audio.expansion_fingerprint(&video_ctx, &llm_model);
-                        let still_matches = queued_snap.as_ref().is_none_or(|snap| {
-                            let snap_ctx = snap.item.composite_prompt();
-                            snap.item.audio.expansion_fingerprint(&snap_ctx, &llm_model) == live_fp
-                        });
+                        let still_matches = snap_fp.as_deref().is_none_or(|s| s == live_fp);
                         if still_matches {
-                            item.audio.expanded_prompt = Some(expanded_prompt);
-                            item.audio.expanded_negative_prompt = expanded_negative_prompt;
-                            item.audio.expanded_source_hash = Some(live_fp);
-                            if self.tree_selection
-                                == TreeSelection::WorkItemAudioExpandedPrompt(target_id.clone())
-                                || self.tree_selection
-                                    == TreeSelection::WorkItemAudioExpandedNegativePrompt(
-                                        target_id.clone(),
-                                    )
-                            {
-                                self.sync_json_editor_from_selection();
-                            }
-                            self.mark_project_dirty();
-                            self.spawn_save_project_inner(true);
+                            item.audio.expanded_prompt = Some(expanded_prompt.clone());
+                            item.audio.expanded_negative_prompt = expanded_negative_prompt.clone();
+                            item.audio.expanded_source_hash = Some(live_fp.clone());
+                            synced_fp = Some(live_fp);
+                            saved_live = true;
                         }
+                    }
+                    if let Some(ref fp) = synced_fp {
+                        for q in &mut handle.project.queued_items {
+                            if q.source_work_item_id == target_id
+                                && q.item.audio.expanded_prompt.is_none()
+                            {
+                                let q_ctx = q.item.composite_prompt();
+                                if q.item.audio.expansion_fingerprint(&q_ctx, &llm_model) == *fp {
+                                    q.item.audio.expanded_prompt = Some(expanded_prompt.clone());
+                                    q.item.audio.expanded_negative_prompt =
+                                        expanded_negative_prompt.clone();
+                                    q.item.audio.expanded_source_hash = Some(fp.clone());
+                                }
+                            }
+                        }
+                    }
+                    if saved_live {
+                        if self.tree_selection
+                            == TreeSelection::WorkItemAudioExpandedPrompt(target_id.clone())
+                            || self.tree_selection
+                                == TreeSelection::WorkItemAudioExpandedNegativePrompt(
+                                    target_id.clone(),
+                                )
+                        {
+                            self.sync_json_editor_from_selection();
+                        }
+                        self.mark_project_dirty();
+                        self.spawn_save_project_inner(true);
                     }
                 }
                 self.status_text = format!("Expanded audio prompt saved for {target_name}");

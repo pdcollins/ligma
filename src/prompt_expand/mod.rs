@@ -610,6 +610,45 @@ mod tests {
         let fp2 = qedit.expansion_fingerprint("llm-a");
         assert_ne!(fp1, fp2);
         assert!(!effective_supports_negative(&qedit));
+
+        // 6. Already-expanded Wan 2.2 prompt must NOT re-expand on:
+        //    - None vs Some(default) for guidance_scale / guidance_scale_2 / num_frames / fps
+        //    - Minor step / CFG tweaks within the same regime (30 -> 25 steps, 3.5 -> 4.0 CFG)
+        //    - Same-aspect resolution scaling (704x704 -> 512x512)
+        //    - Empty/omitted LLM negative_prompt when expanded_source_hash already matches
+        let mut wan_cache = WorkItem::new_video("vid-cache", "Wan Cache");
+        wan_cache.select_model("Wan-AI/Wan2.2-I2V-A14B-Diffusers".to_owned(), None);
+        wan_cache.expand_prompt = true;
+        wan_cache.expand_negative_prompt = true;
+        wan_cache.expanded_prompt = Some("Expanded Wan 2.2 motion prompt.".to_owned());
+        wan_cache.expanded_negative_prompt = None; // e.g., LLM returned plain-text fallback
+        wan_cache.expanded_source_hash = Some(wan_cache.expansion_fingerprint("llm-a"));
+        assert!(!wan_cache.needs_prompt_expansion("llm-a"));
+
+        // Clicking Default buttons (Some(default) -> None) keeps the exact same fingerprint.
+        wan_cache.tuning.guidance_scale = None;
+        wan_cache.tuning.guidance_scale_2 = None;
+        wan_cache.tuning.num_frames = None;
+        wan_cache.tuning.fps = None;
+        assert!(!wan_cache.needs_prompt_expansion("llm-a"));
+
+        // Minor step/CFG tweaks and same-orientation scaling keep the cached expansion.
+        wan_cache.tuning.steps = 24;
+        wan_cache.tuning.guidance_scale = Some(4.0);
+        wan_cache.tuning.width = 512;
+        wan_cache.tuning.height = 512;
+        assert!(!wan_cache.needs_prompt_expansion("llm-a"));
+
+        // Changing orientation (Square -> 16:9 Landscape) DOES invalidate & re-expand.
+        wan_cache.tuning.width = 832;
+        wan_cache.tuning.height = 480;
+        assert!(wan_cache.needs_prompt_expansion("llm-a"));
+        wan_cache.expanded_source_hash = Some(wan_cache.expansion_fingerprint("llm-a"));
+        assert!(!wan_cache.needs_prompt_expansion("llm-a"));
+
+        // Crossing into Lightning/distilled regime (steps <= 8 or CFG <= 1.0) DOES invalidate.
+        wan_cache.tuning.steps = 4;
+        assert!(wan_cache.needs_prompt_expansion("llm-a"));
     }
 
     #[test]
