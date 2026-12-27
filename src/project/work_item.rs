@@ -13,6 +13,7 @@ pub enum WorkItemKind {
     VideoConcat,
     LoraTrain,
     CharacterDataset,
+    Story,
 }
 
 impl WorkItemKind {
@@ -24,6 +25,7 @@ impl WorkItemKind {
             WorkItemKind::VideoConcat => "CAT",
             WorkItemKind::LoraTrain => "LORA",
             WorkItemKind::CharacterDataset => "CHAR",
+            WorkItemKind::Story => "STORY",
         }
     }
 
@@ -33,6 +35,7 @@ impl WorkItemKind {
             WorkItemKind::AudioGenerate => "wav",
             WorkItemKind::VideoGenerate | WorkItemKind::VideoConcat => "mp4",
             WorkItemKind::LoraTrain => "safetensors",
+            WorkItemKind::Story => "json",
         }
     }
 }
@@ -75,6 +78,7 @@ pub enum ModelAdapter {
     VideoConcat,
     VideoPostProcess,
     LoraTrain,
+    Story,
     Mock,
 }
 
@@ -149,6 +153,7 @@ impl ModelAdapter {
         match kind {
             WorkItemKind::VideoConcat => self == ModelAdapter::VideoConcat,
             WorkItemKind::LoraTrain => self == ModelAdapter::LoraTrain,
+            WorkItemKind::Story => self == ModelAdapter::Story,
             WorkItemKind::VideoGenerate => matches!(
                 self,
                 ModelAdapter::Wan22
@@ -217,6 +222,7 @@ impl ModelAdapter {
             ModelAdapter::VideoConcat => "video_concat",
             ModelAdapter::VideoPostProcess => "video_post_process",
             ModelAdapter::LoraTrain => "lora_train",
+            ModelAdapter::Story => "story",
             ModelAdapter::Mock => "mock",
         }
     }
@@ -251,6 +257,7 @@ impl ModelAdapter {
             ModelAdapter::VideoConcat => "Video Concat (ffmpeg)",
             ModelAdapter::VideoPostProcess => "Video Post-Process",
             ModelAdapter::LoraTrain => "LoRA Trainer",
+            ModelAdapter::Story => "Story Director (LLM)",
             ModelAdapter::Mock => "Mock (Test)",
         }
     }
@@ -294,6 +301,7 @@ impl ModelAdapter {
             | ModelAdapter::VideoConcat => vec![ModelCategory::VideoGeneration],
             ModelAdapter::VideoPostProcess => vec![ModelCategory::PostProcessing],
             ModelAdapter::LoraTrain => vec![ModelCategory::ImageGeneration],
+            ModelAdapter::Story => Vec::new(),
             ModelAdapter::StableAudio
             | ModelAdapter::AudioLdm2
             | ModelAdapter::MusicGen
@@ -597,6 +605,7 @@ impl ModelAdapter {
                 uses_lora_train: true,
                 ..ModelCapabilities::base()
             },
+            ModelAdapter::Story => ModelCapabilities::base(),
             ModelAdapter::Mock => ModelCapabilities {
                 uses_prompt: true,
                 uses_seed_steps_size: true,
@@ -1170,6 +1179,9 @@ pub struct ModelTuning {
         skip_serializing_if = "super::CharacterDatasetConfig::is_default"
     )]
     pub character_dataset: super::CharacterDatasetConfig,
+    /// Story Director prose & character synthesis configuration (`WorkItemKind::Story`).
+    #[serde(default, skip_serializing_if = "super::StoryConfig::is_default")]
+    pub story: super::StoryConfig,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
@@ -1245,6 +1257,7 @@ impl Default for ModelTuning {
             concat: super::ConcatConfig::default(),
             lora_train: super::LoraTrainConfig::default(),
             character_dataset: super::CharacterDatasetConfig::default(),
+            story: super::StoryConfig::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -1301,9 +1314,9 @@ impl WorkItem {
         }
     }
 
-    /// Returns true when a model is selected (or the item is a model-free `VideoConcat` or `VideoPostProcess`).
+    /// Returns true when a model is selected (or the item is a model-free `VideoConcat`, `Story`, or `VideoPostProcess`).
     pub fn has_model_selected(&self) -> bool {
-        self.kind == WorkItemKind::VideoConcat
+        matches!(self.kind, WorkItemKind::VideoConcat | WorkItemKind::Story)
             || self.is_video_post_process()
             || !self.model_id.trim().is_empty()
     }
@@ -1334,6 +1347,11 @@ impl WorkItem {
         };
         let preserved_character = if self.kind == WorkItemKind::CharacterDataset {
             Some(self.tuning.character_dataset.clone())
+        } else {
+            None
+        };
+        let preserved_story = if self.kind == WorkItemKind::Story {
+            Some(self.tuning.story.clone())
         } else {
             None
         };
@@ -1510,6 +1528,12 @@ impl WorkItem {
             WorkItemKind::VideoConcat => {
                 self.tuning.steps = 1;
                 self.tuning.fps = Some(24);
+            }
+            WorkItemKind::Story => {
+                let mut st = preserved_story.unwrap_or_default();
+                st.sanitize();
+                self.tuning.steps = 1;
+                self.tuning.story = st;
             }
             WorkItemKind::LoraTrain => {
                 self.tuning.seed = preserved_seed;
@@ -1783,6 +1807,40 @@ impl WorkItem {
             },
             audio: VideoAudioConfig::default(),
             output_path: format!("outputs/{slug}.png"),
+        }
+    }
+
+    pub fn new_story(id: impl Into<String>, name: impl Into<String>) -> Self {
+        let id = id.into();
+        let name = name.into();
+        let slug = sanitize_name_for_output(&name, &id);
+        Self {
+            id,
+            name,
+            description: "Author rich story prose to synthesize a tailored Character Dataset via Local LLM"
+                .to_owned(),
+            kind: WorkItemKind::Story,
+            adapter: ModelAdapter::Story,
+            model_id: String::new(),
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            expanded_prompt: None,
+            expanded_negative_prompt: None,
+            expanded_source_hash: None,
+            prompt_format: PromptFormat::Plain,
+            prompt_file: None,
+            expand_prompt: false,
+            expand_negative_prompt: false,
+            inputs: Vec::new(),
+            input_descriptions: Vec::new(),
+            input_description_hashes: Vec::new(),
+            tuning: ModelTuning {
+                steps: 1,
+                story: super::StoryConfig::default(),
+                ..ModelTuning::default()
+            },
+            audio: VideoAudioConfig::default(),
+            output_path: format!("outputs/{slug}.json"),
         }
     }
 
@@ -2303,12 +2361,16 @@ impl WorkItem {
                 }
                 WorkItemKind::VideoConcat
                 | WorkItemKind::LoraTrain
-                | WorkItemKind::CharacterDataset => {}
+                | WorkItemKind::CharacterDataset
+                | WorkItemKind::Story => {}
             }
         }
         if !matches!(
             self.kind,
-            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain | WorkItemKind::CharacterDataset
+            WorkItemKind::VideoConcat
+                | WorkItemKind::LoraTrain
+                | WorkItemKind::CharacterDataset
+                | WorkItemKind::Story
         ) && !self.is_video_post_process()
         {
             let prompt_clean: String = self.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2407,6 +2469,8 @@ impl QueuedWorkItem {
                 "Character Dataset: {}",
                 self.item.tuning.character_dataset.compact_summary()
             ));
+        } else if self.item.kind == WorkItemKind::Story {
+            lines.push(format!("Story: {}", self.item.tuning.story.compact_summary()));
         } else {
             let model = if self.item.model_id.trim().is_empty() {
                 "<none selected>"
@@ -2455,12 +2519,16 @@ impl QueuedWorkItem {
                 }
                 WorkItemKind::VideoConcat
                 | WorkItemKind::LoraTrain
-                | WorkItemKind::CharacterDataset => {}
+                | WorkItemKind::CharacterDataset
+                | WorkItemKind::Story => {}
             }
         }
         if !matches!(
             self.item.kind,
-            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain | WorkItemKind::CharacterDataset
+            WorkItemKind::VideoConcat
+                | WorkItemKind::LoraTrain
+                | WorkItemKind::CharacterDataset
+                | WorkItemKind::Story
         ) && !self.item.is_video_post_process()
         {
             let prompt_clean: String = self

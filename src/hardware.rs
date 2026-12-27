@@ -622,6 +622,7 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
+            ModelAdapter::Story => {}
             ModelAdapter::LoraTrain => {
                 let target = crate::models::lora_train_target_adapter(&item.model_id);
                 if target.is_none() {
@@ -925,6 +926,7 @@ pub fn evaluate_queue_compatibility(
                     crate::project::WorkItemKind::VideoConcat
                         | crate::project::WorkItemKind::AudioGenerate
                         | crate::project::WorkItemKind::CharacterDataset
+                        | crate::project::WorkItemKind::Story
                 )
         });
     if any_vision_needed && system.vision_llm.model_id.trim().is_empty() {
@@ -1961,6 +1963,7 @@ pub fn evaluate_queue_compatibility(
                     });
                 }
             }
+            ModelAdapter::Story => {}
             ModelAdapter::LoraTrain => {
                 let lt = &item.tuning.lora_train;
                 if hw.backend != GpuBackend::CpuOnly && vram_gb > 0.0 {
@@ -2508,6 +2511,7 @@ fn auto_adjust_system_and_items(
                     }
                 }
             }
+            ModelAdapter::Story => {}
             ModelAdapter::LoraTrain => {
                 let lt = &mut item.tuning.lora_train;
                 lt.sanitize();

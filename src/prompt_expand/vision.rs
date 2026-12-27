@@ -289,6 +289,7 @@ pub fn build_vision_describe_messages(
         ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
         | ModelAdapter::LoraTrain
+        | ModelAdapter::Story
         | ModelAdapter::Mock => {
             "Describe the main subject, appearance, colors, lighting, and setting in 1–3 clear, concrete sentences."
         }
@@ -660,6 +661,7 @@ where
         if step.skip_unchanged_output.is_some()
             || step.character_shot_id.is_some()
             || step.item.kind == crate::project::WorkItemKind::CharacterDataset
+            || step.item.kind == crate::project::WorkItemKind::Story
         {
             continue;
         }

@@ -3,7 +3,7 @@
 //! prompts, inputs (including output-to-input chaining), models, and tuning parameters.
 
 mod character_dataset;
-mod character_presets;
+pub(crate) mod character_presets;
 mod concat;
 mod config;
 mod lora_train;
@@ -11,6 +11,7 @@ mod paths;
 mod post_process;
 mod provenance;
 mod section_tree;
+mod story;
 mod work_item;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub use paths::{
 pub use post_process::*;
 pub use provenance::*;
 pub use section_tree::*;
+pub use story::*;
 pub use work_item::*;
 
 use paths::sanitize_name_for_output;
@@ -1255,7 +1257,10 @@ impl Project {
             .iter()
             .find(|w| w.id == work_item_id)?
             .clone();
-        if source.kind == WorkItemKind::CharacterDataset {
+        if matches!(
+            source.kind,
+            WorkItemKind::CharacterDataset | WorkItemKind::Story
+        ) {
             return None;
         }
         let (upstream_snapshots, linked_queue_deps) =
@@ -1297,7 +1302,10 @@ impl Project {
             .clone();
         if matches!(
             source.kind,
-            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain | WorkItemKind::CharacterDataset
+            WorkItemKind::VideoConcat
+                | WorkItemKind::LoraTrain
+                | WorkItemKind::CharacterDataset
+                | WorkItemKind::Story
         ) {
             return None;
         }
@@ -2092,6 +2100,8 @@ impl Project {
             item.tuning.post_process.sanitize();
             if item.kind == WorkItemKind::CharacterDataset {
                 item.tuning.character_dataset.sanitize();
+            } else if item.kind == WorkItemKind::Story {
+                item.tuning.story.sanitize();
             }
         }
         for q in &mut project.queued_items {

@@ -827,6 +827,8 @@ pub fn apply_editor_text(
                 item.tuning.post_process.sync_preset_match();
             } else if item.kind == WorkItemKind::CharacterDataset {
                 item.tuning.character_dataset.sanitize();
+            } else if item.kind == WorkItemKind::Story {
+                item.tuning.story.sanitize();
             } else if item.kind == WorkItemKind::LoraTrain {
                 item.tuning.lora_train.sanitize();
             } else if item.kind == WorkItemKind::VideoConcat {
@@ -947,7 +949,7 @@ pub fn default_chain_role(downstream: &WorkItem) -> InputRole {
         }
         WorkItemKind::VideoConcat => InputRole::VideoClip,
         WorkItemKind::LoraTrain => InputRole::TrainingSample,
-        WorkItemKind::CharacterDataset => InputRole::Reference,
+        WorkItemKind::CharacterDataset | WorkItemKind::Story => InputRole::Reference,
     }
 }
 
@@ -1277,6 +1279,7 @@ pub fn dimensions_for_preset(
         ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
         | ModelAdapter::LoraTrain
+        | ModelAdapter::Story
         | ModelAdapter::Mock
         | ModelAdapter::StableAudio
         | ModelAdapter::AudioLdm2
@@ -1357,6 +1360,7 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
         | ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
         | ModelAdapter::LoraTrain
+        | ModelAdapter::Story
         | ModelAdapter::Mock => (0.0, 10.0, 3.5),
     }
 }
@@ -1411,7 +1415,8 @@ pub fn steps_range_for_model(adapter: ModelAdapter, model_id: &str) -> (u32, u32
         | ModelAdapter::MlxAudio
         | ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
-        | ModelAdapter::LoraTrain => (1, 50, 8),
+        | ModelAdapter::LoraTrain
+        | ModelAdapter::Story => (1, 50, 8),
     }
 }
 

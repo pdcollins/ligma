@@ -3308,6 +3308,7 @@ fn tuning_default_buttons_selected_for_all_models_and_ux_cleanup() {
             project::WorkItemKind::CharacterDataset => {
                 WorkItem::new_character_dataset("wi-1", "Item")
             }
+            project::WorkItemKind::Story => WorkItem::new_story("wi-1", "Item"),
         };
         wi.model_id.clear();
         wi.select_model(model_id.to_owned(), None);

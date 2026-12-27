@@ -698,7 +698,7 @@ pub(super) fn render_work_items_section(
                     };
 
                     // 0. Model selection FIRST in work item fields (cached models only)
-                    if item.kind != WorkItemKind::VideoConcat {
+                    if !matches!(item.kind, WorkItemKind::VideoConcat | WorkItemKind::Story) {
                         let (target_cat, empty_hint) = match item.kind {
                             WorkItemKind::ImageGenerate => (
                                 ModelCategory::ImageGeneration,
@@ -720,7 +720,7 @@ pub(super) fn render_work_items_section(
                                 ModelCategory::ImageGeneration,
                                 "No cached reference image models found (download FLUX.2-klein-9b-kv, Qwen-Image-Edit, or FLUX.1-Kontext in Hugging Face)",
                             ),
-                            WorkItemKind::VideoConcat => unreachable!(),
+                            WorkItemKind::VideoConcat | WorkItemKind::Story => unreachable!(),
                         };
                         let mut cached_opts: Vec<(String, String, String, Option<ModelAdapter>)> =
                             Vec::new();

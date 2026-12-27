@@ -776,6 +776,7 @@ pub fn build_expansion_messages_with_context(
         ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
         | ModelAdapter::LoraTrain
+        | ModelAdapter::Story
         | ModelAdapter::Mock => (
             "",
             wrap_output_format(

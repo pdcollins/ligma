@@ -441,6 +441,9 @@ pub struct CharacterDatasetConfig {
     pub output_folder_id: Option<String>,
     /// Linked `WorkItemKind::LoraTrain` work item ID created/updated by the 1-click LoRA handoff.
     pub linked_lora_work_item_id: Option<String>,
+    /// Optional `WorkItemKind::Story` work item ID that synthesized this character dataset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_story_work_item_id: Option<String>,
     /// Editable ordered Stage 1 + Stage 2 shot list.
     pub shots: Vec<CharacterShotSpec>,
     /// Generated candidates indexed by `CharacterShotSpec::id`.
@@ -493,6 +496,7 @@ impl CharacterDatasetConfig {
             ip_adapter_scale: 0.65,
             output_folder_id: None,
             linked_lora_work_item_id: None,
+            source_story_work_item_id: None,
             shots,
             candidates: BTreeMap::new(),
             manually_curated_shots: BTreeSet::new(),

@@ -340,6 +340,9 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
     if kind == WorkItemKind::LoraTrain {
         return ModelAdapter::LoraTrain;
     }
+    if kind == WorkItemKind::Story {
+        return ModelAdapter::Story;
+    }
     if kind == WorkItemKind::VideoGenerate && crate::project::is_post_process_sentinel(&lower) {
         return ModelAdapter::VideoPostProcess;
     }
@@ -355,6 +358,7 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
     match kind {
         WorkItemKind::VideoConcat => ModelAdapter::VideoConcat,
         WorkItemKind::LoraTrain => ModelAdapter::LoraTrain,
+        WorkItemKind::Story => ModelAdapter::Story,
         WorkItemKind::AudioGenerate => infer_audio_adapter(model_id),
         WorkItemKind::VideoGenerate => {
             if lower.contains("ltx") {
@@ -609,6 +613,7 @@ pub fn adapter_supports_lora(adapter: ModelAdapter, model_id: &str) -> bool {
         | ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
         | ModelAdapter::LoraTrain
+        | ModelAdapter::Story
         | ModelAdapter::Mock => false,
     }
 }
