@@ -233,7 +233,29 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
 4. Once trained, right-click the `.safetensors` output → **Use LoRA in New Image...** to reuse your character reliably across any future scene. (You can also select multiple images or a folder in Outputs/Assets and right-click → **Train LoRA from Selected...**.)",
             },
         ],
-        related: &["loras", "models", "local-llm", "work-items"],
+        related: &["story-studio", "loras", "models", "local-llm", "work-items"],
+    },
+    KbArticle {
+        id: "story-studio",
+        category: "Workflows",
+        title: "Story Director (+ Story -> Character Dataset)",
+        summary: "Turn multi-paragraph story prose (setting, genre, character traits, environments, outfits, and emotional tone) into a tailored 1:1 Character Consistency Studio work item via Local LLM.",
+        sections: &[
+            KbSection {
+                heading: "From Multi-Paragraph Prose to a Complete Character Dataset",
+                body: "Click **+ Story** (`STORY`) in Work Items to author a rich multi-paragraph brief describing your character's setting, genre, traits, recurring environments, wardrobe, lighting, and emotional moments (or click **Import .txt/.md...** to load an existing text file).\n\
+When you click **Generate Character from Story (LLM)**, ligma runs a two-pass structured pipeline inside a single `llama-server` boot (local or offloaded over LAN via `POST /api/v1/story-character`):\n\
+1. **Pass 1 · Story Bible Extraction**: Extracts character identity metadata (`character_name`, trigger word, class token), visual domain, outfit variation policy, explicitly stated physical traits (never inventing conflicting traits when omitted), genre-weighted expressions (e.g. horror -> surprise, fear, anger; wedding -> joy, laughter; corporate -> focused office composure), environments, outfits, lighting moods, and a clean neutral **Hero Portrait Prompt**.\n\
+2. **Pass 2 · Angle-Preserving Shot Synthesis**: Synthesizes all 12, 20, or 32 Stage 2 shots in chunks of 8 while strictly preserving framing scales, 3D yaw coverage (`front`, `3/4 L/R`, `Profile L/R`), aspect ratios, and anti-bleed `{trigger}`/`{outfit}` captions — paired with all 6 canonical Stage 1 studio anchors (front, 3/4 left & right, left & right profiles, full-body).",
+            },
+            KbSection {
+                heading: "Deterministic Gap Fallbacks & Editable Hero Portrait Prompt",
+                body: "• **Automatic Gap Fallbacks**: If your story omits certain details (such as outfits, physical traits, or secondary locations), or if the LLM omits a shot slot, ligma fills only the missing pieces from canonical studio defaults and reports exact fallback diagnostics inside the Story Studio card.\n\
+• **Editable Hero Portrait Prompt**: You can attach an existing Hero image directly to the Story item (carried forward into the generated Character item), **or** inspect and freely edit the drafted **Hero Portrait Prompt** and click **+ Create Hero Image ->** to spawn a separate editable `+ Image` work item (automatically chained into the linked Character if no Hero reference is attached yet).\n\
+• **1:1 Linked Updates**: Revising your story prose and clicking **Update Linked Character (LLM)** refreshes the linked Character's Stage 2 shots in place while preserving Stage 1 anchors, existing generated candidates, and manual curation locks.",
+            },
+        ],
+        related: &["character-studio", "local-llm", "loras", "work-items"],
     },
     KbArticle {
         id: "audio",

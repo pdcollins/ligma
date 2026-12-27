@@ -2221,3 +2221,157 @@ fn character_dataset_manual_curation_anchors_presets_and_pruning() {
     assert_eq!(ref_ids[0], rec_by_shot["s1-profile-right"]);
     assert!(ref_ids.contains(&rec_by_shot["s1-3q-right"].as_str()));
 }
+
+#[test]
+fn story_work_item_schema_gap_fallbacks_and_1to1_character_updates() {
+    let mut proj = Project::new("Story Project");
+    let mut story = WorkItem::new_story("story-1", "Blackwood Manor");
+    assert_eq!(story.kind, WorkItemKind::Story);
+    assert_eq!(story.badge(), "STORY");
+    assert_eq!(story.adapter, ModelAdapter::Story);
+    assert!(story.has_model_selected());
+
+    story.tuning.story.prose =
+        "Elena explores a storm-lit gothic manor filled with dread, fear, and anger.".to_owned();
+    story.tuning.story.pack_size = CharacterPackSize::Custom;
+    story.tuning.story.sanitize();
+    assert_eq!(story.tuning.story.pack_size, CharacterPackSize::Standard20);
+    story.tuning.story.pack_size = CharacterPackSize::Compact12;
+    story.tuning.story.domain_choice = StoryDomainChoice::Cinematic;
+    story.tuning.story.outfit_policy = StoryOutfitPolicy::VaryOutfits;
+    proj.work_items.push(story.clone());
+
+    // Story work items are not directly enqueued into diffusion queues or seed variations.
+    assert!(
+        proj.enqueue_work_item_with_active("story-1", &BTreeMap::new())
+            .is_none()
+    );
+    assert!(
+        proj.enqueue_variations_with_active("story-1", &[1, 2], None, &BTreeMap::new())
+            .is_none()
+    );
+
+    // JSON round-trip preserves StoryConfig cleanly.
+    let json = serde_json::to_string_pretty(&proj).expect("serialize story project");
+    let decoded: Project = serde_json::from_str(&json).expect("deserialize story project");
+    assert_eq!(decoded.work_items[0].kind, WorkItemKind::Story);
+    assert_eq!(
+        decoded.work_items[0].tuning.story.prose,
+        story.tuning.story.prose
+    );
+
+    // Building a CharacterDatasetConfig from a sparse synthesis fills gaps cleanly and includes all 6 Stage 1 anchors.
+    let sparse_synth = StoryCharacterSynthesis {
+        profile: StoryCharacterProfile {
+            character_name: String::new(),
+            trigger_word: String::new(),
+            class_token: String::new(),
+            inferred_domain: None,
+            keep_signature_outfit: None,
+            immutable_traits: String::new(),
+            setting_summary: "Gothic cliffside horror manor".to_owned(),
+            expression_palette: vec!["wide-eyed fear".to_owned(), "fierce anger".to_owned()],
+            environments: vec!["candlelit hallway".to_owned()],
+            outfits: Vec::new(),
+            lighting_moods: vec!["flickering sconce".to_owned()],
+            props_and_actions: Vec::new(),
+            hero_portrait_prompt: "Clean studio portrait.".to_owned(),
+        },
+        stage2_shots: Vec::new(),
+        synthesized_shots: 0,
+        fallback_shots: 12,
+        defaulted_fields: vec!["Character name".to_owned()],
+    };
+    let mut char_cfg = build_character_config_from_story(
+        &story.tuning.story,
+        "story-1",
+        "Blackwood Manor",
+        &sparse_synth,
+    );
+    assert_eq!(char_cfg.character_name, "Blackwood Manor");
+    assert_eq!(char_cfg.trigger_word, "blackwoo9k");
+    assert_eq!(char_cfg.class_token, "person");
+    assert_eq!(char_cfg.domain, CharacterDomainPreset::Cinematic);
+    assert!(!char_cfg.keep_signature_outfit);
+    assert_eq!(
+        char_cfg.source_story_work_item_id.as_deref(),
+        Some("story-1")
+    );
+    let s1_ids: Vec<&str> = char_cfg
+        .shots
+        .iter()
+        .filter(|s| s.stage == CharacterStage::Stage1Anchor)
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(
+        s1_ids,
+        vec![
+            "s1-front",
+            "s1-3q-left",
+            "s1-3q-right",
+            "s1-profile",
+            "s1-profile-right",
+            "s1-fullbody"
+        ]
+    );
+    let s2_count = char_cfg
+        .shots
+        .iter()
+        .filter(|s| s.stage == CharacterStage::Stage2Dataset)
+        .count();
+    assert_eq!(s2_count, 12);
+
+    // Updating an existing 1:1 Character preserves Stage 1 candidates, curation locks, and LoRA links.
+    char_cfg.linked_lora_work_item_id = Some("lora-99".to_owned());
+    char_cfg.identity_summary = "VLM extracted freckles".to_owned();
+    char_cfg.record_candidate(
+        "s1-3q-right",
+        "out-r".to_owned(),
+        "outputs/r.png".to_owned(),
+        105,
+    );
+    char_cfg.toggle_anchor_promotion("s1-3q-right", "out-r");
+    let updated_synth = StoryCharacterSynthesis {
+        profile: StoryCharacterProfile {
+            character_name: "Elena Ward".to_owned(),
+            trigger_word: "elena9k".to_owned(),
+            class_token: "woman".to_owned(),
+            setting_summary: "Storm-lit gothic horror".to_owned(),
+            ..StoryCharacterProfile::default()
+        },
+        stage2_shots: vec![CharacterShotSpec {
+            id: "s2-01".to_owned(),
+            label: "Fearful Hallway Close-Up".to_owned(),
+            prompt_body: "Tight close-up with startled fear in candlelit hallway, {outfit}."
+                .to_owned(),
+            caption_template: "{trigger}, close-up, startled fear, {outfit}, candlelit hallway"
+                .to_owned(),
+            outfit_hint: "wearing a dark waxed field coat".to_owned(),
+            ..CharacterShotSpec::default()
+        }],
+        synthesized_shots: 1,
+        fallback_shots: 0,
+        defaulted_fields: Vec::new(),
+    };
+    apply_story_synthesis_to_character(
+        &mut char_cfg,
+        &story.tuning.story,
+        "story-1",
+        "Blackwood Manor",
+        &updated_synth,
+    );
+    assert_eq!(char_cfg.character_name, "Elena Ward");
+    assert_eq!(char_cfg.trigger_word, "elena9k");
+    assert_eq!(char_cfg.identity_summary, "VLM extracted freckles");
+    assert_eq!(
+        char_cfg.linked_lora_work_item_id.as_deref(),
+        Some("lora-99")
+    );
+    assert!(char_cfg.candidates["s1-3q-right"][0].promoted_anchor);
+    assert!(
+        char_cfg
+            .shots
+            .iter()
+            .any(|s| s.id == "s2-01" && s.label == "Fearful Hallway Close-Up")
+    );
+}

@@ -9765,3 +9765,247 @@ fn character_simple_settings_preserves_curation_inspection_and_typing_across_bac
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn story_work_item_ui_workflow_synthesis_hero_prompt_and_1to1_update() {
+    let dir = std::env::temp_dir().join(format!(
+        "ligma_story_ui_{}_{}",
+        std::process::id(),
+        project::new_uuid_v4()
+    ));
+    let mut handle = Project::create(&dir, "Story Studio UI").expect("create project");
+    handle.project.system.local_llm.enabled = true;
+    handle.project.system.local_llm.model_id = "Qwen/Qwen3-8B-GGUF".to_owned();
+    handle.project.save(&dir).expect("save project");
+
+    let state = State {
+        active_project: Some(handle),
+        hf_cached_models: vec![crate::hf::cache::CachedModel {
+            repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+            category: crate::hf::cache::ModelCategory::ImageGeneration,
+            size_bytes: 16_000_000_000,
+            snapshot_count: 1,
+            path: dir.clone(),
+            gguf_files: Vec::new(),
+            gguf_variants: Vec::new(),
+            mmproj_files: Vec::new(),
+            cached_weight_files: Vec::new(),
+            supported: true,
+            detected_adapter: Some(project::ModelAdapter::Flux2KleinKv),
+            supported_categories: vec![crate::hf::cache::ModelCategory::ImageGeneration],
+            incomplete: false,
+            incomplete_bytes: 0,
+            incomplete_blob_count: 0,
+            pending_download_selection: None,
+            lora: None,
+        }],
+        workspace_editor_split_frac: 0.22,
+        ..State::default()
+    };
+
+    let mut rt = rune::Runtime::new(state, view, (1280.0, 1600.0), Env::default());
+    rt.frame(1.0 / 60.0);
+
+    // 1. Click `+ Story` in Work Items header.
+    let (sx, sy) = rt
+        .find("wi-add-story")
+        .expect("+ Story button should render");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+
+    let story_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.kind == project::WorkItemKind::Story)
+        .expect("Story item should be created")
+        .id
+        .clone();
+    assert!(rt.find("story-prose-input").is_some());
+    assert!(rt.find("story-generate-char").is_some());
+    assert!(rt.find("story-hero-prompt-input").is_some());
+
+    // 2. Typing multi-paragraph prose preserves blank lines cleanly across flush & stays idle-quiet.
+    let multi_para = "Paragraph one: modern Manhattan corporate law office.\n\nParagraph two: sharp focus, confident presentations, tailored blazers.";
+    rt.state.simple_tuning.story_prose = rune::TextEdit::new(multi_para);
+    rt.state.flush_active_editor_into_project();
+    {
+        let st_item = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == story_id)
+            .unwrap();
+        assert_eq!(st_item.tuning.story.prose, multi_para);
+        assert!(rt.state.simple_tuning.matches_item(st_item));
+    }
+
+    // 3. Apply `StoryCharacterSynthesized` -> creates 1:1 CharacterDataset + Story Bible + editable Hero prompt.
+    let stage2_corp: Vec<project::CharacterShotSpec> =
+        project::character_presets::build_default_shots(
+            project::CharacterDomainPreset::Photorealistic,
+            project::CharacterPackSize::Compact12,
+            false,
+        )
+        .into_iter()
+        .filter(|s| s.stage == project::CharacterStage::Stage2Dataset)
+        .map(|mut s| {
+            if s.id == "s2-01" {
+                s.label = "Boardroom Focus Close-Up".to_owned();
+                s.prompt_body =
+                    "Tight close-up in glass-walled corner office, focused executive expression, {outfit}."
+                        .to_owned();
+            }
+            s
+        })
+        .collect();
+    let synth = project::StoryCharacterSynthesis {
+        profile: project::StoryCharacterProfile {
+            character_name: "Claire Mercer".to_owned(),
+            trigger_word: "claire9k".to_owned(),
+            class_token: "woman".to_owned(),
+            inferred_domain: Some(project::CharacterDomainPreset::Photorealistic),
+            keep_signature_outfit: Some(false),
+            immutable_traits: String::new(),
+            setting_summary: "Manhattan corporate law firm".to_owned(),
+            expression_palette: vec![
+                "composed executive focus".to_owned(),
+                "confident presentation smile".to_owned(),
+            ],
+            environments: vec![
+                "glass-walled corner office".to_owned(),
+                "marble elevator lobby".to_owned(),
+            ],
+            outfits: vec!["wearing a tailored charcoal blazer".to_owned()],
+            lighting_moods: vec!["crisp floor-to-ceiling office daylight".to_owned()],
+            props_and_actions: vec!["reviewing legal briefs".to_owned()],
+            hero_portrait_prompt: "Clean neutral studio portrait of a corporate executive woman."
+                .to_owned(),
+        },
+        stage2_shots: stage2_corp,
+        synthesized_shots: 12,
+        fallback_shots: 0,
+        defaulted_fields: vec!["Physical traits not specified".to_owned()],
+    };
+    rt.state.apply_event(AppEvent::StoryCharacterSynthesized {
+        project_root: dir.clone(),
+        story_work_item_id: story_id.clone(),
+        llm_model_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
+        result: Ok(synth.clone()),
+    });
+    // Direct `rt.state` edits don't flag Rune dirty without an input event.
+    rt.click("editor-mode-simple");
+
+    assert!(rt.find("story-bible-card").is_some());
+    assert!(rt.find("story-open-linked-char").is_some());
+    let char_id = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.id == story_id)
+        .unwrap()
+        .tuning
+        .story
+        .linked_character_work_item_id
+        .clone()
+        .expect("1:1 linked Character ID should be set");
+    {
+        let char_wi = rt
+            .state
+            .active_project
+            .as_ref()
+            .unwrap()
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == char_id)
+            .expect("linked Character work item should exist");
+        assert_eq!(char_wi.kind, project::WorkItemKind::CharacterDataset);
+        assert_eq!(
+            char_wi.tuning.character_dataset.shots.len(),
+            6 + 12 // 6 Stage 1 anchors (incl. 2 right-facing) + 12 Stage 2
+        );
+        assert_eq!(
+            char_wi
+                .tuning
+                .character_dataset
+                .source_story_work_item_id
+                .as_deref(),
+            Some(story_id.as_str())
+        );
+    }
+
+    // 4. User freely modifies the Hero Portrait Prompt and clicks `+ Create Hero Image ->`.
+    let edited_hero = "Custom user-modified Hero portrait with warm side daylight.";
+    rt.state.simple_tuning.story_hero_prompt = rune::TextEdit::new(edited_hero);
+    rt.state.create_hero_image_from_story(story_id.clone());
+    rt.frame(1.0 / 60.0);
+    {
+        let proj = &rt.state.active_project.as_ref().unwrap().project;
+        let hero_id = proj
+            .work_items
+            .iter()
+            .find(|w| w.id == story_id)
+            .unwrap()
+            .tuning
+            .story
+            .linked_hero_image_work_item_id
+            .clone()
+            .expect("linked Hero Image ID should be recorded");
+        let hero_wi = proj.work_items.iter().find(|w| w.id == hero_id).unwrap();
+        assert_eq!(hero_wi.kind, project::WorkItemKind::ImageGenerate);
+        assert_eq!(hero_wi.prompt, edited_hero);
+        let char_wi = proj.work_items.iter().find(|w| w.id == char_id).unwrap();
+        assert!(char_wi.inputs.iter().any(|inp| matches!(
+            inp,
+            project::WorkInput::WorkItemOutput { work_item_id, role }
+                if work_item_id == &hero_id && role == &project::InputRole::Reference
+        )));
+    }
+
+    // 5. Re-synthesizing updates the SAME 1:1 Character item in place (no duplicate Character item).
+    rt.state
+        .select_tree_node(TreeSelection::WorkItemConfig(story_id.clone()));
+    rt.state.apply_event(AppEvent::StoryCharacterSynthesized {
+        project_root: dir.clone(),
+        story_work_item_id: story_id.clone(),
+        llm_model_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
+        result: Ok(synth),
+    });
+    rt.click("editor-mode-simple");
+    let char_count = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .filter(|w| w.kind == project::WorkItemKind::CharacterDataset)
+        .count();
+    assert_eq!(char_count, 1, "Story -> Character must remain 1:1");
+
+    // 6. Clicking `Open Character` renders Character Studio with the `<- Open Story` back-link pill.
+    let (ox, oy) = rt
+        .find("story-open-linked-char")
+        .expect("story-open-linked-char button should render");
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("char-open-source-story").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -804,4 +804,126 @@ mod tests {
             "cancel should abort immediately instead of waiting for 30s timeout (took {elapsed:?})"
         );
     }
+
+    #[test]
+    fn story_synthesis_parsing_prompts_and_deterministic_fallbacks() {
+        use super::story::{
+            build_story_profile_messages, build_story_shots_chunk_messages,
+            finalize_profile_with_defaults, merge_story_shots_with_fallbacks,
+            parse_story_profile_json, parse_story_shots_json,
+        };
+        use crate::project::{
+            CharacterDomainPreset, CharacterPackSize, CharacterStage, StoryConfig,
+            StoryDomainChoice, StoryOutfitPolicy,
+        };
+
+        let story = StoryConfig {
+            prose: "A tense horror story set in an abandoned lighthouse during a gale. \
+                    The keeper faces creeping dread, sudden shock, and angry defiance."
+                .to_owned(),
+            pack_size: CharacterPackSize::Compact12,
+            domain_choice: StoryDomainChoice::Auto,
+            outfit_policy: StoryOutfitPolicy::Auto,
+            ..StoryConfig::default()
+        };
+
+        let (p1_sys, p1_usr) = build_story_profile_messages(&story, "Lighthouse Horror");
+        assert!(p1_sys.contains("expression_palette"));
+        assert!(p1_sys.contains("NEVER invent physical features"));
+        assert!(p1_usr.contains("abandoned lighthouse"));
+
+        // Pass 1 parser strips `<think>` + fences and tolerates sparse partial JSON.
+        let raw_p1 = "<think>analyzing horror setting</think>\n```json\n{\
+            \"character_name\": \"\",\
+            \"trigger_word\": \"\",\
+            \"class_token\": \"\",\
+            \"inferred_domain\": \"\",\
+            \"keep_signature_outfit\": null,\
+            \"immutable_traits\": \"\",\
+            \"setting_summary\": \"Storm-lashed abandoned lighthouse horror\",\
+            \"expression_palette\": [\"wide-eyed shock\", \"tense fear\", \"defensive anger\"],\
+            \"environments\": [\"spiral lighthouse stairs\", \"rain-lashed lantern room\"],\
+            \"outfits\": [\"wearing a salt-stained yellow oilskin coat\"],\
+            \"lighting_moods\": [\"sweeping cold lighthouse beam\"],\
+            \"props_and_actions\": [\"gripping brass lantern\"],\
+            \"hero_portrait_prompt\": \"\"\
+        }\n```";
+        let parsed_p1 = parse_story_profile_json(raw_p1).expect("should parse sparse Story Bible");
+        let (final_p1, defaulted) =
+            finalize_profile_with_defaults(parsed_p1, &story, "Lighthouse Horror");
+        assert_eq!(final_p1.character_name, "Lighthouse Horror");
+        assert_eq!(final_p1.trigger_word, "lighthou9k");
+        assert_eq!(final_p1.class_token, "person");
+        assert_eq!(
+            final_p1.inferred_domain,
+            Some(CharacterDomainPreset::Photorealistic)
+        );
+        assert!(final_p1.immutable_traits.is_empty());
+        assert!(!final_p1.hero_portrait_prompt.is_empty());
+        assert!(defaulted.iter().any(|d| d.contains("Character name")));
+        assert!(defaulted.iter().any(|d| d.contains("Physical traits")));
+        assert!(defaulted.iter().any(|d| d.contains("Hero portrait prompt")));
+
+        // Inverted delimiters never panic.
+        assert!(parse_story_profile_json("} {").is_err());
+        assert!(parse_story_shots_json("] [").is_err());
+
+        // Pass 2 chunk prompt & fallback merge preserve yaw/framing, repair `{outfit}`/`{trigger}`,
+        // and fall back cleanly for omitted slots.
+        let blueprints: Vec<_> = crate::project::character_presets::build_default_shots(
+            CharacterDomainPreset::Photorealistic,
+            CharacterPackSize::Compact12,
+            false,
+        )
+        .into_iter()
+        .filter(|s| s.stage == CharacterStage::Stage2Dataset)
+        .collect();
+        let (p2_sys, p2_usr) = build_story_shots_chunk_messages(
+            &story,
+            &final_p1,
+            CharacterDomainPreset::Photorealistic,
+            false,
+            &blueprints[..4],
+            &[],
+            0,
+            2,
+        );
+        assert!(p2_sys.contains("expression_palette"));
+        assert!(p2_usr.contains("wide-eyed shock"));
+
+        // Only 2 of 12 shots returned, one missing `{outfit}` and `{trigger}`.
+        let raw_p2 = r#"{"shots":[
+            {"id":"s2-01","label":"Shocked Lantern Close-Up","prompt_body":"Tight close-up with wide-eyed shock inside the lantern room.","caption_template":"close-up portrait, wide-eyed shock, lantern room","outfit_hint":""},
+            {"id":"s2-04","label":"Fearful Stairs Profile","prompt_body":"Right side profile peering down spiral stairs with tense fear, {outfit}.","caption_template":"{trigger}, right side profile, tense fear, {outfit}, spiral lighthouse stairs","outfit_hint":"wearing a heavy wool fisherman sweater"}
+        ]}"#;
+        let patches = parse_story_shots_json(raw_p2).expect("should parse shot patches");
+        assert_eq!(patches.len(), 2);
+
+        let (merged, synth_count, fallback_count) =
+            merge_story_shots_with_fallbacks(&blueprints, &patches, &final_p1, false);
+        assert_eq!(merged.len(), 12);
+        assert_eq!(synth_count, 2);
+        assert_eq!(fallback_count, 10);
+
+        // Shot 1 repaired `{outfit}` and `{trigger}` and pulled story outfit fallback.
+        assert_eq!(merged[0].label, "Shocked Lantern Close-Up");
+        assert!(merged[0].prompt_body.contains("{outfit}"));
+        assert!(merged[0].caption_template.starts_with("{trigger}, "));
+        assert!(merged[0].caption_template.contains("{outfit}"));
+        assert_eq!(
+            merged[0].outfit_hint,
+            "wearing a salt-stained yellow oilskin coat"
+        );
+        // Shot 4 kept explicit outfit & preserved `profile_right` expected_yaw.
+        assert_eq!(merged[3].id, "s2-04");
+        assert_eq!(merged[3].expected_yaw, "profile_right");
+        assert_eq!(
+            merged[3].outfit_hint,
+            "wearing a heavy wool fisherman sweater"
+        );
+        // Omitted shots fell back to canonical blueprint prompt bodies while preserving geometry.
+        assert_eq!(merged[1].id, "s2-02");
+        assert_eq!(merged[1].expected_yaw, "three_quarter_right");
+        assert_eq!(merged[1].prompt_body, blueprints[1].prompt_body);
+    }
 }

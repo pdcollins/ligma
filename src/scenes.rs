@@ -1512,4 +1512,84 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.system_usage = demo_usage(22.0, 12_400, 32_768, Some((18.0, 4_200, 24_576)));
         s.workspace_editor_split_frac = 0.24;
     }),
+    ("story", |s| {
+        let mut proj = demo_orange_cat_project();
+        proj.system.local_llm.enabled = true;
+        proj.system.local_llm.model_id = "Qwen/Qwen3-8B-GGUF".to_owned();
+
+        let mut ch = WorkItem::new_character_dataset("char-elena", "Elena Ward");
+        ch.select_model(
+            "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+            Some(crate::project::ModelAdapter::Flux2KleinKv),
+        );
+        ch.tuning.character_dataset.source_story_work_item_id = Some("story-001".to_owned());
+
+        let mut story = WorkItem::new_story("story-001", "Blackwood Manor");
+        story.tuning.story.prose = "Elena Ward is a 31-year-old architectural archivist hired to catalog Blackwood Manor, a cliffside Victorian estate lashed by autumn Atlantic storms.\n\n\
+The house is unlit except for flickering brass sconces, cold moonlight slicing through dusty attic gables, and the narrow beam of her brass flashlight. As she uncovers hidden blueprints in the cellar and conservatory, the atmosphere shifts from uneasy dread to sudden startled shock, fierce defensive anger, and breathless fear.\n\n\
+She wears practical cold-weather layers suited to damp stone halls: a weathered dark-green waxed field coat, charcoal cable-knit turtleneck, and rain-dampened wool trousers.".to_owned();
+        story.tuning.story.pack_size = crate::project::CharacterPackSize::Standard20;
+        story.tuning.story.domain_choice = crate::project::StoryDomainChoice::Cinematic;
+        story.tuning.story.outfit_policy = crate::project::StoryOutfitPolicy::VaryOutfits;
+        story.tuning.story.hero_portrait_prompt = "Clean head-and-shoulders studio portrait of a 31-year-old woman, calm neutral expression facing camera, wearing a charcoal cable-knit turtleneck, even softbox lighting against a light-gray seamless backdrop, sharp 85mm lens focus. Cinematic 35mm film still.".to_owned();
+        story.tuning.story.linked_character_work_item_id = Some("char-elena".to_owned());
+        story.tuning.story.extracted_profile = Some(crate::project::StoryCharacterProfile {
+            character_name: "Elena Ward".to_owned(),
+            trigger_word: "elena9k".to_owned(),
+            class_token: "woman".to_owned(),
+            inferred_domain: Some(crate::project::CharacterDomainPreset::Cinematic),
+            keep_signature_outfit: Some(false),
+            immutable_traits: String::new(),
+            setting_summary: "Storm-lit Victorian cliffside manor gothic horror".to_owned(),
+            expression_palette: vec![
+                "wide-eyed shock".to_owned(),
+                "tense fear glancing over shoulder".to_owned(),
+                "fierce defensive anger".to_owned(),
+                "guarded uneasy dread".to_owned(),
+                "startled alarm".to_owned(),
+                "calm focused resolve".to_owned(),
+            ],
+            environments: vec![
+                "candlelit Victorian hallway".to_owned(),
+                "storm-lit dusty attic gable".to_owned(),
+                "damp stone cellar archive".to_owned(),
+                "overgrown glass conservatory at night".to_owned(),
+            ],
+            outfits: vec![
+                "wearing a weathered dark-green waxed field coat".to_owned(),
+                "wearing a charcoal cable-knit turtleneck".to_owned(),
+                "wearing a rain-dampened dark wool coat and scarf".to_owned(),
+            ],
+            lighting_moods: vec![
+                "narrow flashlight beam in darkness".to_owned(),
+                "cold blue moonlight through rain-streaked glass".to_owned(),
+                "flickering brass wall sconce glow".to_owned(),
+            ],
+            props_and_actions: vec![
+                "holding a brass flashlight".to_owned(),
+                "examining rolled architectural blueprints".to_owned(),
+            ],
+            hero_portrait_prompt: story.tuning.story.hero_portrait_prompt.clone(),
+        });
+        story.tuning.story.last_summary = Some(crate::project::StoryGenerationSummary {
+            synthesized_shots: 20,
+            fallback_shots: 0,
+            defaulted_fields: vec![
+                "Physical traits not specified (left blank for Hero image)".to_owned(),
+            ],
+            llm_model_id: "Qwen/Qwen3-8B-GGUF".to_owned(),
+        });
+
+        proj.work_items.insert(0, ch);
+        proj.work_items.insert(0, story);
+        s.active_project = Some(ProjectHandle {
+            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            project: proj,
+        });
+        s.expanded_items.insert("story-001".to_owned());
+        s.select_tree_node(TreeSelection::WorkItemConfig("story-001".to_owned()));
+        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.system_usage = demo_usage(18.0, 10_200, 32_768, Some((12.0, 2_800, 24_576)));
+        s.workspace_editor_split_frac = 0.24;
+    }),
 ];
