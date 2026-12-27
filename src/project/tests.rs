@@ -2021,11 +2021,66 @@ fn character_dataset_manual_curation_anchors_presets_and_pruning() {
         "Custom tailored prompt"
     );
 
-    // 6. Candidate removal, custom shot deletion, and deleted-output pruning.
+    // 6. Candidate removal, renumbering/fallback selection, custom shot deletion, and deleted-output pruning.
+    // Exact scenario: 3 candidates [#1, #2 (anchored), #3] -> delete #3 -> delete #1 -> #2 shifts to #1 and stays anchored & kept.
+    cfg.record_candidate(
+        "s1-3q-left",
+        "m1".to_owned(),
+        "outputs/m1.png".to_owned(),
+        31,
+    );
+    cfg.record_candidate(
+        "s1-3q-left",
+        "m2".to_owned(),
+        "outputs/m2.png".to_owned(),
+        32,
+    );
+    cfg.record_candidate(
+        "s1-3q-left",
+        "m3".to_owned(),
+        "outputs/m3.png".to_owned(),
+        33,
+    );
+    assert!(cfg.toggle_anchor_promotion("s1-3q-left", "m2"));
+    cfg.set_candidate_selected("s1-3q-left", "m2", true);
+    assert!(cfg.remove_candidate("s1-3q-left", "m3"));
+    assert_eq!(cfg.candidates["s1-3q-left"].len(), 2);
+    assert_eq!(cfg.candidates["s1-3q-left"][1].output_id, "m2");
+    assert!(cfg.candidates["s1-3q-left"][1].promoted_anchor);
+    assert!(cfg.candidates["s1-3q-left"][1].selected);
+    // Delete #1 -> #2 shifts down to index 0 (#1) and stays anchored & selected (never deleted!).
+    assert!(cfg.remove_candidate("s1-3q-left", "m1"));
+    assert_eq!(cfg.candidates["s1-3q-left"].len(), 1);
+    assert_eq!(cfg.candidates["s1-3q-left"][0].output_id, "m2");
+    assert!(cfg.candidates["s1-3q-left"][0].promoted_anchor);
+    assert!(cfg.candidates["s1-3q-left"][0].selected);
+
+    // Deleting the selected #1 when #2 is anchored restores selection onto #2 as it shifts to #1.
+    cfg.record_candidate(
+        "s1-profile",
+        "p1".to_owned(),
+        "outputs/p1.png".to_owned(),
+        41,
+    );
+    cfg.record_candidate(
+        "s1-profile",
+        "p2".to_owned(),
+        "outputs/p2.png".to_owned(),
+        42,
+    );
+    assert!(cfg.toggle_anchor_promotion("s1-profile", "p2"));
+    cfg.set_candidate_selected("s1-profile", "p1", true);
+    assert!(cfg.remove_candidate("s1-profile", "p1"));
+    assert_eq!(cfg.candidates["s1-profile"].len(), 1);
+    assert_eq!(cfg.candidates["s1-profile"][0].output_id, "p2");
+    assert!(cfg.candidates["s1-profile"][0].promoted_anchor);
+    assert!(cfg.candidates["s1-profile"][0].selected);
+
     assert!(cfg.remove_candidate("s1-front", "a1"));
     assert_eq!(cfg.candidates["s1-front"].len(), 1);
     assert!(cfg.prune_missing_outputs(&["c2".to_owned()], &[]));
     assert_eq!(cfg.candidates["s2-02"].len(), 1);
+    assert!(cfg.candidates["s2-02"][0].selected);
     cfg.shots.push(CharacterShotSpec {
         id: "s2-custom-1".to_owned(),
         label: "Custom Shot 1".to_owned(),

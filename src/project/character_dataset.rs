@@ -824,20 +824,29 @@ impl CharacterDatasetConfig {
     }
 
     /// Removes a single candidate from `shot_id`'s candidate list (without deleting the file from
-    /// Outputs). Returns `true` if a candidate was removed.
+    /// Outputs). If the removed candidate was selected and other candidates remain, selection
+    /// falls back to any remaining promoted anchor or the neighbor that shifted into its slot.
+    /// Returns `true` if a candidate was removed.
     pub fn remove_candidate(&mut self, shot_id: &str, output_id: &str) -> bool {
         let Some(list) = self.candidates.get_mut(shot_id) else {
             return false;
         };
-        let before = list.len();
-        list.retain(|c| c.output_id != output_id);
-        if list.len() == before {
+        let Some(pos) = list.iter().position(|c| c.output_id == output_id) else {
             return false;
-        }
+        };
+        let removed_was_selected = list[pos].selected;
+        list.remove(pos);
         if list.is_empty() {
             self.candidates.remove(shot_id);
             self.manually_curated_shots.remove(shot_id);
         } else {
+            if removed_was_selected && !list.iter().any(|c| c.selected) {
+                let fallback_idx = list
+                    .iter()
+                    .position(|c| c.promoted_anchor)
+                    .unwrap_or_else(|| pos.min(list.len() - 1));
+                list[fallback_idx].selected = true;
+            }
             self.manually_curated_shots.insert(shot_id.to_owned());
         }
         true
@@ -868,16 +877,40 @@ impl CharacterDatasetConfig {
         let mut changed = false;
         let mut empty_shots = Vec::new();
         for (shot_id, list) in &mut self.candidates {
+            let mut removed_was_selected = false;
+            let mut first_removed_pos: Option<usize> = None;
+            let mut idx = 0usize;
             let before = list.len();
             list.retain(|c| {
-                !removed_ids.iter().any(|id| id == &c.output_id)
-                    && !removed_paths.iter().any(|p| p == &c.rel_path)
+                let matches_id = !c.output_id.is_empty()
+                    && removed_ids
+                        .iter()
+                        .any(|id| !id.is_empty() && id == &c.output_id);
+                let matches_path = !c.rel_path.is_empty()
+                    && removed_paths
+                        .iter()
+                        .any(|p| !p.is_empty() && p == &c.rel_path);
+                let drop_it = matches_id || matches_path;
+                if drop_it {
+                    if c.selected {
+                        removed_was_selected = true;
+                    }
+                    first_removed_pos.get_or_insert(idx);
+                }
+                idx += 1;
+                !drop_it
             });
             if list.len() != before {
                 changed = true;
             }
             if list.is_empty() {
                 empty_shots.push(shot_id.clone());
+            } else if removed_was_selected && !list.iter().any(|c| c.selected) {
+                let fallback_idx = list
+                    .iter()
+                    .position(|c| c.promoted_anchor)
+                    .unwrap_or_else(|| first_removed_pos.unwrap_or(0).min(list.len() - 1));
+                list[fallback_idx].selected = true;
             }
         }
         for sid in empty_shots {

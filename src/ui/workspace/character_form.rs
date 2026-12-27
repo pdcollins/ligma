@@ -1868,47 +1868,6 @@ fn render_shot_row(
             tips,
             "Preview this generated candidate in the right Preview pane",
         ));
-
-        let id_rm_cand = item_id.to_owned();
-        let sid_rm_cand = shot.id.clone();
-        let oid_rm_cand = cand.output_id.clone();
-        right_controls = right_controls.child(tip(
-            el().key(format!("char-cand-rm-{}", shot.id))
-                .role("button")
-                .label(format!("Remove active candidate from {}", shot.label))
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .size(18.0, 18.0)
-                .radius(4.0)
-                .center()
-                .fill(t.control_track)
-                .hover_fill(sem.danger.alpha(0.28))
-                .on_press(move |s: &mut State| {
-                    let next_oid = s
-                        .active_project
-                        .as_ref()
-                        .and_then(|h| h.project.work_items.iter().find(|w| w.id == id_rm_cand))
-                        .and_then(|w| w.tuning.character_dataset.candidates.get(&sid_rm_cand))
-                        .and_then(|list| {
-                            let pos = list.iter().position(|c| c.output_id == oid_rm_cand)?;
-                            list.get(pos + 1)
-                                .or_else(|| pos.checked_sub(1).and_then(|i| list.get(i)))
-                                .map(|c| c.output_id.clone())
-                        });
-                    mutate_char_cfg(s, &id_rm_cand, |c| {
-                        c.remove_candidate(&sid_rm_cand, &oid_rm_cand);
-                    });
-                    let key = (id_rm_cand.clone(), sid_rm_cand.clone());
-                    if let Some(next) = next_oid {
-                        s.inspected_character_candidates.insert(key, next);
-                    } else {
-                        s.inspected_character_candidates.remove(&key);
-                    }
-                })
-                .child(text("×").font(type_::MONO_CAPTION).color(t.text_secondary)),
-            tips,
-            "Remove this candidate from the shot's candidate list (keeps the image file in Outputs)",
-        ));
     }
 
     let reroll_base = el()
@@ -2088,7 +2047,7 @@ fn render_shot_row(
         );
 
     if let Some(list) = cands
-        && list.len() > 1
+        && !list.is_empty()
     {
         let active_oid = active_cand.map(|c| c.output_id.as_str());
         let mut pills = row().w_full().flex_wrap().items_center().gap(4.0).child(
@@ -2101,6 +2060,10 @@ fn render_shot_row(
             let sid_pick = shot.id.clone();
             let oid_pick = cand.output_id.clone();
             let rel_pick = cand.rel_path.clone();
+            let id_rm = item_id.to_owned();
+            let sid_rm = shot.id.clone();
+            let oid_rm = cand.output_id.clone();
+            let rel_rm = cand.rel_path.clone();
             let is_active = active_oid == Some(cand.output_id.as_str());
             let star = if cand.promoted_anchor { " ★" } else { "" };
             let lbl = match cand.effective_score() {
@@ -2121,7 +2084,14 @@ fn render_shot_row(
             } else {
                 t.hover
             };
-            let mut pill = el()
+            let pill_fg = if cand.selected {
+                t.knob
+            } else if cand.promoted_anchor {
+                sem.ok
+            } else {
+                t.text
+            };
+            let pill_btn = el()
                 .key(format!("char-cand-{}-{c_idx}", shot.id))
                 .role("button")
                 .label(format!("Select candidate {} for {}", c_idx + 1, shot.label))
@@ -2140,18 +2110,7 @@ fn render_shot_row(
                     });
                     s.spawn_load_preview(rel_pick.clone());
                 })
-                .child(text(lbl).font(type_::MONO_CAPTION).color(if cand.selected {
-                    t.knob
-                } else if cand.promoted_anchor {
-                    sem.ok
-                } else {
-                    t.text
-                }));
-            if is_active && !cand.selected {
-                pill = pill.border(1.0, accent);
-            } else if cand.promoted_anchor && !cand.selected {
-                pill = pill.border(1.0, sem.ok.alpha(0.7));
-            }
+                .child(text(lbl).font(type_::MONO_CAPTION).color(pill_fg));
             let pill_tip = if cand.promoted_anchor {
                 format!(
                     "Candidate #{} (seed {}) — promoted Stage 1 anchor. Click to select & preview.",
@@ -2165,7 +2124,83 @@ fn render_shot_row(
                     cand.seed
                 )
             };
-            pills = pills.child(tip(pill, tips, pill_tip));
+            let rm_btn = el()
+                .key(format!("char-cand-rm-{}-{c_idx}", shot.id))
+                .role("button")
+                .label(format!(
+                    "Remove candidate {} from {}",
+                    c_idx + 1,
+                    shot.label
+                ))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(4.0)
+                .py(1.0)
+                .radius(3.0)
+                .fill(pill_fill)
+                .hover_fill(sem.danger.alpha(0.35))
+                .on_press(move |s: &mut State| {
+                    let key = (id_rm.clone(), sid_rm.clone());
+                    let was_inspected = s
+                        .inspected_character_candidates
+                        .get(&key)
+                        .is_some_and(|oid| oid == &oid_rm);
+                    let was_previewed = matches!(
+                        &s.preview,
+                        crate::workspace::PreviewContent::Image { rel_path, .. }
+                            if rel_path == &rel_rm
+                    );
+                    mutate_char_cfg(s, &id_rm, |c| {
+                        c.remove_candidate(&sid_rm, &oid_rm);
+                    });
+                    let fallback = s
+                        .active_project
+                        .as_ref()
+                        .and_then(|h| h.project.work_items.iter().find(|w| w.id == id_rm))
+                        .and_then(|w| w.tuning.character_dataset.candidates.get(&sid_rm))
+                        .and_then(|remaining| {
+                            remaining
+                                .iter()
+                                .find(|c| c.selected)
+                                .or_else(|| remaining.iter().find(|c| c.promoted_anchor))
+                                .or_else(|| remaining.get(c_idx.min(remaining.len() - 1)))
+                                .map(|c| (c.output_id.clone(), c.rel_path.clone()))
+                        });
+                    if let Some((next_oid, next_rel)) = fallback {
+                        if was_inspected {
+                            s.inspected_character_candidates.insert(key, next_oid);
+                        }
+                        if was_previewed {
+                            s.spawn_load_preview(next_rel);
+                        }
+                    } else {
+                        s.inspected_character_candidates.remove(&key);
+                    }
+                })
+                .child(text("×").font(type_::MONO_CAPTION).color(if cand.selected {
+                    t.knob
+                } else {
+                    t.text_secondary
+                }));
+            let mut chip = row()
+                .items_center()
+                .gap(1.0)
+                .radius(3.0)
+                .child(tip(pill_btn, tips, pill_tip))
+                .child(tip(
+                    rm_btn,
+                    tips,
+                    format!(
+                        "Remove candidate #{} from this shot's list (remaining candidates shift down; keeps the file in Outputs)",
+                        c_idx + 1
+                    ),
+                ));
+            if is_active && !cand.selected {
+                chip = chip.border(1.0, accent);
+            } else if cand.promoted_anchor && !cand.selected {
+                chip = chip.border(1.0, sem.ok.alpha(0.7));
+            }
+            pills = pills.child(chip);
         }
         card = card.child(pills);
     }

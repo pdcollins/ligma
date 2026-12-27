@@ -9516,12 +9516,20 @@ fn character_simple_settings_preserves_curation_inspection_and_typing_across_bac
         assert!(cands[1].promoted_anchor);
     }
 
-    // Dismiss #2 directly via the in-form remove button (`×`) without deleting the file from Outputs.
-    let (rx, ry) = rt
-        .find("char-cand-rm-s1-front")
-        .expect("char-cand-rm-s1-front should render");
-    rt.pointer_down(rx, ry);
-    rt.pointer_up(rx, ry);
+    // Re-select #2 so [c1, c2 (anchored & kept), c3] matches the 3-candidate anchored-#2 flow.
+    let (p2x, p2y) = rt
+        .find("char-cand-s1-front-1")
+        .expect("char-cand-s1-front-1 should render");
+    rt.pointer_down(p2x, p2y);
+    rt.pointer_up(p2x, p2y);
+    rt.frame(1.0 / 60.0);
+
+    // Delete #3 directly via its per-pill remove button -> [c1, c2 ★] remain.
+    let (r3x, r3y) = rt
+        .find("char-cand-rm-s1-front-2")
+        .expect("char-cand-rm-s1-front-2 should render");
+    rt.pointer_down(r3x, r3y);
+    rt.pointer_up(r3x, r3y);
     rt.frame(1.0 / 60.0);
     {
         let cands = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
@@ -9529,10 +9537,40 @@ fn character_simple_settings_preserves_curation_inspection_and_typing_across_bac
             .character_dataset
             .candidates["s1-front"];
         assert_eq!(cands.len(), 2);
-        assert!(!cands.iter().any(|c| c.output_id == r_b.id));
+        assert_eq!(cands[0].output_id, r_a.id);
+        assert_eq!(cands[1].output_id, r_b.id);
+        assert!(cands[1].promoted_anchor);
+        assert!(cands[1].selected);
+    }
+
+    // Delete #1 directly via its per-pill remove button -> ONLY #1 is removed; #2 shifts down
+    // to #1, stays anchored & kept, and its #1 candidate pill stays visible in the list!
+    let (r1x, r1y) = rt
+        .find("char-cand-rm-s1-front-0")
+        .expect("char-cand-rm-s1-front-0 should render");
+    rt.pointer_down(r1x, r1y);
+    rt.pointer_up(r1x, r1y);
+    rt.frame(1.0 / 60.0);
+    {
+        let cands = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .candidates["s1-front"];
+        assert_eq!(
+            cands.len(),
+            1,
+            "deleting #1 must remove only #1 and never delete anchored #2"
+        );
+        assert_eq!(cands[0].output_id, r_b.id);
+        assert!(cands[0].promoted_anchor);
+        assert!(cands[0].selected);
     }
     assert!(
-        dir.join("outputs/s1_b.png").is_file(),
+        rt.find("char-cand-s1-front-0").is_some(),
+        "remaining candidate shifted to #1 must remain visible in the Candidates list"
+    );
+    assert!(
+        dir.join("outputs/s1_a.png").is_file(),
         "dismissing a candidate in Character Studio must keep the image file on disk"
     );
 
@@ -9574,15 +9612,16 @@ fn character_simple_settings_preserves_curation_inspection_and_typing_across_bac
         "mira7x"
     );
 
-    // 5. Deleting an output prunes the matching candidate & inspected reference.
+    // 5. Deleting an output from Outputs prunes the matching candidate while leaving other shots intact.
     rt.state
-        .execute_delete_output(r_c.path.clone(), Some(r_c.id.clone()), false);
+        .execute_delete_output(r_s2.path.clone(), Some(r_s2.id.clone()), false);
     {
-        let cands = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+        let cfg = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
             .tuning
-            .character_dataset
-            .candidates["s1-front"];
-        assert!(!cands.iter().any(|c| c.output_id == r_c.id));
+            .character_dataset;
+        assert!(!cfg.candidates.contains_key("s2-01"));
+        assert_eq!(cfg.candidates["s1-front"].len(), 1);
+        assert_eq!(cfg.candidates["s1-front"][0].output_id, r_b.id);
     }
 
     let _ = std::fs::remove_dir_all(&dir);
