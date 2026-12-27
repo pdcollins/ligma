@@ -5212,11 +5212,65 @@ impl State {
             }
             sel => {
                 let text = self.editor_text.text.clone();
+                let raw_char_shot_ids: Option<Vec<String>> =
+                    if matches!(sel, TreeSelection::WorkItemConfig(_)) {
+                        serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("tuning")?
+                                    .get("character_dataset")?
+                                    .get("shots")?
+                                    .as_array()
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|s| {
+                                                s.get("id")?.as_str().map(str::to_owned)
+                                            })
+                                            .collect()
+                                    })
+                            })
+                    } else {
+                        None
+                    };
                 match workspace::apply_editor_text(&mut handle.project, sel, &text) {
                     Ok(()) => {
+                        let shot_ids_sanitized = raw_char_shot_ids.is_some_and(|raw_ids| {
+                            if let TreeSelection::WorkItemConfig(wid) = sel {
+                                handle
+                                    .project
+                                    .work_items
+                                    .iter()
+                                    .find(|w| {
+                                        w.id == *wid && w.kind == WorkItemKind::CharacterDataset
+                                    })
+                                    .is_some_and(|w| {
+                                        let sanitized_ids: Vec<&str> = w
+                                            .tuning
+                                            .character_dataset
+                                            .shots
+                                            .iter()
+                                            .map(|s| s.id.as_str())
+                                            .collect();
+                                        sanitized_ids.len() == raw_ids.len()
+                                            && sanitized_ids
+                                                .iter()
+                                                .zip(raw_ids.iter())
+                                                .any(|(a, b)| *a != b.as_str())
+                                    })
+                            } else {
+                                false
+                            }
+                        });
                         self.editor_error = None;
+                        if shot_ids_sanitized {
+                            self.sync_json_editor_from_selection();
+                        }
                         self.sync_simple_edits_from_selection();
-                        self.status_text = "Applied edits to project".to_owned();
+                        self.status_text = if shot_ids_sanitized {
+                            "Applied edits to project (auto-renamed duplicate shot IDs)".to_owned()
+                        } else {
+                            "Applied edits to project".to_owned()
+                        };
                         self.mark_project_dirty();
                         self.spawn_save_project();
                     }

@@ -825,6 +825,12 @@ pub fn apply_editor_text(
             if item.is_video_post_process() {
                 item.tuning.post_process.sanitize();
                 item.tuning.post_process.sync_preset_match();
+            } else if item.kind == WorkItemKind::CharacterDataset {
+                item.tuning.character_dataset.sanitize();
+            } else if item.kind == WorkItemKind::LoraTrain {
+                item.tuning.lora_train.sanitize();
+            } else if item.kind == WorkItemKind::VideoConcat {
+                item.tuning.concat.sanitize();
             }
             candidate.validate().map_err(|e| e.to_string())?;
             *project = candidate;
@@ -1772,6 +1778,43 @@ mod tests {
         let ac_edited = ac_json.replace("\"enabled\": false", "\"enabled\": true");
         apply_editor_text(&mut p, &ac_sel, &ac_edited).unwrap();
         assert!(p.work_items[1].audio.enabled);
+
+        // CharacterDataset JSON apply sanitizes duplicate custom shot IDs cleanly.
+        let mut ch = WorkItem::new_character_dataset("char-001", "Mira");
+        ch.tuning
+            .character_dataset
+            .shots
+            .push(crate::project::CharacterShotSpec {
+                id: "s2-custom-9".to_owned(),
+                label: "Custom A".to_owned(),
+                ..crate::project::CharacterShotSpec::default()
+            });
+        p.work_items.push(ch);
+        let ch_sel = TreeSelection::WorkItemConfig("char-001".to_owned());
+        let mut ch_val: serde_json::Value =
+            serde_json::from_str(&serialize_selection_for_editor(&p, &ch_sel).unwrap()).unwrap();
+        let dup_shot = ch_val["tuning"]["character_dataset"]["shots"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        ch_val["tuning"]["character_dataset"]["shots"]
+            .as_array_mut()
+            .unwrap()
+            .push(dup_shot);
+        apply_editor_text(&mut p, &ch_sel, &serde_json::to_string(&ch_val).unwrap()).unwrap();
+        let ids: Vec<&str> = p.work_items[2]
+            .tuning
+            .character_dataset
+            .shots
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len());
+        assert!(ids.contains(&"s2-custom-9"));
+        assert!(ids.contains(&"s2-custom-1"));
     }
 
     #[test]

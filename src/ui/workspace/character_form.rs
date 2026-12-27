@@ -1291,6 +1291,16 @@ fn render_identity_profile_section(
     form
 }
 
+fn unique_shot_ui_key(shot_id: &str, seen: &mut BTreeMap<String, usize>) -> String {
+    let count = seen.entry(shot_id.to_owned()).or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        shot_id.to_owned()
+    } else {
+        format!("{shot_id}-dup{}", *count)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_stage1_section(
     mut form: El,
@@ -1426,15 +1436,18 @@ fn render_stage1_section(
     }
 
     let mut stage1_col = col().key("char-s1-shots").w_full().gap(4.0);
+    let mut seen_s1_keys: BTreeMap<String, usize> = BTreeMap::new();
     for shot in cfg
         .shots
         .iter()
         .filter(|sh| sh.stage == CharacterStage::Stage1Anchor)
     {
+        let ui_key = unique_shot_ui_key(&shot.id, &mut seen_s1_keys);
         stage1_col = stage1_col.child(render_shot_row(
             s,
             item,
             shot,
+            &ui_key,
             cfg,
             id_base,
             true,
@@ -1596,15 +1609,18 @@ fn render_stage2_section(
     );
 
     let mut stage2_col = col().key("char-s2-shots").w_full().gap(4.0);
+    let mut seen_s2_keys: BTreeMap<String, usize> = BTreeMap::new();
     for shot in cfg
         .shots
         .iter()
         .filter(|sh| sh.stage == CharacterStage::Stage2Dataset)
     {
+        let ui_key = unique_shot_ui_key(&shot.id, &mut seen_s2_keys);
         stage2_col = stage2_col.child(render_shot_row(
             s,
             item,
             shot,
+            &ui_key,
             cfg,
             id_base,
             false,
@@ -1712,6 +1728,7 @@ fn render_shot_row(
     s: &State,
     item: &WorkItem,
     shot: &CharacterShotSpec,
+    ui_key: &str,
     cfg: &CharacterDatasetConfig,
     item_id: &str,
     is_stage1: bool,
@@ -1747,7 +1764,7 @@ fn render_shot_row(
     let is_custom_shot = shot.id.starts_with("s2-custom-");
 
     let mut right_controls = row()
-        .key(format!("char-shot-ctrl-{}", shot.id))
+        .key(format!("char-shot-ctrl-{ui_key}"))
         .flex_wrap()
         .max_w_full()
         .items_center()
@@ -1759,7 +1776,7 @@ fn render_shot_row(
             ShotLiveStatus::Queued => ("Queued", t.text_secondary, t.control_track),
         };
         right_controls = right_controls
-            .child(status_badge(lbl, col_fg, col_bg).key(format!("char-shot-live-{}", shot.id)));
+            .child(status_badge(lbl, col_fg, col_bg).key(format!("char-shot-live-{ui_key}")));
     }
 
     if let Some(cand) = active_cand {
@@ -1784,7 +1801,7 @@ fn render_shot_row(
             });
             right_controls = right_controls.child(tip(
                 status_badge(format!("{prefix} {sc:.2}"), sc_col, sc_col.alpha(0.18))
-                    .key(format!("char-shot-score-{}", shot.id)),
+                    .key(format!("char-shot-score-{ui_key}")),
                 tips,
                 sc_tip,
             ));
@@ -1792,13 +1809,13 @@ fn render_shot_row(
         if let Some(yaw) = cand.yaw_short_label() {
             right_controls = right_controls.child(
                 status_badge(yaw, t.text_secondary, t.control_track)
-                    .key(format!("char-shot-yaw-{}", shot.id)),
+                    .key(format!("char-shot-yaw-{ui_key}")),
             );
         }
         if cand.duplicate_of.is_some() {
             right_controls = right_controls.child(tip(
                 status_badge("Dup", sem.warn, sem.warn.alpha(0.20))
-                    .key(format!("char-shot-dup-{}", shot.id)),
+                    .key(format!("char-shot-dup-{ui_key}")),
                 tips,
                 "Near-duplicate of another shot detected — consider re-rolling with a new seed",
             ));
@@ -1810,7 +1827,7 @@ fn render_shot_row(
             let oid_anc = cand.output_id.clone();
             let promoted = cand.promoted_anchor;
             right_controls = right_controls.child(tip(
-                el().key(format!("char-promote-{}", shot.id))
+                el().key(format!("char-promote-{ui_key}"))
                     .role("button")
                     .label(format!("Toggle anchor promotion for {}", shot.label))
                     .focusable(true)
@@ -1858,7 +1875,7 @@ fn render_shot_row(
             "Pick this candidate for the +LoRA training dataset for this shot (replaces any prior LoRA pick on this shot)"
         };
         right_controls = right_controls.child(tip(
-            el().key(format!("char-keep-{}", shot.id))
+            el().key(format!("char-keep-{ui_key}"))
                 .role("button")
                 .label(format!("Toggle LoRA dataset pick for {}", shot.label))
                 .focusable(true)
@@ -1893,7 +1910,7 @@ fn render_shot_row(
         let sid_prev = shot.id.clone();
         let oid_prev = cand.output_id.clone();
         right_controls = right_controls.child(tip(
-            el().key(format!("char-preview-{}", shot.id))
+            el().key(format!("char-preview-{ui_key}"))
                 .role("button")
                 .label(format!("Preview {}", shot.label))
                 .focusable(true)
@@ -1915,7 +1932,7 @@ fn render_shot_row(
     }
 
     let reroll_base = el()
-        .key(format!("char-reroll-{}", shot.id))
+        .key(format!("char-reroll-{ui_key}"))
         .role("button")
         .label(format!("Re-roll {}", shot.label))
         .focusable(can_run)
@@ -1957,7 +1974,7 @@ fn render_shot_row(
         let id_del_shot = item_id.to_owned();
         let sid_del_shot = shot.id.clone();
         right_controls = right_controls.child(tip(
-            el().key(format!("char-shot-del-{}", shot.id))
+            el().key(format!("char-shot-del-{ui_key}"))
                 .role("button")
                 .label(format!("Delete custom shot {}", shot.label))
                 .focusable(true)
@@ -1984,7 +2001,7 @@ fn render_shot_row(
 
     let grid_bypasses_en = is_stage1 && cfg.use_turnaround_grid_stage1;
     let mut card = col()
-        .key(format!("char-shot-row-{}", shot.id))
+        .key(format!("char-shot-row-{ui_key}"))
         .w_full()
         .px(8.0)
         .py(5.0)
@@ -1998,7 +2015,7 @@ fn render_shot_row(
         .border(1.0, t.card_border)
         .child(
             row()
-                .key(format!("char-shot-hdr-{}", shot.id))
+                .key(format!("char-shot-hdr-{ui_key}"))
                 .w_full()
                 .flex_wrap()
                 .items_center()
@@ -2011,7 +2028,7 @@ fn render_shot_row(
                         .items_center()
                         .gap(6.0)
                         .child(
-                            el().key(format!("char-en-{}", shot.id))
+                            el().key(format!("char-en-{ui_key}"))
                                 .role("checkbox")
                                 .checked(shot.enabled)
                                 .label(format!("Enable {}", shot.label))
@@ -2052,7 +2069,7 @@ fn render_shot_row(
                             t.control_track,
                         ))
                         .child(tip(
-                            el().key(format!("char-expand-{}", shot.id))
+                            el().key(format!("char-expand-{ui_key}"))
                                 .role("button")
                                 .label(format!("Inspect prompt & caption for {}", shot.label))
                                 .focusable(true)
@@ -2096,14 +2113,14 @@ fn render_shot_row(
     {
         let active_oid = active_cand.map(|c| c.output_id.as_str());
         let mut pills = row()
-            .key(format!("char-shot-cands-{}", shot.id))
+            .key(format!("char-shot-cands-{ui_key}"))
             .w_full()
             .flex_wrap()
             .items_center()
             .gap(4.0)
             .child(
                 text("Candidates:")
-                    .key(format!("char-shot-cands-lbl-{}", shot.id))
+                    .key(format!("char-shot-cands-lbl-{ui_key}"))
                     .font(type_::MONO_CAPTION)
                     .color(t.text_secondary),
             );
@@ -2161,7 +2178,7 @@ fn render_shot_row(
                 t.text
             };
             let pill_btn = el()
-                .key(format!("char-cand-{}-{c_idx}", shot.id))
+                .key(format!("char-cand-{ui_key}-{c_idx}"))
                 .role("button")
                 .label(format!(
                     "Inspect candidate {} for {}",
@@ -2203,7 +2220,7 @@ fn render_shot_row(
                 )
             };
             let rm_btn =
-                el().key(format!("char-cand-rm-{}-{c_idx}", shot.id))
+                el().key(format!("char-cand-rm-{ui_key}-{c_idx}"))
                     .role("button")
                     .label(format!(
                         "Remove candidate {} from {}",
@@ -2263,7 +2280,7 @@ fn render_shot_row(
                         },
                     ));
             let mut chip = row()
-                .key(format!("char-cand-chip-{}-{}", shot.id, cand.output_id))
+                .key(format!("char-cand-chip-{ui_key}-{}", cand.output_id))
                 .items_center()
                 .gap(1.0)
                 .radius(3.0)
@@ -2308,7 +2325,7 @@ fn render_shot_row(
         let caption = cfg.build_anti_bleed_caption(shot);
         card = card.child(
             col()
-                .key(format!("char-shot-details-{}", shot.id))
+                .key(format!("char-shot-details-{ui_key}"))
                 .w_full()
                 .padding(6.0)
                 .gap(4.0)

@@ -2089,6 +2089,45 @@ fn character_dataset_manual_curation_anchors_presets_and_pruning() {
     assert!(cfg.remove_custom_shot("s2-custom-1"));
     assert!(!cfg.shots.iter().any(|s| s.id == "s2-custom-1"));
 
+    // Duplicate or empty shot IDs (e.g. copy-pasted in Advanced JSON) are cleanly deduplicated
+    // without touching the first occurrence's ID or clobbering user labels.
+    cfg.shots.push(CharacterShotSpec {
+        id: "s2-custom-9".to_owned(),
+        label: "Right Profile Full-Body".to_owned(),
+        ..CharacterShotSpec::default()
+    });
+    cfg.shots.push(CharacterShotSpec {
+        id: "s2-custom-9".to_owned(),
+        label: "3/4 Right Full-Body".to_owned(),
+        ..CharacterShotSpec::default()
+    });
+    cfg.shots.push(CharacterShotSpec {
+        id: "   ".to_owned(),
+        label: "Blank ID Shot".to_owned(),
+        ..CharacterShotSpec::default()
+    });
+    cfg.sanitize();
+    let custom_ids: Vec<&str> = cfg
+        .shots
+        .iter()
+        .filter(|s| s.id.starts_with("s2-custom-"))
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(
+        custom_ids,
+        vec!["s2-custom-9", "s2-custom-1", "s2-custom-2"]
+    );
+    let unique_count: std::collections::BTreeSet<&str> =
+        cfg.shots.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(unique_count.len(), cfg.shots.len());
+    assert!(
+        cfg.shots
+            .iter()
+            .any(|s| s.id == "s2-custom-1" && s.label == "3/4 Right Full-Body")
+    );
+    // Clean up test custom shots so Stage 2 shot counts below remain deterministic.
+    cfg.shots.retain(|s| !s.id.starts_with("s2-custom-"));
+
     // 7. AllEnabled honors use_turnaround_grid_stage1 (1 grid job + enabled Stage 2 shots).
     let mut proj = Project::new("Grid AllEnabled");
     wi.inputs.push(WorkInput::AssetFile {

@@ -594,9 +594,42 @@ impl CharacterDatasetConfig {
         } else {
             self.ip_adapter_scale = self.ip_adapter_scale.clamp(0.10, 1.20);
         }
+        let mut reserved: BTreeSet<String> = self
+            .shots
+            .iter()
+            .map(|s| s.id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         for shot in &mut self.shots {
             shot.width = ((shot.width.clamp(512, 1536) + 8) / 16) * 16;
             shot.height = ((shot.height.clamp(512, 1536) + 8) / 16) * 16;
+            let trimmed = shot.id.trim().to_owned();
+            if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
+                let unique = if trimmed.is_empty() || trimmed.starts_with("s2-custom-") {
+                    let prefix = if shot.stage == CharacterStage::Stage1Anchor
+                        && !trimmed.starts_with("s2-custom-")
+                    {
+                        "s1-custom"
+                    } else {
+                        "s2-custom"
+                    };
+                    (1usize..)
+                        .map(|n| format!("{prefix}-{n}"))
+                        .find(|cand| !seen.contains(cand) && !reserved.contains(cand))
+                        .unwrap_or_else(|| format!("{prefix}-{}", seen.len() + 1))
+                } else {
+                    (2usize..)
+                        .map(|n| format!("{trimmed}-{n}"))
+                        .find(|cand| !seen.contains(cand) && !reserved.contains(cand))
+                        .unwrap_or_else(|| format!("{trimmed}-{}", seen.len() + 1))
+                };
+                seen.insert(unique.clone());
+                reserved.insert(unique.clone());
+                shot.id = unique;
+            } else if shot.id != trimmed {
+                shot.id = trimmed;
+            }
         }
     }
 
