@@ -259,7 +259,7 @@ pub fn build_vision_describe_messages(
             "Target model: cinematic video synthesis (HunyuanVideo / CogVideoX). Describe the subject, attire/appearance, environment, lighting mood, and initial camera framing concisely so downstream motion continues naturally from this frame. Keep to 1–2 focused sentences."
         }
         ModelAdapter::MiniMaxH3 => {
-            "Target model: MiniMaxAI/MiniMax-H3 (omni-modal video + 32 kHz stereo audio). Describe the subject identity, clothing/materials, setting, lighting, and implied acoustic cues in concrete present-tense prose so downstream `fl2va` / `ref2va` generation maintains strict visual & sonic continuity. Keep to 1–3 concise sentences."
+            "Target model: MiniMaxAI/MiniMax-H3 (omni-modal video + 32 kHz stereo audio across I2VA/FL2VA/L2VA/Ref2VA). Describe visual style (e.g., live-action cinematic, 3D CG, 2D-animated), initial framing/composition, subject identity (age, hair, clothing, pose, position in frame), key props, environment/lighting, any visible text verbatim in quotes, and implied ambient/Foley acoustic cues in concrete present-tense prose (2–3 sentences) so downstream keyframe alignment or `<Subject N>` definitions stay exact."
         }
         ModelAdapter::LtxVideo => {
             "Target model: Lightricks LTX-2 / LTX-Video. Describe the subject, visible materials, setting, lighting, and camera framing concisely (1–2 sentences) in present-tense visual prose so downstream motion builds naturally from this starting frame."

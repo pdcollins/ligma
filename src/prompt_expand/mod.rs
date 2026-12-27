@@ -77,10 +77,10 @@ pub enum VisionDescribeEvent {
 #[cfg(test)]
 mod tests {
     use super::guides::{
-        GUIDE_GENERAL, GUIDE_IDEOGRAM_JSON, GUIDE_WAN22, build_audio_expansion_messages,
-        build_expansion_messages, clean_llm_output, effective_supports_negative,
-        expansion_response_format, parse_chat_completion_body, parse_expansion_response,
-        reference_tag_for_input,
+        GUIDE_GENERAL, GUIDE_IDEOGRAM_JSON, GUIDE_MINIMAX_H3, GUIDE_WAN22,
+        build_audio_expansion_messages, build_expansion_messages, clean_llm_output,
+        effective_supports_negative, expansion_response_format, parse_chat_completion_body,
+        parse_expansion_response, reference_tag_for_input,
     };
     use super::vision::{build_vision_describe_messages, encode_base64};
     use crate::project::{InputRole, ModelAdapter, PromptFormat, WorkInput, WorkItem};
@@ -90,6 +90,8 @@ mod tests {
         assert!(!GUIDE_GENERAL.is_empty());
         assert!(!GUIDE_IDEOGRAM_JSON.is_empty());
         assert!(!GUIDE_WAN22.is_empty());
+        assert!(GUIDE_MINIMAX_H3.contains("integrated_multimodal_description"));
+        assert!(GUIDE_MINIMAX_H3.contains("retention_analysis"));
 
         let flux = WorkItem::new_image("wi-flux", "Flux");
         let (sys, user) = build_expansion_messages(&flux);
@@ -401,6 +403,75 @@ mod tests {
         let (sys_f3_exp, _) = build_expansion_messages(&wi_f3);
         assert!(sys_f3_exp.contains("FLUX.3 Image Klein"));
         assert!(sys_f3_exp.contains("16 steps"));
+
+        // MiniMax-H3 structured prompting contracts across T2VA, I2VA, FL2VA, L2VA, Ref2VA, and Ref2VA audio.
+        let mut h3 = WorkItem::new_video("wi-h3", "H3 Modes");
+        h3.select_model("MiniMaxAI/MiniMax-H3".to_owned(), None);
+        h3.tuning.num_frames = Some(192); // 8.00s @ 24 fps
+        // 1) T2VA
+        let (sys_t2va, _) = build_expansion_messages(&h3);
+        assert!(sys_t2va.contains("T2VA"));
+        assert!(sys_t2va.contains("integrated_multimodal_description:"));
+        assert!(sys_t2va.contains("overall_soundscape:"));
+        assert!(sys_t2va.contains("non_diegetic_music:"));
+        assert!(sys_t2va.contains("<d>[English]"));
+        // 2) I2VA (First Frame only)
+        h3.inputs.push(WorkInput::AssetFile {
+            path: "assets/start.png".to_owned(),
+            role: InputRole::FirstFrame,
+        });
+        let (sys_i2va, _) = build_expansion_messages(&h3);
+        assert!(sys_i2va.contains("I2VA"));
+        assert!(sys_i2va.contains("<Picture 1> (from [Shot 1]) is fully referenced."));
+        // 3) FL2VA (First + Last Frame)
+        h3.inputs.push(WorkInput::AssetFile {
+            path: "assets/end.png".to_owned(),
+            role: InputRole::LastFrame,
+        });
+        let (sys_fl2va, _) = build_expansion_messages(&h3);
+        assert!(sys_fl2va.contains("FL2VA"));
+        assert!(sys_fl2va.contains("8.00-second mark of the target video."));
+        // 4) L2VA (Last Frame only)
+        h3.inputs.remove(0);
+        let (sys_l2va, _) = build_expansion_messages(&h3);
+        assert!(sys_l2va.contains("L2VA"));
+        assert!(sys_l2va.contains("<Picture 1> (from [Shot N]) aligns with the 8.00-second mark"));
+        // 5) Ref2VA (Reference + Audio Reference + LoRA excluded from <Picture N> numbering)
+        h3.inputs.clear();
+        h3.inputs.push(WorkInput::AssetFile {
+            path: "assets/style.safetensors".to_owned(),
+            role: InputRole::Lora,
+        });
+        h3.inputs.push(WorkInput::AssetFile {
+            path: "assets/hero.png".to_owned(),
+            role: InputRole::Reference,
+        });
+        h3.inputs.push(WorkInput::AssetFile {
+            path: "assets/voice.wav".to_owned(),
+            role: InputRole::AudioReference,
+        });
+        let (sys_ref2va, usr_ref2va) = build_expansion_messages(&h3);
+        assert!(sys_ref2va.contains("Ref2VA"));
+        assert!(sys_ref2va.contains("subject_definitions:"));
+        assert!(sys_ref2va.contains("retention_analysis:"));
+        assert!(sys_ref2va.contains("fully_preserved"));
+        assert!(sys_ref2va.contains("fully_copy"));
+        assert!(usr_ref2va.contains("<Picture 1> [asset `assets/hero.png`"));
+        assert!(usr_ref2va.contains("<Audio 1> [asset `assets/voice.wav`"));
+        // 6) Post-video MiniMax-H3 audio extraction uses 6-section Ref2VA format
+        let mut vid_h3_aud = WorkItem::new_video("wi-wan-h3aud", "Wan + H3 Audio");
+        vid_h3_aud.audio.enabled = true;
+        vid_h3_aud
+            .audio
+            .select_model("MiniMaxAI/MiniMax-H3".to_owned());
+        let (sys_h3_aud, _) = build_audio_expansion_messages(&vid_h3_aud);
+        assert!(sys_h3_aud.contains("subject_definitions:"));
+        assert!(sys_h3_aud.contains("overall_soundscape:"));
+        assert!(sys_h3_aud.contains("non_diegetic_music:"));
+        assert!(sys_h3_aud.contains("The target video is an edited version of <Video 1>."));
+        // 7) clean_llm_output preserves MiniMax-H3 structured headers untouched
+        let structured = "integrated_multimodal_description: [Shot 1] Live-action, cinematic, a baker opens shutters.\n\noverall_soundscape: Quiet street.\n\nnon_diegetic_music: N/A";
+        assert_eq!(clean_llm_output(structured), structured);
 
         let (sys_flux, usr_flux) = build_vision_describe_messages(
             ModelAdapter::Flux2KleinKv,

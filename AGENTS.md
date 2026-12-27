@@ -39,6 +39,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/prompt-engineering.md`](docs/context/prompt-engineering.md) — Cross-model image prompting across all supported image adapters.
 - [`docs/context/ideogram-4.6-json.md`](docs/context/ideogram-4.6-json.md) — Ideogram 4.6 T2I & edit JSON schemas (`bbox` 0–1000 grid), validator, NL→JSON system prompt.
 - [`docs/context/wan22-prompting.md`](docs/context/wan22-prompting.md) — Wan 2.2 TI2V/I2V 4-layer prompt formula, negative prompts, multi-clip continuity.
+- [`docs/context/minimax-h3-prompting.md`](docs/context/minimax-h3-prompting.md) — MiniMax-H3 structured schemas (`t2va`/`i2va`/`fl2va`/`l2va`/`ref2va`), alignment headers, camera/dialogue `<d>` tags, soundscape & music separation.
 - [`docs/context/video-prompting.md`](docs/context/video-prompting.md) — Cross-model video prompting for MiniMax-H3, LTX-2.x (with audio cues), LTX-Video, HunyuanVideo-1.5, and CogVideoX.
 - [`docs/context/audio-prompting.md`](docs/context/audio-prompting.md) — Cross-model audio prompting for Foley, ambience, music, and speech.
 

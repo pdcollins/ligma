@@ -18,6 +18,8 @@ pub const GUIDE_GENERAL: &str = include_str!("../../docs/context/prompt-engineer
 pub const GUIDE_IDEOGRAM_JSON: &str = include_str!("../../docs/context/ideogram-4.6-json.md");
 #[cfg(test)]
 pub const GUIDE_WAN22: &str = include_str!("../../docs/context/wan22-prompting.md");
+#[cfg(test)]
+pub const GUIDE_MINIMAX_H3: &str = include_str!("../../docs/context/minimax-h3-prompting.md");
 
 const UNIVERSAL_TUNING_RULES: &str = "\
 Adaptive Tuning Rules:\n\
@@ -61,6 +63,36 @@ Wan 2.2 Prompting Rules (UMT5-XXL):\n\
 - For I2V: anchor key start-frame traits so clothing/identity do not morph.\n\
 - For Multi-Clip Continuity (when Prior Clip Prompt is provided): keep subject/wardrobe/lighting/camera phrasing lexically consistent and advance only the next bridged action beat.\n\
 - When CFG <= 1.0 (distilled/Lightning), state key motion/preservation boundaries positively inside the prompt because negative_prompt is bypassed.";
+
+const RUNTIME_MINIMAX_H3_BASE_RULES: &str = "\
+MiniMax-H3 Base Mode Structure (T2VA / I2VA / FL2VA / L2VA):\n\
+1. Required sections in exact order (separated by blank lines; if a keyframe alignment line is required for this mode, place it on line 1 followed by a blank line):\n\
+   integrated_multimodal_description: [Shot 1] <Style>, <initial composition>...\n\
+   overall_soundscape: <1–4 English sentences of ambient sound, physical Foley, and non-verbal human sounds across the clip; use N/A only if explicitly silent>\n\
+   non_diegetic_music: <1–3 English sentences of audience-only background music specifying instrumentation, tempo, rhythm, and dynamics — NO abstract mood words; use N/A if none>\n\
+2. Shots & cuts: `[Shot 1]` has NO timestamp and opens with overall style (`Live-action, cinematic`, `3D CG`, `2D-animated`, `claymation`, `watercolor`, `vintage film`) + initial composition. Later shots open with strictly increasing `[Shot N] At MM:SS.mmm, the camera cuts to ...` within the clip duration; prefer camera motion over cuts for small angle/distance shifts.\n\
+3. Camera motion (inline natural English, never tag-stacked): use `Zoom In/Out`, `Push In/Pull Out`, `Pan Left/Right`, `Truck Left/Right`, `Tilt Up/Down`, `Pedestal Up/Down`, `Arc Shot`, `Tracking Shot`, `Static Shot`, `Shake Slightly/Strongly`, `POV`, or `Roll Clockwise/Counterclockwise`, adding `with small/large amplitude` and/or `at slow/fast speed` only when meaningful.\n\
+4. Speakers, dialogue & voiceover: assign global stable IDs `(S1)`, `(S2)` (or `(S1,S2)` for group speech; non-speaking subjects get no ID). Put speaker identity, voice timbre/pace, action, and `(Sx)` outside `<d>`, and put ONLY `[Language]` + exact verbatim spoken words inside `<d>[English] ...</d>` (preserve original language; never translate/paraphrase). For voiceover, write `says in an off-screen voiceover: <d>[Language] ...</d> while his/her lips remain completely closed.`. Use `<scenetrans>` when speech crosses a cut (with continuity phrasing) and `<cutoff>` if truncated at clip end.\n\
+5. On-screen text & sound layers: quote visible signs/subtitles verbatim in English double quotes (`\"...\"`). Keep dialogue, singing, and diegetic music inside `integrated_multimodal_description` — never repeat them in `overall_soundscape` or `non_diegetic_music`. Write all sections in English (preserving original language only inside `<d>` and quoted visible text).";
+
+const RUNTIME_MINIMAX_H3_REF_RULES: &str = "\
+MiniMax-H3 Full-Reference Structure (Ref2VA):\n\
+1. Required six sections in exact order (separated by blank lines):\n\
+   subject_definitions:\n\
+   summary:\n\
+   retention_analysis:\n\
+   detailed_description:\n\
+   overall_soundscape:\n\
+   non_diegetic_music:\n\
+2. Reference labels (keep identical across every section):\n\
+   - `<Subject N>`: reusable visible content abstracted from reference assets (people, objects, scenes, clothing, style, motion); cite source `<Picture i>` / `<Video k>` inside its definition rather than creating a redundant standalone `<Picture i>` line.\n\
+   - `<Picture N>`: standalone line ONLY when the image is a concrete first/key/last frame or storyboard anchor.\n\
+   - `<Video N>`: whole-video editing source, continuation start, or cut/pacing structure.\n\
+   - `<Audio N>`: standalone audio asset or enabled video audio track (numbered independently from `<Video N>`); if bound to a speaker, reuse their global `(Sx)` ID (e.g. `<Audio 1> is the voice-timbre reference for <Subject 1> (S1).`).\n\
+3. `summary:` opens with `[task type + ...]` using only active roles (`keyframe completion`, `reference generation`, `video editing`, `video continuation`, `audio reuse`, `audio reference`). Direct video edits open after the prefix with `The target video is an edited version of <Video 1>.`.\n\
+4. `retention_analysis:` one line per defined label (NEVER write `(Sx)` here): visible labels use `fully_preserved`, `partially_preserved`, `attribute_transfer`, or `weak_reference`; `<Audio N>` uses `fully_copy`, `partially_copy`, `reference`, or `weak_reference`.\n\
+5. `detailed_description:` opens with 1–2 English style sentences BEFORE `[Shot 1]`, then shot-by-shot visuals, actions, camera motion (inline type + optional small/large amplitude + slow/fast speed), sound, and dialogue inserting labels naturally (`[Shot N] At MM:SS.mmm` for cuts). Speaking subjects use `<Subject N> (Sx)` + `<d>[Language] ...</d>` (voiceover adds `while his/her lips remain completely closed`; `<scenetrans>` across cuts, `<cutoff>` at end). Lyrics inside a directly reused BGM track use `<Audio N>` without inventing `(Sx)`.\n\
+6. Sound layers: dialogue/singing/diegetic music stay in `detailed_description`; `overall_soundscape:` summarizes ambient/Foley/non-verbal sounds (or `N/A` if silent); `non_diegetic_music:` describes audience-only score by instrumentation, tempo, rhythm, and dynamics without abstract mood words (or `N/A`). Cite `<Audio N>` in whichever layer matches its audio role.";
 
 const RUNTIME_AUDIO_RULES: &str = "\
 Audio Prompting Rules:\n\
@@ -163,13 +195,16 @@ pub fn reference_tag_for_input(
         ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => {
             format!("<image{}>", idx + 1)
         }
-        ModelAdapter::Ideogram46 => format!("image {}", idx + 1),
+        ModelAdapter::Flux3Klein | ModelAdapter::Ideogram46 => format!("image {}", idx + 1),
         ModelAdapter::MiniMaxH3 => {
             let mut img_n = 0usize;
             let mut vid_n = 0usize;
             let mut aud_n = 0usize;
             for (i, inp) in inputs.iter().enumerate() {
-                if matches!(inp.role(), InputRole::FirstFrame | InputRole::LastFrame) {
+                if matches!(
+                    inp.role(),
+                    InputRole::FirstFrame | InputRole::LastFrame | InputRole::Lora
+                ) {
                     continue;
                 }
                 if input_is_audio_path(inp) {
@@ -583,20 +618,74 @@ pub fn build_expansion_messages_with_context(
         ModelAdapter::MiniMaxH3 => {
             let frames = item.tuning.num_frames.unwrap_or(124);
             let dur_s = frames as f32 / 24.0;
-            let mode_note = if has_first && has_last {
-                "Mode: `fl2va` (First Frame -> Last Frame video+audio bridge)."
-            } else if has_inputs {
-                "Mode: `ref2va` (omni-reference video+audio) — reference attached inputs using their exact `<Picture i>`, `<Video k>`, `<Audio j>` tags shown below."
+            let dur_exact = format!("{dur_s:.2}");
+            let h3_has_first = item
+                .inputs
+                .iter()
+                .any(|i| i.role() == InputRole::FirstFrame);
+            let h3_has_last = item.inputs.iter().any(|i| i.role() == InputRole::LastFrame);
+            let h3_has_other_refs = item.inputs.iter().any(|i| {
+                !matches!(
+                    i.role(),
+                    InputRole::FirstFrame | InputRole::LastFrame | InputRole::Lora
+                )
+            });
+
+            if h3_has_other_refs {
+                let extra_kf = if h3_has_first || h3_has_last {
+                    " Any attached First/Last Frame also acts as a concrete frame anchor (`keyframe completion`) in `subject_definitions` and `retention_analysis`."
+                } else {
+                    ""
+                };
+                let task = format!(
+                    "Target model: MiniMaxAI/MiniMax-H3 — Mode: `Ref2VA` (omni-reference synchronized video + 32 kHz stereo audio, {dur_exact}s @ 24 fps, guidance-distilled / no negative prompt).\n\
+                     Use the exact attached `<Picture i>`, `<Video k>`, and `<Audio j>` reference tags shown below to define reusable `<Subject N>` entries and reference relationships.{extra_kf}\n\
+                     Follow the six-section `Ref2VA` format in exact order (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`) paced cleanly to {dur_exact}s.\n\
+                     Output ONLY the final MiniMax-H3 structured prompt with its exact required section fields (no markdown fences, no `Prompt:` wrapper, and no conversational preamble)."
+                );
+                (RUNTIME_MINIMAX_H3_REF_RULES, task)
             } else {
-                "Mode: `t2va` (text-to-video+audio)."
-            };
-            let task = format!(
-                "Target model: MiniMaxAI/MiniMax-H3 (omni-modal synchronized video + 32 kHz stereo audio, ~{dur_s:.1}s @ 24 fps, guidance-distilled / no negative prompt).\n\
-                 {mode_note}\n\
-                 Write one cohesive present-tense paragraph (60–140 words) covering camera framing/movement, continuous physical action paced for ~{dur_s:.1}s, \
-                 lighting/setting, and natural synchronized stereo audio cues (Foley, ambience, music, or brief quoted spoken dialogue)."
-            );
-            ("", wrap_output_format(&task, false))
+                let (mode_name, alignment_instruction, path_rule) = if h3_has_first && h3_has_last {
+                    (
+                        "FL2VA (First Frame -> Last Frame bridge)",
+                        format!(
+                            "Line 1 MUST be the exact alignment header (with `N` set to the final shot number, usually `1`), followed by one blank line:\n\
+                             How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot N) aligns with the {dur_exact}-second mark of the target video."
+                        ),
+                        "Picture 1 is First Frame and Picture 2 is Last Frame. Favor a single continuous shot unless cuts are explicitly requested: first-frame state -> observable intermediate changes -> progressively narrowing differences -> last-frame state reached by the end of `[Shot N]`.",
+                    )
+                } else if h3_has_first {
+                    (
+                        "I2VA (First Frame forward development)",
+                        "Line 1 MUST be the exact alignment header, followed by one blank line:\n\
+                         For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.".to_owned(),
+                        "<Picture 1> is First Frame at 0.00s in `[Shot 1]`. Anchor its style, subjects, wardrobe, props, and layout, then develop forward: first-frame anchor -> action onset -> continuous development -> result or reaction.",
+                    )
+                } else if h3_has_last {
+                    (
+                        "L2VA (Last Frame convergence)",
+                        format!(
+                            "Line 1 MUST be the exact alignment header (with `N` set to the final shot number), followed by one blank line:\n\
+                             How the reference pictures align with the target video — <Picture 1> (from [Shot N]) aligns with the {dur_exact}-second mark of the target video."
+                        ),
+                        "<Picture 1> is Last Frame at `[Shot N]`. Infer a plausible earlier opening state, then converge smoothly: plausible preceding state -> explicit action/transition path -> gradual convergence -> exact last-frame landing on `<Picture 1>`.",
+                    )
+                } else {
+                    (
+                        "T2VA (Text-to-Video+Audio)",
+                        "Do NOT emit a keyframe alignment header — start directly with `integrated_multimodal_description:`.".to_owned(),
+                        "Build a complete audiovisual timeline paced cleanly to the requested duration with concrete visuals, camera motion, and synchronized sound.",
+                    )
+                };
+                let task = format!(
+                    "Target model: MiniMaxAI/MiniMax-H3 — Mode: `{mode_name}` (synchronized video + 32 kHz stereo audio, {dur_exact}s @ 24 fps, guidance-distilled / no negative prompt).\n\
+                     {alignment_instruction}\n\
+                     {path_rule}\n\
+                     Follow the three-section base format in exact order (`integrated_multimodal_description:`, `overall_soundscape:`, `non_diegetic_music:`) paced cleanly to {dur_exact}s.\n\
+                     Output ONLY the final MiniMax-H3 structured prompt with its exact required section fields (no markdown fences, no `Prompt:` wrapper, and no conversational preamble)."
+                );
+                (RUNTIME_MINIMAX_H3_BASE_RULES, task)
+            }
         }
         ModelAdapter::LtxVideo => {
             let is_ltx2 = lower_model.contains("ltx-2")
@@ -806,12 +895,14 @@ fn audio_adapter_contract(
 ) -> String {
     let lower = model_id.to_ascii_lowercase();
     match adapter {
-        ModelAdapter::MiniMaxH3 => wrap_output_format(
-            "Target model: MiniMaxAI/MiniMax-H3 (`ref2va` video-conditioned 32 kHz stereo audio extraction; guidance-distilled).\n\
-             The rendered video is supplied as `<Video 1>` (and any attached audio references as `<Audio 1>`, ...). \
-             Write a concise audiovisual soundscape description synchronized to `<Video 1>`'s motion: foreground Foley, \
-             environmental ambience, acoustic space, and any requested music or brief quoted dialogue.",
-            false,
+        ModelAdapter::MiniMaxH3 => format!(
+            "Target model: MiniMaxAI/MiniMax-H3 (`ref2va` video-conditioned 32 kHz stereo audio extraction, ~{target_duration_s:.2}s; guidance-distilled / no negative prompt).\n\
+             The rendered parent video is supplied as `<Video 1>` (and any attached audio references as `<Audio 1>`, ...).\n\
+             Write the concise six-section `Ref2VA` prompt in exact order (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`):\n\
+             - Mark `<Video 1>` as `fully_preserved` in `retention_analysis:` and open `summary:` with `[video editing + audio reference]` (or `[video editing + audio reuse]` if copying an `<Audio N>`, or `[video editing + reference generation]` if no audio ref is attached) followed by `The target video is an edited version of <Video 1>.`.\n\
+             - In `detailed_description:`, anchor synchronized diegetic sound effects and any verbatim speech (`(S1) ... <d>[Language] ...</d>`, voiceover `while his/her lips remain completely closed`) to `<Video 1>`'s visible actions over ~{target_duration_s:.2}s.\n\
+             - Place ambient sound, physical Foley, and non-verbal human sounds in `overall_soundscape:` (1–4 sentences, or `N/A` if silent) and audience-only score in `non_diegetic_music:` (instrumentation, tempo, rhythm, dynamics — no abstract mood words, or `N/A`).\n\
+             Output ONLY the final MiniMax-H3 structured prompt with its exact required section fields (no markdown fences, no `Prompt:` wrapper, and no conversational preamble)."
         ),
         ModelAdapter::LtxVideo => wrap_output_format(
             "Target model: Lightricks LTX-2.x (24 kHz stereo audio track extraction).\n\
@@ -972,11 +1063,16 @@ pub fn build_audio_expansion_messages(item: &WorkItem) -> (String, String) {
     };
 
     let output_contract = audio_adapter_contract(adapter, &audio.model_id, expand_neg, target_dur);
+    let audio_rules = if adapter == ModelAdapter::MiniMaxH3 {
+        RUNTIME_MINIMAX_H3_REF_RULES
+    } else {
+        RUNTIME_AUDIO_RULES
+    };
     let system = format!(
         "You are an expert audio, music, speech & Foley prompt engineer inside the `ligma` desktop media app.\n\
          Refine and expand the user's audio prompt for the specific audio model below while \
          strictly preserving user intent and aligning naturally with the parent video's visual scene.\n\n\
-         {RUNTIME_AUDIO_RULES}\n\n\
+         {audio_rules}\n\n\
          === TARGET AUDIO MODEL CONTRACT ===\n\
          {output_contract}"
     );

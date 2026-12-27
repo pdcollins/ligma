@@ -65,3 +65,7 @@ out = pipe(
 ## Audio-Only Extraction Mode (Post-Video Soundtrack)
 
 When selected in the `Audio` sub-section of another video model (e.g. `Wan 2.2`), ligma runs `workflow="ref2va"` with `MiniMaxH3VideoReference.from_file(rendered_video_path)` (plus any attached `AudioReference` clips), sets `num_frames` to the nearest `17*n + 5` within `[124, 362]` covering the video duration, extracts `out["audio"]` (32 kHz stereo WAV), trims/aligns to the exact video duration, and muxes into the final MP4. Because `ref2va` denoises joint video+audio latents through the 61.7 GB `transformer_ref` partition, warn users on ≤24 GB VRAM to enable CPU offload (`ComponentsManager.enable_auto_cpu_offload`).
+
+## Prompting
+
+For the structured prompt format across `t2va`, `i2va`, `fl2va`, `l2va`, and `ref2va` (`integrated_multimodal_description` / `subject_definitions` / `retention_analysis` / `overall_soundscape` / `non_diegetic_music`, camera vocabulary, and `(S1)` `<d>[Language] ...</d>` dialogue notation), see [minimax-h3-prompting.md](minimax-h3-prompting.md).

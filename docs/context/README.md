@@ -49,6 +49,7 @@ Distilled, low-token Markdown references for coding agents and local models with
 | [prompt-engineering.md](prompt-engineering.md) | Cross-model image prompt routing (FLUX.2/1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL/3.5/1.5, HiDream-I1) | ~90 lines (~1.4k tok) |
 | [ideogram-4.6-json.md](ideogram-4.6-json.md) | Ideogram 4.6 T2I & edit JSON schemas (`bbox` 0–1000 grid), validator, NL→JSON system prompt | ~145 lines (~1.3k tok) |
 | [wan22-prompting.md](wan22-prompting.md) | Wan 2.2 TI2V/I2V 4-layer formula, negative prompts (`CFG=1` warning), multi-clip continuity | ~75 lines (~1.6k tok) |
+| [minimax-h3-prompting.md](minimax-h3-prompting.md) | MiniMax-H3 structured prompt schemas (`t2va`/`i2va`/`fl2va`/`l2va`/`ref2va`), alignment headers, camera/dialogue `<d>` tags, soundscape & non-diegetic music | ~70 lines (~1.3k tok) |
 | [video-prompting.md](video-prompting.md) | Cross-model video prompting for MiniMax-H3, LTX-2.x (with audio cues), LTX-Video, HunyuanVideo-1.5, and CogVideoX | ~60 lines (~0.65k tok) |
 | [audio-prompting.md](audio-prompting.md) | Cross-model audio prompting (Foley, ambience, music, speech) & video-aligned audio expansion | ~45 lines (~0.6k tok) |
 

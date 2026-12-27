@@ -6,7 +6,7 @@ Compact prompting reference for local LLMs ([local-llm.md](local-llm.md)) expand
 
 | Model Family | Prompt Style | Synchronized Audio Cues | Negative Prompt | Key Rule |
 | --- | --- | --- | --- | --- |
-| **MiniMax-H3 (`t2va`/`fl2va`/`ref2va`)** | Rich single-paragraph audiovisual description (present tense, `<Picture i>`/`<Video k>`/`<Audio j>` refs when applicable) | **Yes** — native 32 kHz stereo Foley, ambience, music & multilingual speech | Not used (guidance-distilled) | Describe both continuous visual motion and synchronized audio/dialogue clearly |
+| **MiniMax-H3 (`t2va`/`i2va`/`fl2va`/`l2va`/`ref2va`)** | Structured audiovisual prompt ([minimax-h3-prompting.md](minimax-h3-prompting.md)): 3-section base (`integrated_multimodal_description` / `overall_soundscape` / `non_diegetic_music`) or 6-section `Ref2VA` with `<Subject N>`/`<Picture N>`/`<Video N>`/`<Audio N>` & `<d>[Language] ...</d>` | **Yes** — native 32 kHz stereo Foley, ambience, non-diegetic score & multilingual speech | Not used (guidance-distilled) | Match mode alignment header, shot timestamps (`At MM:SS.mmm`), camera motion (type + amplitude + speed), and sound-layer separation |
 | **LTX-2 / 2.3 / 2.5** | Continuous single-paragraph cinematographer description (present tense) | **Yes** — describe ambient sound, foley, dialogue, or music naturally | Supported (`blurry, shaky, distorted, low quality`) | Chronological action flow; describe camera movement explicitly |
 | **LTX-Video (2B)** | Concise single-paragraph visual description (present tense) | No (video only) | Supported | Keep motion simple & physically grounded for 2B capacity |
 | **HunyuanVideo-1.5 / v1** | Structured cinematic prose: subject → motion → setting → lighting → camera | No | Supported (1.5) | Rich physical texture & light interaction; avoid choppy jump cuts |
@@ -14,11 +14,13 @@ Compact prompting reference for local LLMs ([local-llm.md](local-llm.md)) expand
 
 ## 2. Model-Specific Rules
 
-### MiniMax-H3 (`MiniMaxAI/MiniMax-H3` — `t2va`, `fl2va`, `ref2va`)
+### MiniMax-H3 (`MiniMaxAI/MiniMax-H3` — `t2va`, `i2va`, `fl2va`, `l2va`, `ref2va`)
 
-- Write a vivid, cohesive single-paragraph description in present tense covering **camera framing & movement**, **subject & continuous physical motion** (5–15 seconds at 24 fps), **lighting & atmosphere**, and **native stereo audio cues** (diegetic Foley, environmental ambience, music, or quoted spoken dialogue).
-- Because MiniMax-H3 is **guidance-distilled**, do **not** output a negative prompt.
-- When omni-references are attached (`ref2va`), preserve reference tags (`<Picture 1>`, `<Video 1>`, `<Audio 1>`) in the order provided.
+Full schema & examples: [minimax-h3-prompting.md](minimax-h3-prompting.md).
+
+- **Base modes (`t2va` / `i2va` / `fl2va` / `l2va`):** Emit the exact keyframe alignment line (omitted for `t2va`, referencing `0.00` and/or `S.SS` seconds), followed by `integrated_multimodal_description:` (`[Shot 1]` style + composition, later cuts `[Shot N] At MM:SS.mmm`), `overall_soundscape:` (1–4 sentences of ambient/Foley/non-verbal sound), and `non_diegetic_music:` (1–3 sentences of instrumentation/tempo/dynamics, or `N/A`).
+- **Full-reference mode (`ref2va`):** Emit `subject_definitions:`, `summary:` (`[task type + ...]`), `retention_analysis:` (`fully_preserved` / `partially_preserved` / `attribute_transfer` / `weak_reference` for visuals; `fully_copy` / `partially_copy` / `reference` / `weak_reference` for audio), `detailed_description:`, `overall_soundscape:`, and `non_diegetic_music:`.
+- **Camera, speech & layers:** Write camera motion inline (type + optional amplitude/speed), wrap verbatim speech in `(S1) ... <d>[Language] ...</d>` (voiceover adds `while his/her lips remain completely closed`), keep dialogue/diegetic music inside the shot description (never duplicated in `overall_soundscape` or `non_diegetic_music`), and never output a negative prompt.
 
 ### LTX-2 / LTX-2.3 / LTX-2.5 (`LTX2Pipeline` / `LTX2ImageToVideoPipeline`)
 
