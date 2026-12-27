@@ -332,7 +332,8 @@ pub fn build_character_config_from_story(
     synthesis: &StoryCharacterSynthesis,
 ) -> CharacterDatasetConfig {
     let pack = story.effective_pack_size();
-    let (domain, keep_signature_outfit) = resolve_story_domain_and_outfit(story, &synthesis.profile);
+    let (domain, keep_signature_outfit) =
+        resolve_story_domain_and_outfit(story, &synthesis.profile);
 
     let char_name = if !synthesis.profile.character_name.trim().is_empty() {
         synthesis.profile.character_name.trim().to_owned()

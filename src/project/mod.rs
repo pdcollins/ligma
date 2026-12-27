@@ -1570,8 +1570,7 @@ impl Project {
                         .map(|(idx, (oid, _, yaw, cat))| {
                             let same_side = (shot.expected_yaw.ends_with("_right")
                                 && yaw.ends_with("_right"))
-                                || (shot.expected_yaw.ends_with("_left")
-                                    && yaw.ends_with("_left"));
+                                || (shot.expected_yaw.ends_with("_left") && yaw.ends_with("_left"));
                             let same_scale = shot.category == CharacterShotCategory::FullBody
                                 && *cat == CharacterShotCategory::FullBody;
                             let prio = if yaw == &shot.expected_yaw {

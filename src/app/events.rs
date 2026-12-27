@@ -341,8 +341,7 @@ impl State {
                                 target_is_post_process = item.is_video_post_process();
                                 target_is_character =
                                     item.kind == crate::project::WorkItemKind::CharacterDataset;
-                                target_is_story =
-                                    item.kind == crate::project::WorkItemKind::Story;
+                                target_is_story = item.kind == crate::project::WorkItemKind::Story;
                                 for rel in &rels {
                                     if is_audio {
                                         let input = WorkInput::AssetFile {
@@ -1571,11 +1570,8 @@ impl State {
 
                             let (char_label, was_updated) = if let Some(cid) = existing_char_id {
                                 let mut label = String::new();
-                                if let Some(char_wi) = handle
-                                    .project
-                                    .work_items
-                                    .iter_mut()
-                                    .find(|w| w.id == cid)
+                                if let Some(char_wi) =
+                                    handle.project.work_items.iter_mut().find(|w| w.id == cid)
                                 {
                                     crate::project::apply_story_synthesis_to_character(
                                         &mut char_wi.tuning.character_dataset,
@@ -1605,18 +1601,16 @@ impl State {
                                 } else {
                                     char_cfg.character_name.trim().to_owned()
                                 };
-                                let (label, out_path) = handle
-                                    .project
-                                    .next_unique_work_item_name_and_path(
+                                let (label, out_path) =
+                                    handle.project.next_unique_work_item_name_and_path(
                                         Some(&handle.root),
                                         &base_name,
                                         "png",
                                     );
-                                let mut char_wi =
-                                    crate::project::WorkItem::new_character_dataset(
-                                        char_id.clone(),
-                                        label.clone(),
-                                    );
+                                let mut char_wi = crate::project::WorkItem::new_character_dataset(
+                                    char_id.clone(),
+                                    label.clone(),
+                                );
                                 char_wi.output_path = out_path;
                                 char_wi.tuning.character_dataset = char_cfg;
                                 if let Some((repo_id, det)) = best_char_model {

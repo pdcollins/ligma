@@ -1817,8 +1817,9 @@ impl WorkItem {
         Self {
             id,
             name,
-            description: "Author rich story prose to synthesize a tailored Character Dataset via Local LLM"
-                .to_owned(),
+            description:
+                "Author rich story prose to synthesize a tailored Character Dataset via Local LLM"
+                    .to_owned(),
             kind: WorkItemKind::Story,
             adapter: ModelAdapter::Story,
             model_id: String::new(),
@@ -2470,7 +2471,10 @@ impl QueuedWorkItem {
                 self.item.tuning.character_dataset.compact_summary()
             ));
         } else if self.item.kind == WorkItemKind::Story {
-            lines.push(format!("Story: {}", self.item.tuning.story.compact_summary()));
+            lines.push(format!(
+                "Story: {}",
+                self.item.tuning.story.compact_summary()
+            ));
         } else {
             let model = if self.item.model_id.trim().is_empty() {
                 "<none selected>"

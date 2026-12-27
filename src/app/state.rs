@@ -234,10 +234,8 @@ pub(crate) enum AppEvent {
         project_root: PathBuf,
         story_work_item_id: String,
         llm_model_id: String,
-        result: Result<
-            crate::project::StoryCharacterSynthesis,
-            crate::prompt_expand::ExpansionFailure,
-        >,
+        result:
+            Result<crate::project::StoryCharacterSynthesis, crate::prompt_expand::ExpansionFailure>,
     },
     StoryProseImported {
         project_root: PathBuf,

@@ -1189,8 +1189,7 @@ pub(super) fn render_work_items_section(
                         || matches!(
                             item.kind,
                             WorkItemKind::CharacterDataset | WorkItemKind::Story
-                        )
-                    {
+                        ) {
                         let row_label = if item.kind == WorkItemKind::Story {
                             "Story Studio"
                         } else {

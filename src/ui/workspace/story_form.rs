@@ -180,13 +180,16 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
     let has_prose = prose_words > 0;
     let can_synthesize = local_llm_ready && has_prose && !gpu_busy;
 
-    let linked_char = cfg.linked_character_work_item_id.as_deref().and_then(|cid| {
-        handle
-            .project
-            .work_items
-            .iter()
-            .find(|w| w.id == cid && w.kind == WorkItemKind::CharacterDataset)
-    });
+    let linked_char = cfg
+        .linked_character_work_item_id
+        .as_deref()
+        .and_then(|cid| {
+            handle
+                .project
+                .work_items
+                .iter()
+                .find(|w| w.id == cid && w.kind == WorkItemKind::CharacterDataset)
+        });
     let linked_hero = cfg
         .linked_hero_image_work_item_id
         .as_deref()

@@ -541,7 +541,8 @@ pub fn merge_story_shots_with_fallbacks(
     profile: &StoryCharacterProfile,
     keep_signature_outfit: bool,
 ) -> (Vec<CharacterShotSpec>, usize, usize) {
-    let by_id: HashMap<&str, &StoryShotPatch> = patches.iter().map(|p| (p.id.as_str(), p)).collect();
+    let by_id: HashMap<&str, &StoryShotPatch> =
+        patches.iter().map(|p| (p.id.as_str(), p)).collect();
     let mut merged = Vec::with_capacity(blueprints.len());
     let mut synthesized = 0usize;
     let mut fallbacks = 0usize;
@@ -587,10 +588,16 @@ pub fn merge_story_shots_with_fallbacks(
     (merged, synthesized, fallbacks)
 }
 
-fn extract_completion_content(resp_text: &str, server: &ManagedServer) -> Result<String, ExpansionFailure> {
+fn extract_completion_content(
+    resp_text: &str,
+    server: &ManagedServer,
+) -> Result<String, ExpansionFailure> {
     let parsed: ChatResponse = serde_json::from_str(resp_text).map_err(|e| ExpansionFailure {
         summary: format!("Invalid JSON response from llama-server: {e}"),
-        details: format!("Response body:\n{resp_text}\n\nllama-server stderr:\n{}", server.stderr_tail()),
+        details: format!(
+            "Response body:\n{resp_text}\n\nllama-server stderr:\n{}",
+            server.stderr_tail()
+        ),
         exit_code: None,
     })?;
     let content = parsed
@@ -703,7 +710,9 @@ pub fn synthesize_character_from_story(
                     server.shutdown();
                     return Err(ExpansionFailure {
                         summary: format!("Could not parse Story Bible from Local LLM: {first_err}"),
-                        details: format!("Raw output:\n{p1_content}\n\nllama-server stderr:\n{tail}"),
+                        details: format!(
+                            "Raw output:\n{p1_content}\n\nllama-server stderr:\n{tail}"
+                        ),
                         exit_code: None,
                     });
                 }
