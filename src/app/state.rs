@@ -230,6 +230,20 @@ pub(crate) enum AppEvent {
         work_item_id: String,
         result: Result<crate::character_score::PolishFacesReport, String>,
     },
+    StoryCharacterSynthesized {
+        project_root: PathBuf,
+        story_work_item_id: String,
+        llm_model_id: String,
+        result: Result<
+            crate::project::StoryCharacterSynthesis,
+            crate::prompt_expand::ExpansionFailure,
+        >,
+    },
+    StoryProseImported {
+        project_root: PathBuf,
+        work_item_id: String,
+        result: Result<(String, String), String>,
+    },
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
     HfCacheScanned(Result<Vec<CachedModel>, String>),
@@ -367,6 +381,8 @@ pub(crate) struct SimpleTuningEdits {
     pub(crate) char_identity_summary: TextEdit,
     pub(crate) char_removable_traits: TextEdit,
     pub(crate) char_theme_hint: TextEdit,
+    pub(crate) story_prose: TextEdit,
+    pub(crate) story_hero_prompt: TextEdit,
 }
 
 impl SimpleTuningEdits {
@@ -409,6 +425,8 @@ impl SimpleTuningEdits {
             char_identity_summary: TextEdit::new(&item.tuning.character_dataset.identity_summary),
             char_removable_traits: TextEdit::new(&item.tuning.character_dataset.removable_traits),
             char_theme_hint: TextEdit::new(&item.tuning.character_dataset.theme_hint),
+            story_prose: TextEdit::new(&item.tuning.story.prose),
+            story_hero_prompt: TextEdit::new(&item.tuning.story.hero_portrait_prompt),
         }
     }
 
@@ -445,6 +463,12 @@ impl SimpleTuningEdits {
         sync_field(&mut self.char_identity_summary, fresh.char_identity_summary);
         sync_field(&mut self.char_removable_traits, fresh.char_removable_traits);
         sync_field(&mut self.char_theme_hint, fresh.char_theme_hint);
+        if self.story_prose.text != fresh.story_prose.text {
+            self.story_prose = fresh.story_prose;
+        }
+        if self.story_hero_prompt.text != fresh.story_hero_prompt.text {
+            self.story_hero_prompt = fresh.story_hero_prompt;
+        }
     }
 
     /// Fast allocation-free check returning `true` when all Simple Tuning text edits
@@ -458,6 +482,11 @@ impl SimpleTuningEdits {
                 && self.char_identity_summary.text.trim() == ch.identity_summary.trim()
                 && self.char_removable_traits.text.trim() == ch.removable_traits.trim()
                 && self.char_theme_hint.text.trim() == ch.theme_hint.trim();
+        }
+        if item.kind == crate::project::WorkItemKind::Story {
+            let st = &item.tuning.story;
+            return self.story_prose.text == st.prose
+                && self.story_hero_prompt.text == st.hero_portrait_prompt;
         }
         let caps = item.adapter.capabilities(&item.model_id);
         if self.output_path.text.trim() != item.output_path {
@@ -562,6 +591,12 @@ impl SimpleTuningEdits {
                 self.char_removable_traits.text.trim().to_owned();
             item.tuning.character_dataset.theme_hint = self.char_theme_hint.text.trim().to_owned();
             item.tuning.character_dataset.sanitize();
+            return Ok(());
+        }
+        if item.kind == crate::project::WorkItemKind::Story {
+            item.tuning.story.prose = self.story_prose.text.clone();
+            item.tuning.story.hero_portrait_prompt = self.story_hero_prompt.text.clone();
+            item.tuning.story.sanitize();
             return Ok(());
         }
         // Only apply fields that are actually edited via TextEdit in Simple Tuning.

@@ -594,6 +594,174 @@ impl State {
         });
     }
 
+    pub(crate) fn open_story_prose_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let opts = FileDialogOptions {
+            title: "Select a story text or markdown file to load".to_owned(),
+            directory: Some(handle.root.join(&handle.project.prompts_dir)),
+            filters: vec![(
+                "Text & Markdown".to_owned(),
+                vec!["txt".to_owned(), "md".to_owned()],
+            )],
+            ..FileDialogOptions::default()
+        };
+        tx.open_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(path)) => {
+                s.spawn_import_story_prose_file(work_item_id.clone(), path);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("File picker unavailable: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn spawn_import_story_prose_file(&mut self, work_item_id: String, path: PathBuf) {
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let project_root = handle.root.clone();
+        let tx = self.event_tx.clone();
+        self.status_text = "Loading story prose file...".to_owned();
+        let _ = rune::task::spawn("story-import-prose", move || {
+            const MAX_STORY_FILE_BYTES: u64 = 512 * 1024;
+            let result = (|| -> Result<(String, String), String> {
+                let meta = std::fs::metadata(&path)
+                    .map_err(|e| format!("Could not read file metadata: {e}"))?;
+                if meta.len() > MAX_STORY_FILE_BYTES {
+                    return Err("Story text file exceeds 512 KiB limit.".to_owned());
+                }
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Could not read UTF-8 text: {e}"))?;
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("story.txt")
+                    .to_owned();
+                Ok((fname, text))
+            })();
+            let _ = tx.send(AppEvent::StoryProseImported {
+                project_root,
+                work_item_id,
+                result,
+            });
+            waker();
+        });
+    }
+
+    /// Creates an editable `ImageGenerate` work item populated with `story.hero_portrait_prompt`
+    /// so the user can review, modify, and render a Hero portrait separately. If the Story's
+    /// 1:1 linked `CharacterDataset` exists and does not yet have a Hero reference attached,
+    /// chains the new Hero Image work item automatically as its Hero reference.
+    pub(crate) fn create_hero_image_from_story(&mut self, story_work_item_id: String) {
+        self.flush_active_editor_into_project();
+        let best_model = self.best_cached_character_model().or_else(|| {
+            self.effective_cached_models()
+                .iter()
+                .find(|m| {
+                    m.supports_category(crate::hf::cache::ModelCategory::ImageGeneration)
+                        && m.supported
+                })
+                .map(|m| (m.repo_id.clone(), m.detected_adapter))
+        });
+        let Some(handle) = self.active_project.as_mut() else {
+            return;
+        };
+        let Some(story_idx) = handle
+            .project
+            .work_items
+            .iter()
+            .position(|w| w.id == story_work_item_id)
+        else {
+            return;
+        };
+        let story_wi = handle.project.work_items[story_idx].clone();
+        let prompt = story_wi.tuning.story.hero_portrait_prompt.trim().to_owned();
+        if prompt.is_empty() {
+            self.status_text =
+                "Enter or generate a Hero Portrait Prompt before creating a Hero Image work item."
+                    .to_owned();
+            return;
+        }
+        let base_name = story_wi
+            .tuning
+            .story
+            .extracted_profile
+            .as_ref()
+            .map(|p| p.character_name.trim())
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("{n} Hero"))
+            .unwrap_or_else(|| format!("{} Hero", story_wi.name));
+        let hero_id = handle.project.next_work_item_id("img");
+        let (label, out_path) = handle.project.next_unique_work_item_name_and_path(
+            Some(&handle.root),
+            &base_name,
+            "png",
+        );
+        let mut hero_wi = WorkItem::new_image(hero_id.clone(), label.clone());
+        hero_wi.prompt = prompt;
+        hero_wi.output_path = out_path;
+        if let Some((repo_id, det)) = best_model {
+            hero_wi.select_model(repo_id, det);
+        } else {
+            hero_wi.model_id.clear();
+        }
+        handle.project.work_items.push(hero_wi);
+        handle.project.work_items[story_idx]
+            .tuning
+            .story
+            .linked_hero_image_work_item_id = Some(hero_id.clone());
+
+        // Auto-chain into the linked Character item ONLY if it has no Hero reference yet,
+        // leaving existing user-selected Hero references untouched.
+        let mut chained = false;
+        if let Some(cid) = story_wi
+            .tuning
+            .story
+            .linked_character_work_item_id
+            .as_deref()
+            && let Some(char_wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == cid && w.kind == WorkItemKind::CharacterDataset)
+        {
+            let already_has_hero = char_wi
+                .inputs
+                .iter()
+                .any(|inp| matches!(inp.role(), InputRole::Reference | InputRole::Anchor));
+            if !already_has_hero {
+                char_wi.inputs.push(WorkInput::WorkItemOutput {
+                    work_item_id: hero_id.clone(),
+                    role: InputRole::Reference,
+                });
+                chained = true;
+            }
+        }
+
+        self.sync_simple_edits_from_selection();
+        self.sync_json_editor_from_selection();
+        self.work_items_collapsed = false;
+        self.expanded_items.insert(hero_id.clone());
+        self.select_tree_node(TreeSelection::WorkItemPrompt(hero_id));
+        self.mark_project_dirty();
+        self.spawn_save_project_inner(true);
+        self.status_text = if chained {
+            format!(
+                "Created editable Hero Image '{label}' and chained it to your Character item — tweak prompt/model & run when ready"
+            )
+        } else {
+            format!(
+                "Created editable Hero Image '{label}' — tweak prompt/model & drag onto your Character item when ready"
+            )
+        };
+    }
+
     pub(crate) fn open_audio_reference_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
         let Some(handle) = &self.active_project else {
             return;
@@ -1762,6 +1930,34 @@ impl State {
             if !valid_video {
                 self.status_text =
                     format!("{kind_label} only accepts video files or Video/Concat work items");
+                return;
+            }
+        }
+        let target_is_story = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == target_work_item_id)
+            .is_some_and(|w| w.kind == WorkItemKind::Story);
+        if target_is_story {
+            let valid_image = match dragged {
+                LigmaDragItem::Asset { rel_path } | LigmaDragItem::Output { rel_path, .. } => {
+                    project::is_image_path(rel_path)
+                }
+                LigmaDragItem::WorkItem { work_item_id } => handle
+                    .project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *work_item_id)
+                    .is_some_and(|w| w.kind == WorkItemKind::ImageGenerate),
+                LigmaDragItem::Folder { .. }
+                | LigmaDragItem::MultiAssets { .. }
+                | LigmaDragItem::MultiOutputs { .. } => false,
+            };
+            if !valid_image {
+                self.status_text =
+                    "Story only accepts image files or Image work items as an optional Hero reference"
+                        .to_owned();
                 return;
             }
         }
@@ -4341,7 +4537,12 @@ impl State {
                 let caps = item.adapter.capabilities(&item.model_id);
                 let model_selected = item.has_model_selected();
 
-                if caps.uses_prompt && item.kind != WorkItemKind::CharacterDataset {
+                if caps.uses_prompt
+                    && !matches!(
+                        item.kind,
+                        WorkItemKind::CharacterDataset | WorkItemKind::Story
+                    )
+                {
                     out.push((
                         TreeNavNode::WorkItemPrompt(item.id.clone()),
                         format!("tree-wi-{idx}-prompt"),
@@ -4378,7 +4579,12 @@ impl State {
                     }
                 }
 
-                if model_selected || item.kind == WorkItemKind::CharacterDataset {
+                if model_selected
+                    || matches!(
+                        item.kind,
+                        WorkItemKind::CharacterDataset | WorkItemKind::Story
+                    )
+                {
                     out.push((
                         TreeNavNode::WorkItemConfig(item.id.clone()),
                         format!("tree-wi-{idx}-config"),
@@ -5473,14 +5679,22 @@ impl State {
     pub(crate) fn enqueue_work_item(&mut self, idx: usize) {
         // Flush any unapplied prompt or tuning edits so the frozen snapshot matches what the user sees.
         self.flush_active_editor_into_project();
-        if let Some((char_id, true)) = self
+        if let Some((wi_id, kind)) = self
             .active_project
             .as_ref()
             .and_then(|h| h.project.work_items.get(idx))
-            .map(|w| (w.id.clone(), w.kind == WorkItemKind::CharacterDataset))
+            .map(|w| (w.id.clone(), w.kind))
         {
-            self.enqueue_character_shots(char_id, project::CharacterRunMode::AllEnabled, false);
-            return;
+            if kind == WorkItemKind::CharacterDataset {
+                self.enqueue_character_shots(wi_id, project::CharacterRunMode::AllEnabled, false);
+                return;
+            }
+            if kind == WorkItemKind::Story {
+                self.status_text =
+                    "Story items run via Local LLM — open Story Studio and click Generate Character."
+                        .to_owned();
+                return;
+            }
         }
         let active_snaps = self.active_queue_snapshots.clone();
         let added = {

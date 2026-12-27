@@ -560,13 +560,18 @@ impl State {
     }
 
     pub(crate) fn spawn_run_single_work_item(&mut self, work_item_id: String) {
-        let is_character_dataset = self
+        let wi_kind = self
             .active_project
             .as_ref()
             .and_then(|h| h.project.work_items.iter().find(|w| w.id == work_item_id))
-            .is_some_and(|w| w.kind == WorkItemKind::CharacterDataset);
-        if is_character_dataset {
+            .map(|w| w.kind);
+        if wi_kind == Some(WorkItemKind::CharacterDataset) {
             self.enqueue_character_shots(work_item_id, project::CharacterRunMode::AllEnabled, true);
+            return;
+        }
+        if wi_kind == Some(WorkItemKind::Story) {
+            self.context_menu = None;
+            self.spawn_synthesize_character_from_story(work_item_id);
             return;
         }
         if self.queue_running {
@@ -602,13 +607,18 @@ impl State {
         };
         if matches!(
             item.kind,
-            WorkItemKind::VideoConcat | WorkItemKind::LoraTrain | WorkItemKind::CharacterDataset
+            WorkItemKind::VideoConcat
+                | WorkItemKind::LoraTrain
+                | WorkItemKind::CharacterDataset
+                | WorkItemKind::Story
         ) {
             self.status_text = if item.kind == WorkItemKind::LoraTrain {
                 "Seed variations do not apply to LoRA training work items.".to_owned()
             } else if item.kind == WorkItemKind::CharacterDataset {
                 "Use Candidates/Shot (K) or per-shot Re-roll inside the Character Dataset panel."
                     .to_owned()
+            } else if item.kind == WorkItemKind::Story {
+                "Seed variations do not apply to Story work items.".to_owned()
             } else {
                 "Video concatenation is deterministic and does not use a seed.".to_owned()
             };
@@ -1298,6 +1308,114 @@ impl State {
             let _ = tx.send(AppEvent::CharacterShotsTailored {
                 project_root,
                 work_item_id,
+                result,
+            });
+            waker();
+        });
+    }
+
+    /// Runs the 2-pass Local LLM (or remote LAN server) Story -> Character synthesis pipeline
+    /// for a `WorkItemKind::Story` item, creating or updating its 1:1 linked Character item.
+    pub(crate) fn spawn_synthesize_character_from_story(&mut self, story_work_item_id: String) {
+        self.flush_active_editor_into_project();
+        if self.is_gpu_busy() {
+            self.status_text =
+                "Wait for the active GPU task to finish before generating a Character from Story."
+                    .to_owned();
+            return;
+        }
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let llm_cfg = handle.project.system.local_llm.clone();
+        if !llm_cfg.enabled || llm_cfg.model_id.trim().is_empty() {
+            self.status_text =
+                "Enable Local LLM and select a GGUF model in System Config first.".to_owned();
+            return;
+        }
+        let Some(wi) = handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == story_work_item_id)
+        else {
+            return;
+        };
+        if wi.kind != WorkItemKind::Story {
+            return;
+        }
+        let mut story_cfg = wi.tuning.story.clone();
+        story_cfg.sanitize();
+        if story_cfg.prose.trim().is_empty() {
+            self.status_text =
+                "Enter your story prose (setting, character traits, environments, outfits) first."
+                    .to_owned();
+            return;
+        }
+        let story_name = wi.name.clone();
+        let pack_label = story_cfg.effective_pack_size().short_label();
+        let remote_target = handle
+            .project
+            .system
+            .execution_server_id
+            .as_deref()
+            .and_then(|id| {
+                self.config
+                    .remembered_servers
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.host.clone(), s.port, s.name.clone(), s.auth_token.clone()))
+            });
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let project_root = handle.root.clone();
+        let project_name = handle.project.name.clone();
+        let llm_model_id = llm_cfg.model_id.clone();
+        let hf_home = self.config.hf_cache_dir.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let target_label = remote_target
+            .as_ref()
+            .map(|(_, _, n, _)| format!(" on {n}"))
+            .unwrap_or_default();
+
+        self.on_demand_gpu_task = Some(format!(
+            "Synthesizing {pack_label} Character from '{story_name}'{target_label}..."
+        ));
+        self.on_demand_gpu_cancel = Some(cancel.clone());
+        self.status_text = format!(
+            "Synthesizing {pack_label} Character shots from '{story_name}' with Local LLM{target_label}..."
+        );
+
+        let _ = rune::task::spawn("story-synthesize-character", move || {
+            let result = if let Some((host, port, _, token)) = remote_target {
+                network::remote_synthesize_story_character(
+                    &host,
+                    port,
+                    token.as_deref(),
+                    &llm_cfg,
+                    &story_cfg,
+                    &story_name,
+                    &project_name,
+                )
+            } else {
+                let store = rune::credentials::Credentials::system();
+                let hf_token = auth::resolve_token(&store).map(|(t, _)| t);
+                let hf_hub_dir = hf::cache::resolve_hf_hub_dir(hf_home.as_deref());
+                crate::prompt_expand::synthesize_character_from_story(
+                    &llm_cfg,
+                    &hf_hub_dir,
+                    hf_token.as_deref(),
+                    &story_cfg,
+                    &story_name,
+                    &cancel,
+                )
+            };
+            let _ = tx.send(AppEvent::StoryCharacterSynthesized {
+                project_root,
+                story_work_item_id,
+                llm_model_id,
                 result,
             });
             waker();

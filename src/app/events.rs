@@ -329,6 +329,7 @@ impl State {
                             let mut last_idx = None;
                             let mut target_is_post_process = false;
                             let mut target_is_character = false;
+                            let mut target_is_story = false;
                             let mut rejected_non_video = false;
                             let mut rejected_non_image = false;
                             let mut attached_count = 0usize;
@@ -340,6 +341,8 @@ impl State {
                                 target_is_post_process = item.is_video_post_process();
                                 target_is_character =
                                     item.kind == crate::project::WorkItemKind::CharacterDataset;
+                                target_is_story =
+                                    item.kind == crate::project::WorkItemKind::Story;
                                 for rel in &rels {
                                     if is_audio {
                                         let input = WorkInput::AssetFile {
@@ -379,6 +382,21 @@ impl State {
                                         let input = WorkInput::AssetFile {
                                             path: rel.clone(),
                                             role,
+                                        };
+                                        if !item.inputs.contains(&input) {
+                                            item.inputs.push(input);
+                                        }
+                                        last_idx = item.inputs.len().checked_sub(1);
+                                        attached_count += 1;
+                                        last_attached_rel = Some(rel.clone());
+                                    } else if target_is_story {
+                                        if !crate::project::is_image_path(rel) {
+                                            rejected_non_image = true;
+                                            continue;
+                                        }
+                                        let input = WorkInput::AssetFile {
+                                            path: rel.clone(),
+                                            role: crate::project::InputRole::Reference,
                                         };
                                         if !item.inputs.contains(&input) {
                                             item.inputs.push(input);
@@ -434,8 +452,11 @@ impl State {
                                         work_item_id: wi_id,
                                         input_idx: idx,
                                     });
-                                } else if target_is_post_process || target_is_character {
-                                    // Keep the Post-Process / Character Simple Settings form focused after picking media.
+                                } else if target_is_post_process
+                                    || target_is_character
+                                    || target_is_story
+                                {
+                                    // Keep the Post-Process / Character / Story Simple Settings form focused after picking media.
                                     self.select_tree_node(TreeSelection::WorkItemConfig(wi_id));
                                 } else {
                                     self.select_tree_node(TreeSelection::WorkItemInput {
@@ -1471,6 +1492,212 @@ impl State {
                     }
                     Err(err) => {
                         self.status_text = format!("Small-face polish failed: {err}");
+                    }
+                }
+                true
+            }
+            AppEvent::StoryCharacterSynthesized {
+                project_root,
+                story_work_item_id,
+                llm_model_id,
+                result,
+            } => {
+                self.on_demand_gpu_task = None;
+                self.on_demand_gpu_cancel = None;
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return true;
+                }
+                match result {
+                    Ok(synthesis) => {
+                        self.flush_active_editor_into_project();
+                        let best_char_model = self.best_cached_character_model();
+                        let mut outcome_msg: Option<String> = None;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(story_idx) = handle
+                                .project
+                                .work_items
+                                .iter()
+                                .position(|w| w.id == story_work_item_id)
+                        {
+                            let story_name = handle.project.work_items[story_idx].name.clone();
+                            let story_hero_inputs: Vec<WorkInput> = handle.project.work_items
+                                [story_idx]
+                                .inputs
+                                .iter()
+                                .filter(|inp| {
+                                    matches!(
+                                        inp.role(),
+                                        crate::project::InputRole::Reference
+                                            | crate::project::InputRole::Anchor
+                                    )
+                                })
+                                .cloned()
+                                .collect();
+                            let story_cfg_snapshot =
+                                handle.project.work_items[story_idx].tuning.story.clone();
+
+                            // Store extracted profile, editable hero prompt, and fallback telemetry on Story.
+                            {
+                                let st = &mut handle.project.work_items[story_idx].tuning.story;
+                                if !synthesis.profile.hero_portrait_prompt.trim().is_empty() {
+                                    st.hero_portrait_prompt =
+                                        synthesis.profile.hero_portrait_prompt.clone();
+                                }
+                                st.extracted_profile = Some(synthesis.profile.clone());
+                                st.last_summary = Some(crate::project::StoryGenerationSummary {
+                                    synthesized_shots: synthesis.synthesized_shots,
+                                    fallback_shots: synthesis.fallback_shots,
+                                    defaulted_fields: synthesis.defaulted_fields.clone(),
+                                    llm_model_id: llm_model_id.clone(),
+                                });
+                            }
+
+                            // 1:1 linked CharacterDataset: update if it still exists, otherwise create new.
+                            let existing_char_id = story_cfg_snapshot
+                                .linked_character_work_item_id
+                                .as_deref()
+                                .filter(|cid| {
+                                    handle.project.work_items.iter().any(|w| {
+                                        w.id == *cid
+                                            && w.kind
+                                                == crate::project::WorkItemKind::CharacterDataset
+                                    })
+                                })
+                                .map(str::to_owned);
+
+                            let (char_label, was_updated) = if let Some(cid) = existing_char_id {
+                                let mut label = String::new();
+                                if let Some(char_wi) = handle
+                                    .project
+                                    .work_items
+                                    .iter_mut()
+                                    .find(|w| w.id == cid)
+                                {
+                                    crate::project::apply_story_synthesis_to_character(
+                                        &mut char_wi.tuning.character_dataset,
+                                        &story_cfg_snapshot,
+                                        &story_work_item_id,
+                                        &story_name,
+                                        &synthesis,
+                                    );
+                                    for inp in &story_hero_inputs {
+                                        if !char_wi.inputs.contains(inp) {
+                                            char_wi.inputs.push(inp.clone());
+                                        }
+                                    }
+                                    label = char_wi.name.clone();
+                                }
+                                (label, true)
+                            } else {
+                                let char_id = handle.project.next_work_item_id("char");
+                                let char_cfg = crate::project::build_character_config_from_story(
+                                    &story_cfg_snapshot,
+                                    &story_work_item_id,
+                                    &story_name,
+                                    &synthesis,
+                                );
+                                let base_name = if char_cfg.character_name.trim().is_empty() {
+                                    "Character".to_owned()
+                                } else {
+                                    char_cfg.character_name.trim().to_owned()
+                                };
+                                let (label, out_path) = handle
+                                    .project
+                                    .next_unique_work_item_name_and_path(
+                                        Some(&handle.root),
+                                        &base_name,
+                                        "png",
+                                    );
+                                let mut char_wi =
+                                    crate::project::WorkItem::new_character_dataset(
+                                        char_id.clone(),
+                                        label.clone(),
+                                    );
+                                char_wi.output_path = out_path;
+                                char_wi.tuning.character_dataset = char_cfg;
+                                if let Some((repo_id, det)) = best_char_model {
+                                    char_wi.select_model(repo_id, det);
+                                }
+                                char_wi.inputs = story_hero_inputs;
+                                handle.project.work_items.push(char_wi);
+                                handle.project.work_items[story_idx]
+                                    .tuning
+                                    .story
+                                    .linked_character_work_item_id = Some(char_id);
+                                (label, false)
+                            };
+
+                            let total = synthesis.synthesized_shots + synthesis.fallback_shots;
+                            let verb = if was_updated { "Updated" } else { "Created" };
+                            let fb_note = if synthesis.fallback_shots > 0 {
+                                format!(" ({} default fallback)", synthesis.fallback_shots)
+                            } else {
+                                String::new()
+                            };
+                            outcome_msg = Some(format!(
+                                "{verb} Character '{char_label}' with {}/{total} story shots{fb_note}",
+                                synthesis.synthesized_shots
+                            ));
+                        }
+                        if let Some(msg) = outcome_msg {
+                            self.sync_simple_edits_from_selection();
+                            self.sync_json_editor_if_clean();
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                            self.status_text = msg;
+                        }
+                    }
+                    Err(failure) => {
+                        self.status_text =
+                            format!("Story Character synthesis failed: {}", failure.summary);
+                        self.notice_modal = Some((
+                            "Story Character Synthesis Failed".to_owned(),
+                            format!("{}\n\n{}", failure.summary, failure.details),
+                        ));
+                    }
+                }
+                true
+            }
+            AppEvent::StoryProseImported {
+                project_root,
+                work_item_id,
+                result,
+            } => {
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return true;
+                }
+                match result {
+                    Ok((fname, prose)) => {
+                        self.flush_active_editor_into_project();
+                        let mut updated = false;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(wi) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                        {
+                            wi.tuning.story.prose = prose;
+                            updated = true;
+                        }
+                        if updated {
+                            self.sync_simple_edits_from_selection();
+                            self.sync_json_editor_if_clean();
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                            self.status_text = format!("Loaded story prose from '{fname}'");
+                        }
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Failed importing story prose: {err}");
                     }
                 }
                 true
