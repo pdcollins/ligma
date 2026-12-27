@@ -389,6 +389,7 @@ pub fn finalize_profile_with_defaults(
 }
 
 /// Builds Pass 2 `(system, user)` messages for synthesizing one chunk of Stage 2 shots.
+#[allow(clippy::too_many_arguments)]
 pub fn build_story_shots_chunk_messages(
     story: &StoryConfig,
     profile: &StoryCharacterProfile,

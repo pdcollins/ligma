@@ -47,11 +47,13 @@ pub(crate) fn context_menu_overlay(
             };
             let report_key = s.report_key_for_work_item(&item.id);
             let has_report = report_key.is_some();
+            let is_story = item.kind == project::WorkItemKind::Story;
             let supports_variations = !matches!(
                 item.kind,
                 project::WorkItemKind::VideoConcat
                     | project::WorkItemKind::LoraTrain
                     | project::WorkItemKind::CharacterDataset
+                    | project::WorkItemKind::Story
             ) && !item.is_video_post_process();
             let id_rename = item.id.clone();
             let id_run = item.id.clone();
@@ -79,7 +81,11 @@ pub(crate) fn context_menu_overlay(
                 ))
                 .child(context_menu_item(
                     "ctx-run-one",
-                    "Run This Item",
+                    if is_story {
+                        "Generate Character (LLM)"
+                    } else {
+                        "Run This Item"
+                    },
                     accent,
                     t.hover,
                     move |s| s.spawn_run_single_work_item(id_run.clone()),
@@ -93,8 +99,8 @@ pub(crate) fn context_menu_overlay(
                     move |s| s.open_variations_modal(id_vars.clone()),
                 ));
             }
-            c = c
-                .child(context_menu_item(
+            if !is_story {
+                c = c.child(context_menu_item(
                     "ctx-enqueue",
                     "Add to Queue",
                     t.text,
@@ -103,10 +109,16 @@ pub(crate) fn context_menu_overlay(
                         s.context_menu = None;
                         s.enqueue_work_item(idx);
                     },
-                ))
+                ));
+            }
+            c = c
                 .child(context_menu_item_tx(
                     "ctx-add-ref-file",
-                    "Add Reference File...",
+                    if is_story {
+                        "Add Hero Reference..."
+                    } else {
+                        "Add Reference File..."
+                    },
                     t.text,
                     t.hover,
                     move |s, tx| {
@@ -116,7 +128,11 @@ pub(crate) fn context_menu_overlay(
                 ))
                 .child(context_menu_item(
                     "ctx-open-tuning",
-                    "Edit Tuning",
+                    if is_story {
+                        "Edit Story"
+                    } else {
+                        "Edit Tuning"
+                    },
                     t.text,
                     t.hover,
                     move |s| {
@@ -136,7 +152,7 @@ pub(crate) fn context_menu_overlay(
                     },
                 ));
 
-            if idx > 0 {
+            if idx > 0 && !is_story {
                 c = c.child(context_menu_item(
                     "ctx-chain-prev",
                     "Chain Previous Output",

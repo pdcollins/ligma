@@ -275,6 +275,36 @@ pub(super) fn render_work_items_section(
                     }),
                     tips,
                     "Add a Character Consistency Studio item to expand a single hero character image into a curated multi-angle LoRA dataset",
+                ))
+                .child(tip(
+                    compact_button("wi-add-story", "+ Story", t, accent, |s| {
+                        let id = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| h.project.next_work_item_id("story"))
+                            .unwrap_or_else(project::new_uuid_v4);
+                        let (label, out_path) = s
+                            .active_project
+                            .as_ref()
+                            .map(|h| {
+                                h.project.next_unique_work_item_name_and_path(
+                                    Some(&h.root),
+                                    "Story",
+                                    "json",
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                ("Story 1".to_owned(), "outputs/story-1.json".to_owned())
+                            });
+                        let mut item = WorkItem::new_story(id.clone(), label);
+                        item.output_path = out_path;
+                        s.work_items_collapsed = false;
+                        s.add_work_item(item);
+                        s.expanded_items.insert(id.clone());
+                        s.select_tree_node(TreeSelection::WorkItemConfig(id));
+                    }),
+                    tips,
+                    "Add a Story Director work item to author rich multi-paragraph prose and synthesize a tailored Character Dataset via Local LLM",
                 )),
         );
 
@@ -295,7 +325,7 @@ pub(super) fn render_work_items_section(
         if handle.project.work_items.is_empty() {
             wi_section = wi_section.child(
                 text(
-                    "Use + Image, + Video, + Audio, + Concat, + LoRA, or + Character above to add a work item.",
+                    "Use + Image, + Video, + Audio, + Concat, + LoRA, + Character, or + Story above to add a work item.",
                 )
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
@@ -435,12 +465,15 @@ pub(super) fn render_work_items_section(
                         |s| s.cancel_rename_work_item(),
                     )
                 } else {
-                    let default_sel =
-                        if caps.uses_prompt && item.kind != WorkItemKind::CharacterDataset {
-                            TreeSelection::WorkItemPrompt(item_id_select.clone())
-                        } else {
-                            TreeSelection::WorkItemConfig(item_id_select.clone())
-                        };
+                    let default_sel = if caps.uses_prompt
+                        && !matches!(
+                            item.kind,
+                            WorkItemKind::CharacterDataset | WorkItemKind::Story
+                        ) {
+                        TreeSelection::WorkItemPrompt(item_id_select.clone())
+                    } else {
+                        TreeSelection::WorkItemConfig(item_id_select.clone())
+                    };
                     tip(
                         el().key(format!("tree-wi-select-{idx}"))
                             .role("button")
@@ -550,69 +583,71 @@ pub(super) fn render_work_items_section(
                     }
                 }
 
-                let enqueue_tip = if pending_q_count > 0 {
-                    format!(
-                        "Add an immutable snapshot of '{}' to the queue ({pending_q_count} currently queued — safe to edit afterwards)",
-                        item.name
-                    )
-                } else {
-                    format!(
-                        "Add an immutable snapshot of '{}' to the queue (safe to edit afterwards)",
-                        item.name
-                    )
-                };
-                if pending_q_count > 0 {
-                    actions = actions.child(
-                        el().px(4.0)
-                            .py(1.0)
-                            .radius(4.0)
-                            .fill(accent.alpha(0.16))
-                            .child(
-                                text(format!("×{pending_q_count}"))
-                                    .font(type_::MONO_CAPTION)
-                                    .color(accent),
-                            ),
-                    );
-                }
-                actions = actions.child(tip(
-                    el().key(format!("wi-enqueue-{idx}"))
-                        .role("button")
-                        .label(format!("Add {} to queue", item.name))
-                        .focusable(true)
-                        .cursor(Cursor::Pointer)
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(accent.alpha(0.18))
-                        .hover_fill(accent.alpha(0.32))
-                        .press_fill(accent.alpha(0.45))
-                        .on_press(move |s: &mut State| s.enqueue_work_item(idx))
-                        .child(text("+").font(type_::MONO_CAPTION).color(accent)),
-                    tips,
-                    enqueue_tip,
-                ));
-
-                if idx > 0 {
+                if item.kind != WorkItemKind::Story {
+                    let enqueue_tip = if pending_q_count > 0 {
+                        format!(
+                            "Add an immutable snapshot of '{}' to the queue ({pending_q_count} currently queued — safe to edit afterwards)",
+                            item.name
+                        )
+                    } else {
+                        format!(
+                            "Add an immutable snapshot of '{}' to the queue (safe to edit afterwards)",
+                            item.name
+                        )
+                    };
+                    if pending_q_count > 0 {
+                        actions = actions.child(
+                            el().px(4.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(accent.alpha(0.16))
+                                .child(
+                                    text(format!("×{pending_q_count}"))
+                                        .font(type_::MONO_CAPTION)
+                                        .color(accent),
+                                ),
+                        );
+                    }
                     actions = actions.child(tip(
-                        el().key(format!("wi-chain-prev-{idx}"))
+                        el().key(format!("wi-enqueue-{idx}"))
                             .role("button")
-                            .label(format!("Chain previous output into {}", item.name))
+                            .label(format!("Add {} to queue", item.name))
                             .focusable(true)
                             .cursor(Cursor::Pointer)
-                            .px(5.0)
+                            .px(6.0)
                             .py(2.0)
                             .radius(4.0)
-                            .fill(t.control_track)
-                            .hover_fill(t.hover)
-                            .on_press(move |s: &mut State| s.chain_previous_work_item(idx))
-                            .child(
-                                text("+In")
-                                    .font(type_::MONO_CAPTION)
-                                    .color(t.text_secondary),
-                            ),
+                            .fill(accent.alpha(0.18))
+                            .hover_fill(accent.alpha(0.32))
+                            .press_fill(accent.alpha(0.45))
+                            .on_press(move |s: &mut State| s.enqueue_work_item(idx))
+                            .child(text("+").font(type_::MONO_CAPTION).color(accent)),
                         tips,
-                        "Chain the previous work item's output as an input to this work item",
+                        enqueue_tip,
                     ));
+
+                    if idx > 0 {
+                        actions = actions.child(tip(
+                            el().key(format!("wi-chain-prev-{idx}"))
+                                .role("button")
+                                .label(format!("Chain previous output into {}", item.name))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(5.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(t.hover)
+                                .on_press(move |s: &mut State| s.chain_previous_work_item(idx))
+                                .child(
+                                    text("+In")
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                ),
+                            tips,
+                            "Chain the previous work item's output as an input to this work item",
+                        ));
+                    }
                 }
 
                 actions = actions
@@ -691,6 +726,8 @@ pub(super) fn render_work_items_section(
                         } else {
                             "select reference model".to_owned()
                         }
+                    } else if item.kind == WorkItemKind::Story {
+                        item.tuning.story.compact_summary()
                     } else if model_selected {
                         format!("{} in · {}", item.inputs.len(), item.adapter.label())
                     } else {
@@ -859,7 +896,12 @@ pub(super) fn render_work_items_section(
                         ));
                     }
 
-                    if caps.uses_prompt && item.kind != WorkItemKind::CharacterDataset {
+                    if caps.uses_prompt
+                        && !matches!(
+                            item.kind,
+                            WorkItemKind::CharacterDataset | WorkItemKind::Story
+                        )
+                    {
                         let id_exp_neg = item.id.clone();
                         // 1. User-authored Prompt (#26)
                         wi_section = wi_section.child(tip(
@@ -1144,12 +1186,25 @@ pub(super) fn render_work_items_section(
                     }
 
                     let tuning_row = if model_selected
-                        || item.kind == WorkItemKind::CharacterDataset
+                        || matches!(
+                            item.kind,
+                            WorkItemKind::CharacterDataset | WorkItemKind::Story
+                        )
                     {
+                        let row_label = if item.kind == WorkItemKind::Story {
+                            "Story Studio"
+                        } else {
+                            "Tuning"
+                        };
+                        let row_tip = if item.kind == WorkItemKind::Story {
+                            "Edit multi-paragraph story prose, character synthesis settings, and editable Hero portrait prompt"
+                        } else {
+                            "Locked to the selected model: chained inputs, resolution, seed, steps, and model-specific tuning parameters"
+                        };
                         tip(
                             tree_row_owned(
                                 format!("tree-wi-{idx}-config"),
-                                "Tuning".to_owned(),
+                                row_label.to_owned(),
                                 Some(inputs_meta),
                                 s.is_tree_leaf_selected(
                                     &TreeNavNode::WorkItemConfig(item.id.clone()),
@@ -1163,7 +1218,7 @@ pub(super) fn render_work_items_section(
                                 },
                             ),
                             tips,
-                            "Locked to the selected model: chained inputs, resolution, seed, steps, and model-specific tuning parameters",
+                            row_tip,
                         )
                     } else {
                         tip(
@@ -1248,6 +1303,8 @@ pub(super) fn render_work_items_section(
                                 format!("Training Images ({})", item.inputs.len())
                             } else if item.kind == WorkItemKind::CharacterDataset {
                                 format!("Hero Reference ({})", item.inputs.len())
+                            } else if item.kind == WorkItemKind::Story {
+                                format!("Optional Hero ({})", item.inputs.len())
                             } else {
                                 format!("References ({})", item.inputs.len())
                             })

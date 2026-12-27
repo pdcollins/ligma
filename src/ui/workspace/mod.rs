@@ -7,6 +7,7 @@ mod concat_form;
 mod editor;
 mod lora_train_form;
 mod post_process_form;
+mod story_form;
 mod system_form;
 mod tree;
 mod tuning_form;

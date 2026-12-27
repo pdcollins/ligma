@@ -174,7 +174,7 @@ pub struct StoryGenerationSummary {
 }
 
 /// Full LLM synthesis result transferred between local/LAN synthesis and the app event loop.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoryCharacterSynthesis {
     pub profile: StoryCharacterProfile,
@@ -183,18 +183,6 @@ pub struct StoryCharacterSynthesis {
     pub fallback_shots: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defaulted_fields: Vec<String>,
-}
-
-impl Default for StoryCharacterSynthesis {
-    fn default() -> Self {
-        Self {
-            profile: StoryCharacterProfile::default(),
-            stage2_shots: Vec::new(),
-            synthesized_shots: 0,
-            fallback_shots: 0,
-            defaulted_fields: Vec::new(),
-        }
-    }
 }
 
 /// Configuration for a `WorkItemKind::Story` (`STORY`) work item.

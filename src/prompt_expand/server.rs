@@ -433,6 +433,7 @@ struct ChatMessage {
     content: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn post_chat_completion_with_limits(
     port: u16,
     cfg: &LocalLlmConfig,

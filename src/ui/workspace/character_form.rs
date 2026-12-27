@@ -280,6 +280,48 @@ pub(super) fn simple_character_dataset_view(
             accent,
         ));
 
+    if let Some(story_wi) = cfg.source_story_work_item_id.as_deref().and_then(|sid| {
+        handle
+            .project
+            .work_items
+            .iter()
+            .find(|w| w.id == sid && w.kind == crate::project::WorkItemKind::Story)
+    }) {
+        let story_id_open = story_wi.id.clone();
+        let story_name = story_wi.name.clone();
+        form = form.child(
+            row()
+                .key("char-source-story-bar")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(radius::SM)
+                .fill(accent.alpha(0.10))
+                .border(1.0, accent.alpha(0.35))
+                .child(
+                    text(format!("Generated from Story: {story_name}"))
+                        .shrink()
+                        .min_w(0.0)
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(char_secondary_btn(
+                    "char-open-source-story",
+                    "<- Open Story",
+                    true,
+                    t,
+                    move |s| {
+                        s.expanded_items.insert(story_id_open.clone());
+                        s.select_tree_node(TreeSelection::WorkItemConfig(story_id_open.clone()));
+                    },
+                )),
+        );
+    }
+
     form = render_model_and_ip_adapter(
         form,
         item,
