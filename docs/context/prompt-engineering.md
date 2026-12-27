@@ -6,6 +6,7 @@ Guide for local LLMs ([local-llm.md](local-llm.md)) and coding agents translatin
 
 | Model | Best Use Cases | Prompt Format | CFG / Negative | Reference Anchoring |
 | --- | --- | --- | --- | --- |
+| **`FLUX.3 Image Klein`** ([flux3-klein.md](flux3-klein.md)) | 16-step unified T2I, multi-ref editing (up to 10 refs), typography & optional `bbox` layout | **Rich self-contained scene caption** (100–350 words T2I; complete target caption or imperative edit + preservation for I2I; optional trailing 0–1000 `bbox` JSON) | Distilled: **None** (16 steps); Base: CFG `3.5` + neg (50 steps) | Up to 10 refs (`the first image`, `the second image`, or `<ref_image_0>` with `bbox`) |
 | **`FLUX.2-klein-9b-kv`** ([flux2-klein.md](flux2-klein.md)) | Fast 4-step T2I, quick style/pose/scene variations with cached refs | **Rich natural prose** (subject → action → materials → lighting → camera) | **None** (distilled) | Describe refs & how they combine in prose (`image=[...]`) |
 | **`FLUX.1` / `FLUX.1-Kontext` / `FLUX.2-dev`** ([flux1-and-flux2.md](flux1-and-flux2.md)) | High-detail T2I (`FLUX.1-dev`, `schnell`, `FLUX.2-dev`) & surgical single-ref editing (`Kontext`) | **Natural prose** (T2I) or **explicit single-change edit + preservation** (`Kontext`) | Guidance-distilled (no negative prompt) | Single ref (`Kontext` / img2img `strength`) |
 | **`Ideogram-4.6-dev`** ([ideogram-4.6.md](ideogram-4.6.md)) | Posters, typography, exact `#RRGGBB` palettes, layouts, multi-turn surgical edits | **Structured JSON** ([ideogram-4.6-json.md](ideogram-4.6-json.md)) for T2I; 1-change prose or `instruction_caption` JSON for edits | **None** (12-step CFG-free) | Strictly `"image 1"`, `"image 2"` in `reference_images=[[...]]` |
@@ -23,6 +24,14 @@ Guide for local LLMs ([local-llm.md](local-llm.md)) and coding agents translatin
 - **Quote exact literal text:** Wrap signage/titles in double quotes (`"WINTER OPEN 2026"`), or use Ideogram's `"type": "text"` JSON block.
 
 ## 3. Model-Specific Rules
+
+### `FLUX.3 Image Klein` (`flux-3-image-klein` / `flux-3-image-klein-base`)
+
+- **Full scene captions (no terse keywords):** Trained on upsampled captions (up to 8192 Qwen3-VL tokens). Open with medium/style (*"Full-color outdoor photograph, ..."*, *"Studio photograph, ..."*), then scene, lighting, camera framing, subjects (concrete colors, materials, pose, clothing), and frame-relative layout (*"On the left, ..."*, *"In the background, ..."*). Typical length: **100–250 words** for T2I, **50–150 words** for edits.
+- **Editing & multi-reference (up to 10 refs):** For single-ref edits, write an explicit imperative instruction naming concrete end states, knock-on lighting/shadow effects, and a closing preservation clause (or describe the full target scene with the edit folded in). For multi-reference composition, identify each source by ordinal (*"the first image"*, *"the second image"*).
+- **Typography & colors:** Quote rendered text verbatim in double quotes (`"MORNING GLORY BAKERY"`) with font, color, and placement; attach `#RRGGBB` hex codes directly to named objects.
+- **Optional bounding-box layout:** Append a single-line JSON array of `{"id": "...", "bbox": [y_min, x_min, y_max, x_max], "desc": "..."}` (0–1000 grid) after the caption and cite each element in angle brackets (`<id>`).
+- **Positive phrasing:** Distilled `flux-3-image-klein` has no CFG or negative prompt — express all constraints positively.
 
 ### `FLUX.2-klein-9b-kv`, `FLUX.1` (`dev`/`schnell`/`Kontext`) & `FLUX.2-dev`
 

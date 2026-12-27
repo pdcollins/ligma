@@ -278,6 +278,34 @@ pub fn build_expansion_messages_with_context(
     let has_last = item.inputs.iter().any(|i| i.role() == InputRole::LastFrame);
 
     let (guide_block, output_contract): (&str, String) = match item.adapter {
+        ModelAdapter::Flux3Klein => {
+            let is_base = lower_model.contains("base");
+            let tier = if is_base {
+                "FLUX.3 Image Klein Base (undistilled 5.6B DiT + Qwen3-VL-4B, 50 steps, CFG 3.5)"
+            } else {
+                "FLUX.3 Image Klein (step-distilled 5.6B flow-map DiT + Qwen3-VL-4B, 16 steps, CFG-free)"
+            };
+            let task = if has_inputs {
+                format!(
+                    "Target model: {tier} — multi-reference image editing & composition (up to 10 references).\n\
+                     Write ONE continuous English prose block (~70–160 words) describing either a concrete imperative edit \
+                     with explicit end states, knock-on lighting/shadow effects, and a closing preservation clause naming what stays unchanged, \
+                     OR a complete target-scene caption combining elements from the attached references by ordinal (e.g. 'the first image', 'the second image', or 'image 1', 'image 2'). \
+                     Preserve any double-quoted on-image text verbatim with font/color/placement, attach `#RRGGBB` hex colors directly to objects if requested, \
+                     and preserve any user-supplied bounding-box JSON array verbatim at the end if present. State all constraints positively."
+                )
+            } else {
+                format!(
+                    "Target model: {tier} — text-to-image (trained on rich full-scene captions).\n\
+                     Write ONE continuous, self-contained English prose block (~100–220 words) in the generative voice (never 'this image shows' or 'we can see'). \
+                     Open with medium and style (e.g. 'Full-color outdoor photograph, ...', 'Studio photograph, ...'), then scene, lighting, camera framing, \
+                     and subjects with concrete colors, materials, pose, clothing, and frame-relative layout ('On the left, ...', 'In the background, ...'). \
+                     Transcribe rendered text verbatim in double quotes with typography and placement, tie any `#RRGGBB` hex colors to named objects, \
+                     avoid hollow buzzwords ('8k', 'masterpiece'), and state all constraints positively."
+                )
+            };
+            ("", wrap_output_format(&task, is_base && expand_neg))
+        }
         ModelAdapter::Flux2KleinKv => {
             let is_base = lower_model.contains("base");
             let is_4b = lower_model.contains("4b") && !lower_model.contains("9b");

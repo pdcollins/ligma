@@ -483,6 +483,19 @@ fn composite_prompt_prepends_reference_descriptions_and_clears_expanded() {
 fn infer_for_model_routes_all_supported_families_cleanly() {
     let image_cases = [
         (
+            "black-forest-labs/flux-3-image-klein",
+            ModelAdapter::Flux3Klein,
+        ),
+        (
+            "black-forest-labs/flux-3-image-klein-base",
+            ModelAdapter::Flux3Klein,
+        ),
+        (
+            "mflux-community/flux-3-image-klein-mflux-q8",
+            ModelAdapter::Flux3Klein,
+        ),
+        ("unsloth/flux-3-image-klein-GGUF", ModelAdapter::Flux3Klein),
+        (
             "black-forest-labs/FLUX.2-klein-9b-kv",
             ModelAdapter::Flux2KleinKv,
         ),
@@ -572,6 +585,7 @@ fn infer_for_model_routes_all_supported_families_cleanly() {
 
     // Every single ModelAdapter variant MUST serialize to its exact Python worker `id()`.
     let all_adapters = [
+        ModelAdapter::Flux3Klein,
         ModelAdapter::Flux2KleinKv,
         ModelAdapter::Flux2Dev,
         ModelAdapter::Flux1,

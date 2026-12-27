@@ -107,6 +107,12 @@ pub fn adapter_from_pipeline_class(class_name: &str) -> Option<(ModelCategory, M
     let lower = stripped.to_ascii_lowercase();
     match lower.as_str() {
         // Image pipelines
+        "flux3modularpipeline"
+        | "flux3distilledmodularpipeline"
+        | "flux3autoblocks"
+        | "flux3distilledautoblocks" => {
+            Some((ModelCategory::ImageGeneration, ModelAdapter::Flux3Klein))
+        }
         "flux2kleinkvpipeline" | "flux2kleinpipeline" => {
             Some((ModelCategory::ImageGeneration, ModelAdapter::Flux2KleinKv))
         }
@@ -260,6 +266,12 @@ pub fn detect_supported_repo_id(repo_id: &str) -> Option<(ModelCategory, ModelAd
     }
     if lower.contains("hidream") {
         return Some((ModelCategory::ImageGeneration, ModelAdapter::HiDreamI1));
+    }
+    if lower.contains("flux.3") || lower.contains("flux3") || lower.contains("flux-3") {
+        if lower.contains("-pup") || lower.contains("_pup") || lower.contains("action") {
+            return None;
+        }
+        return Some((ModelCategory::ImageGeneration, ModelAdapter::Flux3Klein));
     }
     if lower.contains("flux.2") || lower.contains("flux2") || lower.contains("flux-2") {
         if lower.contains("klein") {
@@ -474,6 +486,20 @@ pub fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
         format!(
             "Stable Diffusion 1.5{size}: classic ultra-lightweight T2I/img2img (4–6 GB VRAM) with negative prompts, schedulers, and LoRAs. Auto-selects SD 1.5 pipeline."
         )
+    } else if (lower.contains("flux.3") || lower.contains("flux3") || lower.contains("flux-3"))
+        && !lower.contains("-pup")
+        && !lower.contains("_pup")
+        && !lower.contains("action")
+    {
+        if lower.contains("base") {
+            format!(
+                "FLUX.3 Image Klein Base{size}: undistilled 5.6B DiT + Qwen3-VL-4B (50 steps, CFG 3.5, up to 10 references, bbox layout, LoRA & native Apple Silicon MLX). Auto-selects FLUX.3 pipeline."
+            )
+        } else {
+            format!(
+                "FLUX.3 Image Klein{size}: 16-step distilled 5.6B DiT + Qwen3-VL-4B for T2I, 10-ref editing, typography, bbox layout, LoRA & native Apple Silicon MLX. Auto-selects FLUX.3 pipeline."
+            )
+        }
     } else if lower.contains("flux.2") || lower.contains("flux2") || lower.contains("flux-2") {
         if lower.contains("klein") {
             format!(
@@ -555,7 +581,8 @@ pub fn model_option_tooltip(repo_id: &str, size_bytes: u64) -> String {
 pub fn adapter_supports_lora(adapter: ModelAdapter, model_id: &str) -> bool {
     let lower = model_id.to_ascii_lowercase();
     match adapter {
-        ModelAdapter::Flux2KleinKv
+        ModelAdapter::Flux3Klein
+        | ModelAdapter::Flux2KleinKv
         | ModelAdapter::Flux2Dev
         | ModelAdapter::Flux1
         | ModelAdapter::Ideogram46
@@ -669,7 +696,8 @@ impl ReferenceSupport {
 pub fn character_reference_support(adapter: ModelAdapter, model_id: &str) -> ReferenceSupport {
     let lower = model_id.to_ascii_lowercase();
     match adapter {
-        ModelAdapter::Flux2KleinKv
+        ModelAdapter::Flux3Klein
+        | ModelAdapter::Flux2KleinKv
         | ModelAdapter::Flux2Dev
         | ModelAdapter::QwenImageEdit
         | ModelAdapter::Ideogram46 => ReferenceSupport::MultiRef,
@@ -695,13 +723,14 @@ pub fn character_model_priority(model: &cache::CachedModel) -> Option<u8> {
     }
     let lower = model.repo_id.to_ascii_lowercase();
     match adapter {
-        ModelAdapter::Flux2KleinKv if lower.contains("kv") => Some(0),
-        ModelAdapter::QwenImageEdit => Some(1),
-        ModelAdapter::Flux2KleinKv => Some(2),
-        ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => Some(3),
-        ModelAdapter::Flux1 if lower.contains("kontext") => Some(4),
-        ModelAdapter::Flux2Dev => Some(5),
-        ModelAdapter::Ideogram46 => Some(6),
+        ModelAdapter::Flux3Klein => Some(0),
+        ModelAdapter::Flux2KleinKv if lower.contains("kv") => Some(1),
+        ModelAdapter::QwenImageEdit => Some(2),
+        ModelAdapter::Flux2KleinKv => Some(3),
+        ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => Some(4),
+        ModelAdapter::Flux1 if lower.contains("kontext") => Some(5),
+        ModelAdapter::Flux2Dev => Some(6),
+        ModelAdapter::Ideogram46 => Some(7),
         _ => Some(10),
     }
 }
@@ -976,6 +1005,12 @@ fn detect_adapter_from_hint(text: &str) -> Option<(ModelAdapter, Option<&'static
         return Some((adapter, variant));
     }
     if lower.contains("flux") {
+        if lower.contains("flux3") || lower.contains("flux.3") || lower.contains("flux-3") {
+            if lower.contains("-pup") || lower.contains("_pup") || lower.contains("action") {
+                return None;
+            }
+            return Some((ModelAdapter::Flux3Klein, None));
+        }
         if lower.contains("klein") {
             let v = model_architecture_variant(ModelAdapter::Flux2KleinKv, &lower);
             return Some((ModelAdapter::Flux2KleinKv, v));
@@ -1024,6 +1059,7 @@ pub fn is_lora_compatible_with_model(
 /// Short Hub search prefix hint when clicking "Browse LoRAs" for a given adapter & model ID.
 pub fn lora_search_hint_for_model(adapter: ModelAdapter, model_id: &str) -> String {
     match adapter {
+        ModelAdapter::Flux3Klein => "flux-3-image-klein".to_owned(),
         ModelAdapter::Flux2KleinKv => match model_architecture_variant(adapter, model_id) {
             Some("klein-4b") => "FLUX.2-klein-4B".to_owned(),
             _ => "FLUX.2-klein-9B".to_owned(),
@@ -1078,6 +1114,59 @@ mod tests {
             detect_supported_repo_id("org/CustomModel_XL_v2"),
             Some((ModelCategory::ImageGeneration, ModelAdapter::Sdxl))
         );
+    }
+
+    #[test]
+    fn detects_flux3_image_klein_and_excludes_pup_and_action() {
+        for repo in [
+            "black-forest-labs/flux-3-image-klein",
+            "black-forest-labs/flux-3-image-klein-base",
+            "mflux-community/flux-3-image-klein-mflux-q8",
+            "unsloth/flux-3-image-klein-GGUF",
+            "unsloth/flux-3-image-klein-FP8",
+        ] {
+            assert_eq!(
+                detect_supported_repo_id(repo),
+                Some((ModelCategory::ImageGeneration, ModelAdapter::Flux3Klein)),
+                "expected Flux3Klein for {repo}"
+            );
+        }
+        assert_eq!(
+            detect_supported_repo_id("black-forest-labs/flux-3-image-klein-pup"),
+            None
+        );
+        assert_eq!(
+            detect_supported_repo_id("black-forest-labs/flux-3-action-so101"),
+            None
+        );
+        assert_eq!(
+            adapter_from_pipeline_class("Flux3DistilledModularPipeline"),
+            Some((ModelCategory::ImageGeneration, ModelAdapter::Flux3Klein))
+        );
+        assert_eq!(
+            adapter_from_pipeline_class("Flux3ModularPipeline"),
+            Some((ModelCategory::ImageGeneration, ModelAdapter::Flux3Klein))
+        );
+        let (f3_lora, f3_sup) = detect_lora_target(
+            &["black-forest-labs/flux-3-image-klein".to_owned()],
+            "ausboss/FLUX-3-Image-Klein-Outpaint-LoRA",
+            &["lora".to_owned()],
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(f3_sup);
+        assert_eq!(f3_lora.target_adapter, Some(ModelAdapter::Flux3Klein));
+        assert!(is_lora_compatible_with_model(
+            &f3_lora,
+            ModelAdapter::Flux3Klein,
+            "black-forest-labs/flux-3-image-klein"
+        ));
+        assert!(!is_lora_compatible_with_model(
+            &f3_lora,
+            ModelAdapter::Flux2KleinKv,
+            "black-forest-labs/FLUX.2-klein-9b-kv"
+        ));
     }
 
     #[test]

@@ -40,6 +40,7 @@ impl WorkItemKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelAdapter {
+    Flux3Klein,
     Flux2KleinKv,
     Flux2Dev,
     Flux1,
@@ -170,7 +171,8 @@ impl ModelAdapter {
             ),
             WorkItemKind::ImageGenerate | WorkItemKind::CharacterDataset => matches!(
                 self,
-                ModelAdapter::Flux2KleinKv
+                ModelAdapter::Flux3Klein
+                    | ModelAdapter::Flux2KleinKv
                     | ModelAdapter::Flux2Dev
                     | ModelAdapter::Flux1
                     | ModelAdapter::Ideogram46
@@ -187,6 +189,7 @@ impl ModelAdapter {
 
     pub fn id(self) -> &'static str {
         match self {
+            ModelAdapter::Flux3Klein => "flux3_klein",
             ModelAdapter::Flux2KleinKv => "flux2_klein_kv",
             ModelAdapter::Flux2Dev => "flux2_dev",
             ModelAdapter::Flux1 => "flux1",
@@ -220,6 +223,7 @@ impl ModelAdapter {
 
     pub fn label(self) -> &'static str {
         match self {
+            ModelAdapter::Flux3Klein => "FLUX.3 Image Klein",
             ModelAdapter::Flux2KleinKv => "FLUX.2-klein",
             ModelAdapter::Flux2Dev => "FLUX.2-dev",
             ModelAdapter::Flux1 => "FLUX.1 / Kontext",
@@ -258,7 +262,8 @@ impl ModelAdapter {
         use crate::hf::cache::ModelCategory;
         let lower = model_id.to_ascii_lowercase();
         match self {
-            ModelAdapter::Flux2KleinKv
+            ModelAdapter::Flux3Klein
+            | ModelAdapter::Flux2KleinKv
             | ModelAdapter::Flux2Dev
             | ModelAdapter::Flux1
             | ModelAdapter::Ideogram46
@@ -324,6 +329,21 @@ impl ModelAdapter {
         let is_qwen21 = lower.contains("2.1") || lower.contains("2_1");
         let is_hidream_distilled = lower.contains("dev") || lower.contains("fast");
         match self {
+            ModelAdapter::Flux3Klein => {
+                let is_base = lower.contains("base");
+                ModelCapabilities {
+                    uses_prompt: true,
+                    uses_negative_prompt: is_base,
+                    uses_seed_steps_size: true,
+                    uses_steps: true,
+                    uses_guidance_scale: is_base,
+                    uses_num_images: true,
+                    uses_gguf_file: is_gguf,
+                    uses_lora_weights: true,
+                    uses_max_reference_dim: true,
+                    ..ModelCapabilities::base()
+                }
+            }
             ModelAdapter::Flux2KleinKv => {
                 let is_base = lower.contains("base");
                 ModelCapabilities {
@@ -1507,6 +1527,11 @@ impl WorkItem {
                 ch.sanitize();
                 self.tuning.character_dataset = ch;
                 match next_adapter {
+                    ModelAdapter::Flux3Klein => {
+                        let is_base = lower.contains("base");
+                        self.tuning.steps = if is_base { 50 } else { 16 };
+                        self.tuning.guidance_scale = is_base.then_some(3.5);
+                    }
                     ModelAdapter::Flux2KleinKv => {
                         let is_base = lower.contains("base");
                         self.tuning.steps = if is_base { 28 } else { 4 };

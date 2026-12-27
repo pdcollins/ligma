@@ -11,6 +11,7 @@ from . import (
     flux1,
     flux2_dev,
     flux2_klein,
+    flux3_klein,
     hidream_i1,
     hunyuan_foley,
     hunyuan_video,
@@ -36,6 +37,7 @@ from . import (
 )
 
 ADAPTERS: dict[str, Any] = {
+    "flux3_klein": flux3_klein,
     "flux2_klein_kv": flux2_klein,
     "flux2_dev": flux2_dev,
     "flux1": flux1,

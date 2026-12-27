@@ -977,6 +977,90 @@ pub fn evaluate_queue_compatibility(
         }
 
         match item.adapter {
+            ModelAdapter::Flux3Klein => {
+                // Full BF16 weights ~20.3 GB (5.6B transformer ~11.1 GB + Qwen3-VL-4B ~8.9 GB + VAE ~0.3 GB).
+                let is_mlx = hw.backend == GpuBackend::Mps
+                    && (crate::models::is_mlx_repo_id(&item.model_id)
+                        || system.device == crate::project::DeviceMode::Mlx
+                        || matches!(
+                            system.quantization,
+                            QuantizationMode::Mlx4Bit | QuantizationMode::Mlx8Bit
+                        ));
+                let is_gguf = lower_model.contains("gguf");
+                let is_fp8 = lower_model.contains("fp8");
+                if hw.backend != GpuBackend::CpuOnly && !is_mlx && !is_gguf && !is_fp8 && !is_nf4 {
+                    if system.offload_mode == OffloadMode::None && vram_gb < 24.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.3 Image Klein BF16 without offload needs ~22–28 GB VRAM (detected {:.0} GB)",
+                                vram_gb
+                            ),
+                            suggestion: if hw.backend == GpuBackend::Mps {
+                                "Enable Staged Unload or switch Device to MLX (with 4-bit/8-bit MLX quantization) in System Config.".to_owned()
+                            } else {
+                                "Set Offload Mode to Model CPU / Sequential CPU in System Config (or use a GGUF/FP8 variant).".to_owned()
+                            },
+                        });
+                    } else if system.offload_mode == OffloadMode::ModelCpu && vram_gb < 14.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Warning,
+                            scope: scope.clone(),
+                            title: format!(
+                                "FLUX.3 Image Klein BF16 (~11.1 GB transformer) may be tight on {:.0} GB VRAM",
+                                vram_gb
+                            ),
+                            suggestion: "On 8–12 GB GPUs, use a GGUF/FP8 variant or Sequential CPU offload.".to_owned(),
+                        });
+                    }
+                }
+                if is_fp8 && hw.backend != GpuBackend::CpuOnly && !hw.supports_fp8 {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: "FP8 checkpoint selected on GPU without native FP8 tensor cores".to_owned(),
+                        suggestion: "Ampere (RTX 30xx) and older GPUs lack native FP8; prefer BF16 with offload or GGUF.".to_owned(),
+                    });
+                }
+                if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Resolution {}x{} is not divisible by 16",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "FLUX.3 Image Klein requires width and height divisible by 16 (e.g. 1024x1024, 1280x720).".to_owned(),
+                    });
+                }
+                if item.tuning.steps > 32 && !lower_model.contains("base") {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "FLUX.3 Image Klein is step-distilled for 16 steps (currently {})",
+                            item.tuning.steps
+                        ),
+                        suggestion: "Distilled FLUX.3 Image Klein converges in 16 steps; use flux-3-image-klein-base for 50-step CFG sampling.".to_owned(),
+                    });
+                }
+                let ref_count = item
+                    .inputs
+                    .iter()
+                    .filter(|inp| inp.role() != crate::project::InputRole::Lora)
+                    .count();
+                if ref_count > 10 {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "FLUX.3 Image Klein supports at most 10 reference images ({ref_count} attached)"
+                        ),
+                        suggestion: "Keep at most 10 reference inputs; extra references beyond 10 will be ignored.".to_owned(),
+                    });
+                }
+            }
             ModelAdapter::Flux2KleinKv => {
                 // Full BF16 ~29 GB VRAM; transformer ~18 GB, Qwen3 ~16 GB.
                 if hw.backend != GpuBackend::CpuOnly {
@@ -2187,7 +2271,8 @@ fn auto_adjust_system_and_items(
 
     for item in items.iter_mut() {
         match item.adapter {
-            ModelAdapter::Flux2KleinKv
+            ModelAdapter::Flux3Klein
+            | ModelAdapter::Flux2KleinKv
             | ModelAdapter::Flux1
             | ModelAdapter::QwenImageEdit
             | ModelAdapter::QwenImage

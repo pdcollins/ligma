@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Added end-to-end **FLUX.3 Image Klein** (`black-forest-labs/flux-3-image-klein`, `black-forest-labs/flux-3-image-klein-base`, community `mflux` MLX and GGUF/FP8 checkpoints) support across Rust core, prompt expansion, Vision I2T, preflight validation, and the Python worker (`src/models.rs`, `src/project/work_item.rs`, `src/workspace.rs`, `src/hardware.rs`, `src/prompt_expand/{guides,vision,mod}.rs`, `src/docs_kb.rs`, `worker/adapters/flux3_klein.py`, `worker/mlx_runtime.py`, `docs/context/flux3-klein.md`):
+  - Unified `ModelAdapter::Flux3Klein` (`flux3_klein`) supporting Diffusers `ModularPipeline` (`Flux3DistilledModularPipeline` 16-step CFG-free and `Flux3ModularPipeline` 50-step CFG `3.5` + negative prompt, popping the separate 18.8 GB `prompt_upsampler` block so user/expanded prompts encode verbatim), FP32 `AutoencoderKLFlux2`, `ComponentsManager` CUDA CPU offload, Apple Silicon MPS staged offload, GGUF/4-bit NF4 transformer loading, LoRA stacking (`Flux3LoraLoaderMixin`), up to 10 reference images, live per-step progress + cancellation hooks, and native Apple Silicon MLX inference via `mflux` (`Flux3KleinEdit` / `Flux3Klein` with 4/8-bit quantization and `--low-ram` `MemorySaver`).
+  - Added full-scene captioning & 10-ref editing / `bbox`-preserving Local LLM prompt expansion and Vision I2T guides, 16 px aspect/size presets up to XL (2K), Character Consistency Multi-Ref priority, hardware preflight checks (VRAM/offload, 16 px grid, 16-step distilled cap, 10-ref cap), and unit tests across Rust and Python.
+
 ### Security
 - Hardened UTF-8 boundary slicing, archive validation, symlink traversal, LAN auth/timeouts, and OS file launching (`src/network/{server,client,protocol}.rs`, `src/hf/{variants,cache,auth}.rs`, `src/prompt_expand/{guides,server}.rs`, `src/app/preview.rs`, `src/project/{paths,mod}.rs`, `src/bundle.rs`, `src/config.rs`, `worker/main.py`):
   - Eliminated UTF-8 char-boundary panics on untrusted HTTP `Authorization` headers and non-ASCII GGUF filenames, and fixed inverted slice-index panics on malformed overlapping LLM JSON keys.

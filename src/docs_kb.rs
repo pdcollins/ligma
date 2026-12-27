@@ -79,8 +79,8 @@ pub const KB_ARTICLES: &[KbArticle] = &[
             KbSection {
                 heading: "Proven Settings by VRAM Tier",
                 body: "• 4–8 GB VRAM (RTX 2060 / 3060 8G / 4060 8G / 16 GB Mac): Great for `SD 1.5`, `SDXL` / `SDXL-Turbo`, `FLUX.2-klein-4B` (Sequential CPU Offload), `LTX-Video 2B`, `AudioLDM 2`, `MusicGen Small`, and `Bark`. Enable VAE Tiling + VAE Slicing.\n\
-• 10–16 GB VRAM (e.g. RTX 3080 Ti 12 GB / 4070 / 4080 + 32–64 GB RAM): Use Sequential CPU Offload or Group Leaf Offload (`group_offload_use_stream: false`) + VAE Tiling + VAE Slicing + `max_reference_dim: 768–1024`. Runs `FLUX.2-klein-9b-kv`, `Z-Image-Turbo`, `SD 3.5`, `Qwen-Image-Edit` GGUF, `Wan 2.2 TI2V-5B`, `Wan 2.2 I2V-A14B` GGUF (paired High + Low Noise Q4_K_M/Q5_K_M), `CogVideoX-2b/5b`, `HunyuanVideo-1.5`, and `MMAudio`. For `Ideogram 4.6` or `FLUX.2-dev`, 4-bit NF4 + Model CPU Offload is much faster than unquantized sequential offload.\n\
-• 20–24 GB VRAM (RTX 3090 / 4090 / 32 GB Mac): Model CPU Offload runs `FLUX.1`, `FLUX.2-klein`, `Qwen-Image`, `HiDream-I1`, `Wan 2.2 TI2V-5B`, `LTX-2.x`, and `HunyuanVideo-1.5` swiftly.\n\
+• 10–16 GB VRAM (e.g. RTX 3080 Ti 12 GB / 4070 / 4080 + 32–64 GB RAM): Use Sequential CPU Offload or Group Leaf Offload (`group_offload_use_stream: false`) + VAE Tiling + VAE Slicing + `max_reference_dim: 768–1024`. Runs `FLUX.3 Image Klein` (with offload or GGUF/FP8), `FLUX.2-klein-9b-kv`, `Z-Image-Turbo`, `SD 3.5`, `Qwen-Image-Edit` GGUF, `Wan 2.2 TI2V-5B`, `Wan 2.2 I2V-A14B` GGUF (paired High + Low Noise Q4_K_M/Q5_K_M), `CogVideoX-2b/5b`, `HunyuanVideo-1.5`, and `MMAudio`. For `Ideogram 4.6` or `FLUX.2-dev`, 4-bit NF4 + Model CPU Offload is much faster than unquantized sequential offload.\n\
+• 20–24 GB VRAM (RTX 3090 / 4090 / 32 GB Mac): Model CPU Offload runs `FLUX.3 Image Klein`, `FLUX.1`, `FLUX.2-klein`, `Qwen-Image`, `HiDream-I1`, `Wan 2.2 TI2V-5B`, `LTX-2.x`, and `HunyuanVideo-1.5` swiftly.\n\
 • 32–48+ GB VRAM (RTX 5090 / A6000 / 64 GB+ Mac): Set Offload Mode = None for maximum speed on most image/video models (keep offload ON for 61.7 GB `MiniMax-H3`).",
             },
         ],
@@ -90,15 +90,16 @@ pub const KB_ARTICLES: &[KbArticle] = &[
         id: "models",
         category: "Models",
         title: "Supported Models Deep Dive",
-        summary: "How ligma's 23 supported image, video, and audio adapters work — and how auto-detection handles custom fine-tunes.",
+        summary: "How ligma's 24 supported image, video, and audio adapters work — and how auto-detection handles custom fine-tunes.",
         sections: &[
             KbSection {
                 heading: "Models, Adapters & Custom Fine-Tunes",
                 body: "Each model family in Hugging Face `diffusers` or `transformers` has its own Python pipeline class and parameter contract (for example, `Ideogram 4.6` expects nested `reference_images=[[...]]`, `Qwen-Image-Edit` requires `true_cfg_scale` + `negative_prompt`, `LTX-2` outputs synchronized video + audio on an `8n+1` frame grid, and `Wan 2.2` loads an FP32 VAE). ligma inspects `model_index.json` / `modular_model_index.json` / `config.json` on disk so even custom-named community fine-tunes auto-route to the right adapter.",
             },
             KbSection {
-                heading: "FLUX.2-klein, FLUX.1 / Kontext & FLUX.2-dev",
-                body: "• FLUX.2-klein (4B / 9B-KV / Base): Step-distilled 4–8 step flow-matching image & multi-ref editing (`Flux2KleinKVPipeline` / `Flux2KleinPipeline`, 16 px grid) with full LoRA stacking support (9B LoRAs match 9B/9B-KV/base-9B; 4B LoRAs match 4B).\n\
+                heading: "FLUX.3 Image Klein, FLUX.2-klein, FLUX.1 / Kontext & FLUX.2-dev",
+                body: "• FLUX.3 Image Klein (`flux-3-image-klein` / `flux-3-image-klein-base`): 5.6B flow-matching DiT + Qwen3-VL-4B (`Flux3DistilledModularPipeline` / `Flux3ModularPipeline` & native Apple Silicon `mflux`, 16 px grid up to 2K/4K). Distilled runs in 16 steps without CFG; Base runs 50 steps with CFG `3.5` + negative prompts. Supports T2I, up to 10-ref editing, optional `0–1000` bounding-box layout JSON, GGUF/4-bit NF4, and LoRA stacking.\n\
+• FLUX.2-klein (4B / 9B-KV / Base): Step-distilled 4–8 step flow-matching image & multi-ref editing (`Flux2KleinKVPipeline` / `Flux2KleinPipeline`, 16 px grid) with full LoRA stacking support (9B LoRAs match 9B/9B-KV/base-9B; 4B LoRAs match 4B).\n\
 • FLUX.1 (dev / schnell) & FLUX.1-Kontext-dev: 12B rectified-flow T2I/img2img (`FluxPipeline` / `FluxImg2ImgPipeline`, `schnell` 4 steps, `dev` 28 steps CFG 3.5) and surgical single-ref editing (`FluxKontextPipeline`, CFG 2.5). Supports LoRA, GGUF, and 4-bit NF4.\n\
 • FLUX.2-dev: 32B flagship DiT + Mistral 3 encoder (`Flux2Pipeline`, 28–50 steps, CFG 4.0, multi-reference `image=[...]`). Use 4-bit NF4 (`diffusers/FLUX.2-dev-bnb-4bit`) + offload on 16–24 GB GPUs.",
             },
@@ -126,7 +127,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
             KbSection {
                 heading: "LoRA Adapters & Multi-LoRA Stacking",
                 body: "• Search and download LoRAs from the dedicated **LORAS** section in the **Hugging Face** sidebar drawer (filtered with `Supported only` and quick pills for your installed models). Every LoRA displays whether its target base model is **Supported** or **Not supported** and lets you inspect and download individual `.safetensors` files.\n\
-• Supported across all 16 Diffusers LoRA-capable adapters: `FLUX.2-klein` (9B & 4B matched independently), `FLUX.2-dev`, `FLUX.1` / `Kontext`, `Ideogram 4.6`, `Qwen-Image` / `2.1`, `Qwen-Image-Edit`, `Z-Image`, `HiDream-I1`, `SDXL`, `SD 3.5`, `SD 1.5`, `Wan 2.2` (with High/Low-Noise expert targeting on A14B), `MiniMax-H3`, `LTX-2` / `LTX-Video`, `HunyuanVideo` (v1), and `CogVideoX`.\n\
+• Supported across all 17 Diffusers LoRA-capable adapters: `FLUX.3 Image Klein`, `FLUX.2-klein` (9B & 4B matched independently), `FLUX.2-dev`, `FLUX.1` / `Kontext`, `Ideogram 4.6`, `Qwen-Image` / `2.1`, `Qwen-Image-Edit`, `Z-Image`, `HiDream-I1`, `SDXL`, `SD 3.5`, `SD 1.5`, `Wan 2.2` (with High/Low-Noise expert targeting on A14B), `MiniMax-H3`, `LTX-2` / `LTX-Video`, `HunyuanVideo` (v1), and `CogVideoX`.\n\
 • In **Simple Tuning**, select any installed compatible LoRA, stack multiple LoRAs via **+ Add LoRA** (e.g. a Lightning/distillation LoRA + a style LoRA), tune per-LoRA **Strength** (`0.0`–`2.0`), choose a specific `.safetensors` file when a repo contains multiple weights, and customize the editable **Trigger** word with its **Add / Off** toggle (**Add** preserves it unquoted during Prompt Expansion and prepends it at inference time without mutating your base prompt; **Off** keeps it as a note only).",
             },
             KbSection {
@@ -215,7 +216,7 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
                 body: "Training a character LoRA directly on 1–3 photos overfits the pose, lighting, and outfit. Conversely, generating 20 scenes directly from one front portrait often hallucinates inconsistent side-profile geometry.\n\
 `+ Character` (`CHAR`) solves both problems in two stages:\n\
 1. **Stage 1 · Canonical Anchors**: Generates 4 clean neutral studio views (*Front Neutral*, *3/4 Left*, *Side Profile*, *Full-Body Neutral*) — or an optional single-pass **2×2 Turnaround Sheet (Auto-Split)** — from your single Hero image. Inspect and click **Anchor** on your best 1–3 views.\n\
-2. **Stage 2 · Diverse LoRA Dataset**: Expands into a balanced 12-, 20-, or 32-shot matrix across framing scales, camera angles, expressions, lighting moods, environments, and varied wardrobes. Multi-reference models (`FLUX.2-klein-9b-kv`, `Qwen-Image-Edit-2511`, `FLUX.2-dev`, `Ideogram 4.6`) receive `[Hero, Promoted Anchors...]` together; single-reference editors (`FLUX.1-Kontext-dev`) automatically match each shot to its closest-angle anchor.",
+2. **Stage 2 · Diverse LoRA Dataset**: Expands into a balanced 12-, 20-, or 32-shot matrix across framing scales, camera angles, expressions, lighting moods, environments, and varied wardrobes. Multi-reference models (`FLUX.3 Image Klein`, `FLUX.2-klein-9b-kv`, `Qwen-Image-Edit-2511`, `FLUX.2-dev`, `Ideogram 4.6`) receive `[Hero, Promoted Anchors...]` together; single-reference editors (`FLUX.1-Kontext-dev`) automatically match each shot to its closest-angle anchor.",
             },
             KbSection {
                 heading: "Anti-Bleed Prompting, Theme Tailoring, Best-of-K & Identity Verification",
@@ -281,13 +282,13 @@ Because duration, FPS, and resolution are inferred automatically from the video,
             KbSection {
                 heading: "Steps & Distilled vs. Base Models",
                 body: "Generation starts from deterministic Gaussian noise (set by your Seed) and iteratively predicts velocity/noise to reach the image or video described by your prompt.\n\
-• Distilled models (`FLUX.2-klein`, `FLUX.1-schnell`, `Z-Image-Turbo`, `SD 3.5 Large-Turbo`, `SDXL-Turbo`, `Ideogram` TurboTime LoRA, `Stable Audio Open Small`) bake the trajectory into 4–12 steps — raising steps too high wastes time and can over-sharpen or degrade outputs.\n\
-• Base image/video models (`FLUX.1-dev`, `FLUX.2-dev`, `SDXL`, `SD 3.5`, `Qwen-Image`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`, `HunyuanVideo`, `CogVideoX`) typically need 20–50 steps.",
+• Distilled models (`FLUX.3 Image Klein`, `FLUX.2-klein`, `FLUX.1-schnell`, `Z-Image-Turbo`, `SD 3.5 Large-Turbo`, `SDXL-Turbo`, `Ideogram` TurboTime LoRA, `Stable Audio Open Small`) bake the trajectory into 4–16 steps — raising steps too high wastes time and can over-sharpen or degrade outputs.\n\
+• Base image/video models (`FLUX.3 Image Klein Base`, `FLUX.1-dev`, `FLUX.2-dev`, `SDXL`, `SD 3.5`, `Qwen-Image`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`, `HunyuanVideo`, `CogVideoX`) typically need 20–50 steps.",
             },
             KbSection {
                 heading: "CFG, True CFG & Negative Prompts",
                 body: "Classifier-Free Guidance (CFG) runs conditional and unconditional passes per step and amplifies the difference by `guidance_scale`.\n\
-• Guidance-distilled models (`FLUX.2-klein`, `FLUX.1-schnell`, `Z-Image-Turbo`, `MiniMax-H3`) do NOT use CFG or negative prompts.\n\
+• Guidance-distilled models (`FLUX.3 Image Klein` distilled, `FLUX.2-klein`, `FLUX.1-schnell`, `Z-Image-Turbo`, `MiniMax-H3`) do NOT use CFG or negative prompts.\n\
 • `Qwen-Image-Edit` and `Qwen-Image-2512` use `true_cfg_scale` (~4.0 + a negative prompt); `Qwen-Image-2.1` omits CFG/negative prompts.\n\
 • `HunyuanVideo-1.5` uses negative prompts natively (no CFG slider), while `Wan 2.2 I2V-A14B` exposes dual high/low-noise CFG (`guidance_scale` + `guidance_scale_2`).",
             },

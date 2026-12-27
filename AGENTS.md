@@ -1,6 +1,6 @@
 # AGENTS.md — ligma
 
-Local Image Generation and Media Application. Native Rust GPU-rendered UI built with Rune (`github.com/anomalyco/rune`) orchestrating PyTorch/diffusers across 23 image, video, and audio adapters (`FLUX.2/1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL/3.5/1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`, `HunyuanVideo`, `CogVideoX`, `MMAudio`, `Stable Audio`, `AudioLDM 2`, `MusicGen`, `TangoFlux`, `Bark`), local Vision I2T & LLM prompt expansion (`llama-server`), `.ligma-bundle` archives, and authenticated LAN client/server offloading.
+Local Image Generation and Media Application. Native Rust GPU-rendered UI built with Rune (`github.com/anomalyco/rune`) orchestrating PyTorch/diffusers across 24 image, video, and audio adapters (`FLUX.3/2/1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL/3.5/1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`, `HunyuanVideo`, `CogVideoX`, `MMAudio`, `Stable Audio`, `AudioLDM 2`, `MusicGen`, `TangoFlux`, `Bark`), local Vision I2T & LLM prompt expansion (`llama-server`), `.ligma-bundle` archives, and authenticated LAN client/server offloading.
 
 ## Start here (short-context LLMs)
 
@@ -20,6 +20,7 @@ Do not load everything at once. Read only the compact reference files you need i
 - [`docs/context/local-llm.md`](docs/context/local-llm.md) — `llama-server` task-by-task prompt expansion & Vision I2T (`--mmproj`).
 
 **Model Inference (`diffusers` + PyTorch):**
+- [`docs/context/flux3-klein.md`](docs/context/flux3-klein.md) — `FLUX.3 Image Klein` (`Flux3DistilledModularPipeline` / `Flux3ModularPipeline` & `mflux`, 16/50 steps, up to 10 refs, `bbox` layout).
 - [`docs/context/flux2-klein.md`](docs/context/flux2-klein.md) — `FLUX.2-klein-9b-kv` (`Flux2KleinKVPipeline`), 4-step KV-cache, variants, offload.
 - [`docs/context/flux1-and-flux2.md`](docs/context/flux1-and-flux2.md) — `FLUX.1-dev` / `schnell` / `Kontext-dev` (`FluxPipeline` / `FluxKontextPipeline`) & `FLUX.2-dev` (`Flux2Pipeline`).
 - [`docs/context/ideogram-4.6.md`](docs/context/ideogram-4.6.md) — `Ideogram-4.6-dev` (`Ideogram46Pipeline`), `reference_images=[[...]]`, group offload / 4-bit BnB, TurboTime LoRA.

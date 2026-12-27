@@ -27,6 +27,7 @@ Distilled, low-token Markdown references for coding agents and local models with
 
 | File | Load when working on | Size |
 | --- | --- | --- |
+| [flux3-klein.md](flux3-klein.md) | `FLUX.3 Image Klein` (`Flux3DistilledModularPipeline` / `Flux3ModularPipeline` & `mflux`, 16/50 steps, 10-ref editing, `bbox` layout) | ~65 lines (~0.75k tok) |
 | [flux2-klein.md](flux2-klein.md) | `FLUX.2-klein-9b-kv` (`Flux2KleinKVPipeline`), 4-step KV-cache, variants, offload | ~130 lines (~1.1k tok) |
 | [flux1-and-flux2.md](flux1-and-flux2.md) | `FLUX.1-dev` / `schnell` / `Kontext-dev` (`FluxPipeline` / `FluxKontextPipeline`) & `FLUX.2-dev` (`Flux2Pipeline`) | ~60 lines (~0.6k tok) |
 | [ideogram-4.6.md](ideogram-4.6.md) | `Ideogram-4.6-dev` (`Ideogram46Pipeline`), `reference_images=[[...]]`, leaf-level offload / 4-bit BnB, TurboTime LoRA | ~165 lines (~1.3k tok) |

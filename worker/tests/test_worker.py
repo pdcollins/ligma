@@ -131,6 +131,7 @@ class WorkerProtocolTests(unittest.TestCase):
         from worker.adapters import ADAPTERS, get_adapter
 
         expected = {
+            "flux3_klein",
             "flux2_klein_kv",
             "flux2_dev",
             "flux1",
@@ -1689,6 +1690,100 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertEqual(pipe_calls[0]["num_inference_steps"], 40)
             self.assertEqual(pipe_calls[0]["guidance_scale"], 4.0)
             self.assertEqual(pipe_calls[0]["negative_prompt_embeds"], "embeds:blurry, deformed hands")
+
+    def test_flux3_klein_distilled_and_base_modular_pipeline_contracts(self) -> None:
+        """FLUX.3 distilled runs 16 steps without negative_prompt or guider; Base updates guider
+        guidance_scale, passes negative_prompt, and snaps resolution to 16 px."""
+        try:
+            import torch  # noqa: F401
+            from PIL import Image
+        except Exception:
+            self.skipTest("requires torch + Pillow")
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.adapters import flux3_klein
+
+        distilled_calls: list[dict[str, object]] = []
+
+        class _FakeDistilledPipe:
+            guider = None
+
+            def __call__(self, **kwargs):
+                distilled_calls.append(kwargs)
+                n = int(kwargs.get("num_images_per_prompt", 1))
+                return [Image.new("RGB", (32, 32), (20, 40, 60)) for _ in range(n)]
+
+        base_calls: list[dict[str, object]] = []
+
+        class _FakeGuider:
+            def __init__(self, guidance_scale: float = 3.5) -> None:
+                self.guidance_scale = guidance_scale
+
+            def new(self, guidance_scale: float = 3.5) -> "_FakeGuider":
+                return _FakeGuider(guidance_scale=guidance_scale)
+
+        class _FakeBasePipe:
+            def __init__(self) -> None:
+                self.guider = _FakeGuider(3.5)
+
+            def __call__(self, **kwargs):
+                base_calls.append(kwargs)
+                n = int(kwargs.get("num_images_per_prompt", 1))
+                return [Image.new("RGB", (32, 32), (80, 90, 100)) for _ in range(n)]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Distilled: 16 steps default, no negative_prompt, output="images"
+            dist_item = {
+                "id": "f3-dist",
+                "model_id": "black-forest-labs/flux-3-image-klein",
+                "prompt": "A red fox in snow",
+                "negative_prompt": "should be ignored",
+                "output_path": "outputs/f3_dist.png",
+                "tuning": {"width": 1024, "height": 1024},
+            }
+            out_dist = flux3_klein.run_item(
+                _FakeDistilledPipe(),
+                root,
+                dist_item,
+                [],
+                {},
+                lambda: False,
+                lambda *_a: None,
+            )
+            self.assertTrue(isinstance(out_dist, Path) and out_dist.is_file())
+            self.assertEqual(len(distilled_calls), 1)
+            self.assertEqual(distilled_calls[0]["num_inference_steps"], 16)
+            self.assertEqual(distilled_calls[0]["output"], "images")
+            self.assertNotIn("negative_prompt", distilled_calls[0])
+
+            # Base: 50 steps default, guider updated to 4.2, negative_prompt passed
+            base_pipe = _FakeBasePipe()
+            base_item = {
+                "id": "f3-base",
+                "model_id": "black-forest-labs/flux-3-image-klein-base",
+                "prompt": "A blue morpho butterfly",
+                "negative_prompt": "blurry",
+                "output_path": "outputs/f3_base.png",
+                "tuning": {"width": 1020, "height": 1020, "guidance_scale": 4.2, "num_images_per_prompt": 2},
+            }
+            out_base = flux3_klein.run_item(
+                base_pipe,
+                root,
+                base_item,
+                [],
+                {},
+                lambda: False,
+                lambda *_a: None,
+            )
+            self.assertIsInstance(out_base, list)
+            self.assertEqual(len(out_base), 2)
+            self.assertAlmostEqual(base_pipe.guider.guidance_scale, 4.2, places=3)
+            self.assertEqual(base_calls[0]["num_inference_steps"], 50)
+            self.assertEqual(base_calls[0]["negative_prompt"], "blurry")
+            self.assertEqual(base_calls[0]["width"], 1024)
+            self.assertEqual(base_calls[0]["height"], 1024)
 
     def test_mps_staged_offload_prefers_model_cpu_offload_and_hardens_manual_fallback(self) -> None:
         if str(REPO_ROOT) not in sys.path:

@@ -385,6 +385,23 @@ mod tests {
     fn vision_describe_messages_base64_and_unchanged_expansion_skip_work() {
         assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
         assert_eq!(encode_base64(b"hi"), "aGk=");
+        let (sys_f3, usr_f3) = build_vision_describe_messages(
+            ModelAdapter::Flux3Klein,
+            "black-forest-labs/flux-3-image-klein",
+            0,
+            "Reference",
+        );
+        assert!(sys_f3.contains("FLUX.3 Image Klein"));
+        assert!(sys_f3.contains("image 1:"));
+        assert!(usr_f3.contains("Reference #1"));
+        let mut wi_f3 = WorkItem::new_image("wi-f3", "Flux3 Test");
+        wi_f3.select_model("black-forest-labs/flux-3-image-klein".to_owned(), None);
+        assert_eq!(wi_f3.adapter, ModelAdapter::Flux3Klein);
+        assert_eq!(wi_f3.tuning.steps, 16);
+        let (sys_f3_exp, _) = build_expansion_messages(&wi_f3);
+        assert!(sys_f3_exp.contains("FLUX.3 Image Klein"));
+        assert!(sys_f3_exp.contains("16 steps"));
+
         let (sys_flux, usr_flux) = build_vision_describe_messages(
             ModelAdapter::Flux2KleinKv,
             "black-forest-labs/FLUX.2-klein-9b-kv",

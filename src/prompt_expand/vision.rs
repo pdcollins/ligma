@@ -202,7 +202,7 @@ fn vision_anchor_label(
         ModelAdapter::QwenImage if model_lower.contains("2.1") || model_lower.contains("2_1") => {
             format!("<image{}>", ref_idx + 1)
         }
-        ModelAdapter::Ideogram46 => format!("image {}", ref_idx + 1),
+        ModelAdapter::Flux3Klein | ModelAdapter::Ideogram46 => format!("image {}", ref_idx + 1),
         ModelAdapter::MiniMaxH3 => format!("<Picture {}>", ref_idx + 1),
         _ => format!("Reference {}", ref_idx + 1),
     }
@@ -219,6 +219,9 @@ pub fn build_vision_describe_messages(
     let anchor = vision_anchor_label(adapter, model_id, ref_idx, role_label);
     let lower = model_id.to_ascii_lowercase();
     let model_guidance = match adapter {
+        ModelAdapter::Flux3Klein => {
+            "Target model: FLUX.3 Image Klein (5.6B DiT + Qwen3-VL-4B, full-scene captions & up to 10-ref editing). Describe concrete visual identity in the generative voice: subject appearance, ethnicity/age/hair/clothing, exact materials and colors, pose, lighting direction, spatial layout, and any visible text verbatim in quotes. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 2–3 crisp sentences."
+        }
         ModelAdapter::Flux2KleinKv => {
             "Target model: FLUX.2-klein (fast natural-language prose & KV-cached multi-reference editing). Describe concise visual identity: subject appearance, face/hair/fur, exact clothing or materials, pose, colors, lighting quality, and key props. Avoid buzzwords like 'masterpiece' or '8k'. Keep to 1–2 crisp sentences."
         }

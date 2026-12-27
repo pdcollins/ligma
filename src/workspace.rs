@@ -1022,7 +1022,8 @@ impl SizePreset {
 /// High-resolution flagship image adapters expose `XL (2K)` alongside `Small`/`Medium`/`Large`.
 pub fn size_presets_for_adapter(adapter: ModelAdapter) -> &'static [SizePreset] {
     match adapter {
-        ModelAdapter::Flux2Dev
+        ModelAdapter::Flux3Klein
+        | ModelAdapter::Flux2Dev
         | ModelAdapter::QwenImage
         | ModelAdapter::Ideogram46
         | ModelAdapter::Flux1
@@ -1043,7 +1044,7 @@ pub fn dimensions_for_preset(
     use AspectPreset::*;
     use SizePreset::*;
     match adapter {
-        ModelAdapter::Flux2Dev => match (aspect, size) {
+        ModelAdapter::Flux3Klein | ModelAdapter::Flux2Dev => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
             (Landscape16x9, Medium) => (1280, 720),
             (Landscape16x9, Large) => (1536, 864),
@@ -1323,6 +1324,7 @@ pub fn detect_dimension_preset(
 /// Model-specific Simple Mode `(min, max, default)` guidance scale range (snaps to 0.1).
 pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
     match adapter {
+        ModelAdapter::Flux3Klein => (0.0, 7.0, 1.0),
         ModelAdapter::Flux2KleinKv => (0.0, 7.0, 1.0),
         ModelAdapter::Flux2Dev => (1.0, 10.0, 4.0),
         ModelAdapter::Flux1 => (0.0, 10.0, 3.5),
@@ -1357,6 +1359,7 @@ pub fn guidance_range(adapter: ModelAdapter) -> (f32, f32, f32) {
 pub fn guidance_range_for_model(adapter: ModelAdapter, model_id: &str) -> (f32, f32, f32) {
     let lower = model_id.to_ascii_lowercase();
     match adapter {
+        ModelAdapter::Flux3Klein if lower.contains("base") => (1.0, 10.0, 3.5),
         ModelAdapter::Flux2KleinKv if lower.contains("base") => (1.0, 10.0, 4.0),
         ModelAdapter::Flux1 if lower.contains("kontext") => (0.0, 10.0, 2.5),
         ModelAdapter::AudioLdm2 if lower.contains("musicldm") => (1.0, 10.0, 2.0),
@@ -1368,6 +1371,8 @@ pub fn guidance_range_for_model(adapter: ModelAdapter, model_id: &str) -> (f32, 
 pub fn steps_range_for_model(adapter: ModelAdapter, model_id: &str) -> (u32, u32, u32) {
     let lower = model_id.to_ascii_lowercase();
     match adapter {
+        ModelAdapter::Flux3Klein if lower.contains("base") => (10, 80, 50),
+        ModelAdapter::Flux3Klein => (4, 32, 16),
         ModelAdapter::Flux2KleinKv if lower.contains("base") => (8, 60, 40),
         ModelAdapter::Flux2KleinKv => (1, 16, 4),
         ModelAdapter::Flux2Dev => (10, 60, 28),
@@ -1680,9 +1685,10 @@ pub fn max_ref_dim_spec(adapter: ModelAdapter) -> ([u32; 3], u32) {
     match adapter {
         ModelAdapter::Flux2KleinKv => ([512, 768, 1024], 768),
         ModelAdapter::Sd15 => ([512, 640, 768], 512),
-        ModelAdapter::Flux2Dev | ModelAdapter::QwenImage | ModelAdapter::Ideogram46 => {
-            ([768, 1024, 1536], 1024)
-        }
+        ModelAdapter::Flux3Klein
+        | ModelAdapter::Flux2Dev
+        | ModelAdapter::QwenImage
+        | ModelAdapter::Ideogram46 => ([768, 1024, 1536], 1024),
         ModelAdapter::QwenImageEdit
         | ModelAdapter::Flux1
         | ModelAdapter::ZImage
@@ -1843,6 +1849,7 @@ mod tests {
     #[test]
     fn all_model_aspect_size_presets_are_valid_aligned_and_roundtrip() {
         let adapters = [
+            (ModelAdapter::Flux3Klein, 16u32),
             (ModelAdapter::Flux2KleinKv, 16u32),
             (ModelAdapter::Flux2Dev, 16u32),
             (ModelAdapter::Flux1, 16u32),

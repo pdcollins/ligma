@@ -8,7 +8,7 @@ Native Rust GPU-rendered desktop application (built with [Rune](https://github.c
 +----------------------------------+     JSONL / stdio      +-----------------------------------+
 |  ligma (Rust + Rune GPU UI)      | <--------------------> |  Python Worker (worker/main.py)   |
 |  - Workspace Tree + Simple/JSON  |   commands: run_item,  |  - Isolated JSONL fd 1 + PyTorch  |
-|  - DAG Queue & Working Queue     |     cancel, unload,    |  - FLUX.2/1, SDXL/3.5/1.5, Z-Image|
+|  - DAG Queue & Working Queue     |     cancel, unload,    |  - FLUX.3/2/1, SDXL/3.5/1.5, Z-Img|
 |  - Hardware & Preflight Checks   |     shutdown           |    Qwen, Ideogram, HiDream, Wan,  |
 |  - Output History & Previews     |   events: status,      |    MiniMax-H3, LTX-2, HunyuanVid, |
 |  - Native MP4 & Audio Player     |     progress, done,    |    CogVideoX                      |

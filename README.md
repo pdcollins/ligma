@@ -81,12 +81,13 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 <summary><strong>Browse Supported Models</strong> (Image, Video, Audio, Local LLMs &amp; Multi-LoRA Adapters)</summary>
 <br />
 
-> **LoRA &amp; LoKr Support:** Multi-LoRA stacking (with per-LoRA strength sliders, multi-file weight selectors, and automatic unquoted trigger words) is supported across all 16 Diffusers LoRA-capable image and video adapters (`FLUX.2-klein`, `FLUX.2-dev`, `FLUX.1` / `Kontext`, `Ideogram 4.6`, `Qwen-Image` / `2.1` / `Edit`, `Z-Image`, `HiDream-I1`, `SDXL`, `SD 3.5`, `SD 1.5`, `Wan 2.2`, `MiniMax-H3`, `LTX-2` / `LTX-Video`, `HunyuanVideo` v1, and `CogVideoX`).
+> **LoRA &amp; LoKr Support:** Multi-LoRA stacking (with per-LoRA strength sliders, multi-file weight selectors, and automatic unquoted trigger words) is supported across all 17 Diffusers LoRA-capable image and video adapters (`FLUX.3 Image Klein`, `FLUX.2-klein`, `FLUX.2-dev`, `FLUX.1` / `Kontext`, `Ideogram 4.6`, `Qwen-Image` / `2.1` / `Edit`, `Z-Image`, `HiDream-I1`, `SDXL`, `SD 3.5`, `SD 1.5`, `Wan 2.2`, `MiniMax-H3`, `LTX-2` / `LTX-Video`, `HunyuanVideo` v1, and `CogVideoX`).
 
 ### Image
 
 | Model Family | Best For |
 | --- | --- |
+| **FLUX.3 Image Klein** (`distilled`, `base`) | 16-step unified generation, up to 10-reference editing, layout control, LoRAs &amp; Apple Silicon MLX |
 | **FLUX.2-klein** (`4B`, `9b-kv`, `base`) | Fast 4–8 step generation, multi-reference editing, and LoRAs |
 | **FLUX.1 &amp; FLUX.1-Kontext** (`dev`, `schnell`, `Kontext-dev`) | Text-to-image, img2img, surgical single-reference edits, LoRAs |
 | **FLUX.2-dev** | High-detail 32B image generation with 4-bit quantization &amp; offload |

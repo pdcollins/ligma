@@ -27,6 +27,7 @@ On non-macOS hosts, MLX repos, `DeviceMode::Mlx`, and `Mlx4Bit`/`Mlx8Bit` quanti
 
 | Family | `ligma` Adapter | Python Package | Verified MLX Repos / Targets |
 | --- | --- | --- | --- |
+| **FLUX.3 Image Klein** (5.6B Distilled / Base) | `flux3_klein` | `mflux` | `mflux-community/flux-3-image-klein-mflux-q{8,6,4}`, `black-forest-labs/flux-3-image-klein`, `black-forest-labs/flux-3-image-klein-base` |
 | **FLUX.2-klein** (4B / 9B) | `flux2_klein_kv` | `mflux` | `mflux-community/FLUX.2-klein-4B-mlx-{4,8}bit`, `mflux-community/FLUX.2-klein-9B-mlx-{4,8}bit`, or standard `black-forest-labs/FLUX.2-klein-*` |
 | **FLUX.1** (`schnell` / `dev` / `Kontext`) | `flux1` | `mflux` / `diffusionkit` | `mflux-community/FLUX.1-{schnell,dev}-mlx-{4,8}bit`, `argmaxinc/mlx-FLUX.1-*`, or standard `black-forest-labs/FLUX.1-*` |
 | **Qwen-Image / 2.1 / 2512** | `qwen_image` | `mflux` | `mflux-community/Qwen-Image-*-mlx-*`, `mlx-community/Qwen-Image-*`, or standard `Qwen/Qwen-Image*` |

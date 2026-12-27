@@ -403,7 +403,30 @@ def load_mflux_pipeline(
         }
         return cls(**_filter_kwargs(cls.__init__, init_kwargs))
 
-    if family == "flux2_klein_kv":
+    if family == "flux3_klein":
+        Flux3Cls = _import_first(
+            [
+                ("mflux.models.flux3.variants", "Flux3KleinEdit"),
+                ("mflux.models.flux3.variants.edit.flux3_klein_edit", "Flux3KleinEdit"),
+                ("mflux.models.flux3.variants", "Flux3Klein"),
+            ]
+        )
+        is_base = "base" in lower
+        cfg_fn = (
+            getattr(ModelConfig, "flux3_image_klein_base", None)
+            if is_base
+            else getattr(ModelConfig, "flux3_image_klein", None)
+        )
+        model_cfg = cfg_fn() if callable(cfg_fn) else ModelConfig.from_name(model_id)
+        model = _build_model(Flux3Cls, model_cfg)
+        if low_ram and hasattr(model, "callbacks"):
+            try:
+                from mflux.callbacks.instances.memory_saver import MemorySaver
+
+                model.callbacks.register(MemorySaver(model=model))
+            except Exception:
+                pass
+    elif family == "flux2_klein_kv":
         Flux2Klein = _import_first(
             [
                 ("mflux.models.flux2.variants", "Flux2Klein"),
@@ -550,7 +573,9 @@ def run_mflux_image(
     width = opt_int(tuning, "width", 1024)
     height = opt_int(tuning, "height", 1024)
     model_lower = handle.model_id.lower()
-    if handle.family == "flux2_klein_kv":
+    if handle.family == "flux3_klein":
+        default_steps = 50 if "base" in model_lower else 16
+    elif handle.family == "flux2_klein_kv":
         default_steps = 40 if ("base" in model_lower and "kv" not in model_lower) else 4
     elif "turbo" in model_lower:
         default_steps = 8
@@ -568,6 +593,8 @@ def run_mflux_image(
 
     max_dim = int(tuning.get("max_reference_dim") or system.get("max_reference_dim", 1024))
     ref_paths = inputs_by_role(project_root, resolved_inputs, "reference")
+    if handle.family == "flux3_klein":
+        ref_paths = ref_paths[:10]
     tmp_refs: list[Path] = []
     images: list[Any] = []
 
@@ -604,24 +631,62 @@ def run_mflux_image(
                 }
                 raw = handle.model.generate_image(**_filter_kwargs(handle.model.generate_image, dk_kwargs))
             else:
-                gen_kwargs: dict[str, Any] = {
-                    "seed": cur_seed,
-                    "prompt": prompt,
-                    "num_inference_steps": steps,
-                    "width": width,
-                    "height": height,
-                }
-                if neg:
-                    gen_kwargs["negative_prompt"] = neg
-                if guidance is not None:
-                    gen_kwargs["guidance"] = guidance
-                if strength is not None:
-                    gen_kwargs["image_strength"] = strength
-                if prepared_ref_strs:
-                    if len(prepared_ref_strs) > 1:
-                        gen_kwargs["image_paths"] = prepared_ref_strs
-                    gen_kwargs["image_path"] = prepared_ref_strs[0]
-                raw = handle.model.generate_image(**_filter_kwargs(handle.model.generate_image, gen_kwargs))
+                if handle.family == "flux3_klein":
+                    is_f3_base = "base" in model_lower
+                    f3_guidance = guidance if is_f3_base else None
+                    if prepared_ref_strs:
+                        gen_kwargs: dict[str, Any] = {
+                            "seed": cur_seed,
+                            "prompt": prompt,
+                            "image_paths": prepared_ref_strs,
+                            "num_inference_steps": steps,
+                            "width": width,
+                            "height": height,
+                            "guidance": f3_guidance,
+                        }
+                        raw = handle.model.generate_image(
+                            **_filter_kwargs(handle.model.generate_image, gen_kwargs)
+                        )
+                    elif hasattr(handle.model, "_generate"):
+                        raw = handle.model._generate(
+                            seed=cur_seed,
+                            prompt=prompt,
+                            num_inference_steps=steps,
+                            height=height,
+                            width=width,
+                            guidance=f3_guidance,
+                        )
+                    else:
+                        gen_kwargs = {
+                            "seed": cur_seed,
+                            "prompt": prompt,
+                            "num_inference_steps": steps,
+                            "width": width,
+                            "height": height,
+                            "guidance": f3_guidance,
+                        }
+                        raw = handle.model.generate_image(
+                            **_filter_kwargs(handle.model.generate_image, gen_kwargs)
+                        )
+                else:
+                    gen_kwargs = {
+                        "seed": cur_seed,
+                        "prompt": prompt,
+                        "num_inference_steps": steps,
+                        "width": width,
+                        "height": height,
+                    }
+                    if neg:
+                        gen_kwargs["negative_prompt"] = neg
+                    if guidance is not None:
+                        gen_kwargs["guidance"] = guidance
+                    if strength is not None:
+                        gen_kwargs["image_strength"] = strength
+                    if prepared_ref_strs:
+                        if len(prepared_ref_strs) > 1:
+                            gen_kwargs["image_paths"] = prepared_ref_strs
+                        gen_kwargs["image_path"] = prepared_ref_strs[0]
+                    raw = handle.model.generate_image(**_filter_kwargs(handle.model.generate_image, gen_kwargs))
 
             images.append(_extract_pil_image(raw))
             on_progress(
