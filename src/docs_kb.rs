@@ -215,7 +215,7 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
                 heading: "Why 2-Stage Progressive Anchoring Works",
                 body: "Training a character LoRA directly on 1–3 photos overfits the pose, lighting, and outfit. Conversely, generating 20 scenes directly from one front portrait often hallucinates inconsistent side-profile geometry.\n\
 `+ Character` (`CHAR`) solves both problems in two stages:\n\
-1. **Stage 1 · Canonical Anchors**: Generates 4 clean neutral studio views (*Front Neutral*, *3/4 Left*, *Side Profile*, *Full-Body Neutral*) — or an optional single-pass **2×2 Turnaround Sheet (Auto-Split)** — from your single Hero image. Inspect and click **Anchor** on your best 1–3 views.\n\
+1. **Stage 1 · Canonical Anchors**: Generates 6 clean neutral studio views (*Front Neutral*, *3/4 Left*, *3/4 Right*, *Left Side Profile*, *Right Side Profile*, *Full-Body Neutral*) — or an optional fast single-pass **2×2 Turnaround Sheet (Auto-Split)** — from your single Hero image. Inspect and click **Anchor** on your best views (MultiRef models automatically prioritize the closest-angle anchors per shot, including right-facing anchors for right-facing shots).\n\
 2. **Stage 2 · Diverse LoRA Dataset**: Expands into a balanced 12-, 20-, or 32-shot matrix across framing scales, camera angles, expressions, lighting moods, environments, and varied wardrobes. Multi-reference models (`FLUX.3 Image Klein`, `FLUX.2-klein-9b-kv`, `Qwen-Image-Edit-2511`, `FLUX.2-dev`, `Ideogram 4.6`) receive `[Hero, Promoted Anchors...]` together; single-reference editors (`FLUX.1-Kontext-dev`) automatically match each shot to its closest-angle anchor.",
             },
             KbSection {

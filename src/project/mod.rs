@@ -1551,16 +1551,44 @@ impl Project {
                     for inp in hero_inputs.iter().take(max_hero_refs) {
                         shot_inputs.push(inp.with_role(InputRole::Reference));
                     }
-                    for (anchor_out_id, _, _, _) in &promoted_anchors {
+                    // Prioritize closest-angle promoted anchors (exact yaw match first, then
+                    // matching full-body scale or left/right facing hemisphere) so promoting all
+                    // 6 anchors (including right-facing views) feeds the most relevant angles
+                    // into the 4-reference cap for every shot.
+                    let mut ranked_anchors: Vec<(u8, usize, &str)> = promoted_anchors
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (oid, _, _, _))| self.output_record_by_id(oid).is_some())
+                        .map(|(idx, (oid, _, yaw, cat))| {
+                            let same_side = (shot.expected_yaw.ends_with("_right")
+                                && yaw.ends_with("_right"))
+                                || (shot.expected_yaw.ends_with("_left")
+                                    && yaw.ends_with("_left"));
+                            let same_scale = shot.category == CharacterShotCategory::FullBody
+                                && *cat == CharacterShotCategory::FullBody;
+                            let prio = if yaw == &shot.expected_yaw {
+                                0
+                            } else if same_scale || same_side {
+                                1
+                            } else if shot.expected_yaw.starts_with("profile")
+                                && yaw.starts_with("profile")
+                            {
+                                2
+                            } else {
+                                3
+                            };
+                            (prio, idx, oid.as_str())
+                        })
+                        .collect();
+                    ranked_anchors.sort_by_key(|&(prio, idx, _)| (prio, idx));
+                    for (_, _, anchor_out_id) in ranked_anchors {
                         if shot_inputs.len() >= 4 {
                             break;
                         }
-                        if self.output_record_by_id(anchor_out_id).is_some() {
-                            shot_inputs.push(WorkInput::OutputRef {
-                                output_id: anchor_out_id.clone(),
-                                role: InputRole::Reference,
-                            });
-                        }
+                        shot_inputs.push(WorkInput::OutputRef {
+                            output_id: anchor_out_id.to_owned(),
+                            role: InputRole::Reference,
+                        });
                     }
                 } else {
                     // Single-ref model (e.g. FLUX.1-Kontext): prefer exact yaw match first, then

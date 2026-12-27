@@ -256,7 +256,7 @@ pub(super) fn simple_character_dataset_view(
     };
     let max_stage2_anchors = match ref_support {
         ReferenceSupport::MultiRef => 4usize.saturating_sub(hero_ref_count.min(2)),
-        ReferenceSupport::SingleRef => 4,
+        ReferenceSupport::SingleRef => 6,
         ReferenceSupport::Img2ImgOnly => 0,
     };
     let total_for_lora = cov.selected_count + hero_ref_count;
@@ -831,7 +831,7 @@ fn render_quick_workflow_card(
             "Select a reference-capable model and attach a Hero image first."
         }
     } else {
-        "Stage 1: Generate 4 canonical studio anchor views from your Hero image"
+        "Stage 1: Generate 6 canonical studio anchor views (front, 3/4 left & right, left & right profiles, full-body) from your Hero image"
     };
     let s2_tip = if !can_run_stage2 {
         if cov.stage2_enabled == 0 {
@@ -1398,7 +1398,7 @@ fn render_stage1_section(
             "char-stage1-grid",
             "char-stage1-grid-knob",
             "2x2 Sheet Auto-Split",
-            "OFF (recommended): generates 4 full-resolution individual studio angles. ON: renders a single-pass 2x2 turnaround grid and auto-splits it into 4 anchors.",
+            "OFF (recommended): generates 6 full-resolution individual studio angles (front, 3/4 left & right, left & right profiles, full-body). ON: renders a fast single-pass 2x2 turnaround grid (front, 3/4 left, left profile, full-body) and auto-splits it into 4 anchors.",
             cfg.use_turnaround_grid_stage1,
             tips,
             t,
@@ -1423,7 +1423,7 @@ fn render_stage1_section(
     if ref_support == ReferenceSupport::MultiRef && cov.promoted_anchors > max_stage2_anchors {
         form = form.child(
             text(format!(
-                "! {0} anchors promoted — Stage 2 MultiRef uses the first {max_stage2_anchors} alongside {1} Hero reference(s) (4 total max).",
+                "Note: {0} anchors promoted — Stage 2 MultiRef automatically selects the closest-angle {max_stage2_anchors} anchor(s) per shot alongside {1} Hero reference(s) (4 total max).",
                 cov.promoted_anchors,
                 hero_ref_count.min(2)
             ))

@@ -1517,7 +1517,7 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
     let mut wi = WorkItem::new_character_dataset("char-1", "Mira Studio");
     assert_eq!(wi.kind, WorkItemKind::CharacterDataset);
     assert_eq!(wi.badge(), "CHAR");
-    assert_eq!(wi.tuning.character_dataset.shots.len(), 24); // 4 Stage 1 + 20 Stage 2
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 26); // 6 Stage 1 + 20 Stage 2
 
     wi.select_model(
         "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
@@ -1533,11 +1533,11 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
     wi.tuning
         .character_dataset
         .apply_pack_preset(CharacterPackSize::Compact12);
-    assert_eq!(wi.tuning.character_dataset.shots.len(), 16); // 4 + 12
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 18); // 6 + 12
     wi.tuning
         .character_dataset
         .apply_pack_preset(CharacterPackSize::Comprehensive32);
-    assert_eq!(wi.tuning.character_dataset.shots.len(), 36); // 4 + 32
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 38); // 6 + 32
 
     // Adapter-aware prompt composition & anti-bleed captions.
     wi.tuning.character_dataset.trigger_word = "mira9k".to_owned();
@@ -1643,9 +1643,19 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
             &CharacterRunMode::Stage1Anchors,
             &BTreeMap::new(),
         )
-        .expect("stage 1 should enqueue 4 canonical anchors");
-    assert_eq!(s1_entries.len(), 4);
+        .expect("stage 1 should enqueue 6 canonical anchors");
+    assert_eq!(s1_entries.len(), 6);
     assert_eq!(s1_entries[0].character_shot_id.as_deref(), Some("s1-front"));
+    assert!(
+        s1_entries
+            .iter()
+            .any(|e| e.character_shot_id.as_deref() == Some("s1-3q-right"))
+    );
+    assert!(
+        s1_entries
+            .iter()
+            .any(|e| e.character_shot_id.as_deref() == Some("s1-profile-right"))
+    );
     assert_eq!(s1_entries[0].item.kind, WorkItemKind::ImageGenerate);
 
     let s2_entries = proj
@@ -1821,8 +1831,8 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
             &BTreeMap::new(),
         )
         .expect("AllEnabled should enqueue");
-    // Stage 1 anchors stay K=1 (4 shots), Stage 2 uses K=2 (20*2 = 40) -> 44 total.
-    assert_eq!(all_q.len(), 44);
+    // Stage 1 anchors stay K=1 (6 shots), Stage 2 uses K=2 (20*2 = 40) -> 46 total.
+    assert_eq!(all_q.len(), 46);
     assert_eq!(
         all_q[0].item.tuning.extra.get("ip_adapter_enabled"),
         Some(&serde_json::Value::Bool(true))
@@ -2148,4 +2158,66 @@ fn character_dataset_manual_curation_anchors_presets_and_pruning() {
         all_q[0].character_shot_id.as_deref(),
         Some("__turnaround_grid__")
     );
+
+    // 8. Promoting all 6 Stage 1 anchors (including right-facing 3/4 & profile) prioritizes
+    //    right-facing anchors on right-facing Stage 2 shots under the 4-reference MultiRef cap.
+    let mut right_proj = Project::new("Six Anchors MultiRef");
+    let mut r_wi = WorkItem::new_character_dataset("char-six", "Six Anchors");
+    r_wi.select_model(
+        "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+        Some(ModelAdapter::Flux2KleinKv),
+    );
+    r_wi.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    let anchor_ids = [
+        "s1-front",
+        "s1-3q-left",
+        "s1-3q-right",
+        "s1-profile",
+        "s1-profile-right",
+        "s1-fullbody",
+    ];
+    let mut rec_by_shot = BTreeMap::new();
+    for sid in anchor_ids {
+        let rec = right_proj.record_output(
+            format!("outputs/{sid}.png"),
+            512,
+            WorkItem::new_image(sid, sid),
+            Vec::new(),
+        );
+        r_wi.tuning
+            .character_dataset
+            .record_candidate(sid, rec.id.clone(), rec.path.clone(), 1);
+        assert!(
+            r_wi.tuning
+                .character_dataset
+                .toggle_anchor_promotion(sid, &rec.id)
+        );
+        rec_by_shot.insert(sid, rec.id);
+    }
+    right_proj.work_items.push(r_wi);
+    let right_prof_q = right_proj
+        .enqueue_character_shots_with_active(
+            "char-six",
+            &CharacterRunMode::SingleShot {
+                shot_id: "s2-04".to_owned(), // expected_yaw = profile_right
+                reroll_seed: false,
+            },
+            &BTreeMap::new(),
+        )
+        .expect("right profile shot should enqueue");
+    assert_eq!(right_prof_q[0].item.inputs.len(), 4);
+    let ref_ids: Vec<&str> = right_prof_q[0]
+        .item
+        .inputs
+        .iter()
+        .filter_map(|inp| match inp {
+            WorkInput::OutputRef { output_id, .. } => Some(output_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ref_ids[0], rec_by_shot["s1-profile-right"]);
+    assert!(ref_ids.contains(&rec_by_shot["s1-3q-right"].as_str()));
 }
