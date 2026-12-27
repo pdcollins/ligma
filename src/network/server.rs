@@ -13,8 +13,8 @@ use crate::bundle;
 use crate::coordinator::JobCoordinator;
 use crate::network::protocol::{
     DISCOVERY_MAGIC, DiscoveryBeacon, JOB_SEQ, LocalNodeSnapshot, RemoteExpandPromptRequest,
-    RemoteExpandPromptResponse, RemoteVisionDescribeRequest, RemoteVisionDescribeResponse,
-    ServerInfo,
+    RemoteExpandPromptResponse, RemoteStoryCharacterRequest, RemoteStoryCharacterResponse,
+    RemoteVisionDescribeRequest, RemoteVisionDescribeResponse, ServerInfo,
 };
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -861,6 +861,120 @@ fn handle_http_connection(
                         ok: false,
                         prompt: None,
                         negative_prompt: None,
+                        summary: Some(fail.summary),
+                        details: Some(fail.details),
+                    };
+                    write_json_response(&mut writer_stream, "200 OK", &resp);
+                }
+            }
+        }
+        ("POST", "/api/v1/story-character") => {
+            let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(900)));
+            let max_bytes: u64 = 4 * 1024 * 1024;
+            let body_bytes = match read_http_body_limited(&mut reader, &head, max_bytes) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = write_http_response(
+                        &mut writer_stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"invalid or oversized story-character request body",
+                    );
+                    return;
+                }
+            };
+            let Ok(mut req) = serde_json::from_slice::<RemoteStoryCharacterRequest>(&body_bytes)
+            else {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid JSON for story-character",
+                );
+                return;
+            };
+            // Never honor client-supplied executable paths, extra CLI flags, unbounded timeouts,
+            // traversal paths, or flag-like model IDs.
+            req.local_llm.server_bin = "llama-server".to_owned();
+            req.local_llm.extra_args.clear();
+            req.local_llm.startup_timeout_secs = req.local_llm.startup_timeout_secs.clamp(10, 300);
+            req.local_llm.request_timeout_secs = req.local_llm.request_timeout_secs.clamp(15, 600);
+            req.story.sanitize();
+            if let Err(msg) = sanitize_untrusted_llm_model_fields(
+                &req.local_llm.model_id,
+                req.local_llm.gguf_file.as_deref(),
+                None,
+            ) {
+                let _ = write_http_response(
+                    &mut writer_stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    msg.as_bytes(),
+                );
+                return;
+            }
+            let item_label = if req.story_name.trim().is_empty() {
+                "Story".to_owned()
+            } else {
+                req.story_name.clone()
+            };
+            let model_short = req
+                .local_llm
+                .model_id
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Local LLM")
+                .to_owned();
+            let llm_guard = match coordinator.begin_remote_llm_task(
+                req.client_name.clone(),
+                peer.ip().to_string(),
+                req.project_name.clone(),
+                item_label.clone(),
+                "LLM",
+                model_short,
+                "Synthesizing character shots from story...".to_owned(),
+            ) {
+                Ok(g) => g,
+                Err(msg) => {
+                    let _ = write_http_response(
+                        &mut writer_stream,
+                        "409 Conflict",
+                        "text/plain",
+                        msg.as_bytes(),
+                    );
+                    return;
+                }
+            };
+            let snap = node.read().map(|g| g.clone()).unwrap_or_default();
+            let hub_dir = crate::hf::cache::resolve_hf_hub_dir(snap.hf_home.as_deref());
+            let cancel = llm_guard.cancel_flag();
+            match crate::prompt_expand::synthesize_character_from_story(
+                &req.local_llm,
+                &hub_dir,
+                snap.hf_token.as_deref(),
+                &req.story,
+                &item_label,
+                &cancel,
+            ) {
+                Ok(synthesis) => {
+                    llm_guard.finish_ok(format!(
+                        "Synthesized {} story shot(s)",
+                        synthesis.synthesized_shots
+                    ));
+                    let resp = RemoteStoryCharacterResponse {
+                        ok: true,
+                        synthesis: Some(synthesis),
+                        summary: None,
+                        details: None,
+                    };
+                    write_json_response(&mut writer_stream, "200 OK", &resp);
+                }
+                Err(fail) => {
+                    llm_guard.finish_err(fail.summary.clone());
+                    let resp = RemoteStoryCharacterResponse {
+                        ok: false,
+                        synthesis: None,
                         summary: Some(fail.summary),
                         details: Some(fail.details),
                     };

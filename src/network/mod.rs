@@ -16,7 +16,7 @@ pub use client::{
     RemoteQueueRequest, attach_remote_job_blocking, cancel_remote_job_item, discover_lan_beacons,
     discover_lan_servers, fetch_server_info, fetch_server_info_with_timeout, parse_host_and_port,
     remote_describe_reference, remote_expand_audio_prompt, remote_expand_prompt,
-    run_remote_queue_blocking,
+    remote_synthesize_story_character, run_remote_queue_blocking,
 };
 pub use lan_diag::{LanSetupReport, check_lan_setup, initialize_lan_access};
 pub use protocol::{

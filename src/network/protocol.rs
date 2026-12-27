@@ -301,6 +301,26 @@ pub(crate) struct RemoteExpandPromptResponse {
     pub(crate) details: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RemoteStoryCharacterRequest {
+    pub(crate) local_llm: crate::project::LocalLlmConfig,
+    pub(crate) story: crate::project::StoryConfig,
+    #[serde(default)]
+    pub(crate) story_name: String,
+    #[serde(default)]
+    pub(crate) client_name: String,
+    #[serde(default)]
+    pub(crate) project_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RemoteStoryCharacterResponse {
+    pub(crate) ok: bool,
+    pub(crate) synthesis: Option<crate::project::StoryCharacterSynthesis>,
+    pub(crate) summary: Option<String>,
+    pub(crate) details: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct SubmitJobResponse {
     pub(crate) job_id: String,

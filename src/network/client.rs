@@ -17,8 +17,9 @@ use crate::network::lan_diag::{
 use crate::network::protocol::{
     DISCOVERY_MAGIC, DiscoveredServer, DiscoveryBeacon, JOB_SEQ, JobPhase, PendingRemoteJob,
     RemoteExpandPromptRequest, RemoteExpandPromptResponse, RemoteJobStatus,
-    RemoteVisionDescribeRequest, RemoteVisionDescribeResponse, ServerInfo, SubmitJobResponse,
-    remove_pending_remote_job, upsert_pending_remote_job,
+    RemoteStoryCharacterRequest, RemoteStoryCharacterResponse, RemoteVisionDescribeRequest,
+    RemoteVisionDescribeResponse, ServerInfo, SubmitJobResponse, remove_pending_remote_job,
+    upsert_pending_remote_job,
 };
 use crate::network::server::percent_encode_query;
 use crate::project::{self, SystemConfig};
@@ -292,6 +293,106 @@ fn remote_expand_prompt_inner(
             summary: parsed
                 .summary
                 .unwrap_or_else(|| "Remote Prompt Expansion failed".to_owned()),
+            details: parsed.details.unwrap_or_default(),
+            exit_code: None,
+        })
+    }
+}
+
+/// Offloads two-pass Story -> Character synthesis to a remote LAN server's `llama-server`.
+pub fn remote_synthesize_story_character(
+    host: &str,
+    port: u16,
+    auth_token: Option<&str>,
+    local_llm: &crate::project::LocalLlmConfig,
+    story: &crate::project::StoryConfig,
+    story_name: &str,
+    project_name: &str,
+) -> Result<crate::project::StoryCharacterSynthesis, crate::prompt_expand::ExpansionFailure> {
+    let req = RemoteStoryCharacterRequest {
+        local_llm: local_llm.clone(),
+        story: story.clone(),
+        story_name: story_name.to_owned(),
+        client_name: local_hostname(),
+        project_name: project_name.to_owned(),
+    };
+    let req_json =
+        serde_json::to_string(&req).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Failed serializing remote Story request: {e}"),
+            details: String::new(),
+            exit_code: None,
+        })?;
+    let url = format!(
+        "http://{}/api/v1/story-character",
+        format_host_port_for_url(host, port)
+    );
+    let global_timeout = local_llm
+        .request_timeout_secs
+        .clamp(15, 600)
+        .saturating_mul(5)
+        .clamp(240, 900);
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(global_timeout)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let http_req = apply_bearer_auth(
+        agent.post(&url).header("Content-Type", "application/json"),
+        auth_token,
+    );
+    let mut resp = http_req
+        .send(req_json)
+        .map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Remote Story synthesis request failed: {e}"),
+            details: format!("Target server: {url}"),
+            exit_code: None,
+        })?;
+    let status = resp.status().as_u16();
+    let text =
+        resp.body_mut()
+            .read_to_string()
+            .map_err(|e| crate::prompt_expand::ExpansionFailure {
+                summary: format!("Failed reading remote Story synthesis response: {e}"),
+                details: String::new(),
+                exit_code: None,
+            })?;
+    if !(200..300).contains(&status) {
+        if let Ok(parsed) = serde_json::from_str::<RemoteStoryCharacterResponse>(&text)
+            && let Some(summary) = parsed.summary
+        {
+            return Err(crate::prompt_expand::ExpansionFailure {
+                summary,
+                details: parsed.details.unwrap_or_default(),
+                exit_code: None,
+            });
+        }
+        let body = text.trim();
+        return Err(crate::prompt_expand::ExpansionFailure {
+            summary: if body.is_empty() {
+                format!("Remote Story synthesis returned HTTP {status}")
+            } else {
+                format!("Remote Story synthesis error (HTTP {status}): {body}")
+            },
+            details: format!("Target server: {url}"),
+            exit_code: None,
+        });
+    }
+    let parsed: RemoteStoryCharacterResponse =
+        serde_json::from_str(&text).map_err(|e| crate::prompt_expand::ExpansionFailure {
+            summary: format!("Invalid JSON from remote Story synthesis: {e}"),
+            details: text.clone(),
+            exit_code: None,
+        })?;
+    if parsed.ok
+        && let Some(synthesis) = parsed.synthesis
+    {
+        Ok(synthesis)
+    } else {
+        Err(crate::prompt_expand::ExpansionFailure {
+            summary: parsed
+                .summary
+                .unwrap_or_else(|| "Remote Story synthesis failed".to_owned()),
             details: parsed.details.unwrap_or_default(),
             exit_code: None,
         })
