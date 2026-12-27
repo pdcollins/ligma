@@ -1242,26 +1242,37 @@ pub fn evaluate_queue_compatibility(
                 }
             }
             ModelAdapter::Flux2Dev => {
-                // 32B DiT + Mistral 3: ~62-80 GB BF16, ~24 GB in 4-bit BnB.
+                // 32B DiT (~64 GB) + Mistral-3-24B (~48 GB) + VAE: ~112 GB BF16 total (~70 GB peak
+                // when Mistral-3 is precomputed & unloaded first), ~24 GB in 4-bit BnB.
                 let pre_4bit = lower_model.contains("4bit") || lower_model.contains("bnb");
+                let staged_te = system.precompute_and_unload_text_encoder;
+                let none_need = if pre_4bit || is_nf4 {
+                    24.0
+                } else if staged_te {
+                    72.0
+                } else {
+                    118.0
+                };
                 if hw.backend != GpuBackend::CpuOnly {
-                    if system.offload_mode == OffloadMode::None
-                        && ((!pre_4bit && !is_nf4 && vram_gb < 64.0)
-                            || ((pre_4bit || is_nf4) && vram_gb < 24.0))
-                    {
+                    if system.offload_mode == OffloadMode::None && vram_gb < none_need {
+                        let suggestion = if hw.backend == GpuBackend::Mps {
+                            "Switch Offload Mode to Staged Unload (Unified Memory) and keep Precompute & Unload Text Encoder enabled (~70 GB peak vs ~112 GB simultaneous).".to_owned()
+                        } else {
+                            "Enable Precompute & Unload Text Encoder + Model CPU / Group Leaf offload, or use 4-bit NF4 / diffusers/FLUX.2-dev-bnb-4bit.".to_owned()
+                        };
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Critical,
                             scope: scope.clone(),
                             title: format!(
-                                "FLUX.2-dev without offload exceeds {:.0} GB VRAM",
+                                "FLUX.2-dev without offload needs ~{none_need:.0} GB VRAM (detected {:.0} GB)",
                                 vram_gb
                             ),
-                            suggestion: "Enable 4-bit NF4 (or use diffusers/FLUX.2-dev-bnb-4bit) with Model CPU or Group Leaf offload.".to_owned(),
+                            suggestion,
                         });
                     } else if system.offload_mode == OffloadMode::ModelCpu
                         && !is_nf4
                         && !pre_4bit
-                        && vram_gb < 40.0
+                        && vram_gb < 68.0
                     {
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Critical,
@@ -1273,15 +1284,19 @@ pub fn evaluate_queue_compatibility(
                             suggestion: "Enable 4-bit NF4 quantization or switch to Group Leaf / Sequential CPU offload.".to_owned(),
                         });
                     }
-                    if !is_nf4 && !pre_4bit && ram_gb > 0.0 && ram_gb < 56.0 {
+                    if !is_nf4 && !pre_4bit && ram_gb > 0.0 && ram_gb < 72.0 {
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Warning,
                             scope: scope.clone(),
                             title: format!(
-                                "FLUX.2-dev BF16 needs ~60+ GB RAM when offloading (detected {:.0} GB)",
+                                "FLUX.2-dev BF16 needs ~72+ GB RAM even with staged text encoder (detected {:.0} GB)",
                                 ram_gb
                             ),
-                            suggestion: "Use 4-bit NF4 quantization or `diffusers/FLUX.2-dev-bnb-4bit` to dramatically lower memory usage.".to_owned(),
+                            suggestion: if hw.backend == GpuBackend::Mps {
+                                "Ensure Precompute & Unload Text Encoder and Staged Unload are enabled, or use FLUX.2-klein-9B (8-bit MLX) on lower-RAM Macs.".to_owned()
+                            } else {
+                                "Use 4-bit NF4 quantization or `diffusers/FLUX.2-dev-bnb-4bit` to dramatically lower memory usage.".to_owned()
+                            },
                         });
                     }
                 }
@@ -2192,7 +2207,37 @@ fn auto_adjust_system_and_items(
                     item.tuning.height = nh;
                 }
             }
-            ModelAdapter::Flux2Dev | ModelAdapter::HiDreamI1 => {
+            ModelAdapter::Flux2Dev => {
+                let lower_m = item.model_id.to_ascii_lowercase();
+                let pre_4bit = lower_m.contains("4bit") || lower_m.contains("bnb");
+                let is_nf4 = system.quantization == QuantizationMode::BnbNf4;
+                if hw.backend != GpuBackend::CpuOnly && !pre_4bit && !is_nf4 {
+                    if vram_gb < 118.0 && !system.precompute_and_unload_text_encoder {
+                        system.precompute_and_unload_text_encoder = true;
+                        changes.push(
+                            "Enabled Precompute & Unload Text Encoder for FLUX.2-dev".to_owned(),
+                        );
+                    }
+                    if vram_gb < 72.0
+                        || (hw.backend == GpuBackend::Mps
+                            && system.offload_mode == OffloadMode::None
+                            && vram_gb < 118.0)
+                    {
+                        need_offload_upgrade = true;
+                    }
+                }
+                let nw = ((item.tuning.width.max(16) + 8) / 16) * 16;
+                let nh = ((item.tuning.height.max(16) + 8) / 16) * 16;
+                if nw != item.tuning.width || nh != item.tuning.height {
+                    changes.push(format!(
+                        "{}: resolution {}x{} -> {}x{} (16px grid)",
+                        item.name, item.tuning.width, item.tuning.height, nw, nh
+                    ));
+                    item.tuning.width = nw;
+                    item.tuning.height = nh;
+                }
+            }
+            ModelAdapter::HiDreamI1 => {
                 if hw.backend != GpuBackend::CpuOnly && vram_gb < 48.0 {
                     need_offload_upgrade = true;
                 }
@@ -2965,6 +3010,39 @@ mod tests {
             changes.iter().any(|c| c.contains("bitsandbytes")),
             "expected Quantization auto-fix log, got: {changes:?}"
         );
+
+        // FLUX.2-dev BF16 without offload + without staged text encoder exceeds the 96 GB Metal
+        // wired cap on a 128 GB Mac and triggers Critical preflight + StagedUnload auto-fix.
+        let mut f2_proj = crate::project::Project::new("FLUX2 Dev MPS");
+        f2_proj.system.offload_mode = OffloadMode::None;
+        f2_proj.system.precompute_and_unload_text_encoder = false;
+        let mut f2_item = WorkItem::new_image("img-f2", "FLUX.2-dev");
+        f2_item.adapter = ModelAdapter::Flux2Dev;
+        f2_item.model_id = "black-forest-labs/FLUX.2-dev".to_owned();
+        f2_proj.work_items.push(f2_item.clone());
+        let f2_warnings = evaluate_queue_compatibility(
+            &m5_max_128,
+            &f2_proj.system,
+            &[PlannedStep {
+                item: f2_item,
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+                character_shot_id: None,
+            }],
+        );
+        assert!(
+            f2_warnings.iter().any(|w| {
+                w.severity == WarningSeverity::Critical && w.title.contains("FLUX.2-dev")
+            }),
+            "expected Critical FLUX.2-dev BF16 memory warning on 128 GB Mac without staging, got: {f2_warnings:?}"
+        );
+        let _ = auto_adjust_project_for_preflight(&m5_max_128, &mut f2_proj, &[]);
+        assert!(f2_proj.system.precompute_and_unload_text_encoder);
+        assert_eq!(f2_proj.system.offload_mode, OffloadMode::StagedUnload);
 
         // On a smaller 24 GB Mac, Auto-Fix selects unified-memory StagedUnload (NOT CUDA GroupLeaf).
         let m4_24 = HardwareProfile {

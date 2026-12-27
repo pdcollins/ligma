@@ -1976,7 +1976,8 @@ class WorkerProtocolTests(unittest.TestCase):
                     cancel_flag,
                 )
 
-            self.assertEqual(len(sync_calls), 2)
+            # 2 per-step syncs + 1 sync in post-item cleanup_gpu() before empty_cache().
+            self.assertEqual(len(sync_calls), 3)
             progress_events = [e for e in emitted if e.get("event") == "progress"]
             self.assertEqual(len(progress_events), 2)
             self.assertEqual(progress_events[0]["message"], "Denoising 1/2")
@@ -2014,7 +2015,8 @@ class WorkerProtocolTests(unittest.TestCase):
                     cancel_flag,
                 )
 
-            self.assertEqual(len(sync_calls), 1)
+            # 1 step sync (which triggers cancellation) + 1 sync in cleanup_gpu().
+            self.assertEqual(len(sync_calls), 2)
             self.assertTrue(any(e.get("event") == "cancelled" for e in emitted))
             self.assertFalse(any(e.get("event") == "done" for e in emitted))
         finally:
@@ -2024,6 +2026,169 @@ class WorkerProtocolTests(unittest.TestCase):
                 sys.modules["torch"] = orig_torch
             worker_main.get_adapter = orig_get_adapter
             worker_main.emit_event = orig_emit
+
+    def test_mps_apply_offload_maps_all_offload_modes_and_flux2_dev_stages_text_encoder(self) -> None:
+        try:
+            import torch
+            from PIL import Image
+        except Exception:
+            self.skipTest("requires torch + Pillow")
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import apply_offload, release_pipeline_hooks
+        from worker.adapters import flux2_dev
+
+        # 1. On MPS, every offload mode except "none" must activate staged offloading instead of `pipe.to("mps")`.
+        for mode in ("staged_unload", "sequential_cpu", "model_cpu", "group_leaf"):
+            events: list[str] = []
+
+            class _MpsPipe:
+                model_cpu_offload_seq = "text_encoder->transformer->vae"
+                text_encoder = object()
+                transformer = object()
+                vae = object()
+
+                def enable_model_cpu_offload(self, device=None) -> None:
+                    events.append(f"offload:{device}")
+
+                def to(self, dev) -> None:
+                    events.append(f"to:{dev}")
+
+            apply_offload(_MpsPipe(), torch, {"offload_mode": mode}, "mps")
+            self.assertEqual(events, ["offload:mps"], f"offload_mode={mode} should stage on MPS")
+
+        none_events: list[str] = []
+
+        class _MpsNonePipe:
+            model_cpu_offload_seq = "text_encoder->transformer->vae"
+
+            def enable_model_cpu_offload(self, device=None) -> None:
+                none_events.append(f"offload:{device}")
+
+            def to(self, dev) -> None:
+                none_events.append(f"to:{dev}")
+
+        apply_offload(_MpsNonePipe(), torch, {"offload_mode": "none"}, "mps")
+        self.assertEqual(none_events, ["to:mps"])
+
+        # 2. FLUX.2-dev staged handle encodes prompt, frees Mistral-3 before loading 32B DiT,
+        #    and caches prompt_embeds across identical prompts.
+        import diffusers
+        import transformers
+
+        lifecycle: list[str] = []
+        pipe_calls: list[dict[str, object]] = []
+
+        class _FakeTe:
+            def to(self, dev):
+                lifecycle.append(f"te_to:{dev}")
+                return self
+
+        class _FakeDiffPipe:
+            _execution_device = torch.device("cpu")
+
+            def to(self, dev):
+                lifecycle.append(f"pipe_to:{dev}")
+                return self
+
+            def __call__(self, **kwargs):
+                pipe_calls.append(dict(kwargs))
+
+                class _Out:
+                    images = [Image.new("RGB", (16, 16), color=(10, 20, 30))]
+
+                return _Out()
+
+        class _FakeFlux2Pipeline:
+            @staticmethod
+            def _get_mistral_3_small_prompt_embeds(**kwargs):
+                lifecycle.append(f"encode:{kwargs['prompt']}")
+                return torch.zeros((1, 4, 8), dtype=torch.float32)
+
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                lifecycle.append(
+                    f"load_pipe:te={kwargs.get('text_encoder')}:tok={kwargs.get('tokenizer')}"
+                )
+                return _FakeDiffPipe()
+
+        class _FakeMistral3:
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                lifecycle.append(f"load_te:{kwargs.get('subfolder')}")
+                return _FakeTe()
+
+        class _FakeAutoProc:
+            @classmethod
+            def from_pretrained(cls, model_id, **kwargs):
+                lifecycle.append(f"load_tok:{kwargs.get('subfolder')}")
+                return object()
+
+        orig_flux2 = diffusers.Flux2Pipeline
+        orig_mistral = transformers.Mistral3ForConditionalGeneration
+        orig_proc = transformers.AutoProcessor
+        try:
+            diffusers.Flux2Pipeline = _FakeFlux2Pipeline  # type: ignore[misc]
+            transformers.Mistral3ForConditionalGeneration = _FakeMistral3  # type: ignore[misc]
+            transformers.AutoProcessor = _FakeAutoProc  # type: ignore[misc]
+
+            handle = flux2_dev.load_pipeline(
+                "black-forest-labs/FLUX.2-dev",
+                {
+                    "device": "cpu",
+                    "dtype": "float32",
+                    "offload_mode": "staged_unload",
+                    "precompute_and_unload_text_encoder": True,
+                },
+                {},
+            )
+            self.assertIsInstance(handle, flux2_dev._Flux2DevStagedHandle)
+            self.assertEqual(lifecycle, [])  # Nothing heavy loaded until run_item stages them
+
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "outputs").mkdir()
+                item = {
+                    "id": "f2-1",
+                    "model_id": "black-forest-labs/FLUX.2-dev",
+                    "prompt": "editorial portrait",
+                    "output_path": "outputs/f2_1.png",
+                    "tuning": {"width": 64, "height": 64, "steps": 4, "seed": 1},
+                }
+                out1 = flux2_dev.run_item(
+                    handle, root, item, [], {"device": "cpu"}, lambda: False, lambda *_a: None
+                )
+                self.assertTrue(out1.is_file())
+                # Second run with same prompt reuses cached embeds AND resident diffusion pipe.
+                item2 = dict(item, id="f2-2", output_path="outputs/f2_2.png")
+                out2 = flux2_dev.run_item(
+                    handle, root, item2, [], {"device": "cpu"}, lambda: False, lambda *_a: None
+                )
+                self.assertTrue(out2.is_file())
+
+            self.assertEqual(
+                lifecycle,
+                [
+                    "load_tok:tokenizer",
+                    "load_te:text_encoder",
+                    "te_to:cpu",
+                    "encode:editorial portrait",
+                    "load_pipe:te=None:tok=None",
+                    "pipe_to:cpu",
+                ],
+            )
+            self.assertEqual(len(pipe_calls), 2)
+            self.assertIsNone(pipe_calls[0]["prompt"])
+            self.assertIsNotNone(pipe_calls[0]["prompt_embeds"])
+
+            release_pipeline_hooks(handle)
+            self.assertIsNone(handle.pipe)
+            self.assertEqual(len(handle._embed_cache), 0)
+        finally:
+            diffusers.Flux2Pipeline = orig_flux2  # type: ignore[misc]
+            transformers.Mistral3ForConditionalGeneration = orig_mistral  # type: ignore[misc]
+            transformers.AutoProcessor = orig_proc  # type: ignore[misc]
 
 
 if __name__ == "__main__":

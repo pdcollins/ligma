@@ -82,6 +82,7 @@ class PipelineManager:
             "quantization": system.get("quantization"),
             "vae_tiling": system.get("vae_tiling"),
             "vae_slicing": system.get("vae_slicing"),
+            "precompute_and_unload_text_encoder": system.get("precompute_and_unload_text_encoder"),
             "allow_tf32": system.get("allow_tf32"),
             "cuda_memory_fraction": system.get("cuda_memory_fraction"),
             "group_offload_non_blocking": system.get("group_offload_non_blocking"),

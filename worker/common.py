@@ -345,7 +345,7 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
 def apply_offload(pipe: Any, torch_mod: Any, system: dict[str, Any], device: str) -> None:
     mode = str(system.get("offload_mode", "sequential_cpu")).lower()
     if not is_cuda_device(device):
-        if device.lower() == "mps" and mode == "staged_unload":
+        if device.lower() == "mps" and mode != "none":
             enable_mps_staged_offload(pipe, torch_mod)
             if hasattr(pipe, "enable_attention_slicing"):
                 try:
@@ -479,6 +479,11 @@ def cleanup_gpu() -> None:
             and hasattr(torch, "mps")
             and hasattr(torch.mps, "empty_cache")
         ):
+            if hasattr(torch.mps, "synchronize"):
+                try:
+                    torch.mps.synchronize()
+                except Exception:
+                    pass
             torch.mps.empty_cache()
     except ImportError:
         pass

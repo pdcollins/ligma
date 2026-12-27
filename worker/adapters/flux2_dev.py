@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable
 
@@ -9,6 +10,7 @@ from ..common import (
     CancelledError,
     apply_offload,
     apply_vae_memory_opts,
+    cleanup_gpu,
     configure_torch_runtime,
     inputs_by_role,
     is_cuda_device,
@@ -18,10 +20,129 @@ from ..common import (
     opt_int,
     pick_device,
     pick_dtype,
+    release_pipeline_hooks,
     resolve_bnb_nf4,
     resolve_prompt_text,
     save_generated_images,
 )
+
+_MAX_CACHED_PROMPTS = 16
+
+
+class _Flux2DevStagedHandle:
+    """Staged text-encoder + transformer loader for `FLUX.2-dev` (`precompute_and_unload_text_encoder`).
+
+    `FLUX.2-dev` pairs a 24B Mistral-3 text encoder (~48 GB BF16) with a 32B DiT (~64 GB BF16)
+    — ~112 GB total, which exceeds macOS's ~98 GiB Metal ceiling on 128 GB Macs and creates
+    heavy RAM pressure if loaded simultaneously. Staging encodes the prompt with Mistral-3 first,
+    caches the tiny (~15 MB) CPU `prompt_embeds` tensor, frees Mistral-3 completely, and then
+    loads `Flux2Pipeline(..., text_encoder=None, tokenizer=None)` (~64.3 GB), keeping peak
+    unified RAM and Metal memory around ~70 GB instead of ~116 GB.
+    """
+
+    def __init__(
+        self,
+        model_id: str,
+        device: str,
+        dtype: Any,
+        system: dict[str, Any],
+        tuning: dict[str, Any],
+    ) -> None:
+        self.model_id = model_id
+        self.device = device
+        self.dtype = dtype
+        self.system = dict(system)
+        self.tuning = dict(tuning)
+        self.pipe: Any = None
+        self._embed_cache: OrderedDict[str, Any] = OrderedDict()
+
+    def encode_prompt_staged(
+        self,
+        prompt: str,
+        on_progress: Callable[[int, int, str], None],
+        steps: int,
+    ) -> Any:
+        cached = self._embed_cache.get(prompt)
+        if cached is not None:
+            self._embed_cache.move_to_end(prompt)
+            return cached
+
+        # Free the 64 GB DiT before loading the 48 GB Mistral-3 encoder so peak RAM never
+        # spikes to ~112 GB on unified-memory / 64-128 GB systems.
+        if self.pipe is not None:
+            self.unload_diffusion()
+
+        import torch
+        from diffusers import Flux2Pipeline
+        from transformers import AutoProcessor, Mistral3ForConditionalGeneration
+
+        tokenizer = None
+        text_encoder = None
+        embeds = None
+        try:
+            on_progress(0, steps, "Loading FLUX.2-dev Mistral-3 text encoder...")
+            tokenizer = AutoProcessor.from_pretrained(self.model_id, subfolder="tokenizer")
+            text_encoder = Mistral3ForConditionalGeneration.from_pretrained(
+                self.model_id,
+                subfolder="text_encoder",
+                torch_dtype=self.dtype,
+            )
+            text_encoder.to(self.device)
+            on_progress(0, steps, "Encoding prompt with Mistral-3 (staged)...")
+            with torch.inference_mode():
+                embeds = Flux2Pipeline._get_mistral_3_small_prompt_embeds(
+                    text_encoder=text_encoder,
+                    tokenizer=tokenizer,
+                    prompt=prompt,
+                    dtype=self.dtype,
+                    device=torch.device(self.device),
+                    max_sequence_length=512,
+                )
+                embeds_cpu = embeds.detach().to("cpu")
+        finally:
+            embeds = None
+            text_encoder = None
+            tokenizer = None
+            cleanup_gpu()
+
+        self._embed_cache[prompt] = embeds_cpu
+        while len(self._embed_cache) > _MAX_CACHED_PROMPTS:
+            self._embed_cache.popitem(last=False)
+        return embeds_cpu
+
+    def acquire_diffusion_pipe(
+        self,
+        on_progress: Callable[[int, int, str], None],
+        steps: int,
+    ) -> Any:
+        if self.pipe is not None:
+            return self.pipe
+
+        import torch
+        from diffusers import Flux2Pipeline
+
+        on_progress(0, steps, "Loading FLUX.2-dev 32B transformer & VAE...")
+        pipe = Flux2Pipeline.from_pretrained(
+            self.model_id,
+            text_encoder=None,
+            tokenizer=None,
+            torch_dtype=self.dtype,
+        )
+        maybe_load_lora(pipe, self.tuning, self.system)
+        apply_offload(pipe, torch, self.system, self.device)
+        apply_vae_memory_opts(pipe, self.system)
+        self.pipe = pipe
+        return pipe
+
+    def unload_diffusion(self) -> None:
+        if self.pipe is not None:
+            release_pipeline_hooks(self.pipe)
+            self.pipe = None
+            cleanup_gpu()
+
+    def unload(self) -> None:
+        self.unload_diffusion()
+        self._embed_cache.clear()
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
@@ -35,6 +156,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     lower = model_id.lower()
     pre_4bit = "4bit" in lower or "bnb" in lower
     use_bnb_nf4 = resolve_bnb_nf4(system, device, model_id, pre_4bit=pre_4bit)
+
+    if (
+        not use_bnb_nf4
+        and not pre_4bit
+        and bool(system.get("precompute_and_unload_text_encoder", True))
+    ):
+        return _Flux2DevStagedHandle(model_id, device, dtype, system, tuning)
+
     load_kwargs: dict[str, Any] = {"torch_dtype": dtype}
 
     if use_bnb_nf4 and not pre_4bit:
@@ -72,7 +201,7 @@ def run_item(
     system: dict[str, Any],
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None],
-) -> Path:
+) -> Path | list[Path]:
     import torch
 
     tuning = item.get("tuning", {})
@@ -96,7 +225,6 @@ def run_item(
 
     gen = torch.Generator("cpu").manual_seed(seed)
     call_kwargs: dict[str, Any] = {
-        "prompt": prompt,
         "height": height,
         "width": width,
         "num_inference_steps": steps,
@@ -109,8 +237,22 @@ def run_item(
     if references:
         call_kwargs["image"] = references[0] if len(references) == 1 else references
 
+    if isinstance(pipe, _Flux2DevStagedHandle):
+        if is_cancelled():
+            raise CancelledError("cancelled before FLUX.2-dev text encoding")
+        embeds_cpu = pipe.encode_prompt_staged(prompt, on_progress, steps)
+        if is_cancelled():
+            raise CancelledError("cancelled before FLUX.2-dev transformer load")
+        active_pipe = pipe.acquire_diffusion_pipe(on_progress, steps)
+        exec_device = getattr(active_pipe, "_execution_device", None) or torch.device(pipe.device)
+        call_kwargs["prompt"] = None
+        call_kwargs["prompt_embeds"] = embeds_cpu.to(device=exec_device, dtype=pipe.dtype)
+    else:
+        active_pipe = pipe
+        call_kwargs["prompt"] = prompt
+
     with torch.inference_mode():
-        result = pipe(**call_kwargs)
+        result = active_pipe(**call_kwargs)
 
     out_path = project_root / str(item["output_path"])
     saved = save_generated_images(list(result.images), out_path, tuning)

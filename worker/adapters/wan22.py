@@ -402,7 +402,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         pipe.vae.to(device)
     elif is_cuda_device(device) and offload_mode in ("model_cpu", "staged_unload"):
         pipe.enable_model_cpu_offload()
-    elif device.lower() == "mps" and offload_mode == "staged_unload":
+    elif device.lower() == "mps" and offload_mode != "none":
         enable_mps_staged_offload(pipe, torch)
         if hasattr(pipe, "enable_attention_slicing"):
             try:
