@@ -383,7 +383,7 @@ pub(super) fn simple_character_dataset_view(
     );
 
     form = form
-        .child(hairline(t.separator))
+        .child(hairline(t.separator).key("char-lora-sep"))
         .child(render_lora_handoff_card(
             handle,
             cfg,
@@ -498,41 +498,47 @@ fn render_model_and_ip_adapter(
                 .wrap(),
             );
         if supports_ip_adapter {
-            img2img_box = img2img_box.child(simple_toggle_row(
-                "char-use-ip-adapter",
-                "char-use-ip-adapter-knob",
-                "IP-Adapter FaceID",
-                "Loads Diffusers IP-Adapter (SDXL IP-Adapter-Plus-Face or FLUX.1 IP-Adapter) so reference identity transfers without locking pose/composition to img2img",
-                cfg.use_ip_adapter,
-                tips,
-                t,
-                accent,
-                move |s| {
-                    mutate_char_cfg(s, &id_ipa, |c| c.use_ip_adapter = !c.use_ip_adapter);
-                },
-            ));
-            if cfg.use_ip_adapter {
-                img2img_box = img2img_box.child(simple_slider_row(
-                    "char-ip-adapter-scale",
-                    "IP-Adapter Scale",
-                    "Identity conditioning strength (0.55–0.75 recommended; higher locks face more tightly, lower allows more stylistic freedom)",
-                    cfg.ip_adapter_scale,
-                    0.10,
-                    1.20,
-                    0.05,
-                    false,
-                    false,
-                    false,
-                    "0.65".to_owned(),
+            img2img_box = img2img_box.child(
+                simple_toggle_row(
+                    "char-use-ip-adapter",
+                    "char-use-ip-adapter-knob",
+                    "IP-Adapter FaceID",
+                    "Loads Diffusers IP-Adapter (SDXL IP-Adapter-Plus-Face or FLUX.1 IP-Adapter) so reference identity transfers without locking pose/composition to img2img",
+                    cfg.use_ip_adapter,
                     tips,
                     t,
                     accent,
-                    move |s, v| {
-                        let sc = ((v * 20.0).round() / 20.0).clamp(0.10, 1.20);
-                        mutate_char_cfg(s, &id_ipa_scale, |c| c.ip_adapter_scale = sc);
+                    move |s| {
+                        mutate_char_cfg(s, &id_ipa, |c| c.use_ip_adapter = !c.use_ip_adapter);
                     },
-                    None::<fn(&mut State)>,
-                ));
+                )
+                .key("char-ipa-toggle-row"),
+            );
+            if cfg.use_ip_adapter {
+                img2img_box = img2img_box.child(
+                    simple_slider_row(
+                        "char-ip-adapter-scale",
+                        "IP-Adapter Scale",
+                        "Identity conditioning strength (0.55–0.75 recommended; higher locks face more tightly, lower allows more stylistic freedom)",
+                        cfg.ip_adapter_scale,
+                        0.10,
+                        1.20,
+                        0.05,
+                        false,
+                        false,
+                        false,
+                        "0.65".to_owned(),
+                        tips,
+                        t,
+                        accent,
+                        move |s, v| {
+                            let sc = ((v * 20.0).round() / 20.0).clamp(0.10, 1.20);
+                            mutate_char_cfg(s, &id_ipa_scale, |c| c.ip_adapter_scale = sc);
+                        },
+                        None::<fn(&mut State)>,
+                    )
+                    .key("char-ipa-scale-row"),
+                );
             }
         }
         form = form.child(img2img_box);
@@ -668,6 +674,7 @@ fn render_hero_reference_card(
         })
         .child(
             row()
+                .key("char-hero-header")
                 .w_full()
                 .flex_wrap()
                 .justify_between()
@@ -687,6 +694,7 @@ fn render_hero_reference_card(
     if !has_hero {
         hero_card = hero_card.child(
             text("Drag your single generated character image here from Outputs, Assets, or your OS file browser. Stage 1 will build canonical angles from it; Stage 2 will expand into a curated LoRA dataset.")
+                .key("char-hero-empty")
                 .max_w_full()
                 .font(type_::MONO_CAPTION)
                 .color(sem.warn)
@@ -747,6 +755,7 @@ fn render_hero_reference_card(
         };
         hero_card = hero_card.child(
             row()
+                .key(format!("char-hero-item-{inp_idx}"))
                 .w_full()
                 .px(8.0)
                 .py(4.0)
@@ -956,9 +965,10 @@ fn render_quick_workflow_card(
             .color(t.text_secondary)
             .wrap(),
         );
-    for w in &cov.warnings {
+    for (w_idx, w) in cov.warnings.iter().enumerate() {
         card = card.child(
             text(format!("! {w}"))
+                .key(format!("char-wf-warn-{w_idx}"))
                 .max_w_full()
                 .font(type_::MONO_CAPTION)
                 .color(sem.warn)
@@ -1313,29 +1323,38 @@ fn render_stage1_section(
         "Generate clean neutral studio angles from your Hero image, then promote your best 1–3 views as multi-reference anchors for Stage 2"
     };
 
-    let mut header_left = row().shrink().min_w(0.0).items_center().gap(6.0).child(
-        text(format!(
-            "STAGE 1 · CANONICAL ANCHORS ({}/{} generated)",
-            cov.stage1_generated, cov.stage1_enabled
-        ))
+    let mut header_left = row()
+        .key("char-s1-header-left")
         .shrink()
         .min_w(0.0)
-        .font(type_::SECTION)
-        .color(t.text_secondary)
-        .truncate(),
-    );
+        .items_center()
+        .gap(6.0)
+        .child(
+            text(format!(
+                "STAGE 1 · CANONICAL ANCHORS ({}/{} generated)",
+                cov.stage1_generated, cov.stage1_enabled
+            ))
+            .key("char-s1-header-title")
+            .shrink()
+            .min_w(0.0)
+            .font(type_::SECTION)
+            .color(t.text_secondary)
+            .truncate(),
+        );
     if let Some(st) = grid_status {
         let (lbl, col_fg, col_bg) = match st {
             ShotLiveStatus::Running => ("2x2 Running", accent, accent.alpha(0.18)),
             ShotLiveStatus::Queued => ("2x2 Queued", t.text_secondary, t.control_track),
         };
-        header_left = header_left.child(status_badge(lbl, col_fg, col_bg));
+        header_left =
+            header_left.child(status_badge(lbl, col_fg, col_bg).key("char-s1-grid-status"));
     }
 
     form = form
-        .child(hairline(t.separator))
+        .child(hairline(t.separator).key("char-s1-sep"))
         .child(
             row()
+                .key("char-s1-header")
                 .w_full()
                 .flex_wrap()
                 .justify_between()
@@ -1384,6 +1403,7 @@ fn render_stage1_section(
     if cfg.use_turnaround_grid_stage1 {
         form = form.child(
             text("2x2 Auto-Split renders all 4 canonical views in one 1536×1536 sheet and splits them into the slots below (individual Stage 1 enable checkboxes are bypassed).")
+                .key("char-s1-grid-note")
                 .max_w_full()
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)
@@ -1397,6 +1417,7 @@ fn render_stage1_section(
                 cov.promoted_anchors,
                 hero_ref_count.min(2)
             ))
+            .key("char-s1-anchor-cap-warn")
             .max_w_full()
             .font(type_::MONO_CAPTION)
             .color(sem.warn)
@@ -1404,7 +1425,7 @@ fn render_stage1_section(
         );
     }
 
-    let mut stage1_col = col().w_full().gap(4.0);
+    let mut stage1_col = col().key("char-s1-shots").w_full().gap(4.0);
     for shot in cfg
         .shots
         .iter()
@@ -1474,8 +1495,9 @@ fn render_stage2_section(
         "Queue all enabled Stage 2 shots anchored on Hero + promoted Stage 1 anchors"
     };
 
-    form = form.child(hairline(t.separator)).child(
+    form = form.child(hairline(t.separator).key("char-s2-sep")).child(
         row()
+            .key("char-s2-header")
             .w_full()
             .flex_wrap()
             .justify_between()
@@ -1573,7 +1595,7 @@ fn render_stage2_section(
             ),
     );
 
-    let mut stage2_col = col().w_full().gap(4.0);
+    let mut stage2_col = col().key("char-s2-shots").w_full().gap(4.0);
     for shot in cfg
         .shots
         .iter()
@@ -1724,14 +1746,20 @@ fn render_shot_row(
     let sid_reroll = shot.id.clone();
     let is_custom_shot = shot.id.starts_with("s2-custom-");
 
-    let mut right_controls = row().flex_wrap().max_w_full().items_center().gap(4.0);
+    let mut right_controls = row()
+        .key(format!("char-shot-ctrl-{}", shot.id))
+        .flex_wrap()
+        .max_w_full()
+        .items_center()
+        .gap(4.0);
 
     if let Some(st) = live_status {
         let (lbl, col_fg, col_bg) = match st {
             ShotLiveStatus::Running => ("Running", accent, accent.alpha(0.18)),
             ShotLiveStatus::Queued => ("Queued", t.text_secondary, t.control_track),
         };
-        right_controls = right_controls.child(status_badge(lbl, col_fg, col_bg));
+        right_controls = right_controls
+            .child(status_badge(lbl, col_fg, col_bg).key(format!("char-shot-live-{}", shot.id)));
     }
 
     if let Some(cand) = active_cand {
@@ -1755,18 +1783,22 @@ fn render_shot_row(
                 )
             });
             right_controls = right_controls.child(tip(
-                status_badge(format!("{prefix} {sc:.2}"), sc_col, sc_col.alpha(0.18)),
+                status_badge(format!("{prefix} {sc:.2}"), sc_col, sc_col.alpha(0.18))
+                    .key(format!("char-shot-score-{}", shot.id)),
                 tips,
                 sc_tip,
             ));
         }
         if let Some(yaw) = cand.yaw_short_label() {
-            right_controls =
-                right_controls.child(status_badge(yaw, t.text_secondary, t.control_track));
+            right_controls = right_controls.child(
+                status_badge(yaw, t.text_secondary, t.control_track)
+                    .key(format!("char-shot-yaw-{}", shot.id)),
+            );
         }
         if cand.duplicate_of.is_some() {
             right_controls = right_controls.child(tip(
-                status_badge("Dup", sem.warn, sem.warn.alpha(0.20)),
+                status_badge("Dup", sem.warn, sem.warn.alpha(0.20))
+                    .key(format!("char-shot-dup-{}", shot.id)),
                 tips,
                 "Near-duplicate of another shot detected — consider re-rolling with a new seed",
             ));
@@ -1966,6 +1998,7 @@ fn render_shot_row(
         .border(1.0, t.card_border)
         .child(
             row()
+                .key(format!("char-shot-hdr-{}", shot.id))
                 .w_full()
                 .flex_wrap()
                 .items_center()
@@ -2062,11 +2095,18 @@ fn render_shot_row(
         && !list.is_empty()
     {
         let active_oid = active_cand.map(|c| c.output_id.as_str());
-        let mut pills = row().w_full().flex_wrap().items_center().gap(4.0).child(
-            text("Candidates:")
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary),
-        );
+        let mut pills = row()
+            .key(format!("char-shot-cands-{}", shot.id))
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(4.0)
+            .child(
+                text("Candidates:")
+                    .key(format!("char-shot-cands-lbl-{}", shot.id))
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            );
         for (c_idx, cand) in list.iter().enumerate() {
             let id_pick = item_id.to_owned();
             let sid_pick = shot.id.clone();
@@ -2223,6 +2263,7 @@ fn render_shot_row(
                         },
                     ));
             let mut chip = row()
+                .key(format!("char-cand-chip-{}-{}", shot.id, cand.output_id))
                 .items_center()
                 .gap(1.0)
                 .radius(3.0)
@@ -2267,6 +2308,7 @@ fn render_shot_row(
         let caption = cfg.build_anti_bleed_caption(shot);
         card = card.child(
             col()
+                .key(format!("char-shot-details-{}", shot.id))
                 .w_full()
                 .padding(6.0)
                 .gap(4.0)

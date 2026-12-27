@@ -9736,5 +9736,31 @@ fn character_simple_settings_preserves_curation_inspection_and_typing_across_bac
         assert!(!c.is_scored_for(project::CharacterScoringEngine::VisionLlm));
     }
 
+    // 7. Toggle conditional Stage 1 grid note and shot details across frames (verifies keyed siblings).
+    rt.frame(1.0 / 60.0);
+    let (gx, gy) = rt
+        .find("char-stage1-grid")
+        .expect("char-stage1-grid should render");
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("char-s1-grid-note").is_some());
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("char-s1-grid-note").is_none());
+
+    let (ex, ey) = rt
+        .find("char-expand-s1-front")
+        .expect("char-expand-s1-front should render");
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("char-shot-details-s1-front").is_some());
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("char-shot-details-s1-front").is_none());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
