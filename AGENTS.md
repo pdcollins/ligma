@@ -7,7 +7,7 @@ Local Image Generation and Media Application. Native Rust GPU-rendered UI built 
 Do not load everything at once. Read only the compact reference files you need in [`docs/context/`](docs/context/README.md):
 
 **Playbooks & Touch-Point Checklists (read first for these tasks):**
-- **Adding new model(s) (`X`, `Y`, `Z`):** [`docs/context/adding-models.md`](docs/context/adding-models.md) — exact end-to-end touch points (distilled context docs, `src/models.rs` + `src/project.rs` + `src/workspace.rs` + `src/hardware.rs` + `src/prompt_expand/` + `src/hf/suggested.rs`, Python worker adapter, UI/KB, README/deps/changelog).
+- **Adding new model(s) (`X`, `Y`, `Z`):** [`docs/context/adding-models.md`](docs/context/adding-models.md) — exact end-to-end touch points (distilled context docs, `src/models.rs` + `src/project/work_item.rs` + `src/workspace.rs` + `src/hardware.rs` + `src/prompt_expand/` + `src/hf/`, Python worker/MLX adapter, UI/KB, README/deps/changelog).
 - **Adding features, changing UI, or polishing the repo:** [`docs/context/repo-polish-checklist.md`](docs/context/repo-polish-checklist.md) — touch-point matrix, headless screenshot & `tour.gif` refresh recipe, privacy hygiene, and verification commands.
 
 **Core UI, Rust & Worker:**
