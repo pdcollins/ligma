@@ -10,7 +10,6 @@ Training pipeline (memory-efficient 3-phase lifecycle for 12-24 GB CUDA & Apple 
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import random
@@ -40,7 +39,6 @@ from .dataset import (
     collect_training_samples,
     crop_and_resize_for_bucket,
     effective_sample_prompt,
-    effective_trigger_phrase,
 )
 
 # Exact Linear projection regexes verified against `Flux2Transformer2DModel.named_modules()`

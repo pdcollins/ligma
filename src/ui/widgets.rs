@@ -930,7 +930,7 @@ where
             .gap(8.0)
             .child(
                 text(label)
-                    .w(120.0)
+                    .w(132.0)
                     .font(type_::LABEL)
                     .color(if out_of_range_override {
                         t.text_secondary

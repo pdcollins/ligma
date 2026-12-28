@@ -1,4 +1,4 @@
-"""Z-Image & Qwen-Image DiT flow-matching LoRA training engines (`ZImageTransformer2DModel` & `QwenImageTransformer2DModel`).
+"""Z-Image DiT flow-matching LoRA training engine (`ZImageTransformer2DModel`).
 
 Follows ligma's 3-phase VRAM-friendly lifecycle (VAE latent cache -> Text Encoder cache ->
 PEFT DiT rectified flow-matching training -> atomic Diffusers `.safetensors` export).
@@ -6,9 +6,7 @@ PEFT DiT rectified flow-matching training -> atomic Diffusers `.safetensors` exp
 
 from __future__ import annotations
 
-import inspect
 import random
-import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -16,7 +14,6 @@ from ..common import (
     CancelledError,
     cleanup_gpu,
     configure_torch_runtime,
-    is_cuda_device,
     pick_device,
     pick_dtype,
 )

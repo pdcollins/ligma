@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 import sys
 import tempfile
@@ -10,7 +9,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..core.audio import (
-    atomic_temp_path,
     export_to_video_atomic,
     mux_video_and_audio,
     resolve_audio_prompt_text,
@@ -19,7 +17,7 @@ from ..core.audio import (
 )
 from ..core.media import inputs_by_role, load_image_or_video_frame, trim_audio_leading_frame
 from ..core.prompts import resolve_prompt_text
-from ..core.protocol import CancelledError, opt_float, opt_int
+from ..core.protocol import CancelledError, opt_int
 from ..core.subprocess_utils import filter_kwargs as _filter_kwargs
 from .env import (
     MlxPipelineHandle,

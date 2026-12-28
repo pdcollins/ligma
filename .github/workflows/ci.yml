@@ -62,15 +62,23 @@ jobs:
       - name: Run Rust unit & integration tests
         run: cargo test
 
-      - name: Headless UI tree smoke check (flagship scenes)
+      - name: Headless UI tree smoke check (all scenes, zero warnings)
         run: |
-          cargo run -- --tree target/tree.json --settle
-          cargo run -- --scene tuning --tree target/tree-tuning.json --settle
-          cargo run -- --scene character-studio --tree target/tree-character.json --settle
-          cargo run -- --scene story --tree target/tree-story.json --settle
-          cargo run -- --scene lora-train --tree target/tree-lora.json --settle
-          cargo run -- --scene concat --tree target/tree-concat.json --settle
-          cargo run -- --scene post-process --tree target/tree-post.json --settle
+          cargo build
+          python3 -c '
+          import json, subprocess, pathlib, sys
+          exe = "./target/debug/ligma.exe" if sys.platform == "win32" else "./target/debug/ligma"
+          scenes = [s.strip() for s in subprocess.check_output([exe, "--list-scenes"], text=True).splitlines() if s.strip()]
+          assert scenes, "no scenes returned by --list-scenes"
+          for sc in scenes:
+              out = pathlib.Path(f"target/tree-{sc}.json")
+              subprocess.run([exe, "--scene", sc, "--tree", str(out), "--settle"], check=True)
+              data = json.loads(out.read_text(encoding="utf-8"))
+              warnings = data.get("warnings", [])
+              if warnings:
+                  raise SystemExit(f"Scene `{sc}` emitted {len(warnings)} Rune layout warning(s):\n" + "\n".join(str(w) for w in warnings))
+          print(f"Verified {len(scenes)} scenes with 0 Rune layout warnings.")
+          '
 
       - name: Verify Python worker syntax
         run: ${{ matrix.python }} -m compileall -q worker
@@ -78,9 +86,13 @@ jobs:
       - name: Run Python worker unit tests (stdlib-only startup guard)
         run: ${{ matrix.python }} -m unittest discover -s worker/tests -v
 
-      - name: Install lightweight Python test deps (Linux)
+      - name: Install lightweight Python test deps & ruff (Linux)
         if: matrix.os == 'ubuntu-latest'
-        run: python3 -m pip install --user --break-system-packages pillow numpy opencv-python-headless
+        run: python3 -m pip install --user --break-system-packages ruff pillow numpy opencv-python-headless
+
+      - name: Lint Python worker with ruff (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: ruff check worker
 
       - name: Run Python worker unit tests (image & CV coverage)
         if: matrix.os == 'ubuntu-latest'

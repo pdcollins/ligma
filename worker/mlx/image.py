@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
 import shutil
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable

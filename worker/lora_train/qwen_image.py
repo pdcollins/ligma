@@ -1,4 +1,4 @@
-"""Z-Image & Qwen-Image DiT flow-matching LoRA training engines (`ZImageTransformer2DModel` & `QwenImageTransformer2DModel`).
+"""Qwen-Image DiT flow-matching LoRA training engine (`QwenImageTransformer2DModel`).
 
 Follows ligma's 3-phase VRAM-friendly lifecycle (VAE latent cache -> Text Encoder cache ->
 PEFT DiT rectified flow-matching training -> atomic Diffusers `.safetensors` export).

@@ -564,7 +564,7 @@ fn menu_rail_button(tab: MenuTab, active: bool, tips: bool, t: Theme, accent: Co
                 .size(2.5, 18.0)
                 .radius(1.25)
                 .fill(accent)
-                .absolute(-7.0, 8.0),
+                .absolute(0.0, 8.0),
         );
     }
 

@@ -6,12 +6,8 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Callable
-
-from .protocol import CancelledError, opt_float, opt_int
-from .subprocess_utils import NO_WINDOW_FLAGS
 
 def resolve_ffmpeg_bin() -> str:
     import shutil

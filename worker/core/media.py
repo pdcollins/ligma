@@ -5,9 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable
-
-from .protocol import opt_float, opt_int
+from typing import Any
 
 
 

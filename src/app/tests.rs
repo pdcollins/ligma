@@ -10454,3 +10454,277 @@ fn apple_silicon_resource_monitor_renders_gmem_and_gpu_without_shift() {
     assert!((gpu_before.0 - gpu_after.0).abs() < 0.5);
     assert!((gmem_before.0 - gmem_after.0).abs() < 0.5);
 }
+
+#[test]
+fn escape_dismisses_overlays_in_strict_z_order() {
+    use crate::app::state::{
+        ActiveRenameTarget, ContextMenuState, ContextMenuTarget, DeleteAssetConfirmState,
+        DeleteFolderConfirmState, DeleteHfVariantConfirmState, DeleteMultiConfirmState,
+        DeleteOutputConfirmState, DeleteProjectConfirmState, DeleteUnlinkedOutputsConfirmState,
+        DeleteWorkItemConfirmState, GenerateVariationsModalState, ModelChangeConfirmState,
+        PreflightPromptState, PreflightRunTarget, RestoreOutputModalState,
+    };
+    use rune::{Key, KeyEvent, Mods};
+
+    let env = Env {
+        system_dark: true,
+        scale: 1.0,
+    };
+    let mut proj = Project::new("Escape Order");
+    proj.work_items
+        .push(WorkItem::new_image("img-1", "Hero Shot"));
+    let init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/esc-order"),
+            project: proj,
+        }),
+        notice_modal: Some(("Notice".to_owned(), "Body".to_owned())),
+        delete_project_confirm: Some(DeleteProjectConfirmState {
+            name: "P".to_owned(),
+            path: PathBuf::from("/workspace/p"),
+        }),
+        delete_work_item_confirm: Some(DeleteWorkItemConfirmState {
+            work_item_id: "img-1".to_owned(),
+            work_item_name: "Hero Shot".to_owned(),
+            dependent_ids: Vec::new(),
+            dependent_names: Vec::new(),
+        }),
+        delete_output_confirm: Some(DeleteOutputConfirmState {
+            rel_path: "outputs/a.png".to_owned(),
+            output_record_id: Some("out-1".to_owned()),
+            dont_ask_again: false,
+        }),
+        delete_asset_confirm: Some(DeleteAssetConfirmState {
+            rel_path: "assets/a.png".to_owned(),
+            dont_ask_again: false,
+        }),
+        delete_folder_confirm: Some(DeleteFolderConfirmState {
+            section: crate::project::TreeSectionKind::Assets,
+            folder_id: "f-1".to_owned(),
+            folder_name: "F".to_owned(),
+            descendant_item_count: 1,
+            descendant_folder_count: 0,
+        }),
+        delete_multi_confirm: Some(DeleteMultiConfirmState {
+            section: crate::project::TreeSectionKind::Assets,
+            keys: vec!["assets/a.png".to_owned()],
+            display_names: vec!["a.png".to_owned()],
+        }),
+        delete_unlinked_outputs_confirm: Some(DeleteUnlinkedOutputsConfirmState {
+            scope_label: "Outputs".to_owned(),
+            targets: vec![("outputs/a.png".to_owned(), None)],
+            display_names: vec!["a.png".to_owned()],
+            total_bytes: 10,
+            linked_kept_count: 0,
+        }),
+        model_change_confirm: Some(ModelChangeConfirmState {
+            work_item_id: "img-1".to_owned(),
+            work_item_name: "Hero Shot".to_owned(),
+            is_audio: false,
+            from_model_id: "old".to_owned(),
+            to_model_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
+            detected_adapter: None,
+            dont_ask_again: false,
+        }),
+        restore_output_modal: Some(RestoreOutputModalState {
+            record_id: "r1".to_owned(),
+            output_name: "a.png".to_owned(),
+            make_default: false,
+        }),
+        variations_modal: Some(GenerateVariationsModalState {
+            work_item_id: "img-1".to_owned(),
+            work_item_name: "Hero Shot".to_owned(),
+            num_images_per_prompt: 1,
+            audio_enabled: false,
+            output_uses_uuid: true,
+            error: None,
+        }),
+        new_project_modal_open: true,
+        clear_outputs_modal_open: true,
+        hf_confirm_delete: Some(CachedModel {
+            repo_id: "org/repo".to_owned(),
+            category: ModelCategory::ImageGeneration,
+            size_bytes: 1,
+            snapshot_count: 1,
+            path: PathBuf::from("/cache/repo"),
+            gguf_files: Vec::new(),
+            gguf_variants: Vec::new(),
+            mmproj_files: Vec::new(),
+            cached_weight_files: Vec::new(),
+            supported: true,
+            detected_adapter: None,
+            supported_categories: Vec::new(),
+            incomplete: false,
+            incomplete_bytes: 0,
+            incomplete_blob_count: 0,
+            pending_download_selection: None,
+            lora: None,
+        }),
+        hf_confirm_delete_variant: Some(DeleteHfVariantConfirmState {
+            model: CachedModel {
+                repo_id: "org/repo".to_owned(),
+                category: ModelCategory::LocalInference,
+                size_bytes: 1,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/repo"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: None,
+                supported_categories: Vec::new(),
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            variant_label: "Q4_K_M".to_owned(),
+            files: vec!["model-Q4_K_M.gguf".to_owned()],
+            size_bytes: 1,
+        }),
+        preflight_modal: Some(PreflightPromptState {
+            target: PreflightRunTarget::WorkItemIds(vec!["img-1".to_owned()]),
+            warnings: Vec::new(),
+            missing_deps: false,
+            auto_adjust_preview: Vec::new(),
+            has_unadjustable_critical: false,
+        }),
+        tour_open: true,
+        context_menu: Some(ContextMenuState {
+            target: ContextMenuTarget::WorkItem {
+                work_item_id: "img-1".to_owned(),
+            },
+            x: 10.0,
+            y: 10.0,
+        }),
+        open_dropdown: Some("dd-test".to_owned()),
+        active_rename: Some(ActiveRenameTarget::WorkItem("img-1".to_owned())),
+        active_menu: Some(MenuTab::Settings),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+    rt.state.selected_assets.insert("assets/a.png".to_owned());
+    rt.frame(0.0);
+
+    let esc = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    };
+    let send_esc = |rt: &mut Runtime<State>| {
+        let mut tx = rune::Tx::default();
+        assert!(crate::on_key(&mut rt.state, &esc, &mut tx));
+        rt.frame(0.0);
+    };
+    type OverlayCheck = (&'static str, fn(&State) -> bool);
+    let assert_order: Vec<OverlayCheck> = vec![
+        ("notice_modal", |s| s.notice_modal.is_some()),
+        ("delete_project_confirm", |s| {
+            s.delete_project_confirm.is_some()
+        }),
+        ("delete_work_item_confirm", |s| {
+            s.delete_work_item_confirm.is_some()
+        }),
+        ("delete_output_confirm", |s| {
+            s.delete_output_confirm.is_some()
+        }),
+        ("delete_asset_confirm", |s| s.delete_asset_confirm.is_some()),
+        ("delete_folder_confirm", |s| {
+            s.delete_folder_confirm.is_some()
+        }),
+        ("delete_multi_confirm", |s| s.delete_multi_confirm.is_some()),
+        ("delete_unlinked_outputs_confirm", |s| {
+            s.delete_unlinked_outputs_confirm.is_some()
+        }),
+        ("model_change_confirm", |s| s.model_change_confirm.is_some()),
+        ("restore_output_modal", |s| s.restore_output_modal.is_some()),
+        ("variations_modal", |s| s.variations_modal.is_some()),
+        ("new_project_modal_open", |s| s.new_project_modal_open),
+        ("clear_outputs_modal_open", |s| s.clear_outputs_modal_open),
+        ("hf_confirm_delete", |s| s.hf_confirm_delete.is_some()),
+        ("hf_confirm_delete_variant", |s| {
+            s.hf_confirm_delete_variant.is_some()
+        }),
+        ("preflight_modal", |s| s.preflight_modal.is_some()),
+        ("tour_open", |s| s.tour_open),
+        ("context_menu", |s| s.context_menu.is_some()),
+        ("open_dropdown", |s| s.open_dropdown.is_some()),
+        ("active_rename", |s| s.active_rename.is_some()),
+        ("active_menu", |s| s.active_menu.is_some()),
+        ("selected_assets", |s| !s.selected_assets.is_empty()),
+    ];
+
+    for (idx, (label, is_open)) in assert_order.iter().enumerate() {
+        assert!(is_open(&rt.state), "{label} should be open before Escape");
+        send_esc(&mut rt);
+        assert!(!is_open(&rt.state), "{label} should close on Escape");
+        if let Some((next_label, next_open)) = assert_order.get(idx + 1) {
+            assert!(
+                next_open(&rt.state),
+                "{next_label} should stay open after closing {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sync_live_editor_state_preserves_dirty_edits_and_reverts_readonly_fields() {
+    let mut proj = Project::new("Sync Test");
+    let mut wi = WorkItem::new_image("img-1", "Hero");
+    wi.prompt = "initial prompt".to_owned();
+    wi.expanded_prompt = Some("expanded read-only".to_owned());
+    proj.work_items.push(wi);
+
+    let mut s = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/workspace/sync-test"),
+            project: proj,
+        }),
+        ..State::default()
+    };
+
+    s.select_tree_node(TreeSelection::WorkItemExpandedPrompt("img-1".to_owned()));
+    assert!(!s.sync_live_editor_state());
+
+    s.editor_text = TextEdit::new("tampered text");
+    assert!(s.sync_live_editor_state());
+    assert_eq!(s.editor_text.text, "expanded read-only");
+    assert!(!s.sync_live_editor_state());
+
+    s.select_tree_node(TreeSelection::WorkItemPrompt("img-1".to_owned()));
+    assert!(!s.sync_live_editor_state());
+    s.editor_text = TextEdit::new("updated user prompt");
+    assert!(s.sync_live_editor_state());
+    assert_eq!(
+        s.active_project.as_ref().unwrap().project.work_items[0].prompt,
+        "updated user prompt"
+    );
+    assert!(s.project_dirty);
+    assert!(!s.sync_live_editor_state());
+}
+
+#[test]
+fn all_scenes_render_with_zero_rune_layout_warnings() {
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+    let mut failures = Vec::new();
+    for (name, setup_fn) in crate::scenes::SCENES {
+        let mut s = State::default();
+        setup_fn(&mut s);
+        let mut rt = Runtime::new(s, view, (1120.0, 720.0), env);
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let warnings = rt.key_warnings().unwrap_or(&[]);
+        if !warnings.is_empty() {
+            failures.push(format!("{name}: {warnings:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Scenes emitted Rune key warnings:\n{}",
+        failures.join("\n")
+    );
+}

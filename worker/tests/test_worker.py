@@ -1399,35 +1399,56 @@ class WorkerProtocolTests(unittest.TestCase):
             self.assertFalse(should_use_mlx("black-forest-labs/FLUX.1-schnell", {"device": "mps"}))
 
         # 3. `configure_mlx_memory` clamps wired limit safely to Metal max_recommended_working_set_size
+        # Avoid calling `import mlx.core` directly here: in headless/sandboxed macOS sessions where
+        # Metal init fails, a second import of native `mlx.core` aborts inside nanobind.
         recorded: dict[str, int] = {}
-        fake_mx = types.ModuleType("mlx.core")
-        fake_metal = types.SimpleNamespace(
-            device_info=lambda: {"max_recommended_working_set_size": 16 * 1024**3}
-        )
-        fake_mx.metal = fake_metal
-        fake_mx.set_cache_limit = lambda b: recorded.__setitem__("cache", b)
-        fake_mx.set_wired_limit = lambda b: recorded.__setitem__("wired", b)
-        fake_mx.clear_cache = lambda: recorded.__setitem__("cleared", 1)
-        prev_mlx = sys.modules.get("mlx")
-        prev_mx = sys.modules.get("mlx.core")
-        fake_pkg = types.ModuleType("mlx")
-        fake_pkg.core = fake_mx
-        sys.modules["mlx"] = fake_pkg
-        sys.modules["mlx.core"] = fake_mx
-        try:
-            applied = configure_mlx_memory({"mlx_cache_limit_gb": 4.0, "mlx_wired_limit_gb": 64.0})
-            self.assertEqual(applied["cache_limit_bytes"], 4 * 1024**3)
-            self.assertEqual(applied["wired_limit_bytes"], 16 * 1024**3)
-            self.assertEqual(recorded["wired"], 16 * 1024**3)
-        finally:
-            if prev_mlx is None:
-                sys.modules.pop("mlx", None)
-            else:
-                sys.modules["mlx"] = prev_mlx
-            if prev_mx is None:
-                sys.modules.pop("mlx.core", None)
-            else:
-                sys.modules["mlx.core"] = prev_mx
+        real_mx = sys.modules.get("mlx.core")
+        if real_mx is not None:
+            fake_metal = types.SimpleNamespace(
+                device_info=lambda: {"max_recommended_working_set_size": 16 * 1024**3}
+            )
+            with (
+                mock.patch.object(real_mx, "metal", fake_metal),
+                mock.patch.object(real_mx, "set_cache_limit", lambda b: recorded.__setitem__("cache", b)),
+                mock.patch.object(real_mx, "set_wired_limit", lambda b: recorded.__setitem__("wired", b)),
+                mock.patch.object(real_mx, "clear_cache", lambda: recorded.__setitem__("cleared", 1)),
+            ):
+                applied = configure_mlx_memory({"mlx_cache_limit_gb": 4.0, "mlx_wired_limit_gb": 64.0})
+                self.assertEqual(applied["cache_limit_bytes"], 4 * 1024**3)
+                self.assertEqual(applied["wired_limit_bytes"], 16 * 1024**3)
+                self.assertEqual(recorded["wired"], 16 * 1024**3)
+        else:
+            fake_mx = types.ModuleType("mlx.core")
+            fake_metal = types.SimpleNamespace(
+                device_info=lambda: {"max_recommended_working_set_size": 16 * 1024**3}
+            )
+            fake_mx.metal = fake_metal
+            fake_mx.set_cache_limit = lambda b: recorded.__setitem__("cache", b)
+            fake_mx.set_wired_limit = lambda b: recorded.__setitem__("wired", b)
+            fake_mx.clear_cache = lambda: recorded.__setitem__("cleared", 1)
+            fake_pkg = types.ModuleType("mlx")
+            fake_pkg.core = fake_mx
+            import contextlib
+
+            @contextlib.contextmanager
+            def _patch_only(overrides: dict[str, object]):
+                missing = object()
+                saved = {k: sys.modules.get(k, missing) for k in overrides}
+                sys.modules.update(overrides)
+                try:
+                    yield
+                finally:
+                    for k, prev in saved.items():
+                        if prev is missing:
+                            sys.modules.pop(k, None)
+                        else:
+                            sys.modules[k] = prev  # type: ignore[assignment]
+
+            with _patch_only({"mlx": fake_pkg, "mlx.core": fake_mx}):
+                applied = configure_mlx_memory({"mlx_cache_limit_gb": 4.0, "mlx_wired_limit_gb": 64.0})
+                self.assertEqual(applied["cache_limit_bytes"], 4 * 1024**3)
+                self.assertEqual(applied["wired_limit_bytes"], 16 * 1024**3)
+                self.assertEqual(recorded["wired"], 16 * 1024**3)
 
         # 4. `enable_mps_staged_offload` swaps components one-at-a-time and empties MPS cache
         events: list[str] = []
@@ -2857,20 +2878,36 @@ class WorkerProtocolTests(unittest.TestCase):
             fake_seed_mod.SeedVR2 = _FakeSeedVR2
             fake_cfg_mod = types.ModuleType("mflux.models.common.config")
             fake_cfg_mod.ModelConfig = _FakeModelConfig
-            fake_mlx_core = types.ModuleType("mlx.core")
-            fake_mlx_core.clear_cache = lambda: None
-            fake_mlx_pkg = types.ModuleType("mlx")
-            fake_mlx_pkg.core = fake_mlx_core
             fake_modules = {
                 "mflux": types.ModuleType("mflux"),
                 "mflux.models": types.ModuleType("mflux.models"),
                 "mflux.models.seedvr2": fake_seed_mod,
                 "mflux.models.common": types.ModuleType("mflux.models.common"),
                 "mflux.models.common.config": fake_cfg_mod,
-                "mlx": fake_mlx_pkg,
-                "mlx.core": fake_mlx_core,
             }
-            with mock.patch.dict(sys.modules, fake_modules):
+            # Patch `configure_mlx_memory`/`cleanup_mlx` directly instead of replacing
+            # `sys.modules["mlx.core"]` (re-importing native MLX via nanobind aborts).
+            import contextlib
+
+            @contextlib.contextmanager
+            def _patch_only(overrides: dict[str, object]):
+                missing = object()
+                saved = {k: sys.modules.get(k, missing) for k in overrides}
+                sys.modules.update(overrides)
+                try:
+                    yield
+                finally:
+                    for k, prev in saved.items():
+                        if prev is missing:
+                            sys.modules.pop(k, None)
+                        else:
+                            sys.modules[k] = prev  # type: ignore[assignment]
+
+            with (
+                _patch_only(fake_modules),
+                mock.patch("worker.mlx.seedvr2.configure_mlx_memory", lambda _s: None),
+                mock.patch("worker.mlx.seedvr2.cleanup_mlx", lambda: None),
+            ):
                 upscaler = mlx_runtime.MlxSeedVr2Upscaler(
                     {"device": "mps", "quantization": "none"},
                     custom_repo="mflux-community/seedvr2-3b-q8",
@@ -2930,7 +2967,7 @@ class WorkerProtocolTests(unittest.TestCase):
                 "diffusers.pipelines.ltx2": types.ModuleType("diffusers.pipelines.ltx2"),
                 "diffusers.pipelines.ltx2.export_utils": fake_export_mod,
             }
-            with mock.patch.dict(sys.modules, ltx_modules):
+            with _patch_only(ltx_modules):
                 ltx_out = ltx_video.run_item(
                     _FakeLtxPipe(),
                     root,

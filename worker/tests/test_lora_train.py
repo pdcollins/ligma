@@ -279,6 +279,121 @@ class LoraTrainDatasetTests(unittest.TestCase):
             self.assertEqual(fresh.peft_config["ligma_lora_0"].r, 4)
             self.assertEqual(fresh.peft_config["ligma_lora_0"].lora_alpha, 8)
 
+    def test_extra_lora_trainers_1step_smoke_and_atomic_save(self) -> None:
+        """Runs 1-step PEFT LoRA smoke tests + atomic prefixed `.safetensors` saves for flux1, z_image, qwen_image, and sdxl."""
+        try:
+            import torch
+            import torch.nn as nn
+            import torch.nn.functional as F
+            from peft import LoraConfig
+            from safetensors import safe_open
+        except ImportError:
+            self.skipTest("torch/peft/safetensors not installed")
+
+        from worker.lora_train import qwen_image as qwen_tr
+        from worker.lora_train import sdxl as sdxl_tr
+        from worker.lora_train import z_image as z_tr
+        from worker.lora_train.common import (
+            build_prefixed_lora_metadata,
+            collect_fp32_trainable_params,
+            make_grad_scaler,
+            save_prefixed_lora_atomic,
+        )
+        from worker.lora_train import flux1 as flux1_tr
+
+        class _TinyBackbone(nn.Module):
+            def __init__(self, target_names: list[str]) -> None:
+                super().__init__()
+                self.layers = nn.ModuleDict({n.replace(".", "_"): nn.Linear(8, 8) for n in target_names})
+
+            def add_adapter(self, peft_cfg: LoraConfig) -> None:
+                from peft import inject_adapter_in_model
+
+                inject_adapter_in_model(peft_cfg, self)
+                if not hasattr(self, "peft_config"):
+                    self.peft_config = {}
+                self.peft_config["default"] = peft_cfg
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                out = x
+                for layer in self.layers.values():
+                    out = layer(out)
+                return out
+
+        def _make_dit_meta(prefix: str, arch: str):
+            return lambda **kw: build_prefixed_lora_metadata(prefix=prefix, arch_tag=arch, **kw)
+
+        cases = [
+            ("flux1", "transformer", "black-forest-labs/FLUX.1-dev", "flux1-dev", ["to_q", "to_k"], flux1_tr.build_flux1_lora_metadata),
+            ("z_image", "transformer", "Tongyi-MAI/Z-Image", "z-image", ["to_q", "to_k"], _make_dit_meta("transformer", "z-image")),
+            ("qwen_image", "transformer", "Qwen/Qwen-Image", "qwen-image", ["to_q", "to_k"], _make_dit_meta("transformer", "qwen-image")),
+            ("sdxl", "unet", "stabilityai/stable-diffusion-xl-base-1.0", "sdxl", ["to_q", "to_k"], sdxl_tr.build_sdxl_lora_metadata),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            for name, prefix, model_id, _arch, targets, meta_fn in cases:
+                torch.manual_seed(0)
+                backbone = _TinyBackbone(targets)
+                backbone.requires_grad_(False)
+                # Build Linear layers whose module names end in `to_q`/`to_k`
+                backbone.to_q = nn.Linear(8, 8)
+                backbone.to_k = nn.Linear(8, 8)
+                backbone.to_q.requires_grad_(False)
+                backbone.to_k.requires_grad_(False)
+                peft_cfg = LoraConfig(r=4, lora_alpha=4, init_lora_weights="gaussian", target_modules=targets)
+                backbone.add_adapter(peft_cfg)
+
+                params = collect_fp32_trainable_params(torch, backbone, name)
+                scaler = make_grad_scaler(torch, "cpu", torch.float32)
+                opt = torch.optim.AdamW(params, lr=1e-2)
+
+                x = torch.randn(1, 8)
+                target = torch.randn(1, 8)
+                opt.zero_grad()
+                pred = backbone.to_k(backbone.to_q(x))
+                loss = F.mse_loss(pred.float(), target)
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(params, 1.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(params, 1.0)
+                    opt.step()
+
+                lora_cfg = {"preset": "character", "trigger_word": "ohwx", "class_token": "person", "rank": 4, "alpha": 4}
+                meta = meta_fn(
+                    model_id=model_id,
+                    lora_cfg=lora_cfg,
+                    steps_completed=1,
+                    final_loss=float(loss.item()),
+                    target_modules=targets,
+                )
+                out_file = Path(td) / f"{name}.safetensors"
+                save_prefixed_lora_atomic(backbone, prefix, out_file, meta)
+                self.assertTrue(out_file.is_file(), f"{name} did not write safetensors")
+                with safe_open(str(out_file), framework="pt") as f:
+                    hdr = f.metadata()
+                    keys = list(f.keys())
+                self.assertTrue(any(k.startswith(f"{prefix}.") for k in keys), f"{name} missing `{prefix}.` prefix")
+                self.assertEqual(hdr["base_model"], model_id)
+                self.assertEqual(hdr["trigger_word"], "ohwx person")
+                self.assertIn(f"{prefix}.target_modules", json.loads(hdr["lora_adapter_metadata"]))
+
+        # Verify `build_prefixed_lora_metadata` directly for consistency across engines
+        m = build_prefixed_lora_metadata(
+            prefix="unet",
+            arch_tag="sdxl",
+            model_id="stabilityai/stable-diffusion-xl-base-1.0",
+            lora_cfg={"rank": 8, "alpha": 16, "trigger_word": "tok"},
+            steps_completed=10,
+            final_loss=0.12345,
+            target_modules=["to_q"],
+        )
+        self.assertEqual(m["modelspec.architecture"], "sdxl")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,6 @@ from typing import Any, Callable
 from ..common import (
     CancelledError,
     apply_vae_memory_opts,
-    attach_stage_status_hooks,
     configure_torch_runtime,
     emit_active_status,
     enable_mps_staged_offload,
