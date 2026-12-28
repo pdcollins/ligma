@@ -10380,3 +10380,74 @@ fn custom_stage2_shot_count_ui_and_lora_step_scaling() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn apple_silicon_resource_monitor_renders_gmem_and_gpu_without_shift() {
+    use crate::hardware::{GpuBackend, HardwareProfile, HardwareTier, SystemUsageSnapshot};
+
+    let env = Env {
+        system_dark: true,
+        scale: 2.0,
+    };
+
+    let init_state = State {
+        active_project: Some(ProjectHandle {
+            root: PathBuf::from("/tmp/ligma-test-apple-silicon-monitor"),
+            project: Project::new("Apple Silicon Monitor"),
+        }),
+        hardware: Some(HardwareProfile {
+            backend: GpuBackend::Mps,
+            gpu_name: Some("Apple M5 Max".to_owned()),
+            vram_mb: 98_304,
+            system_ram_mb: 131_072,
+            compute_cap: None,
+            supports_bf16: true,
+            supports_fp8: false,
+            unified_memory: true,
+            tier: HardwareTier::Workstation,
+        }),
+        system_usage: SystemUsageSnapshot {
+            sampled: true,
+            cpu_pct: 4.0,
+            ram_used_mb: 8_192,
+            ram_total_mb: 131_072,
+            gpu_util_pct: Some(5.0),
+            vram_used_mb: Some(2_048),
+            vram_total_mb: Some(98_304),
+        },
+        ..State::default()
+    };
+
+    let mut rt = Runtime::new(init_state, view, (1120.0, 720.0), env);
+    rt.frame(0.0);
+
+    let cpu_before = rt.find("res-cpu").expect("res-cpu pill");
+    let ram_before = rt.find("res-ram").expect("res-ram pill");
+    let gpu_before = rt.find("res-gpu").expect("res-gpu pill");
+    let gmem_before = rt.find("res-vram").expect("res-vram (GMEM) pill");
+    let a11y_json = rt.accessibility_json().to_string();
+    assert!(
+        a11y_json.contains("GMEM"),
+        "Apple Silicon unified memory monitor should label GPU memory pill as GMEM"
+    );
+
+    rt.state.system_usage = SystemUsageSnapshot {
+        sampled: true,
+        cpu_pct: 100.0,
+        ram_used_mb: 127_488,
+        ram_total_mb: 131_072,
+        gpu_util_pct: Some(98.0),
+        vram_used_mb: Some(98_099),
+        vram_total_mb: Some(98_304),
+    };
+    rt.frame(0.016);
+
+    let cpu_after = rt.find("res-cpu").unwrap();
+    let ram_after = rt.find("res-ram").unwrap();
+    let gpu_after = rt.find("res-gpu").unwrap();
+    let gmem_after = rt.find("res-vram").unwrap();
+    assert!((cpu_before.0 - cpu_after.0).abs() < 0.5);
+    assert!((ram_before.0 - ram_after.0).abs() < 0.5);
+    assert!((gpu_before.0 - gpu_after.0).abs() < 0.5);
+    assert!((gmem_before.0 - gmem_after.0).abs() < 0.5);
+}

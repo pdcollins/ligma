@@ -487,6 +487,37 @@ pub fn parse_nvidia_smi_csv(stdout: &str, system_ram_mb: u64) -> Option<Hardware
     })
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn apple_silicon_gpu_budget_mb(system_ram_mb: u64, wired_limit_mb: Option<u64>) -> u64 {
+    if let Some(limit) = wired_limit_mb
+        && limit > 0
+    {
+        return if system_ram_mb > 0 {
+            limit.min(system_ram_mb)
+        } else {
+            limit
+        };
+    }
+    // macOS Metal defaults to allowing ~75% of unified memory to be wired for GPU workloads.
+    (system_ram_mb * 3) / 4
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_wired_limit_mb() -> Option<u64> {
+    let out = Command::new("sysctl")
+        .args(["-n", "iogpu.wired_limit_mb"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mb = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    (mb > 0).then_some(mb)
+}
+
 #[cfg(target_os = "macos")]
 fn detect_apple_silicon(system_ram_mb: u64) -> Option<HardwareProfile> {
     let out = Command::new("sysctl")
@@ -500,8 +531,7 @@ fn detect_apple_silicon(system_ram_mb: u64) -> Option<HardwareProfile> {
     if !brand.contains("Apple") {
         return None;
     }
-    // macOS Metal typically allows ~75% of unified memory to be wired for GPU workloads.
-    let usable_vram_mb = (system_ram_mb * 3) / 4;
+    let usable_vram_mb = apple_silicon_gpu_budget_mb(system_ram_mb, detect_macos_wired_limit_mb());
     let is_m1 = brand.contains("M1");
     Some(HardwareProfile {
         backend: GpuBackend::Mps,
@@ -2680,6 +2710,189 @@ pub fn parse_nvidia_usage_csv(stdout: &str) -> Option<(f32, u64, u64)> {
     Some((util, used, total))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct MacOsGpuSample {
+    pub util_pct: Option<f32>,
+    pub mem_used_mb: Option<u64>,
+    pub mem_total_mb: Option<u64>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn extract_ioreg_dict_u64(dict: &str, key: &str) -> Option<u64> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut rest = dict;
+    while let Some(pos) = rest.find(key) {
+        let before = &rest[..pos];
+        let after_key = &rest[pos + key.len()..];
+        let quoted_start = before.ends_with('"')
+            && before[..before.len() - 1]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c == '{' || c == ',' || c.is_ascii_whitespace());
+        if quoted_start
+            && let Some(after_quote) = after_key.strip_prefix('"')
+            && let Some(after_eq) = after_quote.trim_start().strip_prefix('=')
+        {
+            let val_str = after_eq.trim_start();
+            let digits_len = val_str.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0
+                && let Ok(v) = val_str[..digits_len].parse::<u64>()
+            {
+                return Some(v);
+            }
+        }
+        rest = after_key;
+    }
+    None
+}
+
+/// Parses `ioreg -r -c IOAccelerator -l -d 1 -w 0` output for Apple Silicon / macOS GPU
+/// utilization (`Device Utilization %` / `Renderer Utilization %`) and GPU memory usage
+/// (`In use system memory` / `Alloc system memory` / `vramUsedBytes`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_macos_ioaccelerator_stats(stdout: &str) -> Option<MacOsGpuSample> {
+    const PERF_KEY: &str = "\"PerformanceStatistics\"";
+    let mut best_util: Option<f32> = None;
+    let mut best_mem_used_mb: Option<u64> = None;
+    let mut best_mem_total_mb: Option<u64> = None;
+
+    let mut rest = stdout;
+    while let Some(pos) = rest.find(PERF_KEY) {
+        let after = &rest[pos + PERF_KEY.len()..];
+        let Some(open) = after.find('{') else {
+            break;
+        };
+        let body = &after[open..];
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (idx, b) in body.bytes().enumerate() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close_idx else {
+            break;
+        };
+        let dict = &body[..=close];
+        rest = &body[close + 1..];
+
+        let util_pct = extract_ioreg_dict_u64(dict, "Device Utilization %")
+            .or_else(|| extract_ioreg_dict_u64(dict, "Renderer Utilization %"))
+            .map(|v| (v as f32).clamp(0.0, 100.0));
+
+        let (mem_used_mb, mem_total_mb) =
+            if let Some(vram_used) = extract_ioreg_dict_u64(dict, "vramUsedBytes") {
+                let total_mb = extract_ioreg_dict_u64(dict, "vramFreeBytes")
+                    .map(|free| vram_used.saturating_add(free) / (1024 * 1024));
+                (Some(vram_used / (1024 * 1024)), total_mb)
+            } else if let Some(in_use) = extract_ioreg_dict_u64(dict, "In use system memory")
+                .or_else(|| extract_ioreg_dict_u64(dict, "Alloc system memory"))
+            {
+                (Some(in_use / (1024 * 1024)), None)
+            } else {
+                (None, None)
+            };
+
+        if let Some(util) = util_pct {
+            best_util = Some(best_util.map_or(util, |prev| prev.max(util)));
+        }
+        if let Some(used_mb) = mem_used_mb
+            && best_mem_used_mb.is_none_or(|prev| used_mb >= prev)
+        {
+            best_mem_used_mb = Some(used_mb);
+            best_mem_total_mb = mem_total_mb;
+        }
+    }
+
+    if best_util.is_none() && best_mem_used_mb.is_none() {
+        return None;
+    }
+    Some(MacOsGpuSample {
+        util_pct: best_util,
+        mem_used_mb: best_mem_used_mb,
+        mem_total_mb: best_mem_total_mb,
+    })
+}
+
+/// Parses `vm_stat` output on macOS and returns active + wired + compressed memory in MiB.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_macos_vm_stat_used_mb(stdout: &str) -> Option<u64> {
+    let mut page_size = 16384u64;
+    let mut active = 0u64;
+    let mut wired = 0u64;
+    let mut compressed = 0u64;
+    let mut saw_any = false;
+    for line in stdout.lines() {
+        if let Some(pos) = line.find("page size of ") {
+            let rest = &line[pos + 13..];
+            if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                page_size = n;
+            }
+        } else if line.starts_with("Pages active:") {
+            active = line
+                .split(':')
+                .nth(1)
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0);
+            saw_any = true;
+        } else if line.starts_with("Pages wired down:") {
+            wired = line
+                .split(':')
+                .nth(1)
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0);
+            saw_any = true;
+        } else if line.starts_with("Pages occupied by compressor:") {
+            compressed = line
+                .split(':')
+                .nth(1)
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0);
+            saw_any = true;
+        }
+    }
+    saw_any.then(|| (active + wired + compressed).saturating_mul(page_size) / (1024 * 1024))
+}
+
+/// Parses `ps -A -o %cpu` output on macOS into host-normalized CPU utilization (`0.0..=100.0`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_macos_ps_cpu_pct(stdout: &str, logical_cpus: usize) -> Option<f32> {
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed = trimmed
+            .parse::<f32>()
+            .or_else(|_| trimmed.replace(',', ".").parse::<f32>());
+        if let Ok(val) = parsed
+            && val.is_finite()
+            && val >= 0.0
+        {
+            sum += val;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let cores = logical_cpus.max(1) as f32;
+    Some((sum / cores).clamp(0.0, 100.0))
+}
+
 /// Samples current CPU, RAM, and GPU/VRAM usage. Always invoke off the Rune UI thread.
 pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnapshot {
     let mut snap = SystemUsageSnapshot {
@@ -2721,45 +2934,83 @@ pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnaps
 
     #[cfg(target_os = "macos")]
     {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let _ = prev_cpu;
         static MACOS_TOTAL_RAM_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        snap.ram_total_mb = *MACOS_TOTAL_RAM_MB.get_or_init(detect_system_ram_mb);
+        static MACOS_GPU_BUDGET_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        static MACOS_PS_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+        static MACOS_IOREG_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+        let total_ram_mb = *MACOS_TOTAL_RAM_MB.get_or_init(detect_system_ram_mb);
+        snap.ram_total_mb = total_ram_mb;
+
         if let Ok(out) = Command::new("vm_stat").output()
             && out.status.success()
+            && let Some(used_mb) =
+                parse_macos_vm_stat_used_mb(&String::from_utf8_lossy(&out.stdout))
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut page_size = 16384u64;
-            let mut active = 0u64;
-            let mut wired = 0u64;
-            let mut compressed = 0u64;
-            for line in text.lines() {
-                if let Some(pos) = line.find("page size of ") {
-                    let rest = &line[pos + 13..];
-                    if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
-                        page_size = n;
+            snap.ram_used_mb = used_mb;
+        }
+
+        if !MACOS_PS_UNAVAILABLE.load(Ordering::Relaxed) {
+            match Command::new("ps")
+                .env("LC_ALL", "C")
+                .args(["-A", "-o", "%cpu"])
+                .output()
+            {
+                Ok(out) => {
+                    if out.status.success() {
+                        let logical_cpus = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(1);
+                        if let Some(cpu_pct) = parse_macos_ps_cpu_pct(
+                            &String::from_utf8_lossy(&out.stdout),
+                            logical_cpus,
+                        ) {
+                            snap.cpu_pct = cpu_pct;
+                        }
                     }
-                } else if line.starts_with("Pages active:") {
-                    active = line
-                        .split(':')
-                        .nth(1)
-                        .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
-                        .unwrap_or(0);
-                } else if line.starts_with("Pages wired down:") {
-                    wired = line
-                        .split(':')
-                        .nth(1)
-                        .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
-                        .unwrap_or(0);
-                } else if line.starts_with("Pages occupied by compressor:") {
-                    compressed = line
-                        .split(':')
-                        .nth(1)
-                        .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
-                        .unwrap_or(0);
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    MACOS_PS_UNAVAILABLE.store(true, Ordering::Relaxed);
+                }
+                Err(_) => {}
             }
-            snap.ram_used_mb =
-                (active + wired + compressed).saturating_mul(page_size) / (1024 * 1024);
+        }
+
+        if !MACOS_IOREG_UNAVAILABLE.load(Ordering::Relaxed) {
+            match Command::new("ioreg")
+                .args(["-r", "-c", "IOAccelerator", "-l", "-d", "1", "-w", "0"])
+                .output()
+            {
+                Ok(out) => {
+                    if out.status.success()
+                        && let Some(gpu) =
+                            parse_macos_ioaccelerator_stats(&String::from_utf8_lossy(&out.stdout))
+                    {
+                        snap.gpu_util_pct = gpu.util_pct;
+                        if let Some(used_mb) = gpu.mem_used_mb {
+                            snap.vram_used_mb = Some(used_mb);
+                            let budget_mb =
+                                gpu.mem_total_mb.filter(|&t| t > 0).unwrap_or_else(|| {
+                                    *MACOS_GPU_BUDGET_MB.get_or_init(|| {
+                                        apple_silicon_gpu_budget_mb(
+                                            total_ram_mb,
+                                            detect_macos_wired_limit_mb(),
+                                        )
+                                    })
+                                });
+                            if budget_mb > 0 {
+                                snap.vram_total_mb = Some(budget_mb);
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    MACOS_IOREG_UNAVAILABLE.store(true, Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -3320,5 +3571,79 @@ mod tests {
         proj.work_items.push(ok_max);
         let _ = auto_adjust_project_for_preflight(&rtx_4090, &mut proj, &[]);
         assert!(proj.system.vae_tiling && proj.system.vae_slicing);
+    }
+
+    #[test]
+    fn parses_macos_ioaccelerator_apple_silicon_stats() {
+        let m5_max = r#"
++-o AGXAcceleratorG17X  <class AGXAcceleratorG17X, id 0x1000006bb, registered, matched, active>
+    {
+      "model" = "Apple M5 Max"
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=32198819840,"Tiler Utilization %"=6,"recoveryCount"=0,"Renderer Utilization %"=93,"Device Utilization %"=95,"In use system memory"=24547950592}
+    }
+"#;
+        let sample = parse_macos_ioaccelerator_stats(m5_max).expect("apple silicon sample");
+        assert_eq!(sample.util_pct, Some(95.0));
+        // 24547950592 bytes / 1048576 = 23410 MiB (must NOT match "In use system memory (driver)"=0).
+        assert_eq!(sample.mem_used_mb, Some(23_410));
+        assert_eq!(sample.mem_total_mb, None);
+
+        // Fallback to Renderer Utilization % and Alloc system memory when primary keys are absent.
+        let fallback = r#""PerformanceStatistics" = {"Renderer Utilization %"=42,"Alloc system memory"=8589934592}"#;
+        let sample = parse_macos_ioaccelerator_stats(fallback).expect("fallback sample");
+        assert_eq!(sample.util_pct, Some(42.0));
+        assert_eq!(sample.mem_used_mb, Some(8_192));
+        assert_eq!(sample.mem_total_mb, None);
+
+        // Discrete macOS GPU exposing vramUsedBytes + vramFreeBytes.
+        let discrete = r#""PerformanceStatistics" = {"Device Utilization %"=60,"vramUsedBytes"=4294967296,"vramFreeBytes"=4294967296}"#;
+        let sample = parse_macos_ioaccelerator_stats(discrete).expect("discrete sample");
+        assert_eq!(sample.util_pct, Some(60.0));
+        assert_eq!(sample.mem_used_mb, Some(4_096));
+        assert_eq!(sample.mem_total_mb, Some(8_192));
+
+        // Dual-GPU output picks peak utilization and active GPU memory.
+        let dual = format!("{fallback}\n{m5_max}");
+        let sample = parse_macos_ioaccelerator_stats(&dual).expect("dual sample");
+        assert_eq!(sample.util_pct, Some(95.0));
+        assert_eq!(sample.mem_used_mb, Some(23_410));
+
+        // Empty / sandboxed ioreg output yields None cleanly.
+        assert_eq!(
+            parse_macos_ioaccelerator_stats("+-o AGXAcceleratorG17X\n{\n}\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_macos_ps_cpu_and_vm_stat_and_gpu_budget() {
+        let ps_out = " %CPU\n  0.0\n 12.6\n 114.1\n  0.0\n";
+        let pct = parse_macos_ps_cpu_pct(ps_out, 18).expect("cpu pct");
+        assert!((pct - (126.7 / 18.0)).abs() < 0.05);
+
+        // Clamps above 100% and accepts locale comma decimals.
+        assert_eq!(
+            parse_macos_ps_cpu_pct(" %CPU\n450,5\n450,5\n", 8),
+            Some(100.0)
+        );
+        assert_eq!(parse_macos_ps_cpu_pct(" %CPU\n", 8), None);
+
+        let vm_out = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                   290307.
+Pages active:                                2647719.
+Pages wired down:                            1809220.
+Pages occupied by compressor:                 131072.
+";
+        let used_mb = parse_macos_vm_stat_used_mb(vm_out).expect("vm_stat used mb");
+        let expected_mb = (2_647_719u64 + 1_809_220 + 131_072) * 16_384 / (1024 * 1024);
+        assert_eq!(used_mb, expected_mb);
+        assert_eq!(parse_macos_vm_stat_used_mb(""), None);
+
+        // Unified memory Metal budget: default ~75% of RAM, or custom iogpu.wired_limit_mb clamped to RAM.
+        assert_eq!(apple_silicon_gpu_budget_mb(131_072, None), 98_304);
+        assert_eq!(apple_silicon_gpu_budget_mb(131_072, Some(0)), 98_304);
+        assert_eq!(apple_silicon_gpu_budget_mb(131_072, Some(114_688)), 114_688);
+        assert_eq!(apple_silicon_gpu_budget_mb(131_072, Some(200_000)), 131_072);
     }
 }

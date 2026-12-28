@@ -472,7 +472,11 @@ impl State {
                     }
                     waker();
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                #[cfg(target_os = "macos")]
+                let poll_interval = Duration::from_millis(1000);
+                #[cfg(not(target_os = "macos"))]
+                let poll_interval = Duration::from_millis(500);
+                std::thread::sleep(poll_interval);
             }
         });
     }

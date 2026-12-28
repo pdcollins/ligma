@@ -3272,13 +3272,19 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
         "—".to_owned()
     };
 
+    let unified_mem = s.hardware.as_ref().is_some_and(|h| h.unified_memory);
     let (ram_frac, ram_str, ram_tip) = if u.ram_total_mb > 0 {
         let used_gb = u.ram_used_mb as f32 / 1024.0;
         let total_gb = u.ram_total_mb as f32 / 1024.0;
+        let ram_kind = if unified_mem {
+            "Unified RAM"
+        } else {
+            "System RAM"
+        };
         (
             (u.ram_used_mb as f32 / u.ram_total_mb as f32).clamp(0.0, 1.0),
             format!("{used_gb:.1}/{total_gb:.0}G"),
-            format!("System RAM: {used_gb:.1} GB used of {total_gb:.1} GB total"),
+            format!("{ram_kind}: {used_gb:.1} GB used of {total_gb:.1} GB total"),
         )
     } else {
         (
@@ -3316,7 +3322,7 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
             "RAM",
             38.0,
             ram_str,
-            68.0,
+            76.0,
             ram_frac,
             format!("{ram_tip}{local_scope}"),
             tips,
@@ -3358,14 +3364,29 @@ fn resource_monitor_bar(s: &State, t: Theme, accent: Color) -> El {
         {
             let used_gb = v_used as f32 / 1024.0;
             let total_gb = v_total as f32 / 1024.0;
+            let (mem_label, mem_tip) = if unified_mem {
+                (
+                    "GMEM",
+                    format!(
+                        "Unified GPU memory{local_scope}: {used_gb:.1} GB in use of {total_gb:.0} GB Metal budget"
+                    ),
+                )
+            } else {
+                (
+                    "VRAM",
+                    format!(
+                        "GPU VRAM{local_scope}: {used_gb:.1} GB used of {total_gb:.1} GB total"
+                    ),
+                )
+            };
             row_bottom = row_bottom.child(resource_meter_pill(
                 "res-vram",
-                "VRAM",
+                mem_label,
                 38.0,
                 format!("{used_gb:.1}/{total_gb:.0}G"),
-                68.0,
+                76.0,
                 (v_used as f32 / v_total as f32).clamp(0.0, 1.0),
-                format!("GPU VRAM{local_scope}: {used_gb:.1} GB used of {total_gb:.1} GB total"),
+                mem_tip,
                 tips,
                 dark,
                 t,
