@@ -1,5 +1,5 @@
 > [!NOTE]
-> **Historical Design Document:** This document captures the initial v1 work-item and Python worker design. For the current shipped architecture (23 image/video/audio adapters, 3-phase Vision I2T + Local LLM + Diffusion/Audio pipeline, `.ligma-bundle`, and authenticated LAN Client/Server execution), see [`docs/architecture.md`](../architecture.md).
+> **Historical Design Document:** This document captures the initial v1 work-item and Python worker design. For the current shipped architecture (25 image/video/audio adapters, 3-phase Vision I2T + Local LLM + Diffusion/Audio pipeline, `.ligma-bundle`, and authenticated LAN Client/Server execution), see [`docs/architecture.md`](../architecture.md).
 
 # Design: Project Work Items, Split Workspace Editor & Generalized Python Worker
 

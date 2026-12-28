@@ -90,7 +90,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
         id: "models",
         category: "Models",
         title: "Supported Models Deep Dive",
-        summary: "How ligma's 24 supported image, video, and audio adapters work — and how auto-detection handles custom fine-tunes.",
+        summary: "How ligma's 25 supported image, video, and audio adapters work — and how auto-detection handles custom fine-tunes.",
         sections: &[
             KbSection {
                 heading: "Models, Adapters & Custom Fine-Tunes",
@@ -134,7 +134,7 @@ pub const KB_ARTICLES: &[KbArticle] = &[
                 heading: "Audio Models & Video Soundtracks",
                 body: "• Video-to-Audio Foley: `MMAudio` (`hkchengrex/MMAudio`) and `HunyuanVideo-Foley` (`tencent/HunyuanVideo-Foley`) analyze the rendered video frames to synthesize frame-locked sound effects.\n\
 • Text-to-Audio, SFX & Ambience: `Stable Audio Open 1.0 / Small`, `AudioLDM 2` / `MusicLDM` (`cvssp/audioldm2-large`), and `TangoFlux`.\n\
-• Music & Speech: `MusicGen` (`facebook/musicgen-small/medium/large`, `stereo-*`, `melody` with Audio Reference conditioning) and `Bark` (`suno/bark-small`, `suno/bark` with speaker presets).\n\
+• Music & Speech: `MusicGen` (`facebook/musicgen-small/medium/large`, `stereo-*`, `melody` with Audio Reference conditioning), `Bark` (`suno/bark-small`, `suno/bark` with speaker presets), and native Apple Silicon **`MLX Audio`** (`mlx-community/Kokoro-82M-bf16`, `Qwen3-TTS-*`, `Dia-*`, `Chatterbox-*`, `F5-TTS-*`, `MiniMax-Music-*`).\n\
 See the dedicated Audio Generation & Video Soundtracks article for workflow, merging, and tuning details.",
             },
         ],
@@ -267,7 +267,7 @@ When you click **Generate Character from Story (LLM)**, ligma runs a two-pass st
         sections: &[
             KbSection {
                 heading: "Standalone Audio Work Items (`+ Audio`)",
-                body: "Click **+ Audio** in the Work Items header to create an independent Audio (`AUD`) work item that outputs a `.wav` file directly — supporting `AudioLDM 2` / `MusicLDM`, `Stable Audio Open 1.0 / Small`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, and `Suno Bark`.\n\
+                body: "Click **+ Audio** in the Work Items header to create an independent Audio (`AUD`) work item that outputs a `.wav` file directly — supporting `AudioLDM 2` / `MusicLDM`, `Stable Audio Open 1.0 / Small`, `MusicGen`, `MMAudio`, `HunyuanVideo-Foley`, `TangoFlux`, `Suno Bark`, and Apple Silicon **`MLX Audio`** (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`, `MiniMax Music`).\n\
 Simple Tuning exposes standalone parameters relevant to your chosen audio model: **Duration (s)** (clamped to the model's supported length), **Seed**, **Steps**, **Guidance Scale**, **Temperature**, **Top-K**, **Voice Preset**, and optional **Audio Reference** or **Video Clip** inputs. Generated `.wav` files preview directly in the Preview pane and wait paused until you click **Play** (no autoplay).",
             },
             KbSection {
@@ -372,15 +372,17 @@ Because duration, FPS, and resolution are inferred automatically from the video,
                 body: "• Sequential CPU Offload: Streams individual layers on demand. Fits almost any model into 12 GB VRAM, slowest speed.\n\
 • Group Leaf Offload: Asynchronously streams leaf groups from pinned RAM. Much faster than sequential offload on 12 GB GPUs with 48–64 GB host RAM (keep `group_offload_use_stream: false` on 12 GB).\n\
 • Model CPU Offload: Swaps whole components (Text Encoder <-> Transformer <-> VAE). Ideal for 16–24 GB GPUs or 4-bit NF4 on 12 GB.\n\
+• Staged Unload (Unified Memory): Stages inactive components off Apple Silicon Metal between encoding, denoising, and VAE decode (recommended on macOS unified memory).\n\
 • None (Full GPU): Entire pipeline stays in VRAM (needs 24–48+ GB).\n\
-• Quantization (`None`, `4-bit NF4`, `GGUF`): Shrinks weights so large transformers fit in less VRAM.",
+• Quantization (`None`, `4-bit NF4`, `4-bit MLX`, `8-bit MLX`, `GGUF`): Shrinks weights so large transformers fit in less VRAM (`4-bit NF4` is CUDA-only; use `4-bit MLX` / `8-bit MLX` on Apple Silicon).\n\
+• MLX Wired / Cache Limit (GB): Optional macOS Metal memory limits clamped to Apple Silicon's safe working-set budget.",
             },
             KbSection {
                 heading: "Memory & Workflow Toggles",
                 body: "• VAE Tiling / VAE Slicing: Splits final image/video decode into chunks to eliminate end-of-generation OOM spikes.\n\
 • Reuse Pipeline: Keeps the loaded model resident across consecutive queued items using the same checkpoint.\n\
 • Skip Existing Outputs: Resumes a multi-item batch without regenerating finished clips/frames (automatically re-queues if prompts, tuning, Vision LLM, or Local LLM expansion state change).\n\
-• Per-Item Max Ref Dim: Configured per work item in Tuning (Small 512px / Medium 768px / Large 1024px) for reference-capable image models.",
+• Per-Item Max Ref Dim: Configured per work item in Tuning (Small 512px / Medium 768px / Large 1024px / XL 1536px) for reference-capable image models.",
             },
         ],
         related: &["hardware", "work-items", "local-llm"],
@@ -393,8 +395,8 @@ Because duration, FPS, and resolution are inferred automatically from the video,
         sections: &[
             KbSection {
                 heading: "Work Item Types & Chaining (DAG)",
-                body: "Projects hold any number of Image (`IMG`), Video (`VID`), Audio (`AUD`), Concat (`CAT`), LoRA Trainer (`LORA`), and Character Consistency Studio (`CHAR`) work items. You can attach project files from `assets/` OR chain an upstream work item's output directly into a downstream item:\n\
-• **Reference**: Character, wardrobe, style, or multi-reference conditioning (`FLUX.2`, `FLUX.1-Kontext`, `Ideogram 4.6`, `Qwen-Image-Edit`, `Qwen-Image-2.1`, `Z-Image`, `SDXL`/`SD 3.5`/`SD 1.5`, `MiniMax-H3 ref2va`).\n\
+                body: "Projects hold any number of Image (`IMG`), Video (`VID`, including standalone Video Post-Process `POST`), Audio (`AUD`), Concat (`CAT`), LoRA Trainer (`LORA`), Character Consistency Studio (`CHAR`), and Story Director (`STORY`) work items. You can attach project files from `assets/` OR chain an upstream work item's output directly into a downstream item:\n\
+• **Reference**: Character, wardrobe, style, or multi-reference conditioning (`FLUX.3 Image Klein`, `FLUX.2`, `FLUX.1-Kontext`, `Ideogram 4.6`, `Qwen-Image-Edit`, `Qwen-Image-2.1`, `Z-Image`, `SDXL`/`SD 3.5`/`SD 1.5`, `MiniMax-H3 ref2va`).\n\
 • **First Frame / Last Frame**: Start and optional end keyframes for `Wan 2.2`, `MiniMax-H3 fl2va`, `LTX-2`/`LTX-Video`, `HunyuanVideo`, and `CogVideoX`. Chaining an upstream `.mp4` into a downstream video's First Frame automatically extracts the final RGB frame for seamless multi-clip continuity.\n\
 • **Video Clip**: Ordered video segments fed into a lossless FFmpeg Concat step (reorderable with `^` / `v` buttons in Tuning), or attached to a standalone V2A Foley Audio item.\n\
 • **Audio Reference**: Optional `.wav`/`.mp3`/`.flac`/`.ogg` conditioning clips for standalone Audio items or a Video item's `Audio` section.\n\
@@ -422,6 +424,8 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
             "models",
             "loras",
             "character-studio",
+            "story-studio",
+            "post-process",
             "audio",
             "diffusion",
             "system-config",
@@ -439,6 +443,8 @@ When you run the queue, ligma sorts dependencies topologically, catches missing 
                 body: "• `Ctrl+S` / `Cmd+S`: Save the active project (`project.json`, prompt file, or active Settings form) immediately.\n\
 • `Up` / `Down` / `Left` / `Right` / `Home` / `End`: Navigate the Workspace tree (`System Config`, `WORK ITEMS`, work items & sub-items, `PROMPTS`, `ASSETS`, `OUTPUTS`, and virtual folders) when the tree is focused (or no text input is focused). `Up`/`Down` move across visible rows without auto-expanding collapsed items, `Right` expands a folder/section/work item or steps into the first child, `Left` collapses or jumps to the parent, and stepping across work items, `ASSETS`, or `OUTPUTS` updates the Preview pane (respecting the global Preview On/Off toggle).\n\
 • `Shift+Up` / `Shift+Down`: Reorder the focused asset, output, or virtual folder up or down among its siblings in `ASSETS` or `OUTPUTS`.\n\
+• `Cmd/Ctrl+Click` / `Shift+Click` / `Cmd/Ctrl+A`: Toggle, range-select, or select all visible items in `ASSETS` or `OUTPUTS` for multi-drag, folder organization, or bulk deletion.\n\
+• `Delete` / `Backspace`: Delete the selected work item(s), asset(s), output(s), or folder(s) (gated behind a confirmation dialog).\n\
 • `F2`: Begin inline renaming the focused work item, asset, output, or virtual folder.\n\
 • `Escape`: Dismisses the topmost visible overlay in strict visual order (Notice -> Confirmation Modal -> Preflight -> Welcome Tour -> Context Menu -> Dropdown -> Inline Rename -> Open Sidebar Drawer).\n\
 • `Enter`: Commits an active inline work-item, asset, output, or folder rename (or inserts a newline inside multi-line prompt/JSON editors). Clicking outside an inline rename box or pressing `Up`/`Down` cancels the rename immediately without saving.",
@@ -470,10 +476,12 @@ Fix: Open **Settings -> Runtime Dependencies** (top-left gear icon) and click **
                 heading: "How the Stack Fits Together",
                 body: "• **Rust + Rune**: Renders the 60 FPS GPU interface, manages config/projects, runs hardware preflight checks, serves the LAN HTTP API, and supervises subprocesses so nothing is orphaned if ligma closes.\n\
 • **PyTorch (`torch`, `torchaudio`)**: Executes GPU tensor math over CUDA (Linux & Windows NVIDIA), ROCm (Linux AMD), or MPS (Apple Silicon).\n\
-• **Diffusers (`diffusers` git main) & PEFT (`peft`)**: Image, video, and audio pipelines (`FLUX.2`, `FLUX.1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL`, `SD 3.5`, `SD 1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`/`LTX-Video`, `HunyuanVideo`, `CogVideoX`, `Stable Audio`, `AudioLDM 2`) plus LoRA adapters.\n\
+• **Diffusers (`diffusers` git main) & PEFT (`peft`)**: Image, video, and audio pipelines (`FLUX.3 Image Klein`, `FLUX.2`, `FLUX.1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL`, `SD 3.5`, `SD 1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`/`LTX-Video`, `HunyuanVideo`, `CogVideoX`, `Stable Audio`, `AudioLDM 2`) plus LoRA adapters.\n\
 • **Transformers (`transformers`) & Accelerate (`accelerate`)**: Language/vision encoders (`Qwen3`, `Qwen3-VL`, `Qwen2.5-VL`, `UMT5-XXL`, `Llama-3.1`), `MusicGen`/`Bark` audio models, and CPU/GPU memory offloading.\n\
-• **Quantization (`bitsandbytes`, `gguf`)**: 4-bit NF4 and K-quant weight loading for 12–16 GB VRAM.\n\
-• **Media & Audio I/O (`pillow`, `opencv-python`, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `soundfile`, `scipy`, `torchsde`, `librosa`, `einops`, `pyyaml`, `tiktoken`)**: Image resizing, MP4 encoding, PyAV video frame extraction/probing, Wan prompt cleaning, WAV I/O, and FFmpeg video+audio muxing.\n\
+• **Quantization (`bitsandbytes`, `gguf`)**: 4-bit NF4 (CUDA) and K-quant weight loading for 12–16 GB VRAM.\n\
+• **Apple Silicon MLX (`mlx`, `mflux`, `mlx-audio`, `mlx-video-with-audio`)**: Native macOS acceleration for `FLUX.3`, `FLUX.2-klein`, `FLUX.1`, `Qwen-Image/Edit`, `Z-Image`, `SeedVR2`, `LTX-2`, `Wan 2.x`, and `MLX Audio` with 4/8-bit quantization.\n\
+• **Video Post-Processing (`spandrel`, `spandrel-extra-arches`)**: Pure-PyTorch super-resolution & face-restoration loader (`SPAN`, `Real-ESRGAN`, `UltraSharp`, `CodeFormer`, `GFPGAN`) with zero `basicsr` compilation.\n\
+• **Media & Audio I/O (`pillow`, `opencv-python-headless`, `imageio`, `imageio-ffmpeg`, `av`, `ftfy`, `soundfile`, `scipy`, `torchsde`, `librosa`, `einops`, `pyyaml`, `tiktoken`)**: Image resizing, face scoring/yaw detection, MP4 encoding, PyAV video frame extraction/probing, Wan prompt cleaning, WAV I/O, and FFmpeg video+audio muxing.\n\
 • **Optional V2A Foley & Flow Audio (`mmaudio`, `hunyuanvideo_foley` + `audiotools`, `tangoflux` + `datasets`)**: Installed via `--no-deps` alongside safe runtime deps so modern PyTorch/Transformers/NumPy/Protobuf versions stay untouched.\n\
 • **Native Video Preview**: Works out of the box on macOS (AVFoundation) and Windows (Media Foundation); on Linux, install GStreamer plugins (`gstreamer`, `gst-plugins-base/good/bad`, `gst-libav`).\n\
 • **`llama.cpp` (`llama-server`)**: Optional fast C++ server for local GGUF prompt expansion and Vision I2T.",

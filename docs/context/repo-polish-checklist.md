@@ -35,10 +35,15 @@ Keep [`README.md`](../../README.md) concise, scannable, and focused on **what an
 
 Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use the `"Orange Cat by the Fireplace"` demo project + [`docs/media/demo-orange-cat.jpg`](../media/demo-orange-cat.jpg) so screenshots stay cohesive, visually populated, and free of personal paths, usernames, or hostnames.
 
-1. Build and re-render all 9 showcase scenes headlessly (no display server required):
+1. Build and re-render all 14 showcase scenes headlessly (no display server required):
    ```sh
    cargo build
    ./target/debug/ligma --snap docs/media/workspace-tuning.png --scene tuning
+   ./target/debug/ligma --snap docs/media/character-studio.png --scene character-studio
+   ./target/debug/ligma --snap docs/media/story-studio.png --scene story
+   ./target/debug/ligma --snap docs/media/lora-train.png --scene lora-train
+   ./target/debug/ligma --snap docs/media/post-process.png --scene post-process
+   ./target/debug/ligma --snap docs/media/concat.png --scene concat
    ./target/debug/ligma --snap docs/media/audio-tuning.png --scene audio-tuning
    ./target/debug/ligma --snap docs/media/networking.png --scene networking
    ./target/debug/ligma --snap docs/media/outputs-history.png --scene outputs-history
@@ -49,17 +54,19 @@ Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use the `"Ora
    ./target/debug/ligma --snap docs/media/light-theme.png --scene light
    ```
 2. **Inspect every re-rendered PNG** to check for clipped text, overlapping controls, empty preview panes, or personal info leakage.
-3. Regenerate `docs/media/tour.gif` (8 frames) and `docs/media/social-banner.png` when flagship UI screens change (using `.venv/bin/python` or system Python with Pillow):
+3. Regenerate `docs/media/tour.gif` (10 frames) and `docs/media/social-banner.png` when flagship UI screens change (using `.venv/bin/python` or system Python with Pillow):
    ```sh
-   python3 -c "
+   .venv/bin/python -c "
    from PIL import Image
    frames = [
        'docs/media/workspace-tuning.png',
+       'docs/media/character-studio.png',
+       'docs/media/story-studio.png',
+       'docs/media/lora-train.png',
+       'docs/media/post-process.png',
        'docs/media/audio-tuning.png',
-       'docs/media/outputs-history.png',
        'docs/media/networking.png',
        'docs/media/huggingface.png',
-       'docs/media/hf-loras.png',
        'docs/media/knowledge-base.png',
        'docs/media/light-theme.png',
    ]

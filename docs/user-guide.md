@@ -9,16 +9,17 @@ Welcome to **ligma** — a native desktop studio for local image generation, con
 ## Table of Contents
 
 1. [How to Use: Character Consistency & LoRA Dataset Studio](#1-how-to-use-character-consistency--lora-dataset-studio)
-2. [Getting Started & First-Run Setup](#2-getting-started--first-run-setup)
-3. [Projects, Workspace Tree, Folders & History Restore](#3-projects-workspace-tree-folders--history-restore)
-4. [Image Generation, Reference Editing & Local AI Prompting](#4-image-generation-reference-editing--local-ai-prompting)
-5. [Built-In LoRA Training (`+ LoRA`) & Multi-LoRA Stacking](#5-built-in-lora-training--lora--multi-lora-stacking)
-6. [Video Generation & Audio Soundtracks (`+ Video`, `+ Audio`)](#6-video-generation--audio-soundtracks--video--audio)
-7. [Video Concatenation, Transitions & Video Post-Processing (`+ Concat`, `POST`)](#7-video-concatenation-transitions--video-post-processing--concat-post)
-8. [Working Queue, Variations & Preview Controls](#8-working-queue-variations--preview-controls)
-9. [Apple Silicon Guide (PyTorch MPS & Native MLX)](#9-apple-silicon-guide-pytorch-mps--native-mlx)
-10. [LAN Client / Server Offloading & Portable Bundles](#10-lan-client--server-offloading--portable-bundles)
-11. [Keyboard Shortcuts & Troubleshooting](#11-keyboard-shortcuts--troubleshooting)
+2. [Story Director (`+ Story` -> Character Dataset)](#2-story-director--story---character-dataset)
+3. [Getting Started & First-Run Setup](#3-getting-started--first-run-setup)
+4. [Projects, Workspace Tree, Folders & History Restore](#4-projects-workspace-tree-folders--history-restore)
+5. [Image Generation, Reference Editing & Local AI Prompting](#5-image-generation-reference-editing--local-ai-prompting)
+6. [Built-In LoRA Training (`+ LoRA`) & Multi-LoRA Stacking](#6-built-in-lora-training--lora--multi-lora-stacking)
+7. [Video Generation & Audio Soundtracks (`+ Video`, `+ Audio`)](#7-video-generation--audio-soundtracks--video--audio)
+8. [Video Concatenation, Transitions & Video Post-Processing (`+ Concat`, `POST`)](#8-video-concatenation-transitions--video-post-processing--concat-post)
+9. [Working Queue, Variations & Preview Controls](#9-working-queue-variations--preview-controls)
+10. [Apple Silicon Guide (PyTorch MPS & Native MLX)](#10-apple-silicon-guide-pytorch-mps--native-mlx)
+11. [LAN Client / Server Offloading & Portable Bundles](#11-lan-client--server-offloading--portable-bundles)
+12. [Keyboard Shortcuts & Troubleshooting](#12-keyboard-shortcuts--troubleshooting)
 
 ---
 
@@ -36,10 +37,10 @@ Single Hero Image
    ├─► (Optional) Analyze Hero (VLM)  ──► Separates face/hair traits from removable hero outfit/backdrop
    ├─► (Optional) Tailor Shots (LLM)  ──► Adapts scenes & wardrobes to any genre/world theme
    │
-   ├─► Step 1: Run Stage 1 Anchors    ──► 4 neutral studio angles (or 2x2 Turnaround Auto-Split)
+   ├─► Step 1: Run Stage 1 Anchors    ──► 8 neutral studio angles (or 2x2 Turnaround Auto-Split)
    │           Promote 1–3 Anchors    ──► Locks 3D face & body geometry across yaw/pitch
    │
-   ├─► Step 2: Run Stage 2 Dataset    ──► 12 / 20 / 32 multi-ref scenes × Best-of-K seeds
+   ├─► Step 2: Run Stage 2 Dataset    ──► 12 / 20 / 32 / Custom (8–64) multi-ref scenes × Best-of-K seeds
    ├─► Step 3: Score & Curate         ──► CPU YuNet + SFace / ArcFace ONNX / Vision LLM judge
    │           Polish Small Faces     ──► Optional CodeFormer/GFPGAN polish on full-body shots (<140 px)
    │           Re-roll outliers       ──► 1-click fresh seed on any weak shot
@@ -57,7 +58,7 @@ You need at least **one reference-capable image model** (for dataset synthesis) 
 
 | Role | Recommended Models (Download in **HF → Models**) | Notes |
 | --- | --- | --- |
-| **Dataset Synthesis (`CHAR`)** | `black-forest-labs/FLUX.2-klein-9b-kv` *(fastest 4-step Multi-Ref)*, `Qwen/Qwen-Image-Edit-2511` *(strongest Multi-Ref pose/angle edits)*, `black-forest-labs/FLUX.1-Kontext-dev` *(Single-Ref)*, `black-forest-labs/FLUX.2-dev`, `ideogram-ai/Ideogram-4.6-dev` | If you only have `SDXL` or `FLUX.1-dev`, enable the built-in **IP-Adapter FaceID** toggle shown automatically in the `CHAR` panel. |
+| **Dataset Synthesis (`CHAR`)** | `black-forest-labs/flux-3-image-klein` *(16-step, up to 10 refs)*, `black-forest-labs/FLUX.2-klein-9b-kv` *(fastest 4-step Multi-Ref)*, `Qwen/Qwen-Image-Edit-2511` *(strongest Multi-Ref pose/angle edits)*, `black-forest-labs/FLUX.1-Kontext-dev` *(Single-Ref)*, `black-forest-labs/FLUX.2-dev`, `ideogram-ai/Ideogram-4.6-dev` | If you only have `SDXL` or `FLUX.1-dev`, enable the built-in **IP-Adapter FaceID** toggle shown automatically in the `CHAR` panel. |
 | **LoRA Training (`+ LoRA`)** | `black-forest-labs/FLUX.2-klein-base-9B` (or `base-4B`), `black-forest-labs/FLUX.1-dev`, `Tongyi-MAI/Z-Image`, `Qwen/Qwen-Image`, or `stabilityai/stable-diffusion-xl-base-1.0` | Prefer **undistilled base** checkpoints for training; a LoRA trained on `FLUX.2-klein-base-9B` loads cleanly onto fast 4-step `FLUX.2-klein-9b-kv` at inference time. |
 | **Optional Vision / Text LLMs** | Vision: `Qwen/Qwen2.5-VL-7B-Instruct-GGUF` (with `*mmproj*.gguf`) · Text: `Qwen/Qwen3-8B-GGUF` | Unlocks **Analyze Hero (VLM)**, **Vision LLM** scoring for stylized/anime/non-human characters, and **Tailor Shots (LLM)** theme rewriting. |
 
@@ -80,14 +81,16 @@ Inside **IDENTITY & DATASET PROFILE**:
    - Leave **OFF** *(recommended for realistic characters)* so Stage 2 varies clothing across every shot — otherwise the character's original shirt bakes permanently into the trigger word.
    - Turn **ON** for costumed, armored, or fictional characters who should always wear the same signature outfit.
 5. *(Optional)* Click **`Analyze Hero (VLM)`** in the Hero Reference card. Your local Vision LLM inspects the hero photo once and separates **Immutable Traits** (face geometry, eyes, hair, freckles) from **Removable Hero Traits** (the hero photo's original shirt/background, which Stage 2 prompts will explicitly replace).
-6. *(Optional)* Enter a **Scene Theme (LLM)** (e.g., *"1920s noir detective"* or *"cyberpunk neon courier"*) and click **`Tailor Shots (LLM)`** to adapt all Stage 2 environments, lighting, and outfits to your world while preserving exact framing scales and camera angles.
+6. *(Optional)* Add **Signature Accessories & Concept Tags** beneath *Immutable Traits* (e.g., `ohwx_boots`, `ohwx_glasses`) for recurring items that should get their own secondary LoRA trigger tags — each tag injects its visual description *only* into generation prompts and its clean caption phrase into LoRA training captions across balanced contrast shots.
+7. *(Optional)* Expand **Model Generation Tuning** to override per-character Steps, Guidance Scale, Max Ref Dim (`768`/`1024`/`1536 px`), or Negative Prompt (undistilled base checkpoints like `FLUX.2-klein-base-9B` and `FLUX.3-base` automatically default to higher step counts, CFG, and micro-detail cues).
+8. *(Optional)* Enter a **Scene Theme (LLM)** (e.g., *"1920s noir detective"* or *"cyberpunk neon courier"*) and click **`Tailor Shots (LLM)`** to adapt all Stage 2 environments, lighting, and outfits to your world while preserving exact framing scales and camera angles.
 
 #### Step 3 — Run Stage 1 (Canonical Studio Anchors)
-Why Stage 1 first? Generating 20 scenes straight from a single frontal portrait causes side profiles and full-body shots to drift in inconsistent directions. Building 3–4 clean neutral studio angles first locks 3D facial geometry.
+Why Stage 1 first? Generating 20 scenes straight from a single frontal portrait causes side profiles and full-body shots to drift in inconsistent directions. Building clean neutral studio angles first locks 3D facial and body geometry.
 
 1. Choose between the two Stage 1 modes:
-   - **Individual Anchors *(default, recommended)*:** Generates 4 full-resolution studio views (*Front Neutral*, *3/4 Left*, *Side Profile*, *Full-Body Neutral*).
-   - **2×2 Sheet Auto-Split *(optional toggle)*:** Generates a single-pass 1536×1536 2×2 turnaround grid (shared self-attention across all 4 panels maximizes cross-angle cohesion) and automatically trims borders & splits it into the 4 individual anchor images.
+   - **Individual Anchors *(default, recommended)*:** Generates **8** full-resolution studio views (*Front Neutral*, *3/4 Left*, *3/4 Right*, *Left Side Profile*, *Right Side Profile*, *Full-Body Front*, *Full-Body Left Profile*, and *Full-Body Right Profile*).
+   - **2×2 Sheet Auto-Split *(optional toggle)*:** Generates a single-pass 1536×1536 2×2 turnaround grid (shared self-attention across all 4 panels maximizes cross-angle cohesion) and automatically trims borders & splits it into individual anchor images.
 2. Click **`1. Run Anchors`** in the **WORKFLOW & COVERAGE** card (or **Run Stage 1 (Anchors)** below).
 3. When Stage 1 completes, click **`View`** on each anchor to inspect it in the Preview pane:
    - Click **`Re-roll`** on any angle that drifted.
@@ -100,6 +103,7 @@ Why Stage 1 first? Generating 20 scenes straight from a single frontal portrait 
    - **`Compact (12)`** — fast test run (~12–16 total images with Stage 1 + Hero).
    - **`Standard (20)`** *(recommended)* — balanced 20-shot matrix covering close-ups, medium portraits, waist-up, 3/4, full-body, profiles, varied expressions, lighting moods, and outfits.
    - **`Full (32)`** — maximum angle, expression, and lighting generalization.
+   - **`Custom (8–64)`** — dial an exact **`Stage 2 Shots`** count (`8–64`, default `40`) and click **`Build N Shots`** to procedurally generate diverse non-repeating scenes while preserving Stage 1 anchors, edits, and curation locks. *(Advisory: above 48 shots may slightly dilute likeness.)*
 2. Set **`Candidates / Shot (K)`**:
    - `1x` for fast single-pass generation.
    - `2x`–`3x` *(recommended for highest likeness)* for **Best-of-K curation** — generates multiple seeds per shot and automatically picks the highest-identity match.
@@ -149,7 +153,18 @@ When the batch finishes (if **Auto-Score After Run** is ON) — or whenever you 
 
 ---
 
-## 2. Getting Started & First-Run Setup
+## 2. Story Director (`+ Story` -> Character Dataset)
+
+Turn multi-paragraph story prose (setting, genre, character traits, recurring environments, wardrobe, lighting, and emotional tone) into a fully tailored 1:1 **`+ Character`** work item:
+
+1. Click **`+ Story`** in the Work Items header (or click **`Import .txt/.md...`** inside the Story Director panel to load an existing text file).
+2. Choose a **Dataset Pack** (`12` / `20` / `32` or **`Custom` `8–64`**), optional visual domain and outfit variation policy overrides, and optionally attach a **Hero Reference** image.
+3. Click **`Generate Character from Story (LLM)`** (runs locally via `llama-server` or offloads over LAN via `POST /api/v1/story-character`). Pass 1 extracts a structured **Story Character Bible** (plus any recurring Signature Concept Tags) and an editable **Hero Portrait Prompt** (click **`+ Create Hero Image ->`** to spawn a linked `+ Image` work item); Pass 2 synthesizes all `8–64` Stage 2 shots in chunks of 8 while filling any unspecified details with transparent studio defaults.
+4. Edit your prose anytime and click **`Update Linked Character (LLM)`** to refresh Stage 2 shots in place while keeping Stage 1 anchors, generated candidates, and curation locks intact.
+
+---
+
+## 3. Getting Started & First-Run Setup
 
 ### Installing Runtime Dependencies
 1. Open **Settings** (gear icon on the left rail) → **Runtime Dependencies**.
@@ -170,25 +185,25 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 
 ---
 
-## 3. Projects, Workspace Tree, Folders & History Restore
+## 4. Projects, Workspace Tree, Folders & History Restore
 
 - **Portable Projects:** Every project lives in a self-contained folder with `project.json`, `assets/`, `outputs/`, and `.provenance/`. Open or create projects from the **Projects** drawer (folder icon on the left rail).
-- **Work Items:** Add items via **`+ Image`**, **`+ Video`**, **`+ Audio`**, **`+ Concat`**, **`+ LoRA`**, and **`+ Character`**. Drag any work item onto another work item (or its `References` row) to chain outputs automatically in a DAG.
-- **Recursive Virtual Folders & Multi-Select:** Organize **ASSETS** and **OUTPUTS** into nested collapsible folders. Use `Cmd/Ctrl+Click`, `Shift+Click`, or `Cmd/Ctrl+A` to multi-select items, drag groups together into folders or onto work items, bulk-delete, or right-click → **`Train LoRA from Selected...`** / **`Train LoRA from Folder...`**.
+- **Work Items:** Add items via **`+ Image`**, **`+ Video`**, **`+ Audio`**, **`+ Concat`**, **`+ LoRA`**, **`+ Character`**, and **`+ Story`**. Drag any work item onto another work item (or its `References` row) to chain outputs automatically in a DAG.
+- **Recursive Virtual Folders, Multi-Select & Cleanup:** Organize **ASSETS** and **OUTPUTS** into nested collapsible folders. Use `Cmd/Ctrl+Click`, `Shift+Click`, or `Cmd/Ctrl+A` to multi-select items, drag groups together into folders or onto work items, bulk-delete, or right-click → **`Train LoRA from Selected...`** / **`Train LoRA from Folder...`**. Right-click the **Outputs** header or any Outputs folder → **`Delete Unlinked Outputs...`** to preview reclaimable disk space and bulk-delete orphaned renders while preserving every output tied to a live or queued work item.
 - **Non-Destructive Outputs & One-Click Restore:** Outputs are saved with immutable provenance snapshots and never silently overwritten. Right-click any output → **`Restore Work Item(s)`** to bring back the exact prompt, seed, model, tuning, and upstream references that produced it.
 
 ---
 
-## 4. Image Generation, Reference Editing & Local AI Prompting
+## 5. Image Generation, Reference Editing & Local AI Prompting
 
-- **Simple vs. Advanced JSON Mode:** Select any work item's **Tuning** node to use clean, model-aware sliders, aspect presets, LoRA pickers, and toggles — or switch the header toggle to **Advanced** to edit raw JSON directly (`Cmd+S` / `Ctrl+S` saves immediately; Simple controls autosave automatically).
+- **Simple vs. Advanced JSON Mode:** Select any work item's **Tuning** node to use clean, model-aware sliders, aspect presets (`16:9`, `4:3`, `1:1`, `3:4`, `9:16`), **`Small` / `Medium` / `Large` / `XL` / `Max`** output size tiers (`Max` exposes native 4K on `FLUX.3` & `Ideogram 4.6`, 4 MP on `FLUX.2` / `Qwen-Image` / `Z-Image`, and 1080p/2K on `MiniMax-H3` & `LTX-2.x`), LoRA pickers, and toggles — or switch the header toggle to **Advanced** to edit raw JSON directly (`Cmd+S` / `Ctrl+S` saves immediately; Simple controls autosave automatically).
 - **Reference-Guided Editing:** Attach 1 or more images to **References** (drag from Assets, Outputs, upstream work items, or OS Finder/Explorer). Multi-reference editors (`FLUX.2-klein-9b-kv`, `FLUX.2-dev`, `Qwen-Image-Edit-2511`, `Ideogram-4.6-dev`) condition on all attached references simultaneously.
 - **Vision I2T Reference Descriptions:** With **Vision LLM** configured, select any attached reference in the tree and click **Generate** (or enable `Auto-Generate on Queue`) to write model-aligned reference descriptions automatically.
 - **Local LLM Prompt Expansion:** Toggle **Prompt Expansion** under a work item's prompt (or click **Expand Now** in the editor) to expand short ideas into model-specific prompts (including structured `bbox` / `instruction_caption` JSON for **Ideogram 4.6** and 4-layer motion prompts for **Wan 2.2**) while keeping your original prompt untouched.
 
 ---
 
-## 5. Built-In LoRA Training (`+ LoRA`) & Multi-LoRA Stacking
+## 6. Built-In LoRA Training (`+ LoRA`) & Multi-LoRA Stacking
 
 ### Training Custom LoRAs (`+ LoRA`)
 1. Click **`+ LoRA`** in the Work Items header (or hand off automatically from **`+ Character`**).
@@ -208,7 +223,7 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 
 ---
 
-## 6. Video Generation & Audio Soundtracks (`+ Video`, `+ Audio`)
+## 7. Video Generation & Audio Soundtracks (`+ Video`, `+ Audio`)
 
 - **Video Models:** Supports **Wan 2.2 / 2.1** (T2V, I2V, and First+Last Frame bridges), **MiniMax-H3** (omni-modal video + 32 kHz stereo audio with `<Picture N>` refs), **LTX-2 / 2.3 / 2.5** (synchronized audio-video) & **LTX-Video**, **HunyuanVideo 1.5 / v1**, and **CogVideoX / 1.5**.
 - **Chaining Multi-Clip Stories:** Attach the previous video work item as `First Frame` on Clip 2 — ligma automatically extracts the final frame of Clip 1 and passes lexical prompt continuity to Local LLM expansion.
@@ -218,7 +233,7 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 
 ---
 
-## 7. Video Concatenation, Transitions & Video Post-Processing (`+ Concat`, `POST`)
+## 8. Video Concatenation, Transitions & Video Post-Processing (`+ Concat`, `POST`)
 
 - **Video Concat (`+ Concat`):** Drag multiple video clips in order, choose **Hard Cut** (automatic zero-reencode lossless stream copy when clips match!) or 12 transitions including **`RIFE Optical-Flow Morph`** (synthesizes smooth motion-interpolated bridge frames across AI cuts), plus **Drop Duplicate Bridge Frame** and head/tail seam trimming.
 - **Standalone Video Post-Processing (`POST`):** Right-click any video Output/Asset → **`Post-Process Video...`** (or select `Video Post-Process` in a `+ Video` item's model dropdown). Supports single or multi-clip direct stitching plus:
@@ -229,7 +244,7 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 
 ---
 
-## 8. Working Queue, Variations & Preview Controls
+## 9. Working Queue, Variations & Preview Controls
 
 - **Immutable Snapshots:** Clicking **`+`** on any work item freezes an immutable snapshot into the **Working Queue** — you can immediately keep editing your work item without changing what is queued.
 - **Batching vs. Continuous Mode:** Switch in **Settings → Queue Behavior**. *Batching* stages snapshots until you click **Run Queue**; *Continuous* starts automatically as you add items.
@@ -240,16 +255,17 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 
 ---
 
-## 9. Apple Silicon Guide (PyTorch MPS & Native MLX)
+## 10. Apple Silicon Guide (PyTorch MPS & Native MLX)
 
-On macOS Apple Silicon (M1–M4), ligma provides first-class unified-memory optimization:
+On macOS Apple Silicon (M1–M4+), ligma provides first-class unified-memory optimization:
+- **Live `GMEM` & CPU Telemetry:** The bottom-right System Monitor samples Metal GPU compute utilization, unified GPU memory (**`GMEM`** against Metal's working-set limit), and host CPU usage natively without `sudo`.
 - **Unified-Memory `Staged Unload`:** In `System Config`, select **`Staged Unload`** offloading to stage inactive components off Metal between encoding, denoising, and VAE decode instead of wasteful CUDA-style CPU offloading.
-- **Native MLX Acceleration:** Select **Device = `MLX`** (or download any `mlx-community/*` / `mflux-community/*` repo, or pick **`4-bit MLX`** / **`8-bit MLX`** quantization) to accelerate **FLUX.2-klein**, **FLUX.1 / Kontext**, **Qwen-Image / Edit**, **Z-Image**, **SeedVR2**, **LTX-2**, **Wan 2.x**, and **MLX Audio** (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`, `Stable Audio`, `MiniMax Music`) natively on Apple Silicon.
+- **Native MLX Acceleration:** Select **Device = `MLX`** (or download any `mlx-community/*` / `mflux-community/*` repo, or pick **`4-bit MLX`** / **`8-bit MLX`** quantization) to accelerate **FLUX.3 Image Klein**, **FLUX.2-klein**, **FLUX.1 / Kontext**, **Qwen-Image / Edit**, **Z-Image**, **SeedVR2**, **LTX-2**, **Wan 2.x**, and **MLX Audio** (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`, `Stable Audio`, `MiniMax Music`) natively on Apple Silicon.
 - **Memory Limits:** Tune optional **MLX Wired Limit (GB)** and **MLX Cache Limit (GB)** in `System Config` (automatically clamped to macOS Metal's safe working-set limit).
 
 ---
 
-## 10. LAN Client / Server Offloading & Portable Bundles
+## 11. LAN Client / Server Offloading & Portable Bundles
 
 - **Running a LAN GPU Server:** On your desktop GPU machine, open **Settings → Client / Server Networking**, toggle **Enable LAN Server** ON, and note the advertised address and **Access Token** (or rely on UDP auto-discovery).
 - **Connecting from a Laptop:** Open **Settings → Client / Server Networking**, select your discovered server (or add manually with Host/Port/Access Token), and connect. Your laptop automatically sees the server's GPU telemetry and cached models, offloads **Run Queue**, **Expand Now**, **Generate** (Vision I2T), and **`+ Character`** batches transparently via `.ligma-bundle`, and downloads outputs straight back into your local project (with automatic reconnect after laptop sleep/restart!).
@@ -257,7 +273,7 @@ On macOS Apple Silicon (M1–M4), ligma provides first-class unified-memory opti
 
 ---
 
-## 11. Keyboard Shortcuts & Troubleshooting
+## 12. Keyboard Shortcuts & Troubleshooting
 
 ### Keyboard Shortcuts
 

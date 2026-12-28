@@ -28,7 +28,7 @@ Concise reference for `ligma`'s Hugging Face audio model adapters (`worker/adapt
 
 - **`AudioLDM2Pipeline` on `transformers` 5.x:** `GPT2Model` no longer inherits `GenerationMixin` (and returns `cache` instead of `past_key_values`), and `AudioLDM2Pipeline` / `AudioLDMPipeline` / `MusicLDMPipeline` use legacy `callback` + `callback_steps=1` rather than `callback_on_step_end`. `worker/adapters/audioldm2.py` patches `pipe.language_model._update_model_kwargs_for_generation` automatically and detects `callback` vs `callback_on_step_end` via `inspect.signature`.
 
-## 3. FFmpeg Video + Audio Merging (`mux_video_and_audio`)
+## 4. FFmpeg Video + Audio Merging (`mux_video_and_audio`)
 
 - **Replace mode** (default, or when the rendered video has no audio track):
   ```sh
@@ -38,7 +38,7 @@ Concise reference for `ligma`'s Hugging Face audio model adapters (`worker/adapt
 - **Mix mode** (when the rendered video already has audio, e.g. `LTX-2` built-in audio + background score):
   Uses `amix=inputs=2:duration=first:dropout_transition=2` with optional `volume=<gain_db>dB` on the generated audio track while keeping `-c:v copy` lossless.
 
-## 4. VRAM, Dtype & Dependency Notes
+## 5. VRAM, Dtype & Dependency Notes
 
 - **Native Python deps** (installed by `ligma`'s one-click `.venv` installer): `soundfile`, `scipy`, `torchsde` (needed by `StableAudioPipeline`), `librosa` (needed by `AudioLDM2Pipeline` / `MusicLDMPipeline`), `av`, `einops`, `pyyaml`.
 - **Optional V2A / Flow packages** (also installed automatically by the one-click `.venv` installer with `--no-deps` + safe runtime deps so modern PyTorch/Transformers/NumPy/Protobuf stay intact): `mmaudio` (`hkchengrex/MMAudio`), `hunyuanvideo_foley` (`Tencent-Hunyuan/HunyuanVideo-Foley` + `descriptinc/audiotools`), and `tangoflux` (`declare-lab/TangoFlux` + `datasets`). Missing packages are caught in Preflight and emit a clear install error without breaking native adapters.

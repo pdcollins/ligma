@@ -1,6 +1,6 @@
 # AGENTS.md — ligma
 
-Local Image Generation and Media Application. Native Rust GPU-rendered UI built with Rune (`github.com/anomalyco/rune`) orchestrating PyTorch/diffusers across 24 image, video, and audio adapters (`FLUX.3/2/1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL/3.5/1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`, `HunyuanVideo`, `CogVideoX`, `MMAudio`, `Stable Audio`, `AudioLDM 2`, `MusicGen`, `TangoFlux`, `Bark`), local Vision I2T & LLM prompt expansion (`llama-server`), `.ligma-bundle` archives, and authenticated LAN client/server offloading.
+Local Image Generation and Media Application. Native Rust GPU-rendered UI built with Rune (`github.com/anomalyco/rune`) orchestrating PyTorch/diffusers across 25 image, video, and audio adapters (`FLUX.3/2/1`, `Ideogram 4.6`, `Qwen-Image/Edit`, `Z-Image`, `SDXL/3.5/1.5`, `HiDream-I1`, `Wan 2.2`, `MiniMax-H3`, `LTX-2`, `HunyuanVideo`, `CogVideoX`, `MMAudio`, `HunyuanVideo-Foley`, `Stable Audio`, `AudioLDM 2`, `MusicGen`, `TangoFlux`, `Bark`, `MLX Audio`), local Vision I2T & LLM prompt expansion (`llama-server`), `.ligma-bundle` archives, and authenticated LAN client/server offloading.
 
 ## Start here (short-context LLMs)
 

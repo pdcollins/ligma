@@ -27,12 +27,14 @@
 
 Most local AI tools are browser wrappers that lose your prompt history, require manual Python environment wrangling, and tie your workflow to a single machine. **ligma** is a native GPU-rendered Rust desktop studio built with [Rune](https://github.com/anomalyco/rune) that brings your entire local media workflow into portable, self-contained projects:
 
-- **Image, Video, Audio & Video Post-Processing** — Create images, edit with references, generate videos with matching soundtracks or Foley, produce standalone audio, stitch clips together, and run standalone **Video Post-Processing** (Spandrel realistic & anime upscalers, SeedVR2/FlashVSR temporal diffusion VSR, RIFE v4.x frame interpolation & slow-motion, CodeFormer/GFPGAN face restoration, deflicker, stabilization, color/LUT grading, film grain, and H.264/H.265/ProRes/VP9 export) decoupled from generation. Chain any work item's output directly into the next step with drag-and-drop.
-- **Guided Editing** — Pick a model and get clean, model-aware presets, sliders, and defaults that fit your hardware and keep everything autosaved. Switch to raw JSON editing whenever you want direct control.
-- **Local AI Prompt Expansion & Reference Understanding** — Run optional local LLMs to turn rough ideas into detailed, model-tailored prompts and automatically describe attached reference images before generating—keeping your original prompts intact.
-- **Immutable Queue, Variations, Folders & One-Click Restore** — Queue immutable snapshots or random-seed variations from any work item, edit immediately without affecting queued runs, and follow every individual item across **In Progress**, **Queued**, and **Completed** (in either **Batching** or **Continuous** queue mode). Organize your **Assets** and **Outputs** with recursive collapsible virtual folders, editable display names, and drag-and-drop or keyboard reordering. Past outputs are never overwritten—restore any standalone output in one click or bring back an entire chained workflow with its references intact.
-- **Built-in Hugging Face, Story Director, Character Consistency Studio & Custom LoRA Training** — Sign in with Hugging Face right from the app, inspect exact download sizes and pick specific GGUF quantizations or Diffusers profiles, browse and download compatible **LoRA / LoKr adapters**, stack multiple LoRAs with per-LoRA strength sliders and trigger-word helpers, turn rich multi-paragraph story prose into a genre-, mood-, environment-, and outfit-tailored character dataset with **`+ Story`** (plus an editable Hero portrait prompt), expand a single character image into a consistent multi-angle photo dataset with **`+ Character`** (6-angle 2-stage anchors, automated SFace/ArcFace/Vision identity scoring, small-face polish, LLM theme tailoring, IP-Adapter FaceID for SDXL/FLUX.1, and one-click handoff), train your own custom LoRAs directly inside a project via **`+ LoRA`** work items (across **FLUX.2-klein**, **FLUX.1**, **Z-Image**, **Qwen-Image**, and **SDXL** with Character, Style, Object, Clothing, and Concept presets, automatic Vision LLM captioning, and live previews), and install Python ML dependencies automatically from Settings.
-- **LAN Client / Server Offloading** — Turn a desktop GPU into a private LAN render server and work smoothly from a laptop on your network. Hardware checks, model lists, prompt expansion, and a shared live queue stay in sync with automatic reconnection.
+- **Image, Video, Audio & Post-Processing** — Generate images, edit with references, render videos with matching soundtracks or Foley, produce standalone audio, and run decoupled **Video Post-Processing** (upscaling, RIFE interpolation, face restoration, deflicker, stabilization, color/LUT grading, and film grain). Chain any work item into the next step with drag-and-drop.
+- **Guided, Model-Aware Tuning** — Pick a model and get clean presets (`Small` to `Max`), sliders, and hardware-fit defaults with autosave, or switch to raw JSON editing anytime.
+- **Local AI Prompt Expansion & Reference Understanding** — Run optional local LLMs to expand rough ideas into model-tailored prompts and describe attached reference images automatically before generating—leaving your original prompts untouched.
+- **Story Director & Character Consistency Studio** — Turn multi-paragraph story prose into a tailored character dataset with **`+ Story`**, then expand a single hero portrait into a consistent 8–64 shot multi-angle dataset with **`+ Character`** (8 canonical anchors, Signature Concept Tags, automated identity scoring, small-face polish, and one-click LoRA handoff).
+- **Built-In LoRA Training & Hugging Face Manager** — Sign in with Hugging Face, inspect exact download sizes and GGUF/Diffusers variants, browse and stack compatible LoRAs, and train custom LoRAs right inside your project with **`+ LoRA`** (`FLUX.2-klein`, `FLUX.1`, `Z-Image`, `Qwen-Image`, and `SDXL`).
+- **Apple Silicon Native MLX & Unified-Memory Offload** — First-class macOS support with native MLX acceleration (`mflux`, `mlx-video`, `mlx-audio`, `SeedVR2`), unified-memory `Staged Unload`, and live GPU/`GMEM`/CPU telemetry.
+- **Immutable Queue, Variations & One-Click Restore** — Queue immutable snapshots or random-seed variations, track every item live across **In Progress**, **Queued**, and **Completed**, organize **Assets** and **Outputs** with nested virtual folders, bulk cleanup (`Delete Unlinked Outputs`), and restore any past output or workflow chain in one click.
+- **LAN Client / Server Offloading** — Turn a desktop GPU into a private LAN render server and work smoothly from a laptop with shared hardware checks, prompt expansion, and a live queue that reconnects automatically.
 
 > 📖 **New to ligma or building a consistent character LoRA?** Start with the full [**User Guide (`docs/user-guide.md`)**](docs/user-guide.md) — beginning with a step-by-step **How to Use: Character Consistency & LoRA Dataset Studio** walkthrough.
 
@@ -53,23 +55,37 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
   </tr>
   <tr>
     <td width="50%">
-      <strong>Video Soundtracks &amp; Audio Tuning</strong><br />
-      <a href="docs/media/audio-tuning.png"><img src="docs/media/audio-tuning.png" alt="Video Audio Soundtracks and Tuning" /></a>
+      <strong>Character Consistency Studio (`+ Character`)</strong><br />
+      <a href="docs/media/character-studio.png"><img src="docs/media/character-studio.png" alt="Character Consistency Studio" /></a>
     </td>
     <td width="50%">
-      <strong>Hugging Face Sign-In, Search &amp; Model Manager</strong><br />
-      <a href="docs/media/huggingface.png"><img src="docs/media/huggingface.png" alt="Hugging Face Model Manager" /></a>
+      <strong>Story Director (`+ Story`)</strong><br />
+      <a href="docs/media/story-studio.png"><img src="docs/media/story-studio.png" alt="Story Director Studio" /></a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Built-In LoRA Trainer (`+ LoRA`)</strong><br />
+      <a href="docs/media/lora-train.png"><img src="docs/media/lora-train.png" alt="Built-In LoRA Trainer" /></a>
+    </td>
+    <td width="50%">
+      <strong>Video Post-Processing (`POST`)</strong><br />
+      <a href="docs/media/post-process.png"><img src="docs/media/post-process.png" alt="Video Post-Processing" /></a>
     </td>
   </tr>
 </table>
 
 <details>
-<summary><strong>More Screenshots</strong> (Hugging Face LoRAs &amp; Stacking, Output History, Knowledge Base, Hardware Preflight Warnings, Light Theme)</summary>
+<summary><strong>More Screenshots</strong> (Video Concat, Audio Tuning, Hugging Face, LoRAs, LAN Mode, Output History, Knowledge Base, Preflight Warnings, Light Theme)</summary>
 <br />
 
-| Hugging Face LoRAs &amp; Compatibility | Output History &amp; One-Click Restore | In-App Knowledge Base | Hardware Preflight Warnings | Light Theme |
+| Video Concat &amp; Transitions | Video Soundtracks &amp; Audio Tuning | Hugging Face Model Manager | Hugging Face LoRAs &amp; Stacking | LAN Client / Server Mode |
 | :---: | :---: | :---: | :---: | :---: |
-| <img src="docs/media/hf-loras.png" alt="Hugging Face LoRAs Tab and Simple Tuning LoRA Stacking" /> | <img src="docs/media/outputs-history.png" alt="Retained Output History and References" /> | <img src="docs/media/knowledge-base.png" alt="Knowledge Base Wiki" /> | <img src="docs/media/preflight-warnings.png" alt="Queue Preflight Warnings" /> | <img src="docs/media/light-theme.png" alt="Light Theme" /> |
+| <img src="docs/media/concat.png" alt="Video Concat and Transitions" /> | <img src="docs/media/audio-tuning.png" alt="Video Audio Soundtracks and Tuning" /> | <img src="docs/media/huggingface.png" alt="Hugging Face Model Manager" /> | <img src="docs/media/hf-loras.png" alt="Hugging Face LoRAs Tab and Simple Tuning LoRA Stacking" /> | <img src="docs/media/networking.png" alt="Client Server LAN Mode and Working Queue" /> |
+
+| Output History &amp; One-Click Restore | In-App Knowledge Base | Hardware Preflight Warnings | Light Theme |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/media/outputs-history.png" alt="Retained Output History and References" /> | <img src="docs/media/knowledge-base.png" alt="Knowledge Base Wiki" /> | <img src="docs/media/preflight-warnings.png" alt="Queue Preflight Warnings" /> | <img src="docs/media/light-theme.png" alt="Light Theme" /> |
 
 </details>
 
@@ -186,7 +202,7 @@ Once connected, model lists, hardware checks, prompt expansion, and your working
 <br />
 
 - **Gated Hugging Face models (e.g. Ideogram 4.6, FLUX.2):** Accept the model license on huggingface.co, then click **Sign in with Hugging Face** in the **HF** sidebar drawer (or expand **Or paste token** to use a Fine-Grained Read token).
-- **Adding custom local LoRAs &amp; troubleshooting black images:** Place custom `.safetensors` LoRAs under `$HF_HOME/hub/models--<namespace>--<name>/snapshots/local/` (with an optional `.ligma-lora-meta.json` containing `base_model` and `trigger_words`) and click **Refresh** in **HF → LoRAs**. If a LoRA generation ever produces a black image, verify `bfloat16` precision in `System Config`, lower stacked LoRA strengths (e.g. `0.5`–`0.8` on 4-step distilled models), or open the in-app **Knowledge Base → LoRA Adapters, Built-In LoRA Training &amp; Troubleshooting** guide.
+- **Adding custom local LoRAs &amp; troubleshooting black images:** Drop custom `.safetensors` LoRAs into your local Hugging Face hub cache folder and click **Refresh** in **HF → LoRAs**. If a LoRA generation ever produces a black image, verify `bfloat16` precision in `System Config`, lower stacked LoRA strengths (e.g. `0.5`–`0.8` on 4-step distilled models), or open the in-app **Knowledge Base → LoRA Adapters, Built-In LoRA Training &amp; Troubleshooting** guide.
 - **Running on 12–16 GB VRAM GPUs:** Keep **Offload Mode** set to *Sequential CPU Offload* or *Group Leaf Offload* in `System Config`, and enable *4-bit NF4* quantization for large models like Ideogram 4.6. The Queue Preflight dialog flags unsafe combinations before a run starts.
 - **Linux windowed startup error (`libxkbcommon` / `wayland`):** Install `libxkbcommon` and `wayland`; headless `--snap` and `--tree` runs require no display server.
 - **LAN server not discovered automatically:** Verify both machines are on the same subnet and that TCP `47820` + UDP `47821` are open, or add `<server-ip>:47820` manually in **Settings → Client / Server Networking**.
@@ -224,7 +240,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the full module map and d
 
 ## Roadmap
 
-- Additional image &amp; video diffusion adapters (ControlNet/IP-Adapter workflows)
+- Additional image &amp; video diffusion adapters and ControlNet workflows
 - Multi-worker / multi-GPU scheduling on LAN server nodes
 - Signed &amp; notarized macOS/Windows installers via GitHub Releases
 

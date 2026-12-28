@@ -1,5 +1,6 @@
 # ligma docs
 
+- [user-guide.md](user-guide.md) — Complete end-to-end User Guide (starting with the step-by-step Character Consistency & LoRA Dataset Studio walkthrough).
 - [architecture.md](architecture.md) — Architecture overview of the Rune UI, JSONL Python worker, local Vision/LLM prompt expansion, and LAN client/server mode.
 - [design/work-items-and-worker.md](design/work-items-and-worker.md) — Design for project work items, DAG chaining, horizontal split tree/editor workspace, and generalized Python worker.
 - [dependencies.md](dependencies.md) — All required and optional dependencies with install guides (macOS, Linux & Windows).
