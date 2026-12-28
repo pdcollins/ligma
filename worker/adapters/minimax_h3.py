@@ -7,10 +7,14 @@ from typing import Any, Callable
 
 from ..common import (
     CancelledError,
+    apply_vae_memory_opts,
+    atomic_temp_path,
     attach_stage_status_hooks,
+    attach_transformer_step_hooks,
     cleanup_gpu,
     configure_torch_runtime,
     emit_active_status,
+    enable_mps_staged_offload,
     export_to_video_atomic,
     inputs_by_role,
     is_cuda_device,
@@ -20,6 +24,7 @@ from ..common import (
     opt_int,
     pick_device,
     pick_dtype,
+    release_pipeline_hooks,
     resolve_audio_prompt_text,
     resolve_prompt_text,
     save_wav,
@@ -95,15 +100,11 @@ class _MiniMaxH3Handle:
         pipe.load_components(dtype=dtype)
         maybe_load_lora(pipe, self.tuning, self.system)
         if use_mps_offload:
-            from ..common import enable_mps_staged_offload
-
             emit_active_status(f"Configuring MPS staged offload for MiniMax-H3 ({workflow})...")
             enable_mps_staged_offload(pipe, torch)
         elif not use_auto_offload and hasattr(pipe, "to"):
             emit_active_status(f"Moving MiniMax-H3 ({workflow}) to {device}...")
             pipe.to(device)
-        from ..common import apply_vae_memory_opts
-
         apply_vae_memory_opts(pipe, self.system)
         self.pipe = pipe
         self.workflow = workflow
@@ -111,8 +112,6 @@ class _MiniMaxH3Handle:
 
     def unload(self) -> None:
         if self.pipe is not None:
-            from ..common import release_pipeline_hooks
-
             release_pipeline_hooks(self.pipe)
             del self.pipe
             self.pipe = None
@@ -246,8 +245,6 @@ def run_item(
         if last_paths:
             call_kwargs["last_image"] = load_image_or_video_frame(last_paths[0], which="first")
 
-    from ..common import attach_transformer_step_hooks
-
     stage_handles = attach_stage_status_hooks(
         active_pipe,
         lambda kind, msg: on_progress(steps, steps, msg)
@@ -293,8 +290,6 @@ def run_item(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if audio is not None:
-        from ..common import atomic_temp_path
-
         on_progress(steps, steps, f"Encoding & muxing MiniMax-H3 MP4 ({len(frames)} frames)...")
         tmp_vid = atomic_temp_path(out_path, "h3_vid").with_suffix(".mp4")
         tmp_wav = atomic_temp_path(out_path, "h3_aud").with_suffix(".wav")
@@ -367,8 +362,6 @@ def run_audio(
 
     on_progress(0, steps, "MiniMax-H3 (ref2va audio) generating...")
     active_pipe = pipe.get_pipe("ref2va") if isinstance(pipe, _MiniMaxH3Handle) else pipe
-
-    from ..common import attach_transformer_step_hooks
 
     gen = torch.Generator("cpu").manual_seed(seed)
     stage_handles = attach_stage_status_hooks(

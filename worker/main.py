@@ -28,6 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
 from worker.adapters import get_adapter
 from worker.common import (
     CancelledError,
+    atomic_temp_path,
     attach_stage_status_hooks,
     cleanup_gpu,
     configure_cuda_env,
@@ -438,8 +439,6 @@ def execute_run_item(
                     f"Generating audio ({audio_model_id}, ~{video_meta['duration_s']:.1f}s)..."
                 )
                 stage_handles = attach_stage_status_hooks(audio_pipe, on_stage)
-            from worker.common import atomic_temp_path
-
             audio_tmp_wav = atomic_temp_path(output_abs, "audio_only").with_suffix(".wav")
             audio_adapter.run_audio(
                 pipe=audio_pipe,

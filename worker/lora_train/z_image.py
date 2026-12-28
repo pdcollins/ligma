@@ -18,8 +18,10 @@ from ..common import (
     pick_dtype,
 )
 from .common import (
+    backward_scaled_loss,
     build_prefixed_lora_metadata,
     build_qlora_load_kwargs,
+    clip_and_step_optimizer,
     collect_fp32_trainable_params,
     make_grad_scaler,
     ensure_safetensors_path,
@@ -267,21 +269,10 @@ def train_z_image_lora(
                 else:
                     pred = pred_out
                 loss = F.mse_loss((-pred).float(), target, reduction="mean") / float(grad_accum)
-                if scaler is not None and scaler.is_enabled():
-                    scaler.scale(loss).backward()
-                else:
-                    loss.backward()
+                backward_scaled_loss(loss, scaler)
                 step_loss += float(loss.detach().item())
 
-            if scaler is not None and scaler.is_enabled():
-                scaler.unscale_(optimizer)
-            if max_grad_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-            if scaler is not None and scaler.is_enabled():
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
+            clip_and_step_optimizer(torch, optimizer, trainable_params, max_grad_norm, scaler)
             ema_loss = step_loss if step == 1 else (0.95 * ema_loss + 0.05 * step_loss)
             on_progress(step, total_steps, f"Z-Image LoRA step {step}/{total_steps} · loss {ema_loss:.4f} · lr {cur_lr:.2e}")
 

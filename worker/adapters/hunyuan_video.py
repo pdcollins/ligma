@@ -9,6 +9,7 @@ from ..common import (
     CancelledError,
     apply_offload,
     apply_vae_memory_opts,
+    attach_transformer_step_hooks,
     configure_torch_runtime,
     emit_active_status,
     export_to_video_atomic,
@@ -177,8 +178,6 @@ def run_item(
 
     # HunyuanVideo15Pipeline does not expose `callback_on_step_end`; attach transformer forward
     # hooks as fallback so progress, cancellation, and MPS sync still run every step.
-    from ..common import attach_transformer_step_hooks
-
     try:
         sig_params = inspect.signature(active_pipe.__call__).parameters
     except (TypeError, ValueError):

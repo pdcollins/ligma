@@ -17,6 +17,7 @@ from ..common import (
     resolve_audio_prompt_text,
     resolve_standalone_audio_context,
     save_wav,
+    seed_all_devices,
     target_audio_duration,
 )
 from ..mlx_runtime import MlxPipelineHandle, should_use_mlx
@@ -90,8 +91,6 @@ def run_audio(
     temperature = float(1.0 if tuning.get("temperature") is None else tuning["temperature"])
     top_k = int(250 if tuning.get("top_k") is None else tuning["top_k"])
     seed = opt_int(tuning, "seed", 42)
-
-    from ..common import seed_all_devices
 
     seed_all_devices(torch, seed)
 

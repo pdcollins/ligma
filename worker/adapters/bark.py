@@ -15,6 +15,7 @@ from ..common import (
     resolve_audio_prompt_text,
     resolve_standalone_audio_context,
     save_wav,
+    seed_all_devices,
     target_audio_duration,
 )
 
@@ -65,8 +66,6 @@ def run_audio(
     temperature = float(0.7 if tuning.get("temperature") is None else tuning["temperature"])
     seed = opt_int(tuning, "seed", 42)
     duration_s = target_audio_duration(audio_cfg, video_meta)
-
-    from ..common import seed_all_devices
 
     seed_all_devices(torch, seed)
 

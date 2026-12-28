@@ -13,6 +13,7 @@ from ..common import (
     resolve_audio_prompt_text,
     resolve_standalone_audio_context,
     save_wav,
+    seed_all_devices,
     target_audio_duration,
 )
 
@@ -65,8 +66,6 @@ def run_audio(
     steps = max(1, int(tuning.get("steps") or 25))
     guidance = float(4.5 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
     seed = opt_int(tuning, "seed", 42)
-
-    from ..common import seed_all_devices
 
     seed_all_devices(torch, seed)
 

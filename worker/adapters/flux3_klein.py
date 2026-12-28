@@ -16,6 +16,7 @@ from typing import Any, Callable
 from ..common import (
     CancelledError,
     apply_vae_memory_opts,
+    attach_transformer_step_hooks,
     configure_torch_runtime,
     emit_active_status,
     enable_mps_staged_offload,
@@ -220,8 +221,6 @@ def run_item(
         call_kwargs["image"] = references[0] if len(references) == 1 else references
     if is_base and has_guider:
         call_kwargs["negative_prompt"] = neg
-
-    from ..common import attach_transformer_step_hooks
 
     # Track per-step progress and cooperative cancellation across ModularPipeline's denoise loop.
     # (Stage status hooks are already attached by `worker/main.py`.)

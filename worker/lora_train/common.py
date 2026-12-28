@@ -185,3 +185,30 @@ def make_grad_scaler(torch: Any, device: str, dtype: Any) -> Any:
         return scaler_cls("cuda", enabled=enabled)
     except TypeError:
         return scaler_cls(enabled=enabled)
+
+
+def backward_scaled_loss(loss: Any, scaler: Any) -> None:
+    """Runs `loss.backward()` directly or scaled through a CUDA FP16 `GradScaler`."""
+    if scaler is not None and scaler.is_enabled():
+        scaler.scale(loss).backward()
+    else:
+        loss.backward()
+
+
+def clip_and_step_optimizer(
+    torch: Any,
+    optimizer: Any,
+    trainable_params: list[Any],
+    max_grad_norm: float,
+    scaler: Any,
+) -> None:
+    """Unscales (when FP16 GradScaler is active), optionally clips grads, and steps optimizer."""
+    if scaler is not None and scaler.is_enabled():
+        scaler.unscale_(optimizer)
+    if max_grad_norm > 0.0:
+        torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+    if scaler is not None and scaler.is_enabled():
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
