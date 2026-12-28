@@ -13,12 +13,12 @@ use rune::{
 };
 
 use crate::project::{
-    InputRole, ProjectHandle, StoryConfig, StoryDomainChoice, StoryOutfitPolicy, WorkInput,
-    WorkItem, WorkItemKind, is_image_path,
+    CharacterPackSize, InputRole, ProjectHandle, StoryConfig, StoryDomainChoice, StoryOutfitPolicy,
+    WorkInput, WorkItem, WorkItemKind, is_image_path,
 };
 use crate::ui::widgets::{
     SemanticColors, pill_row as shared_pill_row, radio_pill, secondary_button_tx,
-    section_header_with_help, semantic_colors, status_badge, tip,
+    section_header_with_help, semantic_colors, simple_slider_row, status_badge, tip,
 };
 use crate::workspace::TreeSelection;
 use crate::{DragHoverTarget, LigmaDragItem, State};
@@ -338,6 +338,71 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
         })
         .collect();
 
+    let id_custom_n = id_base.clone();
+    let mut pack_section = col()
+        .key("story-dataset-pack-section")
+        .w_full()
+        .gap(6.0)
+        .child(shared_pill_row(
+            "Dataset Pack",
+            LABEL_W,
+            "Number of Stage 2 training shots synthesized across varied angles, framing scales, expressions, lighting, and outfits (12/20/32 or Custom 8–64, plus 8 canonical Stage 1 studio anchors)",
+            pack_pills,
+            tips,
+            t,
+        ));
+    if eff_pack == CharacterPackSize::Custom {
+        let target_s2 = cfg.target_stage2_shot_count();
+        let chunks = target_s2.div_ceil(8);
+        let mut custom_card = col()
+            .key("story-custom-shot-count-card")
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(radius::SM)
+            .fill(t.card)
+            .border(1.0, t.card_border)
+            .child(simple_slider_row(
+                "story-custom-shot-count",
+                "Stage 2 Shots",
+                "Number of story-tailored Stage 2 shots the Local LLM will synthesize in chunks of 8 (8–64, plus 8 canonical Stage 1 studio anchors).",
+                target_s2 as f32,
+                8.0,
+                64.0,
+                2.0,
+                true,
+                false,
+                false,
+                "40".to_owned(),
+                tips,
+                t,
+                accent,
+                move |s, v| {
+                    let n = v.round().clamp(8.0, 64.0) as u32;
+                    mutate_story_cfg(s, &id_custom_n, |c| c.custom_shot_count = n);
+                },
+                None::<fn(&mut State)>,
+            ))
+            .child(
+                text(format!(
+                    "Local LLM Pass 2 will synthesize {target_s2} story-tailored Stage 2 shots in {chunks} chunk(s) of 8, preserving yaw/framing diversity and anti-bleed captions."
+                ))
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+            );
+        if target_s2 > 48 {
+            custom_card = custom_card.child(
+                text("Advisory: Above ~48 synthetic shots, use stricter identity curation (higher Min Score / Best-of-K) and expect automatic LoRA step scaling (1600–2200 steps) to prevent likeness dilution.")
+                    .key("story-custom-shot-count-advisory")
+                    .font(type_::MONO_CAPTION)
+                    .color(sem.warn)
+                    .wrap(),
+            );
+        }
+        pack_section = pack_section.child(custom_card);
+    }
+
     form = form
         .child(hairline(t.separator))
         .child(
@@ -345,14 +410,7 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
                 .font(type_::SECTION)
                 .color(t.text_secondary),
         )
-        .child(shared_pill_row(
-            "Dataset Pack",
-            LABEL_W,
-            "Number of Stage 2 training shots synthesized across varied angles, framing scales, expressions, lighting, and outfits (plus 8 canonical Stage 1 studio anchors)",
-            pack_pills,
-            tips,
-            t,
-        ))
+        .child(pack_section)
         .child(shared_pill_row(
             "Visual Style",
             LABEL_W,

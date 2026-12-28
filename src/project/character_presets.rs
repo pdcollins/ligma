@@ -5,6 +5,14 @@ use super::character_dataset::{
     CharacterStage,
 };
 
+/// Minimum configurable Stage 2 dataset shot count.
+pub const MIN_STAGE2_SHOT_COUNT: usize = 8;
+/// Maximum configurable Stage 2 dataset shot count (beyond ~60 synthetic shots, likeness dilution
+/// and diminishing returns outweigh additional pose variety).
+pub const MAX_STAGE2_SHOT_COUNT: usize = 64;
+/// Default Stage 2 shot count when `CharacterPackSize::Custom` is selected.
+pub const DEFAULT_CUSTOM_STAGE2_SHOTS: u32 = 40;
+
 struct ShotBlueprint {
     id: &'static str,
     stage: CharacterStage,
@@ -571,18 +579,434 @@ fn blueprint_to_spec(bp: &ShotBlueprint) -> CharacterShotSpec {
     }
 }
 
-/// Builds the default 2-stage shot matrix (Stage 1 canonical studio anchors + Stage 2 diverse pack).
-pub fn build_default_shots(
+struct ProceduralSlotTemplate {
+    category: CharacterShotCategory,
+    framing_label: &'static str,
+    framing_prompt: &'static str,
+    framing_caption: &'static str,
+    expected_yaw: &'static str,
+    yaw_prompt: &'static str,
+    yaw_caption: &'static str,
+    width: u32,
+    height: u32,
+    is_full_body: bool,
+}
+
+const PROCEDURAL_SLOT_CYCLE: &[ProceduralSlotTemplate] = &[
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::CloseUp,
+        framing_label: "Close-Up",
+        framing_prompt: "Tight head-and-shoulders close-up portrait",
+        framing_caption: "tight close-up portrait",
+        expected_yaw: "front",
+        yaw_prompt: "facing directly toward camera",
+        yaw_caption: "front view",
+        width: 1024,
+        height: 1024,
+        is_full_body: false,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::FullBody,
+        framing_label: "Full-Body 3/4 L",
+        framing_prompt: "Full-body head-to-toe candid photograph",
+        framing_caption: "full-body candid shot",
+        expected_yaw: "three_quarter_left",
+        yaw_prompt: "turned three-quarters to the left in a natural stride",
+        yaw_caption: "three-quarter left view",
+        width: 864,
+        height: 1536,
+        is_full_body: true,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::MediumPortrait,
+        framing_label: "Portrait 3/4 R",
+        framing_prompt: "Medium chest-up portrait photograph",
+        framing_caption: "medium portrait",
+        expected_yaw: "three_quarter_right",
+        yaw_prompt: "angled three-quarters to the right looking slightly off-camera",
+        yaw_caption: "three-quarter right view",
+        width: 896,
+        height: 1152,
+        is_full_body: false,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::WaistUp,
+        framing_label: "Waist-Up 3/4 L",
+        framing_prompt: "Waist-up environmental candid shot",
+        framing_caption: "waist-up candid shot",
+        expected_yaw: "three_quarter_left",
+        yaw_prompt: "angled three-quarters left with relaxed posture",
+        yaw_caption: "three-quarter left view",
+        width: 1024,
+        height: 1024,
+        is_full_body: false,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::FullBody,
+        framing_label: "Full-Body 3/4 R",
+        framing_prompt: "Full-body head-to-toe environmental photograph",
+        framing_caption: "full-body environmental shot",
+        expected_yaw: "three_quarter_right",
+        yaw_prompt: "standing casually turned three-quarters to the right",
+        yaw_caption: "three-quarter right view",
+        width: 864,
+        height: 1536,
+        is_full_body: true,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::Profile,
+        framing_label: "Left Profile",
+        framing_prompt: "Medium close-up left side-profile portrait",
+        framing_caption: "left side profile portrait",
+        expected_yaw: "profile_left",
+        yaw_prompt: "turned in a clean left side profile looking toward the left edge of frame",
+        yaw_caption: "left side profile",
+        width: 896,
+        height: 1152,
+        is_full_body: false,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::Expression,
+        framing_label: "Candid Front",
+        framing_prompt: "Head-and-shoulders candid portrait",
+        framing_caption: "head-and-shoulders candid portrait",
+        expected_yaw: "front",
+        yaw_prompt: "facing forward with natural unposed presence",
+        yaw_caption: "front view",
+        width: 1024,
+        height: 1024,
+        is_full_body: false,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::FullBody,
+        framing_label: "Full-Body Wide",
+        framing_prompt: "Full-body horizontal wide environmental photograph",
+        framing_caption: "full-body wide horizontal shot",
+        expected_yaw: "front",
+        yaw_prompt: "facing toward camera in a relaxed standing stance",
+        yaw_caption: "front view",
+        width: 1440,
+        height: 864,
+        is_full_body: true,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::Profile,
+        framing_label: "Right Profile",
+        framing_prompt: "Medium close-up right side-profile portrait",
+        framing_caption: "right side profile portrait",
+        expected_yaw: "profile_right",
+        yaw_prompt: "turned in a clean right side profile looking toward the right edge of frame",
+        yaw_caption: "right side profile",
+        width: 896,
+        height: 1152,
+        is_full_body: false,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::Lighting,
+        framing_label: "Atmospheric 3/4 L",
+        framing_prompt: "Medium portrait photographed with natural depth",
+        framing_caption: "medium portrait",
+        expected_yaw: "three_quarter_left",
+        yaw_prompt: "turned three-quarters left toward the key light",
+        yaw_caption: "three-quarter left view",
+        width: 896,
+        height: 1152,
+        is_full_body: false,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::Action,
+        framing_label: "Motion Waist-Up",
+        framing_prompt: "Dynamic waist-up candid shot caught mid-movement",
+        framing_caption: "candid waist-up mid-motion shot",
+        expected_yaw: "three_quarter_right",
+        yaw_prompt: "turning three-quarters right toward the camera",
+        yaw_caption: "three-quarter right view",
+        width: 1152,
+        height: 896,
+        is_full_body: false,
+    },
+    ProceduralSlotTemplate {
+        category: CharacterShotCategory::FullBody,
+        framing_label: "Full-Body Seated",
+        framing_prompt: "Full-body wide seated lifestyle photograph",
+        framing_caption: "full-body seated shot",
+        expected_yaw: "three_quarter_left",
+        yaw_prompt: "seated casually angled three-quarters left looking toward camera",
+        yaw_caption: "three-quarter left view",
+        width: 1280,
+        height: 960,
+        is_full_body: true,
+    },
+];
+
+const PROCEDURAL_ENVIRONMENTS: &[(&str, &str)] = &[
+    (
+        "Botanical",
+        "along a sunlit botanical conservatory stone walkway with lush greenery behind",
+    ),
+    (
+        "Bookstore",
+        "outside a quiet brick corner bookstore with softly blurred shop windows",
+    ),
+    (
+        "Pier",
+        "beside a weathered timber coastal pier overlooking calm harbor water",
+    ),
+    (
+        "Atrium",
+        "inside a bright modern glass gallery atrium with minimalist pale walls",
+    ),
+    (
+        "Courtyard",
+        "in a historic cobblestone courtyard framed by warm limestone arches",
+    ),
+    (
+        "Autumn Park",
+        "along an autumn tree-lined park path scattered with fallen leaves",
+    ),
+    (
+        "Station",
+        "on an open-air commuter train platform with soft architectural depth behind",
+    ),
+    (
+        "Bakery",
+        "near the timber-framed window of a warm neighborhood bakery",
+    ),
+    (
+        "Bridge",
+        "along a stone riverside bridge promenade with distant skyline bokeh",
+    ),
+    (
+        "Terrace",
+        "on an elevated hillside stone terrace overlooking rolling hills",
+    ),
+    (
+        "Loft",
+        "inside an airy sunlit loft studio with tall industrial windows",
+    ),
+    (
+        "Record Shop",
+        "inside a cozy wood-paneled independent vinyl record shop",
+    ),
+    (
+        "Promenade",
+        "walking along a breezy seaside stone promenade",
+    ),
+    (
+        "Plaza",
+        "in a minimalist concrete museum plaza with clean geometric lines",
+    ),
+    (
+        "Arcade",
+        "beneath a covered evening market arcade with soft distant lights",
+    ),
+    (
+        "Trail",
+        "along a quiet cedar-lined forest trail with soft mossy foliage behind",
+    ),
+];
+
+const PROCEDURAL_LIGHTING: &[(&str, &str)] = &[
+    (
+        "warm late-afternoon side sunlight",
+        "warm late-afternoon side light",
+    ),
+    (
+        "crisp directional morning window light",
+        "crisp morning window light",
+    ),
+    (
+        "even diffused overcast outdoor daylight",
+        "soft overcast daylight",
+    ),
+    (
+        "warm indoor tungsten practical lamp glow",
+        "warm tungsten interior light",
+    ),
+    (
+        "cool blue-hour twilight with soft ambient streetlights",
+        "cool blue-hour twilight",
+    ),
+    (
+        "dappled afternoon sunlight filtering through tree leaves",
+        "dappled afternoon sunlight",
+    ),
+    ("clean soft open-shade daylight", "soft open-shade daylight"),
+    (
+        "crisp architectural side sunlight casting clean shadows",
+        "crisp directional sunlight",
+    ),
+    (
+        "gentle bounce fill light from pale surrounding stone",
+        "soft natural bounce light",
+    ),
+    (
+        "warm golden backlight creating a subtle rim glow",
+        "warm golden backlight",
+    ),
+    (
+        "subtle dusk storefront reflections and ambient street glow",
+        "ambient dusk street light",
+    ),
+    (
+        "bright wraparound skylight illumination",
+        "bright natural skylight",
+    ),
+];
+
+const PROCEDURAL_EXPRESSIONS: &[(&str, &str)] = &[
+    ("with a warm genuine smile", "warm genuine smile"),
+    (
+        "with a calm thoughtful expression",
+        "calm thoughtful expression",
+    ),
+    (
+        "with a subtle confident half-smile",
+        "subtle confident half-smile",
+    ),
+    (
+        "caught mid-laugh with naturally crinkled eyes",
+        "natural candid laugh",
+    ),
+    ("with an attentive focused gaze", "attentive focused gaze"),
+    (
+        "with a serene relaxed neutral expression",
+        "serene neutral expression",
+    ),
+    ("with a slightly curious raised brow", "curious expression"),
+    ("with a gentle relaxed smile", "gentle relaxed smile"),
+    (
+        "with a quiet reflective expression",
+        "quiet reflective expression",
+    ),
+    ("with poised composed calm", "poised composed expression"),
+    (
+        "with a natural unposed candid expression",
+        "natural candid expression",
+    ),
+    (
+        "with a bright approachable smile",
+        "bright approachable smile",
+    ),
+];
+
+const PROCEDURAL_UPPER_OUTFITS: &[&str] = &[
+    "wearing a soft charcoal merino knit sweater",
+    "wearing a washed sage linen button-down shirt",
+    "wearing a structured navy wool peacoat over a light tee",
+    "wearing a vintage faded denim jacket over a cream knit",
+    "wearing a relaxed oatmeal waffle-knit henley",
+    "wearing a tailored espresso corduroy overshirt",
+    "wearing a minimalist slate trench coat over a dark mock-neck",
+    "wearing a muted olive utility overshirt",
+    "wearing a crisp white Oxford shirt with sleeves rolled",
+    "wearing a textured heather-taupe cardigan",
+    "wearing a matte forest-green quilted jacket",
+    "wearing a simple warm-rust cotton crewneck",
+    "wearing a tailored houndstooth wool blazer over a white tee",
+    "wearing a soft chambray work shirt",
+    "wearing a dark plum ribbed turtleneck",
+    "wearing a lightweight sand-colored cotton parka",
+];
+
+const PROCEDURAL_FULLBODY_OUTFITS: &[&str] = &[
+    "wearing a charcoal wool coat, slim dark trousers, and clean white sneakers",
+    "wearing a faded denim jacket, oatmeal knit, khaki chinos, and brown loafers",
+    "wearing an olive utility jacket, dark straight-leg jeans, and suede desert boots",
+    "wearing a navy tailored blazer, white tee, tailored slate trousers, and leather oxfords",
+    "wearing a relaxed sand trench coat, charcoal jeans, and grey running shoes",
+    "wearing an espresso corduroy overshirt, dark utility pants, and tan trail sneakers",
+    "wearing a forest-green knit sweater, relaxed indigo jeans, and canvas low-tops",
+    "wearing a matte black cropped jacket, stone twill trousers, and brown leather boots",
+    "wearing a camel wool overcoat, dark knit, black trousers, and minimalist sneakers",
+    "wearing a heather-grey fleece pullover, dark joggers, and white athletic shoes",
+    "wearing a warm-rust cardigan, cream tee, straight raw denim, and suede loafers",
+    "wearing a slate windbreaker, charcoal cargo trousers, and grey trail runners",
+];
+
+fn generate_procedural_stage2_shot(slot_num: usize) -> CharacterShotSpec {
+    // slot_num is 1-indexed (33, 34, ...); offset zero-based into procedural pools with coprime
+    // strides so consecutive slots never repeat environments, lighting, expressions, or outfits.
+    let k = slot_num.saturating_sub(STAGE2_BLUEPRINTS.len() + 1);
+    let tmpl = &PROCEDURAL_SLOT_CYCLE[k % PROCEDURAL_SLOT_CYCLE.len()];
+    let (env_short, env_phrase) =
+        PROCEDURAL_ENVIRONMENTS[(k * 5 + 3) % PROCEDURAL_ENVIRONMENTS.len()];
+    let (light_prompt, light_caption) =
+        PROCEDURAL_LIGHTING[(k * 7 + 1) % PROCEDURAL_LIGHTING.len()];
+    let (expr_prompt, expr_caption) =
+        PROCEDURAL_EXPRESSIONS[(k * 11 + 2) % PROCEDURAL_EXPRESSIONS.len()];
+    let outfit_hint = if tmpl.is_full_body {
+        PROCEDURAL_FULLBODY_OUTFITS[(k * 5 + 1) % PROCEDURAL_FULLBODY_OUTFITS.len()]
+    } else {
+        PROCEDURAL_UPPER_OUTFITS[(k * 13 + 4) % PROCEDURAL_UPPER_OUTFITS.len()]
+    };
+    let lens = if tmpl.is_full_body {
+        if tmpl.width > tmpl.height {
+            "35mm lens"
+        } else {
+            "50mm lens"
+        }
+    } else {
+        "85mm lens"
+    };
+
+    CharacterShotSpec {
+        id: format!("s2-{slot_num:02}"),
+        stage: CharacterStage::Stage2Dataset,
+        category: tmpl.category,
+        label: format!("{env_short} {}", tmpl.framing_label),
+        enabled: true,
+        prompt_body: format!(
+            "{} {} {}, {{outfit}}, {env_phrase}, {light_prompt}, {lens}.",
+            tmpl.framing_prompt, tmpl.yaw_prompt, expr_prompt
+        ),
+        caption_template: format!(
+            "{{trigger}}, {}, {}, {expr_caption}, {{outfit}}, {env_phrase}, {light_caption}",
+            tmpl.framing_caption, tmpl.yaw_caption
+        ),
+        outfit_hint: outfit_hint.to_owned(),
+        width: tmpl.width,
+        height: tmpl.height,
+        seed: 200 + slot_num as u64,
+        expected_yaw: tmpl.expected_yaw.to_owned(),
+        concept_tag_ids: Vec::new(),
+    }
+}
+
+/// Builds the 2-stage shot matrix (8 canonical Stage 1 anchors + exact `stage2_count` diverse
+/// Stage 2 shots clamped to `8..=64`, using curated blueprints for `1..=32` and balanced
+/// on-the-fly procedural combinations for `33..=64`).
+pub fn build_default_shots_with_count(
     _domain: CharacterDomainPreset,
-    pack_size: CharacterPackSize,
+    stage2_count: usize,
     _keep_signature_outfit: bool,
 ) -> Vec<CharacterShotSpec> {
+    let clamped = stage2_count.clamp(MIN_STAGE2_SHOT_COUNT, MAX_STAGE2_SHOT_COUNT);
     let mut shots: Vec<CharacterShotSpec> = STAGE1_ANCHORS.iter().map(blueprint_to_spec).collect();
+    let curated = clamped.min(STAGE2_BLUEPRINTS.len());
+    shots.extend(
+        STAGE2_BLUEPRINTS
+            .iter()
+            .take(curated)
+            .map(blueprint_to_spec),
+    );
+    for slot_num in (STAGE2_BLUEPRINTS.len() + 1)..=clamped {
+        shots.push(generate_procedural_stage2_shot(slot_num));
+    }
+    shots
+}
+
+/// Builds the default 2-stage shot matrix (Stage 1 canonical studio anchors + Stage 2 diverse pack).
+pub fn build_default_shots(
+    domain: CharacterDomainPreset,
+    pack_size: CharacterPackSize,
+    keep_signature_outfit: bool,
+) -> Vec<CharacterShotSpec> {
     let count = match pack_size {
         CharacterPackSize::Compact12 => 12,
-        CharacterPackSize::Standard20 | CharacterPackSize::Custom => 20,
+        CharacterPackSize::Standard20 => 20,
         CharacterPackSize::Comprehensive32 => STAGE2_BLUEPRINTS.len(),
+        CharacterPackSize::Custom => DEFAULT_CUSTOM_STAGE2_SHOTS as usize,
     };
-    shots.extend(STAGE2_BLUEPRINTS.iter().take(count).map(blueprint_to_spec));
-    shots
+    build_default_shots_with_count(domain, count, keep_signature_outfit)
 }

@@ -1295,6 +1295,12 @@ impl State {
                         .tuning
                         .lora_train
                         .apply_preset(project::LoraTrainPreset::Character);
+                    // Scale default training steps (~35 steps/image, rounded to 100s) for larger
+                    // curated datasets (>28 images) so high-count packs don't under-converge.
+                    if count > 28 {
+                        let scaled = (((count as u32) * 35).clamp(1000, 2400) + 50) / 100 * 100;
+                        lora_wi.tuning.lora_train.steps = scaled;
+                    }
                 }
                 if !cfg.trigger_word.trim().is_empty() {
                     lora_wi.tuning.lora_train.trigger_word = cfg.trigger_word.trim().to_owned();

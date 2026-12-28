@@ -1353,7 +1353,12 @@ impl State {
             return;
         }
         let story_name = wi.name.clone();
-        let pack_label = story_cfg.effective_pack_size().short_label();
+        let pack_label =
+            if story_cfg.effective_pack_size() == crate::project::CharacterPackSize::Custom {
+                format!("Custom ({})", story_cfg.target_stage2_shot_count())
+            } else {
+                story_cfg.effective_pack_size().short_label().to_owned()
+            };
         let remote_target = handle
             .project
             .system

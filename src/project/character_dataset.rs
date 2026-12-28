@@ -7,11 +7,18 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::character_presets::build_default_shots;
+use super::character_presets::{
+    DEFAULT_CUSTOM_STAGE2_SHOTS, MAX_STAGE2_SHOT_COUNT, MIN_STAGE2_SHOT_COUNT, build_default_shots,
+    build_default_shots_with_count,
+};
 use super::{ModelAdapter, WorkInput};
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn default_custom_shot_count() -> u32 {
+    DEFAULT_CUSTOM_STAGE2_SHOTS
 }
 
 /// Which shot framing categories can visibly render a secondary signature concept / accessory.
@@ -602,7 +609,9 @@ impl CharacterPackSize {
             Self::Comprehensive32 => {
                 "Extensive 32-shot studio pack for maximum pose, lighting, expression, and camera-angle generalization."
             }
-            Self::Custom => "Keep your custom edited shot list without regenerating presets.",
+            Self::Custom => {
+                "Configure any Stage 2 shot count (8–64) with on-the-fly diverse procedural or LLM shot generation, or edit shots manually."
+            }
         }
     }
 }
@@ -859,6 +868,9 @@ pub struct CharacterDatasetConfig {
     pub class_token: String,
     pub domain: CharacterDomainPreset,
     pub pack_size: CharacterPackSize,
+    /// Target Stage 2 shot count when `pack_size == CharacterPackSize::Custom` (`8..=64`, default `40`).
+    #[serde(default = "default_custom_shot_count")]
+    pub custom_shot_count: u32,
     /// Keep the exact signature outfit across shots (useful for costumed/fictional characters;
     /// leave off for photorealistic LoRAs so clothing does not bake into the trigger word).
     pub keep_signature_outfit: bool,
@@ -941,6 +953,7 @@ impl CharacterDatasetConfig {
             class_token: "person".to_owned(),
             domain,
             pack_size,
+            custom_shot_count: DEFAULT_CUSTOM_STAGE2_SHOTS,
             keep_signature_outfit,
             identity_summary: String::new(),
             removable_traits: String::new(),
@@ -1019,6 +1032,44 @@ impl CharacterDatasetConfig {
         if !self.concept_tags.is_empty() {
             self.assign_concept_tags_to_shots();
         }
+    }
+
+    /// Rebuilds the Stage 1 + Stage 2 shot list to `count` Stage 2 shots (`8..=64`) using the
+    /// curated 1..=32 presets plus deterministic diverse procedural slots for `33..=64`.
+    /// Non-destructive: preserves existing Stage 1 anchors, edits for shared shot IDs,
+    /// generated candidates, and manual curation locks, and redistributes `concept_tags`.
+    pub fn rebuild_stage2_for_count(&mut self, count: usize) {
+        let clamped = count.clamp(MIN_STAGE2_SHOT_COUNT, MAX_STAGE2_SHOT_COUNT);
+        self.pack_size = CharacterPackSize::Custom;
+        self.custom_shot_count = clamped as u32;
+        let existing_by_id: BTreeMap<String, CharacterShotSpec> = self
+            .shots
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
+        let mut rebuilt =
+            build_default_shots_with_count(self.domain, clamped, self.keep_signature_outfit);
+        for shot in &mut rebuilt {
+            if let Some(prev) = existing_by_id.get(&shot.id) {
+                *shot = prev.clone();
+            }
+        }
+        let valid_ids: BTreeSet<String> = rebuilt.iter().map(|s| s.id.clone()).collect();
+        self.shots = rebuilt;
+        self.candidates.retain(|id, _| valid_ids.contains(id));
+        self.manually_curated_shots
+            .retain(|id| valid_ids.contains(id));
+        if !self.concept_tags.is_empty() {
+            self.assign_concept_tags_to_shots();
+        }
+    }
+
+    /// Returns the number of Stage 2 shots currently in `self.shots`.
+    pub fn stage2_shot_count(&self) -> usize {
+        self.shots
+            .iter()
+            .filter(|s| s.stage == CharacterStage::Stage2Dataset)
+            .count()
     }
 
     /// Returns the effective negative prompt for `(adapter, model_id)` honoring user overrides
@@ -1266,6 +1317,9 @@ impl CharacterDatasetConfig {
     }
 
     pub fn sanitize(&mut self) {
+        self.custom_shot_count = self
+            .custom_shot_count
+            .clamp(MIN_STAGE2_SHOT_COUNT as u32, MAX_STAGE2_SHOT_COUNT as u32);
         self.candidates_per_shot = self.candidates_per_shot.clamp(1, 4);
         if !self.min_identity_score.is_finite() {
             self.min_identity_score = 0.42;

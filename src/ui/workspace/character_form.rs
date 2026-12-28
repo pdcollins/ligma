@@ -1104,9 +1104,137 @@ fn render_identity_profile_section(
         .collect();
 
     let id_outfit = id_base.to_owned();
+    let id_custom_n = id_base.to_owned();
+    let id_build_n = id_base.to_owned();
     let id_k = id_base.to_owned();
     let id_thresh = id_base.to_owned();
     let id_autoscore = id_base.to_owned();
+
+    let mut pack_section = col()
+        .key("char-dataset-pack-section")
+        .w_full()
+        .gap(6.0)
+        .child(pill_row(
+            "Dataset Pack",
+            "Preset Stage 2 shot list size (12/20/32) or Custom (8–64) with on-the-fly diverse procedural & LLM shot generation",
+            pack_pills,
+            tips,
+            t,
+        ));
+
+    if cfg.pack_size == CharacterPackSize::Custom {
+        let target_s2 = cfg.custom_shot_count.clamp(8, 64) as usize;
+        let current_s2 = cfg.stage2_shot_count();
+        let needs_build = current_s2 != target_s2;
+        let build_btn = if needs_build {
+            char_primary_btn(
+                "char-build-custom-shots",
+                format!("Build {target_s2} Shots"),
+                true,
+                t,
+                accent,
+                move |s| {
+                    mutate_char_cfg(s, &id_build_n, |c| {
+                        c.rebuild_stage2_for_count(target_s2);
+                    });
+                    s.status_text = format!(
+                        "Updated Stage 2 shot list to {target_s2} diverse shots (preserving Stage 1 anchors and existing candidates)."
+                    );
+                },
+            )
+        } else {
+            char_secondary_btn(
+                "char-build-custom-shots",
+                format!("Rebuild {target_s2} Shots"),
+                true,
+                t,
+                move |s| {
+                    mutate_char_cfg(s, &id_build_n, |c| {
+                        c.rebuild_stage2_for_count(target_s2);
+                    });
+                    s.status_text = format!(
+                        "Rebuilt Stage 2 shot list to {target_s2} diverse shots (preserving Stage 1 anchors and existing candidates)."
+                    );
+                },
+            )
+        };
+        let status_caption = if needs_build {
+            format!(
+                "Current list has {current_s2} Stage 2 shot(s) — click Build {target_s2} Shots to resize (preserves Stage 1 anchors, edits & candidates)."
+            )
+        } else {
+            format!(
+                "Shot list ready: 8 Stage 1 anchors + {current_s2} Stage 2 shots (use Tailor Shots to Theme for LLM-authored variants)."
+            )
+        };
+        let mut custom_card = col()
+            .key("char-custom-shot-count-card")
+            .w_full()
+            .padding(8.0)
+            .gap(6.0)
+            .radius(radius::SM)
+            .fill(t.card)
+            .border(
+                1.0,
+                if needs_build {
+                    accent.alpha(0.55)
+                } else {
+                    t.card_border
+                },
+            )
+            .child(simple_slider_row(
+                "char-custom-shot-count",
+                "Stage 2 Shots",
+                "Target Stage 2 shot count (8–64). Curated presets fill slots 1–32 and deterministic diverse procedural slots fill 33–64.",
+                target_s2 as f32,
+                8.0,
+                64.0,
+                2.0,
+                true,
+                false,
+                false,
+                "40".to_owned(),
+                tips,
+                t,
+                accent,
+                move |s, v| {
+                    let n = v.round().clamp(8.0, 64.0) as u32;
+                    mutate_char_cfg(s, &id_custom_n, |c| c.custom_shot_count = n);
+                },
+                None::<fn(&mut State)>,
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(status_caption)
+                            .grow(1.0)
+                            .min_w(160.0)
+                            .font(type_::MONO_CAPTION)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    )
+                    .child(tip(
+                        build_btn,
+                        tips,
+                        "Resize Stage 2 to the target shot count using curated presets (1–32) + diverse procedural slots (33–64) without discarding Stage 1 anchors, existing edits, or generated candidates",
+                    )),
+            );
+        if target_s2 > 48 {
+            custom_card = custom_card.child(
+                text("Advisory: Above ~48 synthetic shots, use stricter identity curation (higher Min Score / Best-of-K) and expect automatic LoRA step scaling (1600–2200 steps) to prevent likeness dilution.")
+                    .key("char-custom-shot-count-advisory")
+                    .font(type_::MONO_CAPTION)
+                    .color(sem.warn)
+                    .wrap(),
+            );
+        }
+        pack_section = pack_section.child(custom_card);
+    }
 
     form = form
         .child(hairline(t.separator))
@@ -1223,13 +1351,7 @@ fn render_identity_profile_section(
             tips,
             t,
         ))
-        .child(pill_row(
-            "Dataset Pack",
-            "Preset Stage 2 shot list size covering varied angles, framing scales, expressions, lighting, and outfits",
-            pack_pills,
-            tips,
-            t,
-        ))
+        .child(pack_section)
         .child(simple_toggle_row(
             "char-keep-outfit",
             "char-keep-outfit-knob",
@@ -2543,6 +2665,7 @@ fn render_stage2_section(
                                 };
                                 c.pack_size = CharacterPackSize::Custom;
                                 c.shots.push(spec);
+                                c.custom_shot_count = (c.stage2_shot_count() as u32).clamp(8, 64);
                             });
                         }),
                         tips,

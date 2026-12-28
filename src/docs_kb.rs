@@ -209,14 +209,14 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
         id: "character-studio",
         category: "Workflows",
         title: "Character Consistency & LoRA Dataset Studio (+ Character)",
-        summary: "Turn a single generated character image into a consistent 12–32 photo LoRA training dataset using 2-stage anchors, automated face/yaw scoring, and 1-click + LoRA handoff.",
+        summary: "Turn a single generated character image into a consistent 8–64 photo LoRA training dataset using 2-stage anchors, automated face/yaw scoring, and 1-click + LoRA handoff.",
         sections: &[
             KbSection {
                 heading: "Why 2-Stage Progressive Anchoring Works",
                 body: "Training a character LoRA directly on 1–3 photos overfits the pose, lighting, and outfit. Conversely, generating 20 scenes directly from one front portrait often hallucinates inconsistent side-profile geometry.\n\
 `+ Character` (`CHAR`) solves both problems in two stages:\n\
 1. **Stage 1 · Canonical Anchors**: Generates 8 clean neutral studio views (*Front Neutral*, *3/4 Left*, *3/4 Right*, *Left Side Profile*, *Right Side Profile*, *Full-Body Front*, *Full-Body Left Profile*, and *Full-Body Right Profile*) — or an optional fast single-pass **2×2 Turnaround Sheet (Auto-Split)** — from your single Hero image. Inspect and click **Anchor** on your best views (MultiRef models automatically prioritize matching-scale and closest-angle anchors per shot, routing full-body side profiles into full-body Stage 2 shots and face anchors into portraits).\n\
-2. **Stage 2 · Diverse LoRA Dataset**: Expands into a balanced 12-, 20-, or 32-shot matrix across framing scales, camera angles, expressions, lighting moods, environments, and varied wardrobes. Model-aware `CharacterModelProfile` tailoring automatically adapts reference phrasing, micro-detail optical cues, step/CFG defaults, reference resolution (1024 px), and negative prompts for undistilled base checkpoints (`FLUX.2-klein-base-9B`, `FLUX.3-base`, `Qwen-Image-Edit`) vs. distilled models (`FLUX.2-klein-9b-kv`, `FLUX.3` distilled, `Ideogram 4.6`).",
+2. **Stage 2 · Diverse LoRA Dataset**: Expands into a balanced 12-, 20-, 32-shot preset — or **Custom (`8–64` shots)** using on-the-fly procedural shot generation (curated slots 1–32 plus diverse non-repeating procedural slots 33–64) and optional chunked Local LLM rewriting — across framing scales, camera angles, expressions, lighting moods, environments, and varied wardrobes. Model-aware `CharacterModelProfile` tailoring automatically adapts reference phrasing, micro-detail optical cues, step/CFG defaults, reference resolution (1024 px), and negative prompts for undistilled base checkpoints (`FLUX.2-klein-base-9B`, `FLUX.3-base`, `Qwen-Image-Edit`) vs. distilled models (`FLUX.2-klein-9b-kv`, `FLUX.3` distilled, `Ideogram 4.6`).",
             },
             KbSection {
                 heading: "Anti-Bleed Prompting, Signature Concept Tags, Theme Tailoring & Verification",
@@ -231,7 +231,7 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
                 heading: "1-Click Handoff to + LoRA & Long-Term Reuse",
                 body: "1. Start from any generated Output or imported Asset via right-click → **Build Character Dataset...** (or click **+ Character** in Work Items).\n\
 2. Review the **WORKFLOW & COVERAGE** card (aim for 12–25 kept images spanning Front, 3/4, Profile, and Full-Body) and **Re-roll** any weak shot in 1 click.\n\
-3. Click **Create / Update LoRA Trainer ->** to build a linked `+ LoRA` (`Character` preset) item pre-loaded with Hero + approved shots, anti-bleed training captions, and your matching cached trainable base checkpoint (**FLUX.2-klein**, **FLUX.1**, **Z-Image**, **Qwen-Image**, or **SDXL**).\n\
+3. Click **Create / Update LoRA Trainer ->** to build a linked `+ LoRA` (`Character` preset) item pre-loaded with Hero + approved shots, anti-bleed training captions, automatically scaled training steps for larger datasets (`> 28` images scale up to `1400–2200` steps so each image receives ~35 passes), and your matching cached trainable base checkpoint (**FLUX.2-klein**, **FLUX.1**, **Z-Image**, **Qwen-Image**, or **SDXL**).\n\
 4. Once trained, right-click the `.safetensors` output → **Use LoRA in New Image...** to reuse your character reliably across any future scene. (You can also select multiple images or a folder in Outputs/Assets and right-click → **Train LoRA from Selected...**, or right-click **Outputs** or any Outputs folder → **Delete Unlinked Outputs...** to bulk-delete rejected candidates and unused renders while keeping every output tied to a work item.)",
             },
         ],
@@ -248,7 +248,7 @@ See the dedicated Audio Generation & Video Soundtracks article for workflow, mer
                 body: "Click **+ Story** (`STORY`) in Work Items to author a rich multi-paragraph brief describing your character's setting, genre, traits, recurring environments, wardrobe, lighting, and emotional moments (or click **Import .txt/.md...** to load an existing text file).\n\
 When you click **Generate Character from Story (LLM)**, ligma runs a two-pass structured pipeline inside a single `llama-server` boot (local or offloaded over LAN via `POST /api/v1/story-character`):\n\
 1. **Pass 1 · Story Bible Extraction**: Extracts character identity metadata (`character_name`, trigger word, class token), visual domain, outfit variation policy, explicitly stated physical traits (never inventing conflicting traits when omitted), genre-weighted expressions (e.g. horror -> surprise, fear, anger; wedding -> joy, laughter; corporate -> focused office composure), environments, outfits, lighting moods, and a clean neutral **Hero Portrait Prompt**.\n\
-2. **Pass 2 · Angle-Preserving Shot Synthesis**: Synthesizes all 12, 20, or 32 Stage 2 shots in chunks of 8 while strictly preserving framing scales, 3D yaw coverage (`front`, `3/4 L/R`, `Profile L/R`), aspect ratios, and anti-bleed `{trigger}`/`{outfit}` captions — paired with all 8 canonical Stage 1 studio anchors (front, 3/4 left & right, left & right profiles, full-body front & left/right profiles) and any extracted recurring signature concept tags.",
+2. **Pass 2 · Angle-Preserving Shot Synthesis**: Synthesizes all 12, 20, 32, or **Custom (`8–64`)** Stage 2 shots in chunks of 8 while strictly preserving framing scales, 3D yaw coverage (`front`, `3/4 L/R`, `Profile L/R`), aspect ratios, and anti-bleed `{trigger}`/`{outfit}` captions — paired with all 8 canonical Stage 1 studio anchors (front, 3/4 left & right, left & right profiles, full-body front & left/right profiles) and any extracted recurring signature concept tags.",
             },
             KbSection {
                 heading: "Deterministic Gap Fallbacks & Editable Hero Portrait Prompt",

@@ -1359,6 +1359,11 @@ impl State {
                             if applied > 0 {
                                 wi.tuning.character_dataset.pack_size =
                                     crate::project::CharacterPackSize::Custom;
+                                let s2_count = wi.tuning.character_dataset.stage2_shot_count();
+                                if s2_count > 0 {
+                                    wi.tuning.character_dataset.custom_shot_count =
+                                        (s2_count as u32).clamp(8, 64);
+                                }
                             }
                         }
                         if applied > 0 {

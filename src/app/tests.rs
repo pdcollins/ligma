@@ -10256,3 +10256,127 @@ fn character_concept_tags_and_model_tuning_ui_workflow() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn custom_stage2_shot_count_ui_and_lora_step_scaling() {
+    let dir = std::env::temp_dir().join(format!("ligma-custom-shots-{}", project::new_uuid_v4()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::create_dir_all(dir.join("outputs")).unwrap();
+    std::fs::write(dir.join("assets/hero.png"), b"hero").unwrap();
+
+    let mut proj = project::Project::new("Custom Shots UI Test");
+    let mut char_wi = project::WorkItem::new_character_dataset("char-custom-1", "Claire Studio");
+    char_wi.inputs.push(project::WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: project::InputRole::Reference,
+    });
+    char_wi.tuning.character_dataset.trigger_word = "claire9k".to_owned();
+    char_wi.tuning.character_dataset.class_token = "woman".to_owned();
+    proj.work_items.push(char_wi);
+
+    let story_wi = project::WorkItem::new_story("story-custom-1", "Harbor Mystery");
+    proj.work_items.push(story_wi);
+
+    let mut init_state = State {
+        active_project: Some(project::ProjectHandle {
+            root: dir.clone(),
+            project: proj,
+        }),
+        ..State::default()
+    };
+    init_state.select_tree_node(TreeSelection::WorkItemConfig("char-custom-1".to_owned()));
+    init_state.sync_simple_edits_from_selection();
+
+    let mut rt = rune::Runtime::new(init_state, view, (1280.0, 2600.0), Env::default());
+    rt.frame(1.0 / 60.0);
+
+    // 1. Selecting Custom pack reveals the Stage 2 Shots slider + Build 40 Shots button.
+    assert!(rt.find("char-custom-shot-count").is_none());
+    rt.click("char-pack-custom");
+    assert!(rt.find("char-custom-shot-count").is_some());
+    assert!(rt.find("char-build-custom-shots").is_some());
+    assert!(rt.find("char-custom-shot-count-advisory").is_none());
+
+    rt.click("char-build-custom-shots");
+    {
+        let ch = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset;
+        assert_eq!(ch.pack_size, project::CharacterPackSize::Custom);
+        assert_eq!(ch.custom_shot_count, 40);
+        assert_eq!(ch.stage2_shot_count(), 40);
+        assert_eq!(ch.shots.len(), 48);
+    }
+
+    // 2. Incrementing Stage 2 Shots past 48 via slider '+' displays the likeness-dilution advisory.
+    for _ in 0..5 {
+        rt.click("char-custom-shot-count-inc");
+    }
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .custom_shot_count,
+        50
+    );
+    assert!(rt.find("char-custom-shot-count-advisory").is_some());
+
+    // 3. Story form also exposes Custom pack with Stage 2 Shots slider.
+    rt.state
+        .select_tree_node(TreeSelection::WorkItemConfig("story-custom-1".to_owned()));
+    rt.state.sync_simple_edits_from_selection();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("story-custom-shot-count").is_none());
+    rt.click("story-pack-custom");
+    assert!(rt.find("story-custom-shot-count").is_some());
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[1]
+            .tuning
+            .story
+            .target_stage2_shot_count(),
+        40
+    );
+
+    // 4. Exporting 40 selected images into a new linked + LoRA scales training steps to 1400.
+    {
+        let h = rt.state.active_project.as_mut().unwrap();
+        let ch = &mut h.project.work_items[0].tuning.character_dataset;
+        let s2_ids: Vec<String> = ch
+            .shots
+            .iter()
+            .filter(|s| s.stage == project::CharacterStage::Stage2Dataset)
+            .take(39)
+            .map(|s| s.id.clone())
+            .collect();
+        for (i, sid) in s2_ids.into_iter().enumerate() {
+            let rel = format!("outputs/s2_{i:02}.png");
+            std::fs::write(dir.join(&rel), b"img").unwrap();
+            ch.candidates.insert(
+                sid,
+                vec![project::CharacterCandidateMetrics {
+                    output_id: format!("out-{i}"),
+                    rel_path: rel,
+                    seed: 200 + i as u64,
+                    selected: true,
+                    ..Default::default()
+                }],
+            );
+        }
+    }
+    rt.state
+        .create_or_update_lora_from_character("char-custom-1".to_owned());
+    let lora_wi = rt
+        .state
+        .active_project
+        .as_ref()
+        .unwrap()
+        .project
+        .work_items
+        .iter()
+        .find(|w| w.kind == project::WorkItemKind::LoraTrain)
+        .expect("linked LoRA item should be created");
+    assert_eq!(lora_wi.inputs.len(), 40);
+    assert_eq!(lora_wi.tuning.lora_train.steps, 1400);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

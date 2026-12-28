@@ -2245,8 +2245,15 @@ fn story_work_item_schema_gap_fallbacks_and_1to1_character_updates() {
     story.tuning.story.prose =
         "Elena explores a storm-lit gothic manor filled with dread, fear, and anger.".to_owned();
     story.tuning.story.pack_size = CharacterPackSize::Custom;
+    story.tuning.story.custom_shot_count = 99;
     story.tuning.story.sanitize();
-    assert_eq!(story.tuning.story.pack_size, CharacterPackSize::Standard20);
+    assert_eq!(story.tuning.story.pack_size, CharacterPackSize::Custom);
+    assert_eq!(story.tuning.story.custom_shot_count, 64);
+    assert_eq!(story.tuning.story.target_stage2_shot_count(), 64);
+    story.tuning.story.custom_shot_count = 2;
+    story.tuning.story.sanitize();
+    assert_eq!(story.tuning.story.custom_shot_count, 8);
+    assert_eq!(story.tuning.story.target_stage2_shot_count(), 8);
     story.tuning.story.pack_size = CharacterPackSize::Compact12;
     story.tuning.story.domain_choice = StoryDomainChoice::Cinematic;
     story.tuning.story.outfit_policy = StoryOutfitPolicy::VaryOutfits;
@@ -2821,4 +2828,166 @@ fn character_model_profiles_fullbody_side_anchors_and_concept_tags_work_anti_ble
         ),
         "wearing a washed black denim jacket, grey tee, and dark jeans"
     );
+}
+
+#[test]
+fn custom_stage2_shot_count_procedural_generation_and_story_handoff() {
+    use super::character_presets::build_default_shots_with_count;
+    use std::collections::BTreeSet;
+
+    // 1. Building 40 Stage 2 shots produces 8 Stage 1 anchors + 40 unique diverse Stage 2 shots.
+    let shots_40 = build_default_shots_with_count(CharacterDomainPreset::Photorealistic, 40, false);
+    let s1_40: Vec<&CharacterShotSpec> = shots_40
+        .iter()
+        .filter(|s| s.stage == CharacterStage::Stage1Anchor)
+        .collect();
+    let s2_40: Vec<&CharacterShotSpec> = shots_40
+        .iter()
+        .filter(|s| s.stage == CharacterStage::Stage2Dataset)
+        .collect();
+    assert_eq!(s1_40.len(), 8);
+    assert_eq!(s2_40.len(), 40);
+    assert_eq!(s2_40.first().unwrap().id, "s2-01");
+    assert_eq!(s2_40.last().unwrap().id, "s2-40");
+
+    // 2. Max cap (64) produces 8 + 64 = 72 unique shots, and out-of-range counts clamp cleanly.
+    let shots_64 = build_default_shots_with_count(CharacterDomainPreset::Photorealistic, 99, false);
+    let s2_64: Vec<&CharacterShotSpec> = shots_64
+        .iter()
+        .filter(|s| s.stage == CharacterStage::Stage2Dataset)
+        .collect();
+    assert_eq!(s2_64.len(), 64);
+
+    let shots_min = build_default_shots_with_count(CharacterDomainPreset::Photorealistic, 2, false);
+    let s2_min_count = shots_min
+        .iter()
+        .filter(|s| s.stage == CharacterStage::Stage2Dataset)
+        .count();
+    assert_eq!(s2_min_count, 8);
+
+    let mut ids = BTreeSet::new();
+    let mut seeds = BTreeSet::new();
+    let mut prompts = BTreeSet::new();
+    let mut yaws = BTreeSet::new();
+    let mut procedural_full_body = 0usize;
+    for s in &s2_64 {
+        assert!(ids.insert(s.id.clone()), "duplicate id {}", s.id);
+        assert!(seeds.insert(s.seed), "duplicate seed {}", s.seed);
+        assert!(
+            prompts.insert(s.prompt_body.clone()),
+            "duplicate prompt on {}",
+            s.id
+        );
+        assert!(s.width >= 512 && s.width <= 1536 && s.width % 16 == 0);
+        assert!(s.height >= 512 && s.height <= 1536 && s.height % 16 == 0);
+        assert!(
+            s.caption_template.contains("{trigger}"),
+            "missing {{trigger}} in {}",
+            s.id
+        );
+        assert!(
+            s.caption_template.contains("{outfit}"),
+            "missing {{outfit}} in {}",
+            s.id
+        );
+        assert!(
+            s.prompt_body.contains("{outfit}"),
+            "missing {{outfit}} in prompt_body for {}",
+            s.id
+        );
+        yaws.insert(s.expected_yaw.clone());
+        if s.id.as_str() >= "s2-33" && s.category == CharacterShotCategory::FullBody {
+            procedural_full_body += 1;
+        }
+    }
+    assert!(yaws.contains("front"));
+    assert!(yaws.contains("three_quarter_left"));
+    assert!(yaws.contains("three_quarter_right"));
+    assert!(yaws.contains("profile_left"));
+    assert!(yaws.contains("profile_right"));
+    assert!(
+        procedural_full_body >= 6,
+        "procedural shots should maintain full-body coverage (got {procedural_full_body})"
+    );
+
+    // 3. `rebuild_stage2_for_count` is non-destructive and redistributes concept tags across 40 shots.
+    let mut cfg = CharacterDatasetConfig::new_with_presets(
+        "Claire Studio",
+        CharacterDomainPreset::Photorealistic,
+        CharacterPackSize::Standard20,
+    );
+    cfg.trigger_word = "claire9k".to_owned();
+    cfg.class_token = "woman".to_owned();
+    cfg.shots
+        .iter_mut()
+        .find(|s| s.id == "s2-01")
+        .unwrap()
+        .prompt_body = "Custom edited opener prompt, {outfit}.".to_owned();
+    cfg.candidates.insert(
+        "s2-01".to_owned(),
+        vec![CharacterCandidateMetrics {
+            output_id: "out-1".to_owned(),
+            rel_path: "outputs/out-1.png".to_owned(),
+            seed: 201,
+            selected: true,
+            ..Default::default()
+        }],
+    );
+    cfg.manually_curated_shots.insert("s2-01".to_owned());
+    let tag_id = cfg.add_concept_tag();
+    cfg.concept_tags[0].trigger_token = "claire9k_jacket".to_owned();
+    cfg.concept_tags[0].visual_description = "cropped olive canvas utility jacket".to_owned();
+    cfg.concept_tags[0].caption_phrase = "wearing claire9k_jacket".to_owned();
+    cfg.concept_tags[0].scope = ConceptVisibilityScope::UpperAndFullBody;
+    cfg.concept_tags[0].target_coverage = 0.75;
+
+    cfg.rebuild_stage2_for_count(40);
+    assert_eq!(cfg.pack_size, CharacterPackSize::Custom);
+    assert_eq!(cfg.custom_shot_count, 40);
+    assert_eq!(cfg.stage2_shot_count(), 40);
+    assert_eq!(cfg.shots.len(), 48);
+    assert_eq!(
+        cfg.shots
+            .iter()
+            .find(|s| s.id == "s2-01")
+            .unwrap()
+            .prompt_body,
+        "Custom edited opener prompt, {outfit}."
+    );
+    assert!(cfg.candidates.contains_key("s2-01"));
+    assert!(cfg.manually_curated_shots.contains("s2-01"));
+    let (_, s2_tagged, s2_contrast) = cfg.concept_tag_coverage(&tag_id);
+    assert!(s2_tagged > 0 && s2_contrast > 0);
+    assert!(
+        cfg.shots
+            .iter()
+            .any(|s| s.id.as_str() >= "s2-33" && s.concept_tag_ids.contains(&tag_id)),
+        "concept tag should distribute into procedural slots s2-33..=s2-40"
+    );
+
+    // 4. Story -> Character config honors Custom(40) pack size end-to-end.
+    let mut story_cfg = StoryConfig {
+        pack_size: CharacterPackSize::Custom,
+        custom_shot_count: 40,
+        ..Default::default()
+    };
+    story_cfg.sanitize();
+    assert!(story_cfg.compact_summary().contains("Custom (40)"));
+    let synth = StoryCharacterSynthesis {
+        profile: StoryCharacterProfile {
+            character_name: "Claire".to_owned(),
+            trigger_word: "claire9k".to_owned(),
+            class_token: "woman".to_owned(),
+            ..Default::default()
+        },
+        stage2_shots: Vec::new(),
+        synthesized_shots: 0,
+        fallback_shots: 40,
+        defaulted_fields: Vec::new(),
+    };
+    let from_story = build_character_config_from_story(&story_cfg, "story-40", "Story 40", &synth);
+    assert_eq!(from_story.pack_size, CharacterPackSize::Custom);
+    assert_eq!(from_story.custom_shot_count, 40);
+    assert_eq!(from_story.stage2_shot_count(), 40);
+    assert_eq!(from_story.shots.len(), 48);
 }

@@ -12,7 +12,14 @@ use super::character_dataset::{
     CharacterConceptTag, CharacterDatasetConfig, CharacterDomainPreset, CharacterPackSize,
     CharacterShotSpec, CharacterStage,
 };
-use super::character_presets::build_default_shots;
+use super::character_presets::{
+    DEFAULT_CUSTOM_STAGE2_SHOTS, MAX_STAGE2_SHOT_COUNT, MIN_STAGE2_SHOT_COUNT,
+    build_default_shots_with_count,
+};
+
+fn default_story_custom_shot_count() -> u32 {
+    DEFAULT_CUSTOM_STAGE2_SHOTS
+}
 
 /// Visual domain preference for Story -> Character synthesis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,8 +201,11 @@ pub struct StoryConfig {
     /// Rich multi-paragraph prose describing setting, genre, character traits, environments,
     /// outfits, props, and emotional beats.
     pub prose: String,
-    /// Target Stage 2 shot pack size (`Compact12`, `Standard20`, or `Comprehensive32`).
+    /// Target Stage 2 shot pack size (`Compact12`, `Standard20`, `Comprehensive32`, or `Custom`).
     pub pack_size: CharacterPackSize,
+    /// Target Stage 2 shot count when `pack_size == CharacterPackSize::Custom` (`8..=64`, default `40`).
+    #[serde(default = "default_story_custom_shot_count")]
+    pub custom_shot_count: u32,
     /// Optional visual style override (`Auto` infers from story prose).
     pub domain_choice: StoryDomainChoice,
     /// Optional wardrobe variation override (`Auto` infers from story prose/domain).
@@ -222,6 +232,7 @@ impl Default for StoryConfig {
         Self {
             prose: String::new(),
             pack_size: CharacterPackSize::Standard20,
+            custom_shot_count: DEFAULT_CUSTOM_STAGE2_SHOTS,
             domain_choice: StoryDomainChoice::Auto,
             outfit_policy: StoryOutfitPolicy::Auto,
             hero_portrait_prompt: String::new(),
@@ -234,10 +245,11 @@ impl Default for StoryConfig {
 }
 
 impl StoryConfig {
-    pub const STORY_PACK_SIZES: [CharacterPackSize; 3] = [
+    pub const STORY_PACK_SIZES: [CharacterPackSize; 4] = [
         CharacterPackSize::Compact12,
         CharacterPackSize::Standard20,
         CharacterPackSize::Comprehensive32,
+        CharacterPackSize::Custom,
     ];
 
     pub fn is_default(&self) -> bool {
@@ -247,17 +259,24 @@ impl StoryConfig {
     }
 
     pub fn effective_pack_size(&self) -> CharacterPackSize {
+        self.pack_size
+    }
+
+    /// Exact number of Stage 2 dataset shots targeted by this Story (`12`, `20`, `32`, or `8..=64` for `Custom`).
+    pub fn target_stage2_shot_count(&self) -> usize {
         match self.pack_size {
-            CharacterPackSize::Compact12 => CharacterPackSize::Compact12,
-            CharacterPackSize::Comprehensive32 => CharacterPackSize::Comprehensive32,
-            CharacterPackSize::Standard20 | CharacterPackSize::Custom => {
-                CharacterPackSize::Standard20
-            }
+            CharacterPackSize::Compact12 => 12,
+            CharacterPackSize::Standard20 => 20,
+            CharacterPackSize::Comprehensive32 => 32,
+            CharacterPackSize::Custom => (self.custom_shot_count as usize)
+                .clamp(MIN_STAGE2_SHOT_COUNT, MAX_STAGE2_SHOT_COUNT),
         }
     }
 
     pub fn sanitize(&mut self) {
-        self.pack_size = self.effective_pack_size();
+        self.custom_shot_count = self
+            .custom_shot_count
+            .clamp(MIN_STAGE2_SHOT_COUNT as u32, MAX_STAGE2_SHOT_COUNT as u32);
     }
 
     pub fn word_count(&self) -> usize {
@@ -266,14 +285,17 @@ impl StoryConfig {
 
     pub fn compact_summary(&self) -> String {
         let words = self.word_count();
-        let pack = self.effective_pack_size().short_label();
+        let pack = match self.pack_size {
+            CharacterPackSize::Custom => format!("Custom ({})", self.target_stage2_shot_count()),
+            other => other.short_label().to_owned(),
+        };
         let mut parts = Vec::new();
         if words == 0 {
             parts.push("empty story".to_owned());
         } else {
             parts.push(format!("{words} words"));
         }
-        parts.push(pack.to_owned());
+        parts.push(pack);
         if let Some(prof) = &self.extracted_profile
             && !prof.character_name.trim().is_empty()
         {
@@ -334,6 +356,7 @@ pub fn build_character_config_from_story(
     synthesis: &StoryCharacterSynthesis,
 ) -> CharacterDatasetConfig {
     let pack = story.effective_pack_size();
+    let target_s2 = story.target_stage2_shot_count();
     let (domain, keep_signature_outfit) =
         resolve_story_domain_and_outfit(story, &synthesis.profile);
 
@@ -357,6 +380,7 @@ pub fn build_character_config_from_story(
     };
 
     let mut cfg = CharacterDatasetConfig::new_with_presets(char_name, domain, pack);
+    cfg.custom_shot_count = target_s2 as u32;
     cfg.trigger_word = trigger_word;
     cfg.class_token = class_token;
     cfg.keep_signature_outfit = keep_signature_outfit;
@@ -366,12 +390,14 @@ pub fn build_character_config_from_story(
     cfg.source_story_work_item_id = Some(story_work_item_id.to_owned());
 
     // Keep all 8 canonical Stage 1 studio anchors and merge/replace Stage 2 shots with synthesized ones.
-    let stage1: Vec<CharacterShotSpec> = build_default_shots(domain, pack, keep_signature_outfit)
-        .into_iter()
+    let defaults = build_default_shots_with_count(domain, target_s2, keep_signature_outfit);
+    let stage1: Vec<CharacterShotSpec> = defaults
+        .iter()
         .filter(|s| s.stage == CharacterStage::Stage1Anchor)
+        .cloned()
         .collect();
     let stage2 = if synthesis.stage2_shots.is_empty() {
-        build_default_shots(domain, pack, keep_signature_outfit)
+        defaults
             .into_iter()
             .filter(|s| s.stage == CharacterStage::Stage2Dataset)
             .collect()

@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::project::character_presets::build_default_shots;
+use crate::project::character_presets::build_default_shots_with_count;
 use crate::project::{
     CharacterConceptTag, CharacterDomainPreset, CharacterShotSpec, CharacterStage,
     ConceptVisibilityScope, LocalLlmConfig, StoryCharacterProfile, StoryCharacterSynthesis,
@@ -282,9 +282,9 @@ Constraints:\n\
 
     let prose = truncate_prose(&story.prose, MAX_PROSE_CHARS);
     let user = format!(
-        "Story Title: {}\nTarget Dataset Size: {}\n\n=== STORY PROSE ===\n{prose}",
+        "Story Title: {}\nTarget Dataset Size: {} Stage 2 shots\n\n=== STORY PROSE ===\n{prose}",
         story_work_item_name.trim(),
-        story.effective_pack_size().short_label()
+        story.target_stage2_shot_count()
     );
     (system, user)
 }
@@ -807,12 +807,12 @@ pub fn synthesize_character_from_story(
 
     let (profile, mut defaulted_fields) =
         finalize_profile_with_defaults(raw_profile, story, story_work_item_name);
-    let pack = story.effective_pack_size();
+    let target_s2 = story.target_stage2_shot_count();
     let (domain, keep_signature_outfit) = resolve_story_domain_and_outfit(story, &profile);
 
-    // Build canonical Stage 2 blueprint skeleton (12, 20, or 32 slots).
+    // Build canonical Stage 2 blueprint skeleton (12, 20, 32, or Custom 8..=64 slots).
     let stage2_blueprints: Vec<CharacterShotSpec> =
-        build_default_shots(domain, pack, keep_signature_outfit)
+        build_default_shots_with_count(domain, target_s2, keep_signature_outfit)
             .into_iter()
             .filter(|s| s.stage == CharacterStage::Stage2Dataset)
             .collect();
