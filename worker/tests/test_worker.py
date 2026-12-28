@@ -2905,6 +2905,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
             with (
                 _patch_only(fake_modules),
+                mock.patch("worker.mlx.seedvr2.require_mlx_core", lambda: None),
                 mock.patch("worker.mlx.seedvr2.configure_mlx_memory", lambda _s: None),
                 mock.patch("worker.mlx.seedvr2.cleanup_mlx", lambda: None),
             ):
@@ -2991,6 +2992,102 @@ class WorkerProtocolTests(unittest.TestCase):
                     lambda *_a: None,
                 )
                 self.assertEqual(Path(ltx_out).read_bytes(), b"fake-ltx2-mp4")
+
+    def test_mlx_core_import_failure_latches_and_blocks_reimport(self) -> None:
+        import builtins
+        import platform
+        from unittest import mock
+
+        from worker.adapters import mlx_audio as mlx_audio_adapter
+        from worker.mlx import env as mlx_env
+        from worker.mlx.image import load_mflux_pipeline
+        from worker.mlx.seedvr2 import MlxSeedVr2Upscaler
+        from worker.mlx.video import load_mlx_video_pipeline
+
+        real_import = builtins.__import__
+        import_calls: list[str] = []
+
+        class _ModulesView(dict):
+            """Dict view hiding `mlx.core` without evicting a real loaded native module."""
+
+            def __init__(self, base: dict[str, object]) -> None:
+                super().__init__(base)
+
+            def get(self, key: str, default: object = None) -> object:
+                if key == "mlx.core":
+                    return default
+                return super().get(key, default)
+
+        def _failing_import(name: str, globals_=None, locals_=None, fromlist=(), level: int = 0):
+            if name == "mlx.core" or name in ("mflux", "mlx_video", "mlx_audio", "diffusionkit"):
+                import_calls.append(name)
+            if name == "mlx.core":
+                raise ImportError("[metal::load_device] No Metal device available")
+            if name.startswith("mlx_audio") or name in ("mflux", "mlx_video", "diffusionkit"):
+                import_calls.append(f"unexpected:{name}")
+                raise AssertionError(f"must not import {name} after mlx.core failed")
+            return real_import(name, globals_, locals_, fromlist, level)
+
+        saved_err = mlx_env._MLX_CORE_FAILED_ERROR
+        saved_platform = mlx_env.sys.platform
+        saved_machine = platform.machine
+        fake_sys = type(
+            "_FakeSys",
+            (),
+            {
+                "platform": "darwin",
+                "modules": _ModulesView(sys.modules),
+                "stderr": sys.stderr,
+                "executable": sys.executable,
+            },
+        )()
+
+        try:
+            mlx_env._MLX_CORE_FAILED_ERROR = None
+            with (
+                mock.patch.object(mlx_env, "sys", fake_sys),
+                mock.patch.object(platform, "machine", lambda: "arm64"),
+                mock.patch.object(mlx_audio_adapter.sys, "platform", "darwin"),
+                mock.patch.object(builtins, "__import__", _failing_import),
+            ):
+                # First call attempts `mlx.core` once and latches the failure.
+                self.assertIsNone(mlx_env.try_import_mlx_core())
+                self.assertEqual(import_calls, ["mlx.core"])
+                self.assertIn("No Metal device available", mlx_env.mlx_core_error() or "")
+
+                # Subsequent checks/config calls must NOT attempt a second `import mlx.core`.
+                self.assertIsNone(mlx_env.try_import_mlx_core())
+                self.assertFalse(mlx_env.is_mlx_available())
+                self.assertEqual(
+                    mlx_env.configure_mlx_memory({"mlx_cache_limit_gb": 4.0, "mlx_wired_limit_gb": 8.0}),
+                    {"cache_limit_bytes": None, "wired_limit_bytes": None},
+                )
+                self.assertEqual(import_calls, ["mlx.core"])
+
+                # Entry points must fail fast with cached error without importing MLX packages.
+                with self.assertRaises(RuntimeError) as img_exc:
+                    load_mflux_pipeline("flux2_klein_kv", "mflux-community/FLUX.2-klein-9B-mlx-8bit", {}, {})
+                self.assertIn("No Metal device available", str(img_exc.exception))
+
+                with self.assertRaises(RuntimeError) as vid_exc:
+                    load_mlx_video_pipeline("ltx_video", "mlx-community/LTX-2-dev-bf16", {}, {})
+                self.assertIn("No Metal device available", str(vid_exc.exception))
+
+                with self.assertRaises(RuntimeError) as aud_exc:
+                    mlx_audio_adapter.load_pipeline("mlx-community/Kokoro-82M-bf16", {}, {})
+                self.assertIn("No Metal device available", str(aud_exc.exception))
+
+                # SeedVR2 must propagate ImportError so DiffusionVideoUpscaler falls back to Diffusers.
+                with self.assertRaises(ImportError) as sr_exc:
+                    MlxSeedVr2Upscaler({"device": "mps"})
+                self.assertIn("No Metal device available", str(sr_exc.exception))
+
+                # Total import attempts across everything remain strictly 1.
+                self.assertEqual(import_calls, ["mlx.core"])
+        finally:
+            mlx_env._MLX_CORE_FAILED_ERROR = saved_err
+            mlx_env.sys.platform = saved_platform
+            platform.machine = saved_machine
 
 
 if __name__ == "__main__":

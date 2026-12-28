@@ -18,6 +18,7 @@ from .env import (
     configure_mlx_memory,
     is_mlx_low_ram,
     is_mlx_repo_id,
+    require_mlx_core,
     resolve_mlx_quant_bits,
 )
 
@@ -61,6 +62,13 @@ def load_mflux_pipeline(
     tuning: dict[str, Any],
 ) -> MlxPipelineHandle:
     """Loads an Apple Silicon MLX image pipeline via `mflux` (or `diffusionkit` for SD 3.5)."""
+    try:
+        require_mlx_core()
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Apple Silicon MLX runtime unavailable ({exc}). "
+            "Verify Metal GPU access or switch Device to MPS/CPU."
+        ) from exc
     configure_mlx_memory(system)
     lower = model_id.lower()
 

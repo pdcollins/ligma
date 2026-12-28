@@ -290,8 +290,7 @@ fn command_version(bin: &str, args: &[&str]) -> Option<String> {
     Some(line.trim().to_owned())
 }
 
-fn probe_python_modules(python_bin: &str) -> serde_json::Map<String, serde_json::Value> {
-    let script = r#"
+const PYTHON_PROBE_SCRIPT: &str = r#"
 import importlib.metadata, importlib.util, json
 mods = [
     "torch", "torchaudio", "diffusers", "transformers", "accelerate", "peft",
@@ -302,11 +301,31 @@ mods = [
     "mmaudio", "hunyuanvideo_foley", "tangoflux",
     "mlx", "mflux", "mlx_audio", "mlx_video"
 ]
+mlx_meta_dists = {
+    "mlx": ("mlx",),
+    "mflux": ("mflux",),
+    "mlx_audio": ("mlx-audio",),
+    "mlx_video": ("mlx-video-with-audio", "mlx-video"),
+}
 out = {}
 for m in mods:
     spec = importlib.util.find_spec(m)
     if spec is None:
         out[m] = None
+        continue
+    if m in mlx_meta_dists:
+        if m == "mlx" and importlib.util.find_spec("mlx.core") is None:
+            out[m] = "error: mlx.core extension missing"
+            continue
+        ver = None
+        for dist_name in mlx_meta_dists[m]:
+            try:
+                ver = importlib.metadata.version(dist_name)
+                if ver:
+                    break
+            except Exception:
+                continue
+        out[m] = str(ver or "installed")
         continue
     try:
         if m == "hunyuanvideo_foley":
@@ -362,8 +381,9 @@ out["__git_pkgs__"] = git_pkgs
 print(json.dumps(out))
 "#;
 
+fn probe_python_modules(python_bin: &str) -> serde_json::Map<String, serde_json::Value> {
     let mut cmd = Command::new(python_bin);
-    cmd.args(["-c", script]);
+    cmd.args(["-c", PYTHON_PROBE_SCRIPT]);
     let Some(out) = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(25)) else {
         return serde_json::Map::new();
     };
@@ -1844,6 +1864,31 @@ mod tests {
                 opt_report.has_missing_optional_python(),
                 "missing optional `{opt_id}` should trigger install prompt"
             );
+        }
+    }
+
+    #[test]
+    fn probe_python_modules_avoids_eager_mlx_imports() {
+        assert!(PYTHON_PROBE_SCRIPT.contains("mlx_meta_dists"));
+        assert!(PYTHON_PROBE_SCRIPT.contains("importlib.util.find_spec(\"mlx.core\")"));
+        assert!(PYTHON_PROBE_SCRIPT.contains("importlib.metadata.version(dist_name)"));
+        if let Some(venv_py) = find_venv_python() {
+            let py = venv_py.display().to_string();
+            let mods = probe_python_modules(&py);
+            assert!(
+                !mods.is_empty(),
+                "probe_python_modules returned empty map for {py}"
+            );
+            if let Some(mlx_val) = mods.get("mlx").and_then(|v| v.as_str()) {
+                assert!(
+                    !mlx_val.starts_with("error:"),
+                    "unexpected mlx probe error: {mlx_val}"
+                );
+                assert_ne!(
+                    mlx_val, "installed",
+                    "mlx probe should report package metadata version"
+                );
+            }
         }
     }
 }

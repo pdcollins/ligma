@@ -25,6 +25,7 @@ from .env import (
     _run_cancellable_subprocess,
     cleanup_mlx,
     configure_mlx_memory,
+    require_mlx_core,
 )
 
 def load_mlx_video_pipeline(
@@ -34,6 +35,13 @@ def load_mlx_video_pipeline(
     tuning: dict[str, Any],
 ) -> MlxPipelineHandle:
     """Validates `mlx_video` availability and prepares a lazy handle for LTX-2 or Wan 2.x MLX."""
+    try:
+        require_mlx_core()
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Apple Silicon MLX runtime unavailable ({exc}). "
+            "Verify Metal GPU access or switch Device to MPS/CPU."
+        ) from exc
     configure_mlx_memory(system)
     try:
         import mlx_video  # noqa: F401

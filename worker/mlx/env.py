@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -16,6 +17,59 @@ from ..core.protocol import CancelledError
 from ..core.subprocess_utils import run_cancellable_subprocess as _run_sub
 
 _PREQUANT_RE = re.compile(r"(?:^|[-_/])(?:q?[34568]bit|q[34568](?:_k)?|mxfp4|int4|int8)(?:$|[-_/])")
+
+_MLX_CORE_LOCK = threading.Lock()
+_MLX_CORE_FAILED_ERROR: str | None = None
+
+
+def mlx_core_error() -> str | None:
+    """Returns the cached error string if importing `mlx.core` previously failed in this process."""
+    return _MLX_CORE_FAILED_ERROR
+
+
+def try_import_mlx_core() -> Any | None:
+    """Safely imports `mlx.core` at most once per process.
+
+    `mlx.core` uses `nanobind`, which registers C++ types/enums globally during module execution.
+    If the first import fails (e.g. Metal unavailable in a headless or sandboxed macOS session),
+    Python drops `mlx.core` from `sys.modules` while `nanobind`'s registry remains populated; any
+    subsequent `import mlx.core` in the same process calls `abort()` (`SIGABRT`). Latching the
+    first failure prevents that fatal double-import.
+    """
+    global _MLX_CORE_FAILED_ERROR
+
+    existing = sys.modules.get("mlx.core")
+    if existing is not None:
+        return existing
+
+    import platform
+
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return None
+
+    with _MLX_CORE_LOCK:
+        existing = sys.modules.get("mlx.core")
+        if existing is not None:
+            return existing
+        if _MLX_CORE_FAILED_ERROR is not None:
+            return None
+        try:
+            import mlx.core as mx
+
+            return mx
+        except Exception as exc:
+            _MLX_CORE_FAILED_ERROR = f"{type(exc).__name__}: {exc}"
+            return None
+
+
+def require_mlx_core() -> Any:
+    """Returns the loaded `mlx.core` module or raises `ImportError` without re-importing after failure."""
+    mx = try_import_mlx_core()
+    if mx is not None:
+        return mx
+    if _MLX_CORE_FAILED_ERROR is not None:
+        raise ImportError(f"mlx.core failed to initialize earlier in this process: {_MLX_CORE_FAILED_ERROR}")
+    raise ImportError("mlx.core requires macOS on Apple Silicon (arm64).")
 
 
 def _run_cancellable_subprocess(
@@ -62,16 +116,7 @@ def is_mlx_repo_id(model_id: str) -> bool:
 
 def is_mlx_available() -> bool:
     """Returns True when Apple's `mlx.core` module is importable on this host."""
-    import platform
-
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        return False
-    try:
-        import mlx.core  # noqa: F401
-
-        return True
-    except Exception:
-        return False
+    return try_import_mlx_core() is not None
 
 
 def should_use_mlx(
@@ -134,9 +179,8 @@ def configure_mlx_memory(system: dict[str, Any]) -> dict[str, int | None]:
     """Applies `mlx_cache_limit_gb` and `mlx_wired_limit_gb` to `mlx.core`, clamping wired
     limits safely to Metal's `max_recommended_working_set_size` so macOS never rejects them."""
     applied: dict[str, int | None] = {"cache_limit_bytes": None, "wired_limit_bytes": None}
-    try:
-        import mlx.core as mx
-    except ImportError:
+    mx = try_import_mlx_core()
+    if mx is None:
         return applied
 
     cache_gb = system.get("mlx_cache_limit_gb")

@@ -9,7 +9,13 @@ from typing import Any, Callable
 
 from ..core.protocol import CancelledError
 from ..core.subprocess_utils import filter_kwargs as _filter_kwargs
-from .env import cleanup_mlx, configure_mlx_memory, is_mlx_repo_id, resolve_mlx_quant_bits
+from .env import (
+    cleanup_mlx,
+    configure_mlx_memory,
+    is_mlx_repo_id,
+    require_mlx_core,
+    resolve_mlx_quant_bits,
+)
 from .image import _extract_pil_image, _import_first
 
 class MlxSeedVr2Upscaler:
@@ -23,6 +29,7 @@ class MlxSeedVr2Upscaler:
         detail_blend: float = 1.0,
         on_status: Callable[[str], None] | None = None,
     ) -> None:
+        require_mlx_core()
         configure_mlx_memory(system)
         self.system = dict(system)
         self.detail_blend = max(0.0, min(1.0, float(detail_blend)))

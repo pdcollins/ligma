@@ -23,9 +23,12 @@ from .mlx import (  # noqa: F401
     is_mlx_repo_id,
     load_mflux_pipeline,
     load_mlx_video_pipeline,
+    mlx_core_error,
+    require_mlx_core,
     resolve_mlx_quant_bits,
     run_mflux_image,
     run_mlx_ltx2_audio,
     run_mlx_video,
     should_use_mlx,
+    try_import_mlx_core,
 )

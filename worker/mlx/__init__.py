@@ -11,8 +11,11 @@ from .env import (  # noqa: F401
     is_mlx_available,
     is_mlx_low_ram,
     is_mlx_repo_id,
+    mlx_core_error,
+    require_mlx_core,
     resolve_mlx_quant_bits,
     should_use_mlx,
+    try_import_mlx_core,
 )
 from .image import (  # noqa: F401
     _extract_pil_image,

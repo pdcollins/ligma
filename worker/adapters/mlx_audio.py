@@ -19,7 +19,13 @@ from ..common import (
     save_wav,
     target_audio_duration,
 )
-from ..mlx_runtime import MlxPipelineHandle, cleanup_mlx, configure_mlx_memory
+from ..mlx_runtime import (
+    MlxPipelineHandle,
+    cleanup_mlx,
+    configure_mlx_memory,
+    require_mlx_core,
+    try_import_mlx_core,
+)
 
 
 def _filter_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -41,6 +47,13 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         raise RuntimeError(
             f"MLX Audio model `{model_id}` requires macOS on Apple Silicon (arm64, `mlx-audio`)."
         )
+    try:
+        require_mlx_core()
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Apple Silicon MLX runtime unavailable ({exc}). "
+            "Verify Metal GPU access or switch Device to MPS/CPU."
+        ) from exc
     configure_mlx_memory(system)
     load_model = None
     last_err: Exception | None = None
@@ -119,13 +132,9 @@ def run_audio(
     ref_audio_paths = inputs_by_role(project_root, audio_resolved_inputs, "audio_reference")
     ref_audio = str(ref_audio_paths[0]) if ref_audio_paths and ref_audio_paths[0].is_file() else None
 
-    try:
-        import mlx.core as mx
-
-        if hasattr(mx, "random") and hasattr(mx.random, "seed"):
-            mx.random.seed(seed)
-    except Exception:
-        pass
+    mx = try_import_mlx_core()
+    if mx is not None and hasattr(mx, "random") and hasattr(mx.random, "seed"):
+        mx.random.seed(seed)
 
     on_progress(1, 3, f"MLX Audio ({model_id}) synthesizing...")
     chunks: list[Any] = []
