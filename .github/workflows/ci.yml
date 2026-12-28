@@ -62,11 +62,26 @@ jobs:
       - name: Run Rust unit & integration tests
         run: cargo test
 
-      - name: Headless UI tree smoke check
-        run: cargo run -- --tree target/tree.json --settle
+      - name: Headless UI tree smoke check (flagship scenes)
+        run: |
+          cargo run -- --tree target/tree.json --settle
+          cargo run -- --scene tuning --tree target/tree-tuning.json --settle
+          cargo run -- --scene character-studio --tree target/tree-character.json --settle
+          cargo run -- --scene story --tree target/tree-story.json --settle
+          cargo run -- --scene lora-train --tree target/tree-lora.json --settle
+          cargo run -- --scene concat --tree target/tree-concat.json --settle
+          cargo run -- --scene post-process --tree target/tree-post.json --settle
 
       - name: Verify Python worker syntax
         run: ${{ matrix.python }} -m compileall -q worker
 
-      - name: Run Python worker unit tests
+      - name: Run Python worker unit tests (stdlib-only startup guard)
         run: ${{ matrix.python }} -m unittest discover -s worker/tests -v
+
+      - name: Install lightweight Python test deps (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -m pip install --user --break-system-packages pillow numpy opencv-python-headless
+
+      - name: Run Python worker unit tests (image & CV coverage)
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -m unittest discover -s worker/tests -v

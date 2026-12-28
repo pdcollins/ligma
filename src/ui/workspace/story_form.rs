@@ -17,81 +17,15 @@ use crate::project::{
     WorkInput, WorkItem, WorkItemKind, is_image_path,
 };
 use crate::ui::widgets::{
-    SemanticColors, pill_row as shared_pill_row, radio_pill, secondary_button_tx,
-    section_header_with_help, semantic_colors, simple_slider_row, status_badge, tip,
+    SemanticColors, compact_primary_btn as story_primary_btn,
+    compact_secondary_btn as story_secondary_btn, pill_row as shared_pill_row, radio_pill,
+    secondary_button_tx, section_header_with_help, semantic_colors, simple_slider_row,
+    status_badge, tip,
 };
 use crate::workspace::TreeSelection;
 use crate::{DragHoverTarget, LigmaDragItem, State};
 
 const LABEL_W: f32 = 108.0;
-
-fn story_primary_btn(
-    key: &'static str,
-    label: impl Into<String>,
-    enabled: bool,
-    t: Theme,
-    accent: Color,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    let label = label.into();
-    let base = el()
-        .key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(enabled)
-        .aria_disabled(!enabled)
-        .px(10.0)
-        .py(5.0)
-        .radius(radius::SM)
-        .fill(if enabled { accent } else { t.control_track })
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .child(text(label).font(type_::LABEL).color(if enabled {
-            t.knob
-        } else {
-            t.text_secondary
-        }));
-    if enabled {
-        base.cursor(Cursor::Pointer)
-            .hover_fill(accent.mix(Color::WHITE, 0.12))
-            .on_press(on_press)
-    } else {
-        base
-    }
-}
-
-fn story_secondary_btn(
-    key: &'static str,
-    label: impl Into<String>,
-    enabled: bool,
-    t: Theme,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    let label = label.into();
-    let base = el()
-        .key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(enabled)
-        .aria_disabled(!enabled)
-        .px(9.0)
-        .py(5.0)
-        .radius(radius::SM)
-        .fill(t.control_track)
-        .border(1.0, t.card_border)
-        .opacity(if enabled { 1.0 } else { 0.45 })
-        .child(text(label).font(type_::LABEL).color(if enabled {
-            t.text
-        } else {
-            t.text_secondary
-        }));
-    if enabled {
-        base.cursor(Cursor::Pointer)
-            .hover_fill(t.hover)
-            .on_press(on_press)
-    } else {
-        base
-    }
-}
 
 fn mutate_story_cfg(s: &mut State, item_id: &str, f: impl FnOnce(&mut StoryConfig)) {
     s.mutate_work_item_autosave(item_id, |wi| {
@@ -101,17 +35,7 @@ fn mutate_story_cfg(s: &mut State, item_id: &str, f: impl FnOnce(&mut StoryConfi
 }
 
 fn resolve_work_input_preview_path(handle: &ProjectHandle, inp: &WorkInput) -> Option<String> {
-    match inp {
-        WorkInput::AssetFile { path, .. } => Some(path.clone()),
-        WorkInput::OutputRef { output_id, .. } => handle
-            .project
-            .output_record_by_id(output_id)
-            .map(|r| r.path.clone()),
-        WorkInput::WorkItemOutput { work_item_id, .. } => handle
-            .project
-            .latest_output_for_work_item(work_item_id)
-            .map(|r| r.path.clone()),
-    }
+    handle.resolve_work_input_preview_path(inp)
 }
 
 fn render_chip_group(

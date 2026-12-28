@@ -27,7 +27,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         return col();
     };
     if item.kind == WorkItemKind::CharacterDataset {
-        return super::character_form::simple_character_dataset_view(s, item_id, t, accent);
+        return super::character::simple_character_dataset_view(s, item_id, t, accent);
     }
     if item.kind == WorkItemKind::Story {
         return super::story_form::simple_story_view(s, item_id, t, accent);

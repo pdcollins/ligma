@@ -1458,12 +1458,12 @@ fn hf_variant_inspector_ready(
         .child(summary_row);
 
     // Vision mmproj toggle & precision selector when companion projector files exist.
-    if manifest.is_gguf_repo && !manifest.mmproj_options.is_empty() {
-        let active_mm = manifest
+    if manifest.is_gguf_repo
+        && let Some(active_mm) = manifest
             .mmproj_options
             .get(s.hf_selected_mmproj_idx)
             .or_else(|| manifest.mmproj_options.first())
-            .unwrap();
+    {
         let mm_included = s.hf_include_mmproj;
 
         let mut mm_bar = col()

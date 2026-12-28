@@ -1030,3 +1030,73 @@ pub(crate) fn status_badge(label: impl Into<String>, fg: Color, bg: Color) -> El
         .fill(bg)
         .child(text(label.into()).font(type_::MONO_CAPTION).color(fg))
 }
+
+/// Compact enabled/disabled primary action button shared across Studio forms.
+pub(crate) fn compact_primary_btn(
+    key: &'static str,
+    label: impl Into<String>,
+    enabled: bool,
+    t: Theme,
+    accent: Color,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let label = label.into();
+    let base = el()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .focusable(enabled)
+        .aria_disabled(!enabled)
+        .px(10.0)
+        .py(5.0)
+        .radius(radius::SM)
+        .fill(if enabled { accent } else { t.control_track })
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .child(text(label).font(type_::LABEL).color(if enabled {
+            t.knob
+        } else {
+            t.text_secondary
+        }));
+    if enabled {
+        base.cursor(Cursor::Pointer)
+            .hover_fill(accent.mix(Color::WHITE, 0.12))
+            .on_press(on_press)
+    } else {
+        base
+    }
+}
+
+/// Compact enabled/disabled secondary action button shared across Studio forms.
+pub(crate) fn compact_secondary_btn(
+    key: &'static str,
+    label: impl Into<String>,
+    enabled: bool,
+    t: Theme,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let label = label.into();
+    let base = el()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .focusable(enabled)
+        .aria_disabled(!enabled)
+        .px(9.0)
+        .py(5.0)
+        .radius(radius::SM)
+        .fill(t.control_track)
+        .border(1.0, t.card_border)
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .child(text(label).font(type_::LABEL).color(if enabled {
+            t.text
+        } else {
+            t.text_secondary
+        }));
+    if enabled {
+        base.cursor(Cursor::Pointer)
+            .hover_fill(t.hover)
+            .on_press(on_press)
+    } else {
+        base
+    }
+}

@@ -174,6 +174,23 @@ pub struct ProjectHandle {
     pub project: Project,
 }
 
+impl ProjectHandle {
+    /// Resolves a `WorkInput` reference into its current relative preview/file path, if available.
+    pub fn resolve_work_input_preview_path(&self, inp: &WorkInput) -> Option<String> {
+        match inp {
+            WorkInput::AssetFile { path, .. } => Some(path.clone()),
+            WorkInput::OutputRef { output_id, .. } => self
+                .project
+                .output_record_by_id(output_id)
+                .map(|r| r.path.clone()),
+            WorkInput::WorkItemOutput { work_item_id, .. } => self
+                .project
+                .latest_output_for_work_item(work_item_id)
+                .map(|r| r.path.clone()),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ProjectError {
     InvalidName,
