@@ -348,7 +348,7 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
         .child(shared_pill_row(
             "Dataset Pack",
             LABEL_W,
-            "Number of Stage 2 training shots synthesized across varied angles, framing scales, expressions, lighting, and outfits (plus 6 canonical Stage 1 studio anchors)",
+            "Number of Stage 2 training shots synthesized across varied angles, framing scales, expressions, lighting, and outfits (plus 8 canonical Stage 1 studio anchors)",
             pack_pills,
             tips,
             t,
@@ -386,7 +386,7 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
     } else if linked_char.is_some() {
         "Re-analyze the story prose with your Local LLM and refresh the linked Character's Stage 2 shots (preserving Stage 1 anchors and existing generated candidates)"
     } else {
-        "Analyze the story prose with your Local LLM (2-pass pipeline) and create a Character work item with 6 Stage 1 studio anchors and story-tailored Stage 2 shots"
+        "Analyze the story prose with your Local LLM (2-pass pipeline) and create a Character work item with 8 Stage 1 studio anchors and story-tailored Stage 2 shots"
     };
 
     let mut action_btns = row().flex_wrap().items_center().gap(8.0).child(tip(
@@ -437,7 +437,7 @@ pub(super) fn simple_story_view(s: &State, item_id: &str, t: Theme, accent: Colo
                 .color(accent),
         )
         .child(
-            text("Generates a 1:1 Character work item with 6 canonical Stage 1 anchors (front, 3/4 left & right, left & right profiles, full-body) and angle-balanced Stage 2 shots tailored to your story's tone, expressions, environments, and outfits. Any gaps automatically fall back to defaults.")
+            text("Generates a 1:1 Character work item with 8 canonical Stage 1 anchors (front, 3/4 left & right, left & right profiles, full-body front & left/right profiles) and angle-balanced Stage 2 shots tailored to your story's tone, expressions, environments, and outfits. Any gaps automatically fall back to defaults.")
                 .max_w_full()
                 .font(type_::MONO_CAPTION)
                 .color(t.text_secondary)

@@ -242,6 +242,12 @@ pub(crate) enum AppEvent {
         work_item_id: String,
         result: Result<(String, String), String>,
     },
+    ConceptTagReferenceImported {
+        project_root: PathBuf,
+        work_item_id: String,
+        tag_id: String,
+        result: Result<String, String>,
+    },
     HfAuthUpdated(HfAuthState),
     HfSignedOut(Result<(), String>),
     HfCacheScanned(Result<Vec<CachedModel>, String>),
@@ -360,6 +366,14 @@ impl SimpleSystemEdits {
 }
 
 #[derive(Default)]
+pub(crate) struct ConceptTagEdits {
+    pub(crate) id: String,
+    pub(crate) trigger_token: TextEdit,
+    pub(crate) visual_description: TextEdit,
+    pub(crate) caption_phrase: TextEdit,
+}
+
+#[derive(Default)]
 pub(crate) struct SimpleTuningEdits {
     pub(crate) seed: TextEdit,
     pub(crate) width: TextEdit,
@@ -379,6 +393,8 @@ pub(crate) struct SimpleTuningEdits {
     pub(crate) char_identity_summary: TextEdit,
     pub(crate) char_removable_traits: TextEdit,
     pub(crate) char_theme_hint: TextEdit,
+    pub(crate) char_negative_prompt: TextEdit,
+    pub(crate) char_concept_tags: Vec<ConceptTagEdits>,
     pub(crate) story_prose: TextEdit,
     pub(crate) story_hero_prompt: TextEdit,
 }
@@ -423,6 +439,23 @@ impl SimpleTuningEdits {
             char_identity_summary: TextEdit::new(&item.tuning.character_dataset.identity_summary),
             char_removable_traits: TextEdit::new(&item.tuning.character_dataset.removable_traits),
             char_theme_hint: TextEdit::new(&item.tuning.character_dataset.theme_hint),
+            char_negative_prompt: TextEdit::new(
+                item.tuning
+                    .character_dataset
+                    .effective_negative_prompt(item.adapter, &item.model_id),
+            ),
+            char_concept_tags: item
+                .tuning
+                .character_dataset
+                .concept_tags
+                .iter()
+                .map(|tag| ConceptTagEdits {
+                    id: tag.id.clone(),
+                    trigger_token: TextEdit::new(&tag.trigger_token),
+                    visual_description: TextEdit::new(&tag.visual_description),
+                    caption_phrase: TextEdit::new(&tag.caption_phrase),
+                })
+                .collect(),
             story_prose: TextEdit::new(&item.tuning.story.prose),
             story_hero_prompt: TextEdit::new(&item.tuning.story.hero_portrait_prompt),
         }
@@ -461,6 +494,26 @@ impl SimpleTuningEdits {
         sync_field(&mut self.char_identity_summary, fresh.char_identity_summary);
         sync_field(&mut self.char_removable_traits, fresh.char_removable_traits);
         sync_field(&mut self.char_theme_hint, fresh.char_theme_hint);
+        sync_field(&mut self.char_negative_prompt, fresh.char_negative_prompt);
+        let same_tag_ids = self.char_concept_tags.len() == fresh.char_concept_tags.len()
+            && self
+                .char_concept_tags
+                .iter()
+                .zip(fresh.char_concept_tags.iter())
+                .all(|(a, b)| a.id == b.id);
+        if !same_tag_ids {
+            self.char_concept_tags = fresh.char_concept_tags;
+        } else {
+            for (dst, src) in self
+                .char_concept_tags
+                .iter_mut()
+                .zip(fresh.char_concept_tags)
+            {
+                sync_field(&mut dst.trigger_token, src.trigger_token);
+                sync_field(&mut dst.visual_description, src.visual_description);
+                sync_field(&mut dst.caption_phrase, src.caption_phrase);
+            }
+        }
         if self.story_prose.text != fresh.story_prose.text {
             self.story_prose = fresh.story_prose;
         }
@@ -474,12 +527,26 @@ impl SimpleTuningEdits {
     pub(crate) fn matches_item(&self, item: &WorkItem) -> bool {
         if item.kind == crate::project::WorkItemKind::CharacterDataset {
             let ch = &item.tuning.character_dataset;
+            let eff_neg = ch.effective_negative_prompt(item.adapter, &item.model_id);
+            let tags_match = self.char_concept_tags.len() == ch.concept_tags.len()
+                && self
+                    .char_concept_tags
+                    .iter()
+                    .zip(ch.concept_tags.iter())
+                    .all(|(ed, tag)| {
+                        ed.id == tag.id
+                            && ed.trigger_token.text.trim() == tag.trigger_token.trim()
+                            && ed.visual_description.text.trim() == tag.visual_description.trim()
+                            && ed.caption_phrase.text.trim() == tag.caption_phrase.trim()
+                    });
             return self.char_name.text.trim() == ch.character_name.trim()
                 && self.char_trigger_word.text.trim() == ch.trigger_word.trim()
                 && self.char_class_token.text.trim() == ch.class_token.trim()
                 && self.char_identity_summary.text.trim() == ch.identity_summary.trim()
                 && self.char_removable_traits.text.trim() == ch.removable_traits.trim()
-                && self.char_theme_hint.text.trim() == ch.theme_hint.trim();
+                && self.char_theme_hint.text.trim() == ch.theme_hint.trim()
+                && self.char_negative_prompt.text.trim() == eff_neg.trim()
+                && tags_match;
         }
         if item.kind == crate::project::WorkItemKind::Story {
             let st = &item.tuning.story;
@@ -588,6 +655,41 @@ impl SimpleTuningEdits {
             item.tuning.character_dataset.removable_traits =
                 self.char_removable_traits.text.trim().to_owned();
             item.tuning.character_dataset.theme_hint = self.char_theme_hint.text.trim().to_owned();
+            let profile = crate::project::CharacterModelProfile::resolve(
+                item.adapter,
+                &item.model_id,
+                item.tuning.character_dataset.domain,
+            );
+            if profile.supports_negative {
+                let neg_trimmed = self.char_negative_prompt.text.trim();
+                if neg_trimmed == profile.default_negative_prompt.trim() {
+                    item.tuning.character_dataset.negative_prompt_override = None;
+                } else {
+                    item.tuning.character_dataset.negative_prompt_override =
+                        Some(neg_trimmed.to_owned());
+                }
+            }
+            for ed in &self.char_concept_tags {
+                if let Some(tag) = item
+                    .tuning
+                    .character_dataset
+                    .concept_tags
+                    .iter_mut()
+                    .find(|t| t.id == ed.id)
+                {
+                    let new_tok = ed.trigger_token.text.trim().to_owned();
+                    let new_vis = ed.visual_description.text.trim().to_owned();
+                    let new_cap = ed.caption_phrase.text.trim().to_owned();
+                    if tag.trigger_token != new_tok
+                        || tag.visual_description != new_vis
+                        || tag.caption_phrase != new_cap
+                    {
+                        tag.trigger_token = new_tok;
+                        tag.visual_description = new_vis;
+                        tag.caption_phrase = new_cap;
+                    }
+                }
+            }
             item.tuning.character_dataset.sanitize();
             return Ok(());
         }
@@ -1116,6 +1218,10 @@ pub(crate) struct State {
     pub(crate) active_character_scoring: BTreeSet<(PathBuf, String)>,
     /// Optional expanded shot ID in the Character Dataset Simple form for inline prompt editing.
     pub(crate) expanded_character_shot_id: Option<String>,
+    /// Expanded secondary concept tag cards (`"{work_item_id}:{tag_id}"`) in Character Studio.
+    pub(crate) expanded_concept_tags: BTreeSet<String>,
+    /// Whether the collapsible Model Generation Tuning card is expanded in Character Studio.
+    pub(crate) char_model_tuning_expanded: bool,
     /// Tracks which candidate `output_id` is currently focused/inspected per `(work_item_id, shot_id)`
     /// so toggling `Kept` -> `Skip` keeps the row pinned instead of jumping to the last candidate.
     pub(crate) inspected_character_candidates: BTreeMap<(String, String), String>,
@@ -1335,6 +1441,8 @@ impl Default for State {
             pending_character_autoscore: BTreeSet::new(),
             active_character_scoring: BTreeSet::new(),
             expanded_character_shot_id: None,
+            expanded_concept_tags: BTreeSet::new(),
+            char_model_tuning_expanded: false,
             inspected_character_candidates: BTreeMap::new(),
             active_queue_source_map: BTreeMap::new(),
             active_queue_snapshots: BTreeMap::new(),

@@ -1569,6 +1569,7 @@ She wears practical cold-weather layers suited to damp stone halls: a weathered 
                 "holding a brass flashlight".to_owned(),
                 "examining rolled architectural blueprints".to_owned(),
             ],
+            signature_concepts: Vec::new(),
             hero_portrait_prompt: story.tuning.story.hero_portrait_prompt.clone(),
         });
         story.tuning.story.last_summary = Some(crate::project::StoryGenerationSummary {

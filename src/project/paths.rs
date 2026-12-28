@@ -340,6 +340,16 @@ pub(crate) fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectErr
             }
         }
     }
+    for tag in &item.tuning.character_dataset.concept_tags {
+        if let Some(super::WorkInput::AssetFile { path, .. }) = &tag.reference_input
+            && !path.trim().is_empty()
+        {
+            validate_relative_path(
+                "work_item.tuning.character_dataset.concept_tags.reference_input.path",
+                path,
+            )?;
+        }
+    }
     Ok(())
 }
 

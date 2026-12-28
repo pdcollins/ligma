@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::project::character_presets::build_default_shots;
 use crate::project::{
-    CharacterDomainPreset, CharacterShotSpec, CharacterStage, LocalLlmConfig,
-    StoryCharacterProfile, StoryCharacterSynthesis, StoryConfig, resolve_story_domain_and_outfit,
-    synthesize_trigger_word,
+    CharacterConceptTag, CharacterDomainPreset, CharacterShotSpec, CharacterStage,
+    ConceptVisibilityScope, LocalLlmConfig, StoryCharacterProfile, StoryCharacterSynthesis,
+    StoryConfig, resolve_story_domain_and_outfit, synthesize_trigger_word,
 };
 
 use super::ExpansionFailure;
@@ -168,6 +168,23 @@ pub fn story_profile_response_format() -> serde_json::Value {
                     "outfits": { "type": "array", "items": { "type": "string" } },
                     "lighting_moods": { "type": "array", "items": { "type": "string" } },
                     "props_and_actions": { "type": "array", "items": { "type": "string" } },
+                    "signature_concepts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "slug": { "type": "string" },
+                                "label": { "type": "string" },
+                                "visual_description": { "type": "string" },
+                                "scope": {
+                                    "type": "string",
+                                    "enum": ["full_body", "upper_and_full_body", "head_and_up", "all_shots"]
+                                }
+                            },
+                            "required": ["slug", "label", "visual_description", "scope"]
+                        }
+                    },
                     "hero_portrait_prompt": { "type": "string" }
                 },
                 "required": [
@@ -183,6 +200,7 @@ pub fn story_profile_response_format() -> serde_json::Value {
                     "outfits",
                     "lighting_moods",
                     "props_and_actions",
+                    "signature_concepts",
                     "hero_portrait_prompt"
                 ]
             }
@@ -253,6 +271,7 @@ Read the user's story prose and extract a structured Story Character Bible as a 
 - `outfits`: 5–10 story-authentic outfit phrases starting with `wearing ...` (or 1 detailed signature outfit if `keep_signature_outfit` is true; leave empty `[]` if no wardrobe cues can be inferred).\n\
 - `lighting_moods`: 5–8 lighting setups matching the story's atmosphere.\n\
 - `props_and_actions`: 4–8 grounded narrative props or actions natural to the character.\n\
+- `signature_concepts`: ONLY when the prose explicitly emphasizes a recurring signature accessory or garment the character is known for (e.g., an iconic pair of leather boots, heirloom pendant, or signature coat), extract up to 2 objects with `slug` (short lowercase word like `boots` or `pendant`), `label`, concrete `visual_description`, and `scope` (`full_body`, `upper_and_full_body`, `head_and_up`, or `all_shots`). Leave empty `[]` if no iconic recurring accessory is emphasized.\n\
 - `hero_portrait_prompt`: A clean 35–80 word neutral-expression head-and-shoulders studio portrait prompt describing the character (using any written physical traits, baseline outfit, and visual style) suitable for generating a Hero reference image.\n\
 \n\
 Constraints:\n\
@@ -281,10 +300,66 @@ pub fn parse_story_profile_json(raw: &str) -> Result<StoryCharacterProfile, Stri
     }
     let inferred_domain = parse_domain_str(&json_string(&val, "inferred_domain"));
     let keep_signature_outfit = val.get("keep_signature_outfit").and_then(|v| v.as_bool());
+    let char_name = json_string(&val, "character_name");
+    let raw_trigger = json_string(&val, "trigger_word");
+    let token_prefix = if !raw_trigger.is_empty() {
+        raw_trigger.clone()
+    } else if !char_name.is_empty() {
+        synthesize_trigger_word(&char_name)
+    } else {
+        "ohwx".to_owned()
+    };
+    let mut signature_concepts = Vec::new();
+    if let Some(arr) = val.get("signature_concepts").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().take(3).enumerate() {
+            let visual = json_string(item, "visual_description");
+            if visual.is_empty() {
+                continue;
+            }
+            let raw_slug = json_string(item, "slug");
+            let clean_slug: String = raw_slug
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .take(16)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let slug = if clean_slug.is_empty() {
+                format!("item{}", idx + 1)
+            } else {
+                clean_slug
+            };
+            let trigger_token = format!("{token_prefix}_{slug}");
+            let label = {
+                let l = json_string(item, "label");
+                if l.is_empty() {
+                    trigger_token.clone()
+                } else {
+                    l
+                }
+            };
+            let scope = match json_string(item, "scope").to_ascii_lowercase().as_str() {
+                "upper_and_full_body" => ConceptVisibilityScope::UpperAndFullBody,
+                "head_and_up" => ConceptVisibilityScope::HeadAndUp,
+                "all_shots" => ConceptVisibilityScope::AllShots,
+                _ => ConceptVisibilityScope::FullBody,
+            };
+            signature_concepts.push(CharacterConceptTag {
+                id: format!("tag-{}", idx + 1),
+                caption_phrase: format!("wearing {trigger_token}"),
+                trigger_token,
+                label,
+                visual_description: visual,
+                scope,
+                target_coverage: 0.75,
+                anchor_in_stage1: true,
+                reference_input: None,
+            });
+        }
+    }
 
     Ok(StoryCharacterProfile {
-        character_name: json_string(&val, "character_name"),
-        trigger_word: json_string(&val, "trigger_word"),
+        character_name: char_name,
+        trigger_word: raw_trigger,
         class_token: json_string(&val, "class_token"),
         inferred_domain,
         keep_signature_outfit,
@@ -295,6 +370,7 @@ pub fn parse_story_profile_json(raw: &str) -> Result<StoryCharacterProfile, Stri
         outfits: json_string_vec(&val, "outfits", 12),
         lighting_moods: json_string_vec(&val, "lighting_moods", 10),
         props_and_actions: json_string_vec(&val, "props_and_actions", 10),
+        signature_concepts,
         hero_portrait_prompt: json_string(&val, "hero_portrait_prompt"),
     })
 }

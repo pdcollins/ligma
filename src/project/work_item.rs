@@ -1549,44 +1549,13 @@ impl WorkItem {
                 self.tuning.seed = preserved_seed;
                 let mut ch = preserved_character.unwrap_or_default();
                 ch.sanitize();
+                let profile =
+                    super::CharacterModelProfile::resolve(next_adapter, &self.model_id, ch.domain);
+                self.tuning.steps = profile.default_steps;
+                self.tuning.guidance_scale = profile.default_guidance;
+                self.tuning.true_cfg_scale = profile.default_true_cfg;
+                self.tuning.max_reference_dim = Some(profile.default_max_ref_dim);
                 self.tuning.character_dataset = ch;
-                match next_adapter {
-                    ModelAdapter::Flux3Klein => {
-                        let is_base = lower.contains("base");
-                        self.tuning.steps = if is_base { 50 } else { 16 };
-                        self.tuning.guidance_scale = is_base.then_some(3.5);
-                    }
-                    ModelAdapter::Flux2KleinKv => {
-                        let is_base = lower.contains("base");
-                        self.tuning.steps = if is_base { 28 } else { 4 };
-                        self.tuning.guidance_scale = is_base.then_some(4.0);
-                    }
-                    ModelAdapter::QwenImageEdit => {
-                        self.tuning.steps = 40;
-                        self.tuning.true_cfg_scale = Some(4.0);
-                    }
-                    ModelAdapter::Flux1 => {
-                        self.tuning.steps = if lower.contains("schnell") { 4 } else { 28 };
-                        self.tuning.guidance_scale = Some(if lower.contains("kontext") {
-                            2.5
-                        } else if lower.contains("schnell") {
-                            0.0
-                        } else {
-                            3.5
-                        });
-                    }
-                    ModelAdapter::Flux2Dev => {
-                        self.tuning.steps = 28;
-                        self.tuning.guidance_scale = Some(4.0);
-                    }
-                    ModelAdapter::Ideogram46 => {
-                        self.tuning.steps = 12;
-                    }
-                    _ => {
-                        self.tuning.steps =
-                            crate::workspace::steps_range_for_model(next_adapter, &self.model_id).2;
-                    }
-                }
             }
         }
 

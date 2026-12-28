@@ -846,9 +846,16 @@ mod tests {
             \"outfits\": [\"wearing a salt-stained yellow oilskin coat\"],\
             \"lighting_moods\": [\"sweeping cold lighthouse beam\"],\
             \"props_and_actions\": [\"gripping brass lantern\"],\
+            \"signature_concepts\": [{\"slug\": \"boots\", \"label\": \"Sea Boots\", \"visual_description\": \"heavy black rubber sea boots with worn brass buckles\", \"scope\": \"full_body\"}],\
             \"hero_portrait_prompt\": \"\"\
         }\n```";
         let parsed_p1 = parse_story_profile_json(raw_p1).expect("should parse sparse Story Bible");
+        assert_eq!(parsed_p1.signature_concepts.len(), 1);
+        assert_eq!(parsed_p1.signature_concepts[0].trigger_token, "ohwx_boots");
+        assert_eq!(
+            parsed_p1.signature_concepts[0].scope,
+            crate::project::ConceptVisibilityScope::FullBody
+        );
         let (final_p1, defaulted) =
             finalize_profile_with_defaults(parsed_p1, &story, "Lighthouse Horror");
         assert_eq!(final_p1.character_name, "Lighthouse Horror");

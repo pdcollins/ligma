@@ -595,6 +595,73 @@ impl State {
         });
     }
 
+    pub(crate) fn open_concept_tag_reference_file_picker(
+        &mut self,
+        work_item_id: String,
+        tag_id: String,
+        tx: &mut Tx,
+    ) {
+        let Some(handle) = &self.active_project else {
+            return;
+        };
+        let opts = FileDialogOptions {
+            title: "Select a reference photo for this signature concept tag".to_owned(),
+            directory: Some(handle.root.join(&handle.project.assets_dir)),
+            filters: vec![(
+                "Images".to_owned(),
+                vec![
+                    "png".to_owned(),
+                    "jpg".to_owned(),
+                    "jpeg".to_owned(),
+                    "webp".to_owned(),
+                ],
+            )],
+            ..FileDialogOptions::default()
+        };
+        tx.open_file::<State>(opts, move |s, result, _tx| match result {
+            Ok(Some(path)) => {
+                s.spawn_import_concept_tag_reference_file(
+                    work_item_id.clone(),
+                    tag_id.clone(),
+                    path,
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.status_text = format!("File picker unavailable: {err}");
+            }
+        });
+    }
+
+    pub(crate) fn spawn_import_concept_tag_reference_file(
+        &mut self,
+        work_item_id: String,
+        tag_id: String,
+        path: PathBuf,
+    ) {
+        let Some(handle) = self.active_project.as_ref() else {
+            return;
+        };
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let project_root = handle.root.clone();
+        let assets_dir = handle.project.assets_dir.clone();
+        let tx = self.event_tx.clone();
+        self.status_text = "Importing concept tag reference photo...".to_owned();
+        let _ = rune::task::spawn("concept-tag-import-ref", move || {
+            let result = project::import_asset_file(&project_root, &assets_dir, &path)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::ConceptTagReferenceImported {
+                project_root,
+                work_item_id,
+                tag_id,
+                result,
+            });
+            waker();
+        });
+    }
+
     pub(crate) fn open_story_prose_file_picker(&mut self, work_item_id: String, tx: &mut Tx) {
         let Some(handle) = &self.active_project else {
             return;

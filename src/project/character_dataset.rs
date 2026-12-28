@@ -7,8 +7,452 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::ModelAdapter;
 use super::character_presets::build_default_shots;
+use super::{ModelAdapter, WorkInput};
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Which shot framing categories can visibly render a secondary signature concept / accessory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConceptVisibilityScope {
+    /// Only full-body shots (e.g., signature boots, shoes, trousers, skirts).
+    #[default]
+    FullBody,
+    /// Waist-up and full-body shots (e.g., signature jacket, coat, backpack, belt, prop).
+    UpperAndFullBody,
+    /// Close-up, medium portrait, waist-up, and full-body shots (e.g., glasses, necklace, hat, scarf).
+    HeadAndUp,
+    /// Eligible across all framing categories.
+    AllShots,
+}
+
+impl ConceptVisibilityScope {
+    pub const ALL: [Self; 4] = [
+        Self::FullBody,
+        Self::UpperAndFullBody,
+        Self::HeadAndUp,
+        Self::AllShots,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::FullBody => "full_body",
+            Self::UpperAndFullBody => "upper_and_full_body",
+            Self::HeadAndUp => "head_and_up",
+            Self::AllShots => "all_shots",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::FullBody => "Full-Body",
+            Self::UpperAndFullBody => "Waist-Up+",
+            Self::HeadAndUp => "Head & Up",
+            Self::AllShots => "All Shots",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::FullBody => {
+                "Applies only to Full-Body shots (ideal for boots, shoes, and lower-body wardrobe)."
+            }
+            Self::UpperAndFullBody => {
+                "Applies to Waist-Up, Action, and Full-Body shots (ideal for jackets, bags, belts, or props)."
+            }
+            Self::HeadAndUp => {
+                "Applies to Close-Ups, Portraits, Profiles, Waist-Up, and Full-Body shots (ideal for glasses, jewelry, hats, or scarves)."
+            }
+            Self::AllShots => "Eligible on every shot across Stage 1 and Stage 2.",
+        }
+    }
+
+    pub fn matches_shot(self, shot: &CharacterShotSpec) -> bool {
+        match self {
+            Self::FullBody => shot.category == CharacterShotCategory::FullBody,
+            Self::UpperAndFullBody => matches!(
+                shot.category,
+                CharacterShotCategory::WaistUp
+                    | CharacterShotCategory::FullBody
+                    | CharacterShotCategory::Action
+            ),
+            Self::HeadAndUp | Self::AllShots => true,
+        }
+    }
+}
+
+/// Secondary LoRA trigger concept (signature accessory, footwear, garment, or prop) bound cleanly
+/// via anti-bleed separation: `visual_description` goes ONLY into generation prompts while
+/// `caption_phrase` (e.g. `wearing ohwx_boots`) goes ONLY into LoRA training captions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CharacterConceptTag {
+    pub id: String,
+    /// Secondary LoRA trigger token (e.g., `ohwx_boots`, `mira9k_jacket`).
+    pub trigger_token: String,
+    /// Optional human-readable label (falls back to `trigger_token`).
+    pub label: String,
+    /// Exact physical visual description injected ONLY into generation prompts (never into captions).
+    pub visual_description: String,
+    /// LoRA training caption phrase containing the trigger token (defaults to `wearing <trigger_token>`).
+    pub caption_phrase: String,
+    /// Framing scope determining which shots can visibly display this item.
+    pub scope: ConceptVisibilityScope,
+    /// Fraction of eligible Stage 2 shots tagged with this concept (`0.25..=1.0`, default `0.75`).
+    /// Untagged eligible shots act as contrast samples so the concept stays disentangled from the main trigger.
+    pub target_coverage: f32,
+    /// Include on matching Stage 1 studio anchors so promoted anchors visually lock the item into Stage 2.
+    pub anchor_in_stage1: bool,
+    /// Optional dedicated reference image for this item, attached ONLY to shots tagged with this concept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_input: Option<WorkInput>,
+}
+
+impl Default for CharacterConceptTag {
+    fn default() -> Self {
+        Self {
+            id: "tag-1".to_owned(),
+            trigger_token: String::new(),
+            label: String::new(),
+            visual_description: String::new(),
+            caption_phrase: String::new(),
+            scope: ConceptVisibilityScope::FullBody,
+            target_coverage: 0.75,
+            anchor_in_stage1: true,
+            reference_input: None,
+        }
+    }
+}
+
+impl CharacterConceptTag {
+    pub fn display_name(&self) -> String {
+        if !self.trigger_token.trim().is_empty() {
+            self.trigger_token.trim().to_owned()
+        } else if !self.label.trim().is_empty() {
+            self.label.trim().to_owned()
+        } else {
+            self.id.clone()
+        }
+    }
+
+    pub fn effective_caption_phrase(&self) -> String {
+        let cap = self.caption_phrase.trim();
+        let tok = self.trigger_token.trim();
+        if !cap.is_empty() {
+            if !tok.is_empty() && !cap.to_ascii_lowercase().contains(&tok.to_ascii_lowercase()) {
+                format!("{cap} {tok}")
+            } else {
+                cap.to_owned()
+            }
+        } else if !tok.is_empty() {
+            format!("wearing {tok}")
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn is_footwear_like(&self) -> bool {
+        if self.scope == ConceptVisibilityScope::FullBody {
+            return true;
+        }
+        let combined = format!(
+            "{} {} {}",
+            self.trigger_token, self.label, self.visual_description
+        )
+        .to_ascii_lowercase();
+        [
+            "boot", "shoe", "sneaker", "loafer", "heel", "sandal", "footwear",
+        ]
+        .iter()
+        .any(|kw| combined.contains(kw))
+    }
+
+    pub fn sanitize(&mut self) {
+        self.trigger_token = self.trigger_token.trim().to_owned();
+        self.label = self.label.trim().to_owned();
+        self.visual_description = self.visual_description.trim().to_owned();
+        self.caption_phrase = self.caption_phrase.trim().to_owned();
+        if !self.target_coverage.is_finite() {
+            self.target_coverage = 0.75;
+        } else {
+            self.target_coverage = self.target_coverage.clamp(0.25, 1.0);
+        }
+    }
+}
+
+/// Model- and domain-aware generation profile for Character Studio synthesis.
+/// Dynamically tailors prompt phrasing, default steps/CFG/reference dimension, reference count cap,
+/// and default negative prompt without mutating stored shot blueprints when switching models.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterModelProfile {
+    pub profile_label: &'static str,
+    pub max_references: usize,
+    pub default_steps: u32,
+    pub default_guidance: Option<f32>,
+    pub default_true_cfg: Option<f32>,
+    pub default_max_ref_dim: u32,
+    pub supports_negative: bool,
+    pub default_negative_prompt: &'static str,
+    pub detail_guidance: &'static str,
+    pub tuning_note: &'static str,
+}
+
+impl CharacterModelProfile {
+    pub fn resolve(adapter: ModelAdapter, model_id: &str, domain: CharacterDomainPreset) -> Self {
+        let lower = model_id.to_ascii_lowercase();
+        let is_base = lower.contains("base");
+        let is_photo = matches!(
+            domain,
+            CharacterDomainPreset::Photorealistic | CharacterDomainPreset::Cinematic
+        );
+        let domain_negative = match domain {
+            CharacterDomainPreset::Photorealistic | CharacterDomainPreset::Cinematic => {
+                "clumped hair, plastic hair, smooth airbrushed skin, waxy, painterly, soft focus, blurry, deformed features"
+            }
+            CharacterDomainPreset::Stylized3d => {
+                "blurry, muddy textures, inconsistent proportions, deformed features, flat lighting"
+            }
+            CharacterDomainPreset::Anime => {
+                "blurry, muddy linework, inconsistent face proportions, deformed features, photorealistic skin"
+            }
+            CharacterDomainPreset::Custom => "blurry, soft focus, deformed features",
+        };
+        let base_detail_guidance = match domain {
+            CharacterDomainPreset::Photorealistic | CharacterDomainPreset::Cinematic => {
+                "Render distinct individual hair strands, wispy hairline hairs, natural skin pores, and crisp optical focus on the eyes."
+            }
+            CharacterDomainPreset::Stylized3d => {
+                "Render clean sculpted hair strands, crisp surface materials, and consistent character geometry."
+            }
+            CharacterDomainPreset::Anime => {
+                "Render crisp linework, separated hair locks, clean cel shading, and sharp eye detail."
+            }
+            CharacterDomainPreset::Custom => "",
+        };
+
+        match adapter {
+            ModelAdapter::Flux2KleinKv if is_base => Self {
+                profile_label: "FLUX.2-klein Base (Undistilled)",
+                max_references: 4,
+                default_steps: 45,
+                default_guidance: Some(4.5),
+                default_true_cfg: None,
+                default_max_ref_dim: 1024,
+                supports_negative: true,
+                default_negative_prompt: domain_negative,
+                detail_guidance: base_detail_guidance,
+                tuning_note: "Undistilled Base: injects hair/skin optical cues, 45 steps, CFG 4.5, 1024 px refs, and anti-clumping negative prompt.",
+            },
+            ModelAdapter::Flux2KleinKv => Self {
+                profile_label: "FLUX.2-klein Distilled (KV / Fast)",
+                max_references: 4,
+                default_steps: 6,
+                default_guidance: None,
+                default_true_cfg: None,
+                default_max_ref_dim: 1024,
+                supports_negative: false,
+                default_negative_prompt: "",
+                detail_guidance: "",
+                tuning_note: "Step-distilled Klein: concise natural prose (no CFG/negative), 4–8 steps, and 1024 px multi-ref caching.",
+            },
+            ModelAdapter::Flux3Klein if is_base => Self {
+                profile_label: "FLUX.3 Image Klein Base",
+                max_references: 8,
+                default_steps: 50,
+                default_guidance: Some(3.5),
+                default_true_cfg: None,
+                default_max_ref_dim: 1024,
+                supports_negative: true,
+                default_negative_prompt: domain_negative,
+                detail_guidance: base_detail_guidance,
+                tuning_note: "FLUX.3 Base: full-scene prose with up to 8 multi-angle refs, 50 steps, CFG 3.5, and negative prompt.",
+            },
+            ModelAdapter::Flux3Klein => Self {
+                profile_label: "FLUX.3 Image Klein Distilled",
+                max_references: 8,
+                default_steps: 16,
+                default_guidance: None,
+                default_true_cfg: None,
+                default_max_ref_dim: 1024,
+                supports_negative: false,
+                default_negative_prompt: "",
+                detail_guidance: "",
+                tuning_note: "FLUX.3 Distilled: full-scene prose with up to 8 multi-angle refs, 16 steps (CFG-free).",
+            },
+            ModelAdapter::QwenImageEdit => Self {
+                profile_label: "Qwen-Image-Edit",
+                max_references: 3,
+                default_steps: 40,
+                default_guidance: None,
+                default_true_cfg: Some(4.0),
+                default_max_ref_dim: 1024,
+                supports_negative: true,
+                default_negative_prompt: domain_negative,
+                detail_guidance: if is_photo {
+                    "Preserve crisp hair strand detail and natural skin texture."
+                } else {
+                    ""
+                },
+                tuning_note: "Qwen-Image-Edit: uses `Picture 1/2/3` anchors, True CFG 4.0, 40 steps, and negative prompt.",
+            },
+            ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => Self {
+                profile_label: "Qwen-Image-2.1 (Multi-Ref)",
+                max_references: 8,
+                default_steps: 40,
+                default_guidance: None,
+                default_true_cfg: None,
+                default_max_ref_dim: 1024,
+                supports_negative: false,
+                default_negative_prompt: "",
+                detail_guidance: "",
+                tuning_note: "Qwen-Image-2.1: uses `<image1>`..`<image8>` multi-angle references at 40 steps.",
+            },
+            ModelAdapter::Ideogram46 => Self {
+                profile_label: "Ideogram 4.6",
+                max_references: 4,
+                default_steps: 12,
+                default_guidance: None,
+                default_true_cfg: None,
+                default_max_ref_dim: 1024,
+                supports_negative: false,
+                default_negative_prompt: "",
+                detail_guidance: "",
+                tuning_note: "Ideogram 4.6: uses `image 1` surgical identity framing at 12 steps (CFG-free).",
+            },
+            ModelAdapter::Flux2Dev => Self {
+                profile_label: "FLUX.2-dev (32B)",
+                max_references: 4,
+                default_steps: 32,
+                default_guidance: Some(4.0),
+                default_true_cfg: None,
+                default_max_ref_dim: 1024,
+                supports_negative: false,
+                default_negative_prompt: "",
+                detail_guidance: base_detail_guidance,
+                tuning_note: "FLUX.2-dev: rich natural prose with micro-detail cues, 32 steps, CFG 4.0, up to 4 refs.",
+            },
+            ModelAdapter::Flux1 if lower.contains("kontext") => Self {
+                profile_label: "FLUX.1-Kontext-dev",
+                max_references: 1,
+                default_steps: 28,
+                default_guidance: Some(2.5),
+                default_true_cfg: None,
+                default_max_ref_dim: 1024,
+                supports_negative: false,
+                default_negative_prompt: "",
+                detail_guidance: "",
+                tuning_note: "FLUX.1-Kontext: routes each shot to the single closest-angle anchor at 28 steps, CFG 2.5.",
+            },
+            ModelAdapter::Sd15 => Self {
+                profile_label: "Stable Diffusion 1.5",
+                max_references: 1,
+                default_steps: 30,
+                default_guidance: Some(7.5),
+                default_true_cfg: None,
+                default_max_ref_dim: 768,
+                supports_negative: true,
+                default_negative_prompt: domain_negative,
+                detail_guidance: "",
+                tuning_note: "SD 1.5: concise CLIP-safe prompt, 30 steps, CFG 7.5, and negative prompt.",
+            },
+            _ => {
+                let caps = adapter.capabilities(model_id);
+                let (_, _, def_steps) = crate::workspace::steps_range_for_model(adapter, model_id);
+                let def_g = if caps.uses_guidance_scale {
+                    Some(crate::workspace::guidance_range_for_model(adapter, model_id).2)
+                } else {
+                    None
+                };
+                Self {
+                    profile_label: adapter.label(),
+                    max_references: match crate::models::character_reference_support(
+                        adapter, model_id,
+                    ) {
+                        crate::models::ReferenceSupport::MultiRef => 4,
+                        crate::models::ReferenceSupport::SingleRef
+                        | crate::models::ReferenceSupport::Img2ImgOnly => 1,
+                    },
+                    default_steps: def_steps,
+                    default_guidance: def_g,
+                    default_true_cfg: caps.uses_true_cfg_scale.then_some(4.0),
+                    default_max_ref_dim: 1024,
+                    supports_negative: caps.uses_negative_prompt,
+                    default_negative_prompt: if caps.uses_negative_prompt {
+                        domain_negative
+                    } else {
+                        ""
+                    },
+                    detail_guidance: if caps.uses_negative_prompt {
+                        base_detail_guidance
+                    } else {
+                        ""
+                    },
+                    tuning_note: "Model-default character synthesis settings with closest-angle anchor routing.",
+                }
+            }
+        }
+    }
+}
+
+/// Strips trailing footwear clauses from an `outfit_hint` when a footwear/full-body signature
+/// concept tag is active, preventing contradictory prompts and anti-bleed caption leakage.
+pub fn strip_conflicting_footwear(outfit: &str) -> String {
+    let trimmed = outfit.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    const FOOTWEAR_KEYWORDS: &[&str] = &[
+        "sneaker", "boot", "shoe", "loafer", "heel", "sandal", "footwear", "trainer",
+    ];
+    let has_footwear = |part: &str| {
+        let low = part.to_ascii_lowercase();
+        FOOTWEAR_KEYWORDS.iter().any(|kw| low.contains(kw))
+    };
+    if !has_footwear(trimmed) {
+        return trimmed.to_owned();
+    }
+
+    // Handle comma-separated clauses first ("wearing a jacket, dark jeans, and work boots").
+    if trimmed.contains(',') {
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        let mut kept: Vec<String> = Vec::new();
+        for raw in parts {
+            let p = raw.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let stripped_and = p
+                .strip_prefix("and ")
+                .or_else(|| p.strip_prefix("with "))
+                .unwrap_or(p)
+                .trim();
+            if has_footwear(stripped_and) {
+                continue;
+            }
+            kept.push(p.to_owned());
+        }
+        if !kept.is_empty() {
+            if kept.len() == 1 {
+                return kept.into_iter().next().unwrap_or_default();
+            }
+            let last = kept.pop().unwrap_or_default();
+            let last_clean = last.strip_prefix("and ").unwrap_or(&last).trim();
+            return format!("{}, and {last_clean}", kept.join(", "));
+        }
+    }
+
+    // Handle non-comma " and <footwear>" suffix ("wearing a tan trench coat over black trousers and leather boots").
+    if let Some(idx) = trimmed.to_ascii_lowercase().rfind(" and ") {
+        let tail = &trimmed[idx + 5..];
+        if has_footwear(tail) {
+            return trimmed[..idx].trim_end_matches(',').trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
 
 /// Visual domain preset governing prompt phrasing and default consistency scoring behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +736,9 @@ pub struct CharacterShotSpec {
     pub seed: u64,
     /// Target yaw orientation (`"front"`, `"three_quarter_left"`, `"three_quarter_right"`, `"profile_left"`, `"profile_right"`, `"any"`).
     pub expected_yaw: String,
+    /// Active secondary concept tag IDs (`CharacterConceptTag::id`) applied to this shot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concept_tag_ids: Vec<String>,
 }
 
 impl Default for CharacterShotSpec {
@@ -309,6 +756,7 @@ impl Default for CharacterShotSpec {
             height: 1152,
             seed: 1001,
             expected_yaw: "front".to_owned(),
+            concept_tag_ids: Vec::new(),
         }
     }
 }
@@ -419,6 +867,17 @@ pub struct CharacterDatasetConfig {
     /// Optional Vision LLM extracted removable hero traits (original shirt, original background)
     /// explicitly excluded/changed in Stage 2 prompts.
     pub removable_traits: String,
+    /// Secondary LoRA trigger concepts (signature boots, jacket, glasses, props) kept strictly
+    /// anti-bleed between generation prompts and LoRA captions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concept_tags: Vec<CharacterConceptTag>,
+    /// Optional explicit negative prompt override for undistilled CFG models (`None` = use model
+    /// profile default; `Some("")` = disable negative prompt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt_override: Option<String>,
+    /// Indicates concept tags were added/edited since the last shot-plan assignment.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub plan_needs_rebuild: bool,
     /// Number of random-seed candidates generated per shot (`1..=4`) for Best-of-K curation.
     pub candidates_per_shot: u32,
     /// When true, Stage 1 renders a single 2x2 turnaround grid and auto-splits it into 4 anchors.
@@ -485,6 +944,9 @@ impl CharacterDatasetConfig {
             keep_signature_outfit,
             identity_summary: String::new(),
             removable_traits: String::new(),
+            concept_tags: Vec::new(),
+            negative_prompt_override: None,
+            plan_needs_rebuild: false,
             candidates_per_shot: 1,
             use_turnaround_grid_stage1: false,
             min_identity_score: 0.42,
@@ -554,6 +1016,223 @@ impl CharacterDatasetConfig {
         self.candidates.retain(|id, _| valid_ids.contains(id));
         self.manually_curated_shots
             .retain(|id| valid_ids.contains(id));
+        if !self.concept_tags.is_empty() {
+            self.assign_concept_tags_to_shots();
+        }
+    }
+
+    /// Returns the effective negative prompt for `(adapter, model_id)` honoring user overrides
+    /// while auto-supplying model/domain defaults on undistilled CFG checkpoints.
+    pub fn effective_negative_prompt(&self, adapter: ModelAdapter, model_id: &str) -> String {
+        let profile = CharacterModelProfile::resolve(adapter, model_id, self.domain);
+        if !profile.supports_negative {
+            return String::new();
+        }
+        match self.negative_prompt_override.as_deref() {
+            Some(ov) => ov.trim().to_owned(),
+            None => profile.default_negative_prompt.to_owned(),
+        }
+    }
+
+    /// Appends a new secondary LoRA concept tag with a unique ID and suggested `<trigger>_item` token.
+    pub fn add_concept_tag(&mut self) -> String {
+        let used: BTreeSet<&str> = self.concept_tags.iter().map(|t| t.id.as_str()).collect();
+        let next_num = (1usize..)
+            .find(|n| !used.contains(format!("tag-{n}").as_str()))
+            .unwrap_or(self.concept_tags.len() + 1);
+        let id = format!("tag-{next_num}");
+        let base_tok = self
+            .trigger_word
+            .split_whitespace()
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ohwx")
+            .to_ascii_lowercase();
+        let token = format!("{base_tok}_item{next_num}");
+        self.concept_tags.push(CharacterConceptTag {
+            id: id.clone(),
+            trigger_token: token.clone(),
+            label: format!("Signature Item {next_num}"),
+            visual_description: String::new(),
+            caption_phrase: format!("wearing {token}"),
+            scope: ConceptVisibilityScope::FullBody,
+            target_coverage: 0.75,
+            anchor_in_stage1: true,
+            reference_input: None,
+        });
+        self.plan_needs_rebuild = true;
+        id
+    }
+
+    /// Removes a concept tag and strips its ID from all shots.
+    pub fn remove_concept_tag(&mut self, tag_id: &str) {
+        self.concept_tags.retain(|t| t.id != tag_id);
+        for shot in &mut self.shots {
+            shot.concept_tag_ids.retain(|id| id != tag_id);
+        }
+        self.plan_needs_rebuild = !self.concept_tags.is_empty();
+    }
+
+    /// Toggles `tag_id` on a single shot card without rebuilding the entire shot list.
+    pub fn toggle_shot_concept_tag(&mut self, shot_id: &str, tag_id: &str) {
+        if let Some(shot) = self.shots.iter_mut().find(|s| s.id == shot_id) {
+            if let Some(pos) = shot.concept_tag_ids.iter().position(|id| id == tag_id) {
+                shot.concept_tag_ids.remove(pos);
+            } else if self.concept_tags.iter().any(|t| t.id == tag_id) {
+                shot.concept_tag_ids.push(tag_id.to_owned());
+            }
+        }
+    }
+
+    /// Ensures all canonical Stage 1 anchors (including full-body left/right side profiles) exist
+    /// without overwriting or deleting existing Stage 1 anchors, Stage 2 shots, or candidates.
+    pub fn ensure_all_stage1_anchors(&mut self) -> usize {
+        let existing_ids: BTreeSet<String> = self.shots.iter().map(|s| s.id.clone()).collect();
+        let missing: Vec<CharacterShotSpec> =
+            build_default_shots(self.domain, self.pack_size, self.keep_signature_outfit)
+                .into_iter()
+                .filter(|s| {
+                    s.stage == CharacterStage::Stage1Anchor && !existing_ids.contains(&s.id)
+                })
+                .collect();
+        let added = missing.len();
+        if added > 0 {
+            let insert_pos = self
+                .shots
+                .iter()
+                .rposition(|s| s.stage == CharacterStage::Stage1Anchor)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            for (offset, shot) in missing.into_iter().enumerate() {
+                self.shots.insert(insert_pos + offset, shot);
+            }
+        }
+        added
+    }
+
+    /// Deterministically assigns all configured `concept_tags` across eligible Stage 1 anchors
+    /// (when `anchor_in_stage1` is enabled) and Stage 2 shots honoring each tag's `scope` and
+    /// `target_coverage`, leaving remaining eligible shots as untagged contrast shots.
+    /// Non-destructive: preserves all existing candidates, prompts, captions, and curation locks.
+    pub fn assign_concept_tags_to_shots(&mut self) {
+        self.ensure_all_stage1_anchors();
+        let valid_tag_ids: BTreeSet<String> =
+            self.concept_tags.iter().map(|t| t.id.clone()).collect();
+        for shot in &mut self.shots {
+            shot.concept_tag_ids.retain(|id| valid_tag_ids.contains(id));
+        }
+
+        let tags = self.concept_tags.clone();
+        for tag in &tags {
+            // Stage 1 anchors: assign to all eligible anchors if `anchor_in_stage1` is ON.
+            for shot in &mut self.shots {
+                if shot.stage != CharacterStage::Stage1Anchor {
+                    continue;
+                }
+                let should_have = tag.anchor_in_stage1 && tag.scope.matches_shot(shot);
+                let has = shot.concept_tag_ids.iter().any(|id| id == &tag.id);
+                if should_have && !has {
+                    shot.concept_tag_ids.push(tag.id.clone());
+                } else if !should_have && has {
+                    shot.concept_tag_ids.retain(|id| id != &tag.id);
+                }
+            }
+
+            // Stage 2 shots: select `want` evenly-spaced eligible shots for angle diversity and
+            // keep the remainder untagged as anti-bleed contrast shots.
+            let eligible_indices: Vec<usize> = self
+                .shots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.stage == CharacterStage::Stage2Dataset
+                        && s.enabled
+                        && tag.scope.matches_shot(s)
+                })
+                .map(|(i, _)| i)
+                .collect();
+
+            // Clear old Stage 2 assignments for this tag before re-distributing cleanly.
+            for shot in &mut self.shots {
+                if shot.stage == CharacterStage::Stage2Dataset {
+                    shot.concept_tag_ids.retain(|id| id != &tag.id);
+                }
+            }
+
+            let total = eligible_indices.len();
+            if total == 0 {
+                continue;
+            }
+            let want = ((total as f32 * tag.target_coverage.clamp(0.25, 1.0)).round() as usize)
+                .clamp(1, total);
+            // Distribute evenly across eligible indices (maximizes yaw/angle spread).
+            let mut chosen: BTreeSet<usize> = BTreeSet::new();
+            if want == total {
+                chosen.extend(eligible_indices.iter().copied());
+            } else {
+                for k in 0..want {
+                    let pos = (k * total) / want;
+                    if let Some(&shot_idx) = eligible_indices.get(pos) {
+                        chosen.insert(shot_idx);
+                    }
+                }
+                // Fill any rounding shortage from remaining indices.
+                for &shot_idx in &eligible_indices {
+                    if chosen.len() >= want {
+                        break;
+                    }
+                    chosen.insert(shot_idx);
+                }
+            }
+            for shot_idx in chosen {
+                if let Some(shot) = self.shots.get_mut(shot_idx) {
+                    shot.concept_tag_ids.push(tag.id.clone());
+                }
+            }
+        }
+        self.plan_needs_rebuild = false;
+    }
+
+    /// Returns `(stage1_tagged, stage2_tagged, stage2_contrast)` counts for `tag_id`.
+    pub fn concept_tag_coverage(&self, tag_id: &str) -> (usize, usize, usize) {
+        let Some(tag) = self.concept_tags.iter().find(|t| t.id == tag_id) else {
+            return (0, 0, 0);
+        };
+        let mut s1_tagged = 0usize;
+        let mut s2_tagged = 0usize;
+        let mut s2_contrast = 0usize;
+        for shot in &self.shots {
+            if !shot.enabled {
+                continue;
+            }
+            let has = shot.concept_tag_ids.iter().any(|id| id == tag_id);
+            match shot.stage {
+                CharacterStage::Stage1Anchor => {
+                    if has {
+                        s1_tagged += 1;
+                    }
+                }
+                CharacterStage::Stage2Dataset => {
+                    if has {
+                        s2_tagged += 1;
+                    } else if tag.scope.matches_shot(shot) {
+                        s2_contrast += 1;
+                    }
+                }
+            }
+        }
+        (s1_tagged, s2_tagged, s2_contrast)
+    }
+
+    /// Returns active `CharacterConceptTag` references assigned to `shot`.
+    pub fn active_tags_for_shot<'a>(
+        &'a self,
+        shot: &CharacterShotSpec,
+    ) -> Vec<&'a CharacterConceptTag> {
+        shot.concept_tag_ids
+            .iter()
+            .filter_map(|id| self.concept_tags.iter().find(|t| t.id == *id))
+            .collect()
     }
 
     /// Updates the domain preset and adjusts `keep_signature_outfit` only when switching between
@@ -635,6 +1314,25 @@ impl CharacterDatasetConfig {
                 shot.id = trimmed;
             }
         }
+        // Sanitize concept tags, guarantee unique IDs, and prune dangling shot tag refs.
+        let mut seen_tags: BTreeSet<String> = BTreeSet::new();
+        for (idx, tag) in self.concept_tags.iter_mut().enumerate() {
+            tag.sanitize();
+            let tid = tag.id.trim().to_owned();
+            if tid.is_empty() || !seen_tags.insert(tid.clone()) {
+                let unique = (1usize..)
+                    .map(|n| format!("tag-{n}"))
+                    .find(|cand| !seen_tags.contains(cand))
+                    .unwrap_or_else(|| format!("tag-{}", idx + 1));
+                seen_tags.insert(unique.clone());
+                tag.id = unique;
+            } else {
+                tag.id = tid;
+            }
+        }
+        for shot in &mut self.shots {
+            shot.concept_tag_ids.retain(|id| seen_tags.contains(id));
+        }
     }
 
     /// Returns angle-adjusted identity acceptance threshold (side profiles naturally drop ~0.10
@@ -651,18 +1349,28 @@ impl CharacterDatasetConfig {
         }
     }
 
-    /// Resolves the outfit clause for `shot` honoring `keep_signature_outfit`.
+    /// Resolves the outfit clause for `shot` honoring `keep_signature_outfit` and stripping
+    /// conflicting footwear when a footwear/full-body signature concept tag is active.
     pub fn effective_outfit_phrase(&self, shot: &CharacterShotSpec) -> String {
-        if self.keep_signature_outfit {
+        let base = if self.keep_signature_outfit {
             "wearing the exact same signature outfit from the reference".to_owned()
         } else if !shot.outfit_hint.trim().is_empty() {
             shot.outfit_hint.trim().to_owned()
         } else {
             "wearing simple everyday clothing".to_owned()
+        };
+        let has_footwear_tag = self
+            .active_tags_for_shot(shot)
+            .iter()
+            .any(|t| t.is_footwear_like());
+        if has_footwear_tag && !self.keep_signature_outfit {
+            strip_conflicting_footwear(&base)
+        } else {
+            base
         }
     }
 
-    /// Composes an adapter-aware generation prompt for `shot` given `anchor_count` total
+    /// Composes a model-aware generation prompt for `shot` given `anchor_count` total
     /// reference images (`1` = Hero only, `2+` = Hero + promoted Stage 1 anchors).
     pub fn compose_shot_prompt(
         &self,
@@ -672,6 +1380,7 @@ impl CharacterDatasetConfig {
         anchor_count: usize,
     ) -> String {
         let lower = model_id.to_ascii_lowercase();
+        let profile = CharacterModelProfile::resolve(adapter, model_id, self.domain);
         let ref_lead = match adapter {
             ModelAdapter::QwenImageEdit => {
                 if anchor_count > 1 {
@@ -683,6 +1392,39 @@ impl CharacterDatasetConfig {
                     )
                 } else {
                     "Keep the exact same character identity, facial structure, eyes, nose, jawline, skin tone, and hair from Picture 1.".to_owned()
+                }
+            }
+            ModelAdapter::QwenImage if lower.contains("2.1") || lower.contains("2_1") => {
+                if anchor_count > 1 {
+                    let extras: Vec<String> =
+                        (2..=anchor_count).map(|i| format!("<image{i}>")).collect();
+                    format!(
+                        "Maintain the exact same character identity, facial structure, skin tone, and hair from <image1> (consistent with {}).",
+                        extras.join(", ")
+                    )
+                } else {
+                    "Maintain the exact same character identity, facial structure, skin tone, and hair from <image1>.".to_owned()
+                }
+            }
+            ModelAdapter::Flux3Klein => {
+                let opening = match self.domain {
+                    CharacterDomainPreset::Photorealistic => "Full-color photograph.",
+                    CharacterDomainPreset::Cinematic => "Cinematic 35mm film still.",
+                    CharacterDomainPreset::Stylized3d => "Stylized 3D character render.",
+                    CharacterDomainPreset::Anime => "High-detail anime illustration.",
+                    CharacterDomainPreset::Custom => "",
+                };
+                let ref_clause = if anchor_count > 1 {
+                    format!(
+                        "Maintain the exact same character identity, facial geometry, skin tone, and hair from image 1 (consistent across all {anchor_count} reference images)."
+                    )
+                } else {
+                    "Maintain the exact same character identity, facial geometry, skin tone, and hair from image 1.".to_owned()
+                };
+                if opening.is_empty() {
+                    ref_clause
+                } else {
+                    format!("{opening} {ref_clause}")
                 }
             }
             ModelAdapter::Ideogram46 => {
@@ -722,6 +1464,25 @@ impl CharacterDatasetConfig {
         }
         parts.push(body.trim().to_owned());
 
+        // Inject active secondary signature concept visual descriptions ONLY into the generation prompt
+        // (never into LoRA captions so the secondary trigger absorbs the visual appearance cleanly).
+        let active_tags = self.active_tags_for_shot(shot);
+        for tag in &active_tags {
+            let desc = tag.visual_description.trim().trim_end_matches('.');
+            if desc.is_empty() {
+                continue;
+            }
+            let has_visual_ref = tag.reference_input.is_some()
+                || (shot.stage == CharacterStage::Stage2Dataset && tag.anchor_in_stage1);
+            if has_visual_ref {
+                parts.push(format!(
+                    "Clearly wearing the exact same {desc} from the reference."
+                ));
+            } else {
+                parts.push(format!("Clearly wearing {desc}."));
+            }
+        }
+
         if !self.keep_signature_outfit
             && shot.stage == CharacterStage::Stage2Dataset
             && !self.removable_traits.trim().is_empty()
@@ -730,6 +1491,10 @@ impl CharacterDatasetConfig {
                 "Replace the original reference's {}.",
                 self.removable_traits.trim().trim_end_matches('.')
             ));
+        }
+
+        if !profile.detail_guidance.is_empty() {
+            parts.push(profile.detail_guidance.to_owned());
         }
 
         let suffix = self.domain.style_suffix();
@@ -790,8 +1555,8 @@ impl CharacterDatasetConfig {
     }
 
     /// Builds an anti-bleed LoRA training caption for `shot` that binds identity strictly to
-    /// `<trigger_word> <class_token>` while describing variable scene, framing, pose, lighting,
-    /// and outfit traits.
+    /// `<trigger_word> <class_token>` and binds active secondary signature concepts strictly to
+    /// their `<trigger_token>` phrases (never leaking visual descriptions into captions).
     pub fn build_anti_bleed_caption(&self, shot: &CharacterShotSpec) -> String {
         let phrase = self.effective_trigger_phrase();
         let trigger = if phrase.is_empty() {
@@ -799,10 +1564,17 @@ impl CharacterDatasetConfig {
         } else {
             phrase
         };
+        let active_tags = self.active_tags_for_shot(shot);
+        let has_footwear_tag = active_tags.iter().any(|t| t.is_footwear_like());
         let outfit = if self.keep_signature_outfit {
             "in signature attire".to_owned()
         } else if !shot.outfit_hint.trim().is_empty() {
-            shot.outfit_hint.trim().to_owned()
+            let raw_o = shot.outfit_hint.trim();
+            if has_footwear_tag {
+                strip_conflicting_footwear(raw_o)
+            } else {
+                raw_o.to_owned()
+            }
         } else {
             "in casual attire".to_owned()
         };
@@ -810,16 +1582,33 @@ impl CharacterDatasetConfig {
             .caption_template
             .replace("{trigger}", &trigger)
             .replace("{outfit}", &outfit);
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            format!(
-                "{} {trigger}, {}",
-                self.domain.medium_caption_prefix(),
-                shot.label.to_ascii_lowercase()
-            )
-        } else {
-            trimmed.to_owned()
+        let mut caption = {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                format!(
+                    "{} {trigger}, {}",
+                    self.domain.medium_caption_prefix(),
+                    shot.label.to_ascii_lowercase()
+                )
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        for tag in active_tags {
+            let cap_phrase = tag.effective_caption_phrase();
+            if cap_phrase.is_empty() {
+                continue;
+            }
+            let tok = tag.trigger_token.trim();
+            let already_present = !tok.is_empty()
+                && caption
+                    .to_ascii_lowercase()
+                    .contains(&tok.to_ascii_lowercase());
+            if !already_present {
+                caption = format!("{}, {cap_phrase}", caption.trim_end_matches(['.', ',']));
+            }
         }
+        caption
     }
 
     /// Records a newly generated candidate output for `shot_id` (marking it selected by default

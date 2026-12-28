@@ -1517,27 +1517,28 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
     let mut wi = WorkItem::new_character_dataset("char-1", "Mira Studio");
     assert_eq!(wi.kind, WorkItemKind::CharacterDataset);
     assert_eq!(wi.badge(), "CHAR");
-    assert_eq!(wi.tuning.character_dataset.shots.len(), 26); // 6 Stage 1 + 20 Stage 2
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 28); // 8 Stage 1 + 20 Stage 2
 
     wi.select_model(
         "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
         Some(ModelAdapter::Flux2KleinKv),
     );
-    assert_eq!(wi.tuning.steps, 4);
+    assert_eq!(wi.tuning.steps, 6);
+    assert_eq!(wi.tuning.max_reference_dim, Some(1024));
     assert_eq!(
         crate::models::character_reference_support(wi.adapter, &wi.model_id),
         crate::models::ReferenceSupport::MultiRef
     );
 
-    // Pack switching updates Stage 2 shot counts cleanly while keeping Stage 1 anchors.
+    // Pack switching updates Stage 2 shot counts cleanly while keeping all 8 Stage 1 anchors.
     wi.tuning
         .character_dataset
         .apply_pack_preset(CharacterPackSize::Compact12);
-    assert_eq!(wi.tuning.character_dataset.shots.len(), 18); // 6 + 12
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 20); // 8 + 12
     wi.tuning
         .character_dataset
         .apply_pack_preset(CharacterPackSize::Comprehensive32);
-    assert_eq!(wi.tuning.character_dataset.shots.len(), 38); // 6 + 32
+    assert_eq!(wi.tuning.character_dataset.shots.len(), 40); // 8 + 32
 
     // Adapter-aware prompt composition & anti-bleed captions.
     wi.tuning.character_dataset.trigger_word = "mira9k".to_owned();
@@ -1643,8 +1644,8 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
             &CharacterRunMode::Stage1Anchors,
             &BTreeMap::new(),
         )
-        .expect("stage 1 should enqueue 6 canonical anchors");
-    assert_eq!(s1_entries.len(), 6);
+        .expect("stage 1 should enqueue 8 canonical anchors");
+    assert_eq!(s1_entries.len(), 8);
     assert_eq!(s1_entries[0].character_shot_id.as_deref(), Some("s1-front"));
     assert!(
         s1_entries
@@ -1655,6 +1656,16 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
         s1_entries
             .iter()
             .any(|e| e.character_shot_id.as_deref() == Some("s1-profile-right"))
+    );
+    assert!(
+        s1_entries
+            .iter()
+            .any(|e| e.character_shot_id.as_deref() == Some("s1-fullbody-left"))
+    );
+    assert!(
+        s1_entries
+            .iter()
+            .any(|e| e.character_shot_id.as_deref() == Some("s1-fullbody-right"))
     );
     assert_eq!(s1_entries[0].item.kind, WorkItemKind::ImageGenerate);
 
@@ -1831,8 +1842,8 @@ fn character_dataset_presets_prompts_scoring_and_queue_expansion() {
             &BTreeMap::new(),
         )
         .expect("AllEnabled should enqueue");
-    // Stage 1 anchors stay K=1 (6 shots), Stage 2 uses K=2 (20*2 = 40) -> 46 total.
-    assert_eq!(all_q.len(), 46);
+    // Stage 1 anchors stay K=1 (8 shots), Stage 2 uses K=2 (20*2 = 40) -> 48 total.
+    assert_eq!(all_q.len(), 48);
     assert_eq!(
         all_q[0].item.tuning.extra.get("ip_adapter_enabled"),
         Some(&serde_json::Value::Bool(true))
@@ -2275,6 +2286,7 @@ fn story_work_item_schema_gap_fallbacks_and_1to1_character_updates() {
             outfits: Vec::new(),
             lighting_moods: vec!["flickering sconce".to_owned()],
             props_and_actions: Vec::new(),
+            signature_concepts: Vec::new(),
             hero_portrait_prompt: "Clean studio portrait.".to_owned(),
         },
         stage2_shots: Vec::new(),
@@ -2311,7 +2323,9 @@ fn story_work_item_schema_gap_fallbacks_and_1to1_character_updates() {
             "s1-3q-right",
             "s1-profile",
             "s1-profile-right",
-            "s1-fullbody"
+            "s1-fullbody",
+            "s1-fullbody-left",
+            "s1-fullbody-right"
         ]
     );
     let s2_count = char_cfg
@@ -2561,4 +2575,250 @@ fn find_unlinked_outputs_protects_all_work_item_links_and_scopes_to_folders() {
     assert_eq!(folder_paths.len(), 2);
     assert!(folder_paths.contains(&rec_s2_reject_1.path.as_str()));
     assert!(folder_paths.contains(&rec_s2_reject_2.path.as_str()));
+}
+
+#[test]
+fn character_model_profiles_fullbody_side_anchors_and_concept_tags_work_anti_bleed() {
+    let mut proj = Project::new("Character Tailoring Test");
+    let mut wi = WorkItem::new_character_dataset("char-tailor", "Mira Studio");
+    wi.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    wi.tuning.character_dataset.trigger_word = "mira9k".to_owned();
+    wi.tuning.character_dataset.class_token = "woman".to_owned();
+    wi.tuning
+        .character_dataset
+        .apply_pack_preset(CharacterPackSize::Comprehensive32);
+
+    // 1. Model-aware tailoring differentiates FLUX.2-klein Base vs Distilled (steps, CFG, negative, detail cues).
+    wi.select_model(
+        "black-forest-labs/FLUX.2-klein-base-9B".to_owned(),
+        Some(ModelAdapter::Flux2KleinKv),
+    );
+    assert_eq!(wi.tuning.steps, 45);
+    assert_eq!(wi.tuning.guidance_scale, Some(4.5));
+    assert_eq!(wi.tuning.max_reference_dim, Some(1024));
+
+    let base_neg = wi.tuning.character_dataset.effective_negative_prompt(
+        ModelAdapter::Flux2KleinKv,
+        "black-forest-labs/FLUX.2-klein-base-9B",
+    );
+    assert!(base_neg.contains("clumped hair"));
+    let kv_neg = wi.tuning.character_dataset.effective_negative_prompt(
+        ModelAdapter::Flux2KleinKv,
+        "black-forest-labs/FLUX.2-klein-9b-kv",
+    );
+    assert!(kv_neg.is_empty());
+
+    let s2_01 = wi
+        .tuning
+        .character_dataset
+        .shots
+        .iter()
+        .find(|s| s.id == "s2-01")
+        .unwrap()
+        .clone();
+    let base_prompt = wi.tuning.character_dataset.compose_shot_prompt(
+        ModelAdapter::Flux2KleinKv,
+        "black-forest-labs/FLUX.2-klein-base-9B",
+        &s2_01,
+        2,
+    );
+    let kv_prompt = wi.tuning.character_dataset.compose_shot_prompt(
+        ModelAdapter::Flux2KleinKv,
+        "black-forest-labs/FLUX.2-klein-9b-kv",
+        &s2_01,
+        2,
+    );
+    assert!(base_prompt.contains("distinct individual hair strands"));
+    assert!(!kv_prompt.contains("distinct individual hair strands"));
+
+    // 2. Signature Concept Tag (`mira9k_shoes`) enforces anti-bleed separation & contrast balance.
+    let tag_id = wi.tuning.character_dataset.add_concept_tag();
+    let tag = wi
+        .tuning
+        .character_dataset
+        .concept_tags
+        .iter_mut()
+        .find(|t| t.id == tag_id)
+        .unwrap();
+    tag.trigger_token = "mira9k_shoes".to_owned();
+    tag.visual_description = "tan suede ankle boots with stacked wooden heels".to_owned();
+    tag.caption_phrase = "wearing mira9k_shoes".to_owned();
+    tag.scope = ConceptVisibilityScope::FullBody;
+    tag.target_coverage = 0.75;
+    tag.anchor_in_stage1 = true;
+    tag.reference_input = Some(WorkInput::AssetFile {
+        path: "assets/signature-footwear.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    wi.tuning.character_dataset.assign_concept_tags_to_shots();
+
+    let (s1_tagged, s2_tagged, s2_contrast) =
+        wi.tuning.character_dataset.concept_tag_coverage(&tag_id);
+    assert_eq!(s1_tagged, 3); // s1-fullbody, s1-fullbody-left, s1-fullbody-right
+    assert!(
+        s2_tagged > 0 && s2_contrast > 0,
+        "must have both tagged and contrast shots"
+    );
+
+    let tagged_s2 = wi
+        .tuning
+        .character_dataset
+        .shots
+        .iter()
+        .find(|s| s.stage == CharacterStage::Stage2Dataset && s.concept_tag_ids.contains(&tag_id))
+        .unwrap()
+        .clone();
+    let contrast_s2 = wi
+        .tuning
+        .character_dataset
+        .shots
+        .iter()
+        .find(|s| {
+            s.stage == CharacterStage::Stage2Dataset
+                && s.category == CharacterShotCategory::FullBody
+                && !s.concept_tag_ids.contains(&tag_id)
+        })
+        .unwrap()
+        .clone();
+
+    // Tagged shot: visual description in prompt ONLY; `wearing mira9k_shoes` in caption ONLY; conflicting footwear stripped!
+    let tagged_prompt = wi.tuning.character_dataset.compose_shot_prompt(
+        ModelAdapter::Flux2KleinKv,
+        "black-forest-labs/FLUX.2-klein-base-9B",
+        &tagged_s2,
+        3,
+    );
+    let tagged_caption = wi
+        .tuning
+        .character_dataset
+        .build_anti_bleed_caption(&tagged_s2);
+    assert!(tagged_prompt.contains("tan suede ankle boots with stacked wooden heels"));
+    assert!(!tagged_prompt.contains("mira9k_shoes"));
+    assert!(tagged_caption.contains("wearing mira9k_shoes"));
+    assert!(!tagged_caption.contains("wooden heels"));
+    assert!(!tagged_caption.contains("tan suede"));
+
+    // Contrast shot: no `mira9k_shoes` token and no signature footwear visual description.
+    let contrast_prompt = wi.tuning.character_dataset.compose_shot_prompt(
+        ModelAdapter::Flux2KleinKv,
+        "black-forest-labs/FLUX.2-klein-base-9B",
+        &contrast_s2,
+        3,
+    );
+    let contrast_caption = wi
+        .tuning
+        .character_dataset
+        .build_anti_bleed_caption(&contrast_s2);
+    assert!(!contrast_prompt.contains("wooden heels"));
+    assert!(!contrast_caption.contains("mira9k_shoes"));
+
+    // 3. Full-body side-profile anchor routing + per-tag reference photo attached ONLY to tagged shots.
+    let anchor_ids = [
+        "s1-front",
+        "s1-3q-left",
+        "s1-3q-right",
+        "s1-profile",
+        "s1-profile-right",
+        "s1-fullbody",
+        "s1-fullbody-left",
+        "s1-fullbody-right",
+    ];
+    let mut rec_by_shot = BTreeMap::new();
+    for sid in anchor_ids {
+        let rec = proj.record_output(
+            format!("outputs/{sid}.png"),
+            512,
+            WorkItem::new_image(sid, sid),
+            Vec::new(),
+        );
+        wi.tuning
+            .character_dataset
+            .record_candidate(sid, rec.id.clone(), rec.path.clone(), 1);
+        assert!(
+            wi.tuning
+                .character_dataset
+                .toggle_anchor_promotion(sid, &rec.id)
+        );
+        rec_by_shot.insert(sid, rec.id);
+    }
+    // Ensure `s2-23` (FullBody, three_quarter_right) is tagged so we verify both right full-body anchor & footwear ref.
+    if let Some(s23) = wi
+        .tuning
+        .character_dataset
+        .shots
+        .iter_mut()
+        .find(|s| s.id == "s2-23")
+        && !s23.concept_tag_ids.contains(&tag_id)
+    {
+        s23.concept_tag_ids.push(tag_id.clone());
+    }
+    proj.work_items.push(wi);
+
+    let fb_right_q = proj
+        .enqueue_character_shots_with_active(
+            "char-tailor",
+            &CharacterRunMode::SingleShot {
+                shot_id: "s2-23".to_owned(),
+                reroll_seed: false,
+            },
+            &BTreeMap::new(),
+        )
+        .expect("full-body right shot should enqueue");
+    assert!(fb_right_q[0].item.negative_prompt.contains("clumped hair"));
+    assert!(fb_right_q[0].item.inputs.iter().any(|inp| matches!(
+        inp,
+        WorkInput::AssetFile { path, .. } if path == "assets/signature-footwear.png"
+    )));
+    let fb_refs: Vec<&str> = fb_right_q[0]
+        .item
+        .inputs
+        .iter()
+        .filter_map(|inp| match inp {
+            WorkInput::OutputRef { output_id, .. } => Some(output_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fb_refs[0], rec_by_shot["s1-fullbody-right"]);
+
+    // Contrast shot must NOT receive the footwear reference photo.
+    let contrast_q = proj
+        .enqueue_character_shots_with_active(
+            "char-tailor",
+            &CharacterRunMode::SingleShot {
+                shot_id: contrast_s2.id.clone(),
+                reroll_seed: false,
+            },
+            &BTreeMap::new(),
+        )
+        .expect("contrast full-body shot should enqueue");
+    assert!(!contrast_q[0].item.inputs.iter().any(|inp| matches!(
+        inp,
+        WorkInput::AssetFile { path, .. } if path == "assets/signature-footwear.png"
+    )));
+
+    // 4. Path traversal in concept_tags[].reference_input is rejected by validate().
+    let mut bad_proj = proj.clone();
+    bad_proj.work_items[0].tuning.character_dataset.concept_tags[0].reference_input =
+        Some(WorkInput::AssetFile {
+            path: "../outside.png".to_owned(),
+            role: InputRole::Reference,
+        });
+    assert!(bad_proj.validate().is_err());
+
+    // 5. `strip_conflicting_footwear` cleans both comma and "and" footwear suffixes.
+    assert_eq!(
+        strip_conflicting_footwear(
+            "wearing a tan trench coat over black trousers and leather boots"
+        ),
+        "wearing a tan trench coat over black trousers"
+    );
+    assert_eq!(
+        strip_conflicting_footwear(
+            "wearing a washed black denim jacket, grey tee, dark jeans, and suede boots"
+        ),
+        "wearing a washed black denim jacket, grey tee, and dark jeans"
+    );
 }

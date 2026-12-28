@@ -892,6 +892,19 @@ impl Project {
                             }
                         }
                     }
+                    for tag in &wi.tuning.character_dataset.concept_tags {
+                        if let Some(ref_inp) = &tag.reference_input {
+                            match ref_inp {
+                                WorkInput::OutputRef { output_id, .. } => {
+                                    mark_id(output_id, &mut linked_ids, &mut linked_paths);
+                                }
+                                WorkInput::AssetFile { path, .. } => {
+                                    mark_path(path, &mut linked_ids, &mut linked_paths);
+                                }
+                                WorkInput::WorkItemOutput { .. } => {}
+                            }
+                        }
+                    }
                 }
                 WorkItemKind::Story => {}
                 _ => {
@@ -1750,16 +1763,35 @@ impl Project {
             added.push(grid_entry);
         }
 
+        let model_profile =
+            CharacterModelProfile::resolve(source.adapter, &source.model_id, cfg.domain);
+        let max_total_refs = model_profile.max_references.max(1);
+        let effective_neg = cfg.effective_negative_prompt(source.adapter, &source.model_id);
+
         for shot in &mut target_shots {
             let shot_k = k_for_shot(shot);
+            // Collect optional dedicated reference photos for secondary concept tags active on this shot.
+            let mut tag_ref_inputs: Vec<WorkInput> = Vec::new();
+            if ref_support == crate::models::ReferenceSupport::MultiRef {
+                for tag in cfg.active_tags_for_shot(shot) {
+                    if let Some(ref_inp) = &tag.reference_input {
+                        let normalized = ref_inp.with_role(InputRole::Reference);
+                        if !tag_ref_inputs.contains(&normalized) {
+                            tag_ref_inputs.push(normalized);
+                        }
+                    }
+                }
+            }
+
             // Determine reference inputs for this shot:
-            // - Stage 1 always anchors strictly on the primary Hero reference(s).
-            // - Stage 2 multi-ref models get [Hero, Promoted Anchors...] (up to 4 total).
-            // - Stage 2 single-ref models pick the closest-angle promoted anchor if matching
-            //   yaw exists, otherwise the primary Hero reference.
+            // - Stage 1 anchors on the primary Hero reference(s) (+ any active concept tag ref photo).
+            // - Stage 2 multi-ref models get [Hero, Tag Refs..., Closest Promoted Anchors...] up to
+            //   `model_profile.max_references` (e.g. 4 on FLUX.2-klein, 8 on FLUX.3 / Qwen-Image-2.1).
+            // - Stage 2 single-ref models pick the closest-angle promoted anchor matching scale/yaw,
+            //   otherwise the primary Hero reference.
             let mut shot_inputs: Vec<WorkInput> = Vec::new();
             let max_hero_refs = if ref_support == crate::models::ReferenceSupport::MultiRef {
-                2
+                2.min(max_total_refs)
             } else {
                 1
             };
@@ -1768,37 +1800,57 @@ impl Project {
                     for inp in hero_inputs.iter().take(max_hero_refs) {
                         shot_inputs.push(inp.with_role(InputRole::Reference));
                     }
-                    // Prioritize closest-angle promoted anchors (exact yaw match first, then
-                    // matching full-body scale or left/right facing hemisphere) so promoting all
-                    // 6 anchors (including right-facing views) feeds the most relevant angles
-                    // into the 4-reference cap for every shot.
+                    for tag_inp in &tag_ref_inputs {
+                        if shot_inputs.len() >= max_total_refs {
+                            break;
+                        }
+                        if !shot_inputs.contains(tag_inp) {
+                            shot_inputs.push(tag_inp.clone());
+                        }
+                    }
+                    // Prioritize closest-angle & matching-scale promoted anchors (full-body L/R/Front
+                    // anchors prioritized for FullBody shots; face anchors prioritized for portraits).
+                    let shot_is_fb = shot.category == CharacterShotCategory::FullBody;
                     let mut ranked_anchors: Vec<(u8, usize, &str)> = promoted_anchors
                         .iter()
                         .enumerate()
                         .filter(|(_, (oid, _, _, _))| self.output_record_by_id(oid).is_some())
                         .map(|(idx, (oid, _, yaw, cat))| {
+                            let anchor_is_fb = *cat == CharacterShotCategory::FullBody;
                             let same_side = (shot.expected_yaw.ends_with("_right")
                                 && yaw.ends_with("_right"))
                                 || (shot.expected_yaw.ends_with("_left") && yaw.ends_with("_left"));
-                            let same_scale = shot.category == CharacterShotCategory::FullBody
-                                && *cat == CharacterShotCategory::FullBody;
-                            let prio = if yaw == &shot.expected_yaw {
+                            let exact_yaw = yaw == &shot.expected_yaw;
+                            let prio = if shot_is_fb {
+                                if anchor_is_fb && (exact_yaw || same_side) {
+                                    0
+                                } else if anchor_is_fb || (!anchor_is_fb && exact_yaw) {
+                                    1
+                                } else if same_side {
+                                    2
+                                } else {
+                                    3
+                                }
+                            } else if !anchor_is_fb && exact_yaw {
                                 0
-                            } else if same_scale || same_side {
+                            } else if !anchor_is_fb && same_side {
                                 1
-                            } else if shot.expected_yaw.starts_with("profile")
+                            } else if !anchor_is_fb
+                                && shot.expected_yaw.starts_with("profile")
                                 && yaw.starts_with("profile")
                             {
                                 2
-                            } else {
+                            } else if !anchor_is_fb {
                                 3
+                            } else {
+                                4
                             };
                             (prio, idx, oid.as_str())
                         })
                         .collect();
                     ranked_anchors.sort_by_key(|&(prio, idx, _)| (prio, idx));
                     for (_, _, anchor_out_id) in ranked_anchors {
-                        if shot_inputs.len() >= 4 {
+                        if shot_inputs.len() >= max_total_refs {
                             break;
                         }
                         shot_inputs.push(WorkInput::OutputRef {
@@ -1807,20 +1859,27 @@ impl Project {
                         });
                     }
                 } else {
-                    // Single-ref model (e.g. FLUX.1-Kontext): prefer exact yaw match first, then
-                    // fall back to broad profile / full-body scale match, then primary Hero.
+                    // Single-ref model (e.g. FLUX.1-Kontext): prefer matching scale+yaw first, then
+                    // exact yaw or broad profile/full-body match, then primary Hero.
+                    let shot_is_fb = shot.category == CharacterShotCategory::FullBody;
                     let matched_anchor = promoted_anchors
                         .iter()
-                        .find(|(oid, _, yaw, _)| {
-                            self.output_record_by_id(oid).is_some() && yaw == &shot.expected_yaw
+                        .find(|(oid, _, yaw, cat)| {
+                            self.output_record_by_id(oid).is_some()
+                                && (*cat == CharacterShotCategory::FullBody) == shot_is_fb
+                                && yaw == &shot.expected_yaw
+                        })
+                        .or_else(|| {
+                            promoted_anchors.iter().find(|(oid, _, yaw, _)| {
+                                self.output_record_by_id(oid).is_some() && yaw == &shot.expected_yaw
+                            })
                         })
                         .or_else(|| {
                             promoted_anchors.iter().find(|(oid, _, yaw, cat)| {
                                 self.output_record_by_id(oid).is_some()
                                     && ((shot.expected_yaw.starts_with("profile")
                                         && yaw.starts_with("profile"))
-                                        || (shot.category == CharacterShotCategory::FullBody
-                                            && *cat == CharacterShotCategory::FullBody))
+                                        || (shot_is_fb && *cat == CharacterShotCategory::FullBody))
                             })
                         });
                     if let Some((oid, _, _, _)) = matched_anchor {
@@ -1835,6 +1894,14 @@ impl Project {
             } else {
                 for inp in hero_inputs.iter().take(max_hero_refs) {
                     shot_inputs.push(inp.with_role(InputRole::Reference));
+                }
+                for tag_inp in &tag_ref_inputs {
+                    if shot_inputs.len() >= max_total_refs {
+                        break;
+                    }
+                    if !shot_inputs.contains(tag_inp) {
+                        shot_inputs.push(tag_inp.clone());
+                    }
                 }
             }
 
@@ -1885,6 +1952,7 @@ impl Project {
                 step_item.kind = WorkItemKind::ImageGenerate;
                 step_item.name = format!("{clean_char_name} — {}", shot.label);
                 step_item.prompt = composed_prompt.clone();
+                step_item.negative_prompt = effective_neg.clone();
                 step_item.prompt_file = None;
                 step_item.expanded_prompt = None;
                 step_item.expanded_negative_prompt = None;
@@ -1898,6 +1966,9 @@ impl Project {
                 step_item.tuning.width = snapped_w;
                 step_item.tuning.height = snapped_h;
                 step_item.tuning.num_images_per_prompt = 1;
+                if step_item.tuning.max_reference_dim.is_none() {
+                    step_item.tuning.max_reference_dim = Some(model_profile.default_max_ref_dim);
+                }
                 let supports_ip_adapter = matches!(source.adapter, ModelAdapter::Sdxl)
                     || (source.adapter == ModelAdapter::Flux1
                         && !source.model_id.to_ascii_lowercase().contains("kontext"));

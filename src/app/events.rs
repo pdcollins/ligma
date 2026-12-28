@@ -1696,6 +1696,56 @@ impl State {
                 }
                 true
             }
+            AppEvent::ConceptTagReferenceImported {
+                project_root,
+                work_item_id,
+                tag_id,
+                result,
+            } => {
+                let is_active = self
+                    .active_project
+                    .as_ref()
+                    .is_some_and(|h| h.root == project_root);
+                if !is_active {
+                    return true;
+                }
+                match result {
+                    Ok(rel_path) => {
+                        self.flush_active_editor_into_project();
+                        let mut updated = false;
+                        if let Some(handle) = self.active_project.as_mut()
+                            && let Some(wi) = handle
+                                .project
+                                .work_items
+                                .iter_mut()
+                                .find(|w| w.id == work_item_id)
+                            && let Some(tag) = wi
+                                .tuning
+                                .character_dataset
+                                .concept_tags
+                                .iter_mut()
+                                .find(|t| t.id == tag_id)
+                        {
+                            tag.reference_input = Some(WorkInput::AssetFile {
+                                path: rel_path.clone(),
+                                role: crate::project::InputRole::Reference,
+                            });
+                            updated = true;
+                        }
+                        if updated {
+                            self.spawn_scan_project_files();
+                            self.sync_json_editor_if_clean();
+                            self.mark_project_dirty();
+                            self.spawn_save_project_inner(true);
+                            self.status_text = format!("Attached concept reference '{rel_path}'");
+                        }
+                    }
+                    Err(err) => {
+                        self.status_text = format!("Failed importing concept reference: {err}");
+                    }
+                }
+                true
+            }
             AppEvent::HfAuthUpdated(next) => {
                 match &next {
                     HfAuthState::SignedIn { username, .. } => {

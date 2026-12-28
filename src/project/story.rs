@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use super::character_dataset::{
-    CharacterDatasetConfig, CharacterDomainPreset, CharacterPackSize, CharacterShotSpec,
-    CharacterStage,
+    CharacterConceptTag, CharacterDatasetConfig, CharacterDomainPreset, CharacterPackSize,
+    CharacterShotSpec, CharacterStage,
 };
 use super::character_presets::build_default_shots;
 
@@ -137,7 +137,7 @@ impl StoryOutfitPolicy {
 }
 
 /// Structured character bible extracted from story prose during LLM Pass 1.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoryCharacterProfile {
     pub character_name: String,
@@ -159,6 +159,8 @@ pub struct StoryCharacterProfile {
     pub lighting_moods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub props_and_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signature_concepts: Vec<CharacterConceptTag>,
     pub hero_portrait_prompt: String,
 }
 
@@ -360,9 +362,10 @@ pub fn build_character_config_from_story(
     cfg.keep_signature_outfit = keep_signature_outfit;
     cfg.identity_summary = synthesis.profile.immutable_traits.trim().to_owned();
     cfg.theme_hint = synthesis.profile.setting_summary.trim().to_owned();
+    cfg.concept_tags = synthesis.profile.signature_concepts.clone();
     cfg.source_story_work_item_id = Some(story_work_item_id.to_owned());
 
-    // Keep the 6 canonical Stage 1 studio anchors and merge/replace Stage 2 shots with synthesized ones.
+    // Keep all 8 canonical Stage 1 studio anchors and merge/replace Stage 2 shots with synthesized ones.
     let stage1: Vec<CharacterShotSpec> = build_default_shots(domain, pack, keep_signature_outfit)
         .into_iter()
         .filter(|s| s.stage == CharacterStage::Stage1Anchor)
@@ -384,6 +387,9 @@ pub fn build_character_config_from_story(
     // unless the user explicitly switches back to a static preset pack.
     cfg.pack_size = CharacterPackSize::Custom;
     cfg.sanitize();
+    if !cfg.concept_tags.is_empty() {
+        cfg.assign_concept_tags_to_shots();
+    }
     cfg
 }
 
@@ -414,8 +420,19 @@ pub fn apply_story_synthesis_to_character(
         existing.theme_hint = fresh.theme_hint;
     }
     existing.source_story_work_item_id = Some(story_work_item_id.to_owned());
+    // Merge newly extracted signature concepts without overwriting user-edited concept tags.
+    for new_tag in fresh.concept_tags {
+        let already = existing.concept_tags.iter().any(|t| {
+            t.id == new_tag.id
+                || (!new_tag.trigger_token.is_empty()
+                    && t.trigger_token.eq_ignore_ascii_case(&new_tag.trigger_token))
+        });
+        if !already {
+            existing.concept_tags.push(new_tag);
+        }
+    }
 
-    // Preserve any existing Stage 1 anchors (ensuring all 6 canonical Stage 1 anchors exist).
+    // Preserve any existing Stage 1 anchors (ensuring all 8 canonical Stage 1 anchors exist).
     let mut existing_s1: Vec<CharacterShotSpec> = existing
         .shots
         .iter()
@@ -448,4 +465,7 @@ pub fn apply_story_synthesis_to_character(
         .manually_curated_shots
         .retain(|id| valid_ids.contains(id));
     existing.sanitize();
+    if !existing.concept_tags.is_empty() {
+        existing.assign_concept_tags_to_shots();
+    }
 }

@@ -8,13 +8,16 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use rune::tok::{Theme, radius, type_};
-use rune::{Color, Cursor, El, PayloadHoverPhase, ScrollSpec, Tx, col, el, hairline, row, text};
+use rune::{
+    Color, Cursor, El, PayloadHoverPhase, ScrollSpec, Tx, col, el, hairline, row, text, text_input,
+};
 
 use crate::models::{ReferenceSupport, character_reference_support};
 use crate::project::{
-    CharacterDatasetConfig, CharacterDomainPreset, CharacterPackSize, CharacterRunMode,
-    CharacterScoringEngine, CharacterShotSpec, CharacterStage, DatasetCoverageSummary, InputRole,
-    ProjectHandle, WorkInput, WorkItem, is_image_path, is_safetensors_path,
+    CharacterDatasetConfig, CharacterDomainPreset, CharacterModelProfile, CharacterPackSize,
+    CharacterRunMode, CharacterScoringEngine, CharacterShotSpec, CharacterStage,
+    ConceptVisibilityScope, DatasetCoverageSummary, InputRole, ProjectHandle, WorkInput, WorkItem,
+    is_image_path, is_safetensors_path,
 };
 use crate::queue::WorkItemRunState;
 use crate::ui::widgets::{
@@ -254,9 +257,12 @@ pub(super) fn simple_character_dataset_view(
     } else {
         "Re-score all generated shots using the selected Scoring Engine (Stage 1 anchors compare against Hero only; Stage 2 compares against Hero + promoted anchors; preserves manual picks)"
     };
+    let model_profile = CharacterModelProfile::resolve(item.adapter, &item.model_id, cfg.domain);
     let max_stage2_anchors = match ref_support {
-        ReferenceSupport::MultiRef => 4usize.saturating_sub(hero_ref_count.min(2)),
-        ReferenceSupport::SingleRef => 6,
+        ReferenceSupport::MultiRef => model_profile
+            .max_references
+            .saturating_sub(hero_ref_count.min(2)),
+        ReferenceSupport::SingleRef => 8,
         ReferenceSupport::Img2ImgOnly => 0,
     };
     let total_for_lora = cov.selected_count + hero_ref_count;
@@ -371,9 +377,12 @@ pub(super) fn simple_character_dataset_view(
     form = render_identity_profile_section(
         form,
         s,
+        handle,
+        item,
         cfg,
         &id_base,
         &eff_phrase,
+        model_profile,
         local_llm_ready,
         gpu_busy,
         tips,
@@ -873,7 +882,7 @@ fn render_quick_workflow_card(
             "Select a reference-capable model and attach a Hero image first."
         }
     } else {
-        "Stage 1: Generate 6 canonical studio anchor views (front, 3/4 left & right, left & right profiles, full-body) from your Hero image"
+        "Stage 1: Generate 8 canonical studio anchor views (front, 3/4 left & right, left & right profiles, full-body front & left/right profiles) from your Hero image"
     };
     let s2_tip = if !can_run_stage2 {
         if cov.stage2_enabled == 0 {
@@ -1024,9 +1033,12 @@ fn render_quick_workflow_card(
 fn render_identity_profile_section(
     mut form: El,
     s: &State,
+    handle: &ProjectHandle,
+    item: &WorkItem,
     cfg: &CharacterDatasetConfig,
     id_base: &str,
     eff_phrase: &str,
+    model_profile: CharacterModelProfile,
     local_llm_ready: bool,
     gpu_busy: bool,
     tips: bool,
@@ -1183,6 +1195,27 @@ fn render_identity_profile_section(
             t,
             |s| &mut s.simple_tuning.char_removable_traits,
         ))
+        .child(render_concept_tags_card(
+            s,
+            handle,
+            cfg,
+            id_base,
+            tips,
+            t,
+            accent,
+            sem,
+        ))
+        .child(render_model_tuning_card(
+            s,
+            item,
+            cfg,
+            id_base,
+            model_profile,
+            tips,
+            t,
+            accent,
+            sem,
+        ))
         .child(pill_row(
             "Domain Style",
             "Matches generation style and default outfit variation behavior to your character's medium",
@@ -1333,6 +1366,892 @@ fn render_identity_profile_section(
     form
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_concept_tags_card(
+    s: &State,
+    handle: &ProjectHandle,
+    cfg: &CharacterDatasetConfig,
+    id_base: &str,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    sem: SemanticColors,
+) -> El {
+    let id_add = id_base.to_owned();
+    let id_apply = id_base.to_owned();
+    let stage1_count = cfg
+        .shots
+        .iter()
+        .filter(|sh| sh.stage == CharacterStage::Stage1Anchor)
+        .count();
+    let missing_fb_profiles = stage1_count < 8;
+
+    let mut card = col()
+        .key("char-concept-tags-card")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.55))
+        .border(1.0, t.card_border)
+        .child(
+            row()
+                .key("char-concept-tags-header")
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(format!(
+                        "SIGNATURE ACCESSORIES & CONCEPT TAGS ({})",
+                        cfg.concept_tags.len()
+                    ))
+                    .shrink()
+                    .min_w(0.0)
+                    .font(type_::SECTION)
+                    .color(t.text_secondary)
+                    .truncate(),
+                )
+                .child(tip(
+                    char_secondary_btn(
+                        "char-add-concept-tag",
+                        "+ Add Concept Tag",
+                        true,
+                        t,
+                        move |s| {
+                            let mut new_tag_id = String::new();
+                            mutate_char_cfg(s, &id_add, |c| {
+                                new_tag_id = c.add_concept_tag();
+                            });
+                            if !new_tag_id.is_empty() {
+                                s.expanded_concept_tags
+                                    .insert(format!("{id_add}:{new_tag_id}"));
+                                s.sync_simple_edits_from_selection();
+                            }
+                        },
+                    ),
+                    tips,
+                    "Add a secondary LoRA trigger tag for a signature accessory, footwear, or garment (visual description goes only in prompts; captions emit only the trigger token)",
+                )),
+        );
+
+    if cfg.concept_tags.is_empty() {
+        card = card.child(
+            text("Optional secondary LoRA triggers (e.g. `ohwx_boots`, `ohwx_jacket`, `ohwx_glasses`). Visual details steer generation prompts only while LoRA captions emit just the trigger token, with automatic untagged contrast shots to prevent bleed.")
+                .key("char-concept-tags-empty")
+                .max_w_full()
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .wrap(),
+        );
+    } else {
+        for (idx, tag) in cfg.concept_tags.iter().enumerate() {
+            let tag_id = tag.id.clone();
+            let expand_key = format!("{id_base}:{tag_id}");
+            let is_expanded = s.expanded_concept_tags.contains(&expand_key);
+            let (s1_tagged, s2_tagged, s2_contrast) = cfg.concept_tag_coverage(&tag_id);
+            let balanced = s2_tagged > 0 && s2_contrast > 0;
+            let cov_label = if s2_tagged == 0 {
+                "unassigned".to_owned()
+            } else if s2_contrast == 0 {
+                format!("{s2_tagged} tagged · 0 contrast")
+            } else {
+                format!("{s2_tagged} tagged · {s2_contrast} contrast")
+            };
+            let cov_color = if balanced { sem.ok } else { sem.warn };
+
+            let exp_key_click = expand_key.clone();
+            let id_rm = id_base.to_owned();
+            let tag_rm = tag_id.clone();
+
+            let mut tag_box = col()
+                .key(format!("char-tag-card-{tag_id}"))
+                .w_full()
+                .padding(7.0)
+                .gap(6.0)
+                .radius(radius::SM)
+                .fill(t.card)
+                .border(1.0, t.card_border)
+                .child(
+                    row()
+                        .key(format!("char-tag-hdr-{tag_id}"))
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            el().key(format!("char-tag-toggle-{tag_id}"))
+                                .role("button")
+                                .label(format!("Toggle concept tag {}", tag.display_name()))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .shrink()
+                                .min_w(0.0)
+                                .on_press(move |s: &mut State| {
+                                    if !s.expanded_concept_tags.remove(&exp_key_click) {
+                                        s.expanded_concept_tags.insert(exp_key_click.clone());
+                                    }
+                                })
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(6.0)
+                                        .child(
+                                            text(if is_expanded { "v" } else { ">" })
+                                                .font(type_::MONO_CAPTION)
+                                                .color(t.text_secondary),
+                                        )
+                                        .child(
+                                            text(tag.display_name())
+                                                .font(type_::LABEL)
+                                                .color(accent),
+                                        )
+                                        .child(status_badge(
+                                            tag.scope.short_label(),
+                                            t.text_secondary,
+                                            t.control_track,
+                                        ))
+                                        .child(status_badge(
+                                            &cov_label,
+                                            cov_color,
+                                            cov_color.alpha(0.14),
+                                        )),
+                                ),
+                        )
+                        .child(tip(
+                            el().key(format!("char-tag-rm-{tag_id}"))
+                                .role("button")
+                                .label(format!("Remove concept tag {}", tag.display_name()))
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(t.control_track)
+                                .hover_fill(sem.danger.alpha(0.20))
+                                .on_press(move |s: &mut State| {
+                                    mutate_char_cfg(s, &id_rm, |c| c.remove_concept_tag(&tag_rm));
+                                    s.sync_simple_edits_from_selection();
+                                })
+                                .child(text("×").font(type_::MONO_CAPTION).color(t.text_secondary)),
+                            tips,
+                            "Remove this concept tag and clear it from all shots",
+                        )),
+                );
+
+            if is_expanded {
+                let mut body = col()
+                    .key(format!("char-tag-body-{tag_id}"))
+                    .w_full()
+                    .gap(6.0);
+
+                if let Some(ed) = s.simple_tuning.char_concept_tags.get(idx) {
+                    body = body
+                        .child(
+                            row()
+                                .key(format!("char-tag-tok-row-{tag_id}"))
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    text("Trigger Token")
+                                        .w(LABEL_W)
+                                        .font(type_::LABEL)
+                                        .color(t.text_secondary)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text_input(&ed.trigger_token, type_::MONO_CAPTION)
+                                        .key(format!("char-tag-tok-{tag_id}"))
+                                        .label("Secondary LoRA trigger token")
+                                        .grow(1.0)
+                                        .min_w(120.0)
+                                        .px(8.0)
+                                        .py(4.0)
+                                        .radius(radius::SM)
+                                        .fill(t.card)
+                                        .border(1.0, t.card_border)
+                                        .color(t.text)
+                                        .on_edit(move |s: &mut State| {
+                                            &mut s.simple_tuning.char_concept_tags[idx]
+                                                .trigger_token
+                                        })
+                                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                            s.autosave_simple_tuning_from_edits();
+                                        }),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key(format!("char-tag-vis-row-{tag_id}"))
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    text("Visual Desc (Prompt)")
+                                        .w(LABEL_W)
+                                        .font(type_::LABEL)
+                                        .color(t.text_secondary)
+                                        .truncate(),
+                                )
+                                .child(tip(
+                                    text_input(&ed.visual_description, type_::MONO_CAPTION)
+                                        .key(format!("char-tag-vis-{tag_id}"))
+                                        .label("Visual description injected into prompts only")
+                                        .grow(1.0)
+                                        .min_w(160.0)
+                                        .px(8.0)
+                                        .py(4.0)
+                                        .radius(radius::SM)
+                                        .fill(t.card)
+                                        .border(1.0, t.card_border)
+                                        .color(t.text)
+                                        .on_edit(move |s: &mut State| {
+                                            &mut s.simple_tuning.char_concept_tags[idx]
+                                                .visual_description
+                                        })
+                                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                            s.autosave_simple_tuning_from_edits();
+                                        }),
+                                    tips,
+                                    "Exact physical appearance injected ONLY into image generation prompts (never into LoRA captions so the trigger token absorbs the look)",
+                                )),
+                        )
+                        .child(
+                            row()
+                                .key(format!("char-tag-cap-row-{tag_id}"))
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    text("Caption Phrase")
+                                        .w(LABEL_W)
+                                        .font(type_::LABEL)
+                                        .color(t.text_secondary)
+                                        .truncate(),
+                                )
+                                .child(tip(
+                                    text_input(&ed.caption_phrase, type_::MONO_CAPTION)
+                                        .key(format!("char-tag-cap-{tag_id}"))
+                                        .label("Anti-bleed LoRA caption phrase")
+                                        .grow(1.0)
+                                        .min_w(140.0)
+                                        .px(8.0)
+                                        .py(4.0)
+                                        .radius(radius::SM)
+                                        .fill(t.card)
+                                        .border(1.0, t.card_border)
+                                        .color(t.text)
+                                        .on_edit(move |s: &mut State| {
+                                            &mut s.simple_tuning.char_concept_tags[idx]
+                                                .caption_phrase
+                                        })
+                                        .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                            s.autosave_simple_tuning_from_edits();
+                                        }),
+                                    tips,
+                                    "Exact phrase emitted into LoRA training captions (e.g. `wearing ohwx_boots`); avoid repeating visual details here",
+                                )),
+                        );
+                }
+
+                let scope_pills: Vec<El> = ConceptVisibilityScope::ALL
+                    .iter()
+                    .map(|&sc| {
+                        let id_sc = id_base.to_owned();
+                        let tid_sc = tag_id.clone();
+                        radio_pill(
+                            format!("char-tag-scope-{tag_id}-{}", sc.id()),
+                            sc.short_label().to_owned(),
+                            sc.tooltip().to_owned(),
+                            tag.scope == sc,
+                            tips,
+                            t,
+                            accent,
+                            move |s| {
+                                mutate_char_cfg(s, &id_sc, |c| {
+                                    if let Some(tg) =
+                                        c.concept_tags.iter_mut().find(|x| x.id == tid_sc)
+                                    {
+                                        tg.scope = sc;
+                                        c.plan_needs_rebuild = true;
+                                    }
+                                });
+                            },
+                        )
+                    })
+                    .collect();
+
+                let id_cov = id_base.to_owned();
+                let tid_cov = tag_id.clone();
+                let id_s1 = id_base.to_owned();
+                let tid_s1 = tag_id.clone();
+                let id_ref = id_base.to_owned();
+                let tid_ref = tag_id.clone();
+                let id_ref_clr = id_base.to_owned();
+                let tid_ref_clr = tag_id.clone();
+
+                let ref_name = tag.reference_input.as_ref().map(|inp| match inp {
+                    WorkInput::AssetFile { path, .. } => handle.project.asset_display_name(path),
+                    WorkInput::OutputRef { output_id, .. } => handle
+                        .project
+                        .output_record_by_id(output_id)
+                        .map(|r| handle.project.output_display_name(r))
+                        .unwrap_or_else(|| output_id.clone()),
+                    WorkInput::WorkItemOutput { work_item_id, .. } => work_item_id.clone(),
+                });
+
+                let mut ref_row = row()
+                    .key(format!("char-tag-ref-row-{tag_id}"))
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(6.0)
+                    .child(
+                        text("Reference Photo")
+                            .w(LABEL_W)
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .truncate(),
+                    );
+                let mut ref_controls = row().items_center().flex_wrap().gap(5.0);
+                if let Some(rname) = ref_name {
+                    ref_controls = ref_controls
+                        .child(
+                            text(rname)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(
+                            el().key(format!("char-tag-ref-clear-{tag_id}"))
+                                .role("button")
+                                .label("Clear concept reference photo")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .px(8.0)
+                                .py(4.0)
+                                .radius(radius::SM)
+                                .fill(t.control_track)
+                                .hover_fill(t.hover)
+                                .on_press(move |s: &mut State| {
+                                    mutate_char_cfg(s, &id_ref_clr, |c| {
+                                        if let Some(tg) =
+                                            c.concept_tags.iter_mut().find(|x| x.id == tid_ref_clr)
+                                        {
+                                            tg.reference_input = None;
+                                        }
+                                    });
+                                })
+                                .child(text("Clear").font(type_::MONO_CAPTION).color(t.text)),
+                        );
+                } else {
+                    ref_controls = ref_controls.child(tip(
+                        el().key(format!("char-tag-ref-pick-{tag_id}"))
+                            .role("button")
+                            .label("Attach reference photo")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .fill(t.control_track)
+                            .hover_fill(t.hover)
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                s.open_concept_tag_reference_file_picker(
+                                    id_ref.clone(),
+                                    tid_ref.clone(),
+                                    tx,
+                                );
+                            })
+                            .child(
+                                text("+ Attach Photo...")
+                                    .font(type_::MONO_CAPTION)
+                                    .color(accent),
+                            ),
+                        tips,
+                        "Optional reference photo of this accessory/garment — attached ONLY to shots tagged with this concept",
+                    ));
+                }
+                ref_row = ref_row.child(ref_controls);
+
+                body = body
+                    .child(pill_row(
+                        "Visibility",
+                        "Which shot framing categories can visibly render this signature concept",
+                        scope_pills,
+                        tips,
+                        t,
+                    ))
+                    .child(simple_slider_row(
+                        &format!("char-tag-cov-{tag_id}"),
+                        "Stage 2 Coverage",
+                        "Fraction of eligible Stage 2 shots tagged with this concept (keep below 100% so untagged contrast shots prevent bleed into the main character trigger)",
+                        (tag.target_coverage * 100.0).round(),
+                        25.0,
+                        100.0,
+                        5.0,
+                        true,
+                        false,
+                        false,
+                        "75%".to_owned(),
+                        tips,
+                        t,
+                        accent,
+                        move |s, v| {
+                            let frac = (v / 100.0).clamp(0.25, 1.0);
+                            mutate_char_cfg(s, &id_cov, |c| {
+                                if let Some(tg) =
+                                    c.concept_tags.iter_mut().find(|x| x.id == tid_cov)
+                                {
+                                    tg.target_coverage = frac;
+                                    c.plan_needs_rebuild = true;
+                                }
+                            });
+                        },
+                        None::<fn(&mut State)>,
+                    ))
+                    .child(tip(
+                        row()
+                            .key(format!("char-tag-s1-row-{tag_id}"))
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .child(
+                                text("Lock in Stage 1 Anchors")
+                                    .w(LABEL_W)
+                                    .font(type_::LABEL)
+                                    .color(t.text_secondary)
+                                    .truncate(),
+                            )
+                            .child(
+                                el().key(format!("char-tag-s1-{tag_id}"))
+                                    .role("switch")
+                                    .checked(tag.anchor_in_stage1)
+                                    .label("Lock in Stage 1 Anchors")
+                                    .focusable(true)
+                                    .cursor(Cursor::Pointer)
+                                    .px(8.0)
+                                    .py(3.0)
+                                    .radius(radius::SM)
+                                    .fill(if tag.anchor_in_stage1 {
+                                        accent
+                                    } else {
+                                        t.control_track
+                                    })
+                                    .hover_fill(if tag.anchor_in_stage1 {
+                                        accent
+                                    } else {
+                                        t.hover
+                                    })
+                                    .on_press(move |s: &mut State| {
+                                        mutate_char_cfg(s, &id_s1, |c| {
+                                            if let Some(tg) =
+                                                c.concept_tags.iter_mut().find(|x| x.id == tid_s1)
+                                            {
+                                                tg.anchor_in_stage1 = !tg.anchor_in_stage1;
+                                                c.plan_needs_rebuild = true;
+                                            }
+                                        });
+                                    })
+                                    .child(
+                                        text(if tag.anchor_in_stage1 { "ON" } else { "OFF" })
+                                            .font(type_::MONO_CAPTION)
+                                            .color(if tag.anchor_in_stage1 {
+                                                Color::WHITE
+                                            } else {
+                                                t.text_secondary
+                                            }),
+                                    ),
+                            ),
+                        tips,
+                        "Include this item on matching Stage 1 studio anchors (e.g. Full-Body Front & Left/Right Profiles) so promoted anchors keep it visually identical across Stage 2",
+                    ))
+                    .child(ref_row);
+
+                if s1_tagged > 0 || s2_tagged > 0 {
+                    let note = if s2_contrast == 0 {
+                        format!(
+                            "Warning: 0 untagged contrast shots ({s1_tagged} Stage 1, {s2_tagged} Stage 2) — lower coverage below 100% so `{}` stays disentangled from the main trigger.",
+                            tag.display_name()
+                        )
+                    } else {
+                        format!(
+                            "Assigned: {s1_tagged} Stage 1 anchor(s), {s2_tagged} Stage 2 tagged, {s2_contrast} untagged contrast shot(s)."
+                        )
+                    };
+                    body = body.child(
+                        text(note)
+                            .key(format!("char-tag-note-{tag_id}"))
+                            .max_w_full()
+                            .font(type_::MONO_CAPTION)
+                            .color(if s2_contrast == 0 {
+                                sem.warn
+                            } else {
+                                t.text_secondary
+                            })
+                            .wrap(),
+                    );
+                }
+
+                tag_box = tag_box.child(body);
+            }
+            card = card.child(tag_box);
+        }
+    }
+
+    if !cfg.concept_tags.is_empty() || missing_fb_profiles {
+        let status_msg = if cfg.plan_needs_rebuild {
+            "Concept tags changed — click Apply Tags to assign tagged & contrast shots (preserves existing candidates)."
+        } else if missing_fb_profiles {
+            "This project uses legacy 6-anchor Stage 1 — click Upgrade Plan to add Full-Body Left & Right Profile anchors."
+        } else {
+            "Re-distribute concept tags evenly across eligible shots anytime (preserves existing candidates)."
+        };
+        let btn_label = if missing_fb_profiles && cfg.concept_tags.is_empty() {
+            "Add Full-Body Profile Anchors"
+        } else if cfg.plan_needs_rebuild {
+            "Apply Tags to Shot Plan"
+        } else {
+            "Re-Assign Tags to Shots"
+        };
+        card = card.child(
+            row()
+                .key("char-plan-rebuild-bar")
+                .w_full()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap(6.0)
+                .pt(2.0)
+                .child(
+                    text(status_msg)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(type_::MONO_CAPTION)
+                        .color(if cfg.plan_needs_rebuild {
+                            sem.warn
+                        } else {
+                            t.text_secondary
+                        })
+                        .wrap(),
+                )
+                .child(tip(
+                    el().key("char-apply-plan-tags")
+                        .role("button")
+                        .label(btn_label)
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .px(9.0)
+                        .py(4.0)
+                        .radius(radius::SM)
+                        .fill(if cfg.plan_needs_rebuild {
+                            accent
+                        } else {
+                            t.control_track
+                        })
+                        .hover_fill(if cfg.plan_needs_rebuild {
+                            accent
+                        } else {
+                            t.hover
+                        })
+                        .on_press(move |s: &mut State| {
+                            s.autosave_simple_tuning_from_edits();
+                            mutate_char_cfg(s, &id_apply, |c| {
+                                c.assign_concept_tags_to_shots();
+                            });
+                            s.status_text =
+                                "Updated shot plan with full-body profile anchors & concept tags"
+                                    .to_owned();
+                        })
+                        .child(
+                            text(btn_label)
+                                .font(type_::MONO_CAPTION)
+                                .color(if cfg.plan_needs_rebuild {
+                                    Color::WHITE
+                                } else {
+                                    t.text
+                                }),
+                        ),
+                    tips,
+                    "Non-destructively ensures all 8 Stage 1 anchors exist and distributes active concept tags + contrast shots across eligible angles without deleting existing candidates",
+                )),
+        );
+    }
+
+    card
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_model_tuning_card(
+    s: &State,
+    item: &WorkItem,
+    cfg: &CharacterDatasetConfig,
+    id_base: &str,
+    profile: CharacterModelProfile,
+    tips: bool,
+    t: Theme,
+    accent: Color,
+    sem: SemanticColors,
+) -> El {
+    let caps = item.adapter.capabilities(&item.model_id);
+    let expanded = s.char_model_tuning_expanded;
+    let cur_steps = item.tuning.steps;
+    let cur_ref_dim = item
+        .tuning
+        .max_reference_dim
+        .unwrap_or(profile.default_max_ref_dim);
+    let eff_neg = cfg.effective_negative_prompt(item.adapter, &item.model_id);
+
+    let mut summary_parts = vec![
+        profile.profile_label.to_owned(),
+        format!("{cur_steps} steps"),
+    ];
+    if caps.uses_guidance_scale
+        && let Some(g) = item.tuning.guidance_scale.or(profile.default_guidance)
+    {
+        summary_parts.push(format!("CFG {g:.1}"));
+    }
+    summary_parts.push(format!("{cur_ref_dim}px refs"));
+    if profile.supports_negative {
+        summary_parts.push(if eff_neg.is_empty() {
+            "Neg OFF".to_owned()
+        } else {
+            "Neg ON".to_owned()
+        });
+    }
+
+    let mut card = col()
+        .key("char-model-tuning-card")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(radius::MD)
+        .fill(t.card.alpha(0.55))
+        .border(1.0, t.card_border)
+        .child(
+            el().key("char-model-tuning-toggle")
+                .role("button")
+                .label("Toggle model generation tuning")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .on_press(|s: &mut State| {
+                    s.char_model_tuning_expanded = !s.char_model_tuning_expanded;
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    text(if expanded { "v" } else { ">" })
+                                        .font(type_::MONO_CAPTION)
+                                        .color(t.text_secondary),
+                                )
+                                .child(
+                                    text("MODEL GENERATION TUNING")
+                                        .font(type_::SECTION)
+                                        .color(t.text_secondary),
+                                ),
+                        )
+                        .child(
+                            text(summary_parts.join(" · "))
+                                .shrink()
+                                .min_w(0.0)
+                                .font(type_::MONO_CAPTION)
+                                .color(accent)
+                                .truncate(),
+                        ),
+                ),
+        );
+
+    if expanded {
+        let (s_min, s_max, _) =
+            crate::workspace::steps_range_for_model(item.adapter, &item.model_id);
+        let s_def = profile.default_steps;
+        let id_steps = id_base.to_owned();
+        let id_steps_def = id_base.to_owned();
+        let mut body = col()
+            .key("char-model-tuning-body")
+            .w_full()
+            .gap(6.0)
+            .child(
+                text(profile.tuning_note)
+                    .max_w_full()
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            )
+            .child(simple_slider_row(
+                "char-mt-steps",
+                "Steps",
+                "Denoising steps used when queuing Character Studio shots for the selected model",
+                cur_steps as f32,
+                s_min as f32,
+                s_max as f32,
+                1.0,
+                true,
+                cur_steps == s_def,
+                cur_steps < s_min || cur_steps > s_max,
+                format!("{s_def}"),
+                tips,
+                t,
+                accent,
+                move |s, v| {
+                    let st = v.round().max(1.0) as u32;
+                    s.mutate_work_item_autosave(&id_steps, |wi| wi.tuning.steps = st);
+                },
+                Some(move |s: &mut State| {
+                    s.mutate_work_item_autosave(&id_steps_def, |wi| wi.tuning.steps = s_def);
+                }),
+            ));
+
+        if caps.uses_guidance_scale {
+            let (g_min, g_max, g_fallback) =
+                crate::workspace::guidance_range_for_model(item.adapter, &item.model_id);
+            let g_def = profile.default_guidance.unwrap_or(g_fallback);
+            let cur_g = item.tuning.guidance_scale.unwrap_or(g_def);
+            let id_g = id_base.to_owned();
+            let id_g_def = id_base.to_owned();
+            body = body.child(simple_slider_row(
+                "char-mt-guidance",
+                "Guidance Scale",
+                "CFG guidance scale used on Character Studio shots",
+                cur_g,
+                g_min,
+                g_max,
+                0.1,
+                false,
+                (cur_g - g_def).abs() < 0.05,
+                cur_g < g_min || cur_g > g_max,
+                format!("{g_def:.1}"),
+                tips,
+                t,
+                accent,
+                move |s, v| {
+                    let g = crate::workspace::round_tenth(v);
+                    s.mutate_work_item_autosave(&id_g, |wi| wi.tuning.guidance_scale = Some(g));
+                },
+                Some(move |s: &mut State| {
+                    s.mutate_work_item_autosave(&id_g_def, |wi| {
+                        wi.tuning.guidance_scale = Some(g_def);
+                    });
+                }),
+            ));
+        }
+
+        let ref_pills: Vec<El> = [768u32, 1024, 1536]
+            .iter()
+            .map(|&dim| {
+                let id_d = id_base.to_owned();
+                radio_pill(
+                    format!("char-mt-refdim-{dim}"),
+                    format!("{dim}px"),
+                    format!(
+                        "Cap Hero & Stage 1 anchor reference images to {dim} px (1024 px recommended for fine hair & facial detail)"
+                    ),
+                    cur_ref_dim == dim,
+                    tips,
+                    t,
+                    accent,
+                    move |s| {
+                        s.mutate_work_item_autosave(&id_d, |wi| {
+                            wi.tuning.max_reference_dim = Some(dim);
+                        });
+                    },
+                )
+            })
+            .collect();
+        body = body.child(pill_row(
+            "Max Ref Dim",
+            "Maximum pixel edge of Hero & promoted anchor references passed to the model",
+            ref_pills,
+            tips,
+            t,
+        ));
+
+        if profile.supports_negative {
+            let id_neg_def = id_base.to_owned();
+            let is_default_neg = cfg.negative_prompt_override.is_none();
+            body = body.child(
+                row()
+                    .key("char-mt-neg-row")
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text("Negative Prompt")
+                            .w(LABEL_W)
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .truncate(),
+                    )
+                    .child(tip(
+                        text_input(&s.simple_tuning.char_negative_prompt, type_::MONO_CAPTION)
+                            .key("char-mt-neg-input")
+                            .label("Character shot negative prompt")
+                            .grow(1.0)
+                            .min_w(160.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .fill(t.card)
+                            .border(1.0, t.card_border)
+                            .color(t.text)
+                            .on_edit(|s: &mut State| &mut s.simple_tuning.char_negative_prompt)
+                            .on_submit(|s: &mut State, _tx: &mut Tx| {
+                                s.autosave_simple_tuning_from_edits();
+                            }),
+                        tips,
+                        "Negative prompt forwarded to every Character Studio shot on undistilled CFG models (clear to disable, or click Default for model-tuned anti-clumping defaults)",
+                    ))
+                    .child(char_secondary_btn(
+                        "char-mt-neg-default",
+                        if is_default_neg { "Default ✓" } else { "Default" },
+                        !is_default_neg,
+                        t,
+                        move |s| {
+                            mutate_char_cfg(s, &id_neg_def, |c| {
+                                c.negative_prompt_override = None;
+                            });
+                            s.sync_simple_edits_from_selection();
+                        },
+                    )),
+            );
+        } else {
+            body = body.child(
+                text(format!(
+                    "{} is distilled / CFG-free — negative prompts are automatically omitted.",
+                    profile.profile_label
+                ))
+                .max_w_full()
+                .font(type_::MONO_CAPTION)
+                .color(sem.ok.alpha(0.85))
+                .wrap(),
+            );
+        }
+
+        card = card.child(body);
+    }
+
+    card
+}
+
 fn unique_shot_ui_key(shot_id: &str, seen: &mut BTreeMap<String, usize>) -> String {
     let count = seen.entry(shot_id.to_owned()).or_insert(0);
     *count += 1;
@@ -1372,7 +2291,7 @@ fn render_stage1_section(
             "Select a reference-capable model and attach a Hero image first."
         }
     } else {
-        "Generate clean neutral studio angles from your Hero image, then promote your best 1–3 views as multi-reference anchors for Stage 2"
+        "Stage 1: Generate 8 canonical studio anchor views from your Hero image (front, 3/4 L/R, profile L/R, full-body front & L/R profiles), then promote your best views as multi-reference anchors for Stage 2"
     };
 
     let mut header_left = row()
@@ -2347,7 +3266,90 @@ fn render_shot_row(
         card = card.child(pills);
     }
 
+    if !cfg.concept_tags.is_empty() {
+        let mut tag_row = row()
+            .key(format!("char-shot-tags-{ui_key}"))
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(4.0)
+            .child(
+                text("Tags:")
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            );
+        for tag in &cfg.concept_tags {
+            let active = shot.concept_tag_ids.iter().any(|id| id == &tag.id);
+            let eligible = tag.scope.matches_shot(shot);
+            let id_tg = item_id.to_owned();
+            let sid_tg = shot.id.clone();
+            let tid_tg = tag.id.clone();
+            let lbl = if active {
+                format!("✓ {}", tag.display_name())
+            } else {
+                format!("+ {}", tag.display_name())
+            };
+            let tip_msg = if active {
+                format!(
+                    "Active on this shot: prompt injects visual description, LoRA caption emits `{}`. Click to switch this shot to an untagged contrast shot.",
+                    tag.effective_caption_phrase()
+                )
+            } else if eligible {
+                format!(
+                    "Untagged contrast shot for `{}` (prevents bleed into main trigger). Click to tag this shot with `{}`.",
+                    tag.display_name(),
+                    tag.display_name()
+                )
+            } else {
+                format!(
+                    "Outside `{}` visibility scope ({}), click to manually override on this shot.",
+                    tag.display_name(),
+                    tag.scope.short_label()
+                )
+            };
+            tag_row = tag_row.child(tip(
+                el().key(format!("char-shot-tag-{ui_key}-{}", tag.id))
+                    .role("button")
+                    .label(format!("Toggle {} on {}", tag.display_name(), shot.label))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(if active {
+                        accent.alpha(0.22)
+                    } else {
+                        t.control_track.alpha(if eligible { 0.8 } else { 0.4 })
+                    })
+                    .hover_fill(if active { accent.alpha(0.32) } else { t.hover })
+                    .border(
+                        1.0,
+                        if active {
+                            accent.alpha(0.75)
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .on_press(move |s: &mut State| {
+                        mutate_char_cfg(s, &id_tg, |c| {
+                            c.toggle_shot_concept_tag(&sid_tg, &tid_tg);
+                        });
+                    })
+                    .child(text(lbl).font(type_::MONO_CAPTION).color(if active {
+                        accent
+                    } else {
+                        t.text_secondary
+                    })),
+                tips,
+                tip_msg,
+            ));
+        }
+        card = card.child(tag_row);
+    }
+
     if is_expanded {
+        let model_profile =
+            CharacterModelProfile::resolve(item.adapter, &item.model_id, cfg.domain);
         let anchor_cnt = if is_stage1 {
             hero_ref_count.clamp(1, 2)
         } else {
@@ -2357,7 +3359,7 @@ fn render_shot_row(
                     let a = cfg
                         .promoted_anchor_outputs()
                         .len()
-                        .min(4usize.saturating_sub(h));
+                        .min(model_profile.max_references.saturating_sub(h));
                     (h + a).max(1)
                 }
                 ReferenceSupport::SingleRef | ReferenceSupport::Img2ImgOnly => 1,
@@ -2365,43 +3367,53 @@ fn render_shot_row(
         };
         let composed = cfg.compose_shot_prompt(item.adapter, &item.model_id, shot, anchor_cnt);
         let caption = cfg.build_anti_bleed_caption(shot);
-        card = card.child(
-            col()
-                .key(format!("char-shot-details-{ui_key}"))
-                .w_full()
-                .padding(6.0)
-                .gap(4.0)
-                .radius(4.0)
-                .fill(t.card.alpha(0.55))
-                .border(1.0, t.card_border)
-                .child(
-                    text(format!(
-                        "{}×{} · seed {} · target yaw: {}",
-                        shot.width,
-                        shot.height,
-                        shot.seed,
-                        format_yaw_label(&shot.expected_yaw)
-                    ))
+        let eff_neg = cfg.effective_negative_prompt(item.adapter, &item.model_id);
+        let mut details = col()
+            .key(format!("char-shot-details-{ui_key}"))
+            .w_full()
+            .padding(6.0)
+            .gap(4.0)
+            .radius(4.0)
+            .fill(t.card.alpha(0.55))
+            .border(1.0, t.card_border)
+            .child(
+                text(format!(
+                    "{}×{} · seed {} · target yaw: {} · {}",
+                    shot.width,
+                    shot.height,
+                    shot.seed,
+                    format_yaw_label(&shot.expected_yaw),
+                    model_profile.profile_label,
+                ))
+                .max_w_full()
+                .font(type_::MONO_CAPTION)
+                .color(accent)
+                .wrap(),
+            )
+            .child(
+                text(format!("Prompt: {composed}"))
                     .max_w_full()
                     .font(type_::MONO_CAPTION)
-                    .color(accent)
+                    .color(t.text_secondary)
                     .wrap(),
-                )
-                .child(
-                    text(format!("Prompt: {composed}"))
-                        .max_w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text_secondary)
-                        .wrap(),
-                )
-                .child(
-                    text(format!("LoRA Caption: {caption}"))
-                        .max_w_full()
-                        .font(type_::MONO_CAPTION)
-                        .color(t.text)
-                        .wrap(),
-                ),
-        );
+            )
+            .child(
+                text(format!("LoRA Caption: {caption}"))
+                    .max_w_full()
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text)
+                    .wrap(),
+            );
+        if model_profile.supports_negative && !eff_neg.is_empty() {
+            details = details.child(
+                text(format!("Negative: {eff_neg}"))
+                    .max_w_full()
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary)
+                    .wrap(),
+            );
+        }
+        card = card.child(details);
     }
 
     card

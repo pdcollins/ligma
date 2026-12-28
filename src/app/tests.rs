@@ -9899,6 +9899,7 @@ fn story_work_item_ui_workflow_synthesis_hero_prompt_and_1to1_update() {
             outfits: vec!["wearing a tailored charcoal blazer".to_owned()],
             lighting_moods: vec!["crisp floor-to-ceiling office daylight".to_owned()],
             props_and_actions: vec!["reviewing legal briefs".to_owned()],
+            signature_concepts: Vec::new(),
             hero_portrait_prompt: "Clean neutral studio portrait of a corporate executive woman."
                 .to_owned(),
         },
@@ -9947,7 +9948,7 @@ fn story_work_item_ui_workflow_synthesis_hero_prompt_and_1to1_update() {
         assert_eq!(char_wi.kind, project::WorkItemKind::CharacterDataset);
         assert_eq!(
             char_wi.tuning.character_dataset.shots.len(),
-            6 + 12 // 6 Stage 1 anchors (incl. 2 right-facing) + 12 Stage 2
+            8 + 12 // 8 Stage 1 anchors (incl. right-facing & full-body L/R profiles) + 12 Stage 2
         );
         assert_eq!(
             char_wi
@@ -10173,6 +10174,85 @@ fn delete_unlinked_outputs_context_menu_modal_and_cleanup_flow() {
     rt.state.request_delete_unlinked_outputs(None);
     assert!(rt.state.delete_unlinked_outputs_confirm.is_none());
     assert!(rt.state.status_text.contains("No unlinked outputs found"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn character_concept_tags_and_model_tuning_ui_workflow() {
+    let dir = std::env::temp_dir().join(format!("ligma-char-tags-ui-{}", project::new_uuid_v4()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    let mut proj = project::Project::new("Concept Tags UI Test");
+    let mut char_wi = project::WorkItem::new_character_dataset("char-ui-1", "Mira Studio");
+    char_wi.select_model(
+        "black-forest-labs/FLUX.2-klein-base-9B".to_owned(),
+        Some(project::ModelAdapter::Flux2KleinKv),
+    );
+    char_wi.inputs.push(project::WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: project::InputRole::Reference,
+    });
+    char_wi.tuning.character_dataset.trigger_word = "mira9k".to_owned();
+    char_wi.tuning.character_dataset.class_token = "woman".to_owned();
+    proj.work_items.push(char_wi);
+
+    let mut init_state = State {
+        active_project: Some(project::ProjectHandle {
+            root: dir.clone(),
+            project: proj,
+        }),
+        ..State::default()
+    };
+    init_state.select_tree_node(TreeSelection::WorkItemConfig("char-ui-1".to_owned()));
+    init_state.sync_simple_edits_from_selection();
+
+    // Tall viewport so Identity, Concept Tags, and Model Tuning controls are directly clickable.
+    let mut rt = rune::Runtime::new(init_state, view, (1280.0, 2600.0), Env::default());
+    rt.frame(1.0 / 60.0);
+
+    // 1. Add a Concept Tag via UI button, fill token/visual/caption, and apply to shot plan.
+    assert!(rt.find("char-add-concept-tag").is_some());
+    rt.click("char-add-concept-tag");
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .concept_tags
+            .len(),
+        1
+    );
+    assert_eq!(rt.state.simple_tuning.char_concept_tags.len(), 1);
+    rt.state.simple_tuning.char_concept_tags[0].trigger_token =
+        rune::TextEdit::new("mira9k_sneakers");
+    rt.state.simple_tuning.char_concept_tags[0].visual_description =
+        rune::TextEdit::new("red canvas high-top sneakers with white toe caps");
+    rt.state.simple_tuning.char_concept_tags[0].caption_phrase =
+        rune::TextEdit::new("wearing mira9k_sneakers");
+    rt.state.autosave_simple_tuning_from_edits();
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.find("char-apply-plan-tags").is_some());
+    rt.click("char-apply-plan-tags");
+    let ch = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+        .tuning
+        .character_dataset;
+    assert!(!ch.plan_needs_rebuild);
+    let (s1_t, s2_t, s2_c) = ch.concept_tag_coverage("tag-1");
+    assert_eq!(s1_t, 3);
+    assert!(s2_t > 0 && s2_c > 0);
+
+    // 2. Toggle collapsible Model Generation Tuning card and verify negative prompt input appears for base-9B.
+    assert!(rt.find("char-model-tuning-toggle").is_some());
+    rt.click("char-model-tuning-toggle");
+    assert!(rt.state.char_model_tuning_expanded);
+    assert!(rt.find("char-mt-neg-input").is_some());
+    assert!(
+        rt.state
+            .simple_tuning
+            .char_negative_prompt
+            .text
+            .contains("clumped hair")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
