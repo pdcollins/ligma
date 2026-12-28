@@ -2453,6 +2453,40 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(tx.pre, [])
         self.assertEqual(tx.post, [])
 
+    def test_worker_handles_invalid_json_unknown_op_and_supervise_script(self) -> None:
+        raw_input = "\n".join(
+            [
+                "{not valid json",
+                json.dumps({"op": "bogus_op", "id": 77}),
+                json.dumps({"op": "shutdown"}),
+            ]
+        ) + "\n"
+        proc = subprocess.run(
+            [sys.executable, "-u", str(WORKER_MAIN)],
+            input=raw_input,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        msgs = [e.get("message", "") for e in events if e.get("event") == "error"]
+        self.assertTrue(any("invalid JSON" in m for m in msgs), msgs)
+        self.assertTrue(any("unknown op" in m for m in msgs), msgs)
+
+        # Verify worker/supervise.py runs a child command with an open parent pipe and exits 0.
+        sup_script = Path(__file__).resolve().parent.parent / "supervise.py"
+        with subprocess.Popen(
+            [sys.executable, "-u", str(sup_script), "--", sys.executable, "-c", "import sys; sys.exit(0)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as sup_proc:
+            rc = sup_proc.wait(timeout=10)
+            sup_err = sup_proc.stderr.read() if sup_proc.stderr else ""
+        self.assertEqual(rc, 0, sup_err)
+
 
 if __name__ == "__main__":
     unittest.main()

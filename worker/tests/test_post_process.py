@@ -497,11 +497,11 @@ class PostProcessUnitTests(unittest.TestCase):
 
         # Also test neural-path BrokenPipeError conversion when encoder exits immediately
         if np is None:
-            return
+            self.skipTest("numpy not installed; skipping neural BrokenPipeError check")
         try:
             import torch  # noqa: F401
         except ImportError:
-            return
+            self.skipTest("torch not installed; skipping neural BrokenPipeError check")
 
         from worker.postprocess import pipeline as pp_mod
 

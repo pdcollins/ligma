@@ -76,7 +76,7 @@ def run_item(
     system: dict[str, Any],
     is_cancelled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None],
-) -> Path:
+) -> Path | list[Path]:
     import torch
 
     tuning = item.get("tuning", {})

@@ -438,7 +438,7 @@ def execute_run_item(
                     f"Generating audio ({audio_model_id}, ~{video_meta['duration_s']:.1f}s)..."
                 )
                 stage_handles = attach_stage_status_hooks(audio_pipe, on_stage)
-            from common import atomic_temp_path
+            from worker.common import atomic_temp_path
 
             audio_tmp_wav = atomic_temp_path(output_abs, "audio_only").with_suffix(".wav")
             audio_adapter.run_audio(

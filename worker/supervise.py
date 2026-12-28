@@ -135,9 +135,15 @@ def main() -> int:
         _terminate_child(proc, kill_lock)
 
     def _watch_stdin_eof() -> None:
+        # Use raw `os.read` on fd 0 instead of `sys.stdin.buffer.read(1)` so a daemon thread
+        # blocked on stdin never triggers Python's `_enter_buffered_busy` SIGABRT at shutdown.
+        try:
+            fd = sys.stdin.fileno()
+        except Exception:
+            return
         try:
             while not stop_event.is_set():
-                chunk = sys.stdin.buffer.read(1)
+                chunk = os.read(fd, 1)
                 if not chunk:
                     stop_event.set()
                     _terminate_child(proc, kill_lock)
