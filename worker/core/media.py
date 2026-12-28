@@ -11,6 +11,9 @@ from .protocol import opt_float, opt_int
 
 
 
+_VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+
+
 def load_image_or_video_frame(
     path: Path,
     size: tuple[int, int] | None = None,

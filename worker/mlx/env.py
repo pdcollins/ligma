@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from ..core.audio import atomic_temp_path
 from ..core.protocol import CancelledError
 from ..core.subprocess_utils import filter_kwargs as _filter_kwargs
 from ..core.subprocess_utils import run_cancellable_subprocess as _run_sub

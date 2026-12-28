@@ -2487,6 +2487,474 @@ class WorkerProtocolTests(unittest.TestCase):
             sup_err = sup_proc.stderr.read() if sup_proc.stderr else ""
         self.assertEqual(rc, 0, sup_err)
 
+    def test_worker_modules_have_no_undefined_names_broken_imports_or_shadowed_locals(self) -> None:
+        import ast
+        import builtins
+        import importlib
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+
+        builtin_names = set(dir(builtins)) | {
+            "__file__",
+            "__name__",
+            "__doc__",
+            "__package__",
+            "__spec__",
+            "__cached__",
+            "__all__",
+            "__loader__",
+        }
+
+        def resolve_star(rel_path: Path, node: ast.ImportFrom) -> set[str]:
+            pkg_parts = list(rel_path.with_suffix("").parts)[:-1]
+            if node.level > 0:
+                base = pkg_parts[: len(pkg_parts) - node.level + 1]
+                mod_name = ".".join(base + ([node.module] if node.module else []))
+            else:
+                mod_name = node.module or ""
+            mod = importlib.import_module(mod_name)
+            if hasattr(mod, "__all__"):
+                return set(mod.__all__)
+            return {k for k in dir(mod) if not k.startswith("_")}
+
+        class ScopeChecker(ast.NodeVisitor):
+            def __init__(self, rel_path: Path, future_ann: bool) -> None:
+                self.rel_path = rel_path
+                self.future_ann = future_ann
+                self.scopes: list[set[str]] = [set(builtin_names)]
+                self.undefined: list[tuple[int, str]] = []
+
+            def define(self, name: str) -> None:
+                self.scopes[-1].add(name)
+
+            def collect_targets(self, node: ast.AST) -> None:
+                if isinstance(node, ast.Name):
+                    self.define(node.id)
+                elif isinstance(node, (ast.Tuple, ast.List)):
+                    for elt in node.elts:
+                        self.collect_targets(elt)
+                elif isinstance(node, ast.Starred):
+                    self.collect_targets(node.value)
+
+            def collect_defs(self, stmts: list[ast.stmt]) -> None:
+                for n in stmts:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        self.define(n.name)
+                    elif isinstance(n, ast.Import):
+                        for a in n.names:
+                            self.define(a.asname or a.name.split(".")[0])
+                    elif isinstance(n, ast.ImportFrom):
+                        for a in n.names:
+                            if a.name == "*":
+                                for sym in resolve_star(self.rel_path, n):
+                                    self.define(sym)
+                            else:
+                                self.define(a.asname or a.name)
+                    elif isinstance(n, ast.Assign):
+                        for t in n.targets:
+                            self.collect_targets(t)
+                    elif isinstance(n, ast.AnnAssign) and n.target:
+                        self.collect_targets(n.target)
+                    elif isinstance(n, ast.AugAssign):
+                        self.collect_targets(n.target)
+                    elif isinstance(n, (ast.For, ast.AsyncFor)):
+                        self.collect_targets(n.target)
+                        self.collect_defs(n.body)
+                        self.collect_defs(n.orelse)
+                    elif isinstance(n, (ast.With, ast.AsyncWith)):
+                        for item in n.items:
+                            if item.optional_vars:
+                                self.collect_targets(item.optional_vars)
+                        self.collect_defs(n.body)
+                    elif isinstance(n, (ast.If, ast.While)):
+                        self.collect_defs(n.body)
+                        self.collect_defs(n.orelse)
+                    elif isinstance(n, ast.Try) or (
+                        hasattr(ast, "TryStar") and isinstance(n, ast.TryStar)
+                    ):
+                        self.collect_defs(n.body)
+                        for h in n.handlers:
+                            if h.name:
+                                self.define(h.name)
+                            self.collect_defs(h.body)
+                        self.collect_defs(n.orelse)
+                        self.collect_defs(n.finalbody)
+                    elif isinstance(n, (ast.Global, ast.Nonlocal)):
+                        for name in n.names:
+                            self.define(name)
+                    elif hasattr(ast, "Match") and isinstance(n, ast.Match):
+                        for case in n.cases:
+                            self.collect_defs(case.body)
+
+            def check(self, tree: ast.Module) -> None:
+                self.collect_defs(tree.body)
+                for stmt in tree.body:
+                    self.visit(stmt)
+
+            def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+                for d in node.decorator_list:
+                    self.visit(d)
+                for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                    self.visit(d)
+                if not self.future_ann:
+                    if node.returns:
+                        self.visit(node.returns)
+                    for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        if a.annotation:
+                            self.visit(a.annotation)
+                new_scope = {
+                    a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+                }
+                if node.args.vararg:
+                    new_scope.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    new_scope.add(node.args.kwarg.arg)
+                self.scopes.append(new_scope)
+                self.collect_defs(node.body)
+                for stmt in node.body:
+                    self.visit(stmt)
+                self.scopes.pop()
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                for d in node.decorator_list:
+                    self.visit(d)
+                for b in node.bases:
+                    self.visit(b)
+                for k in node.keywords:
+                    self.visit(k.value)
+                self.scopes.append(set())
+                self.collect_defs(node.body)
+                for stmt in node.body:
+                    self.visit(stmt)
+                self.scopes.pop()
+
+            def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+                if not self.future_ann and node.annotation:
+                    self.visit(node.annotation)
+                if node.value:
+                    self.visit(node.value)
+
+            def visit_Lambda(self, node: ast.Lambda) -> None:
+                for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                    self.visit(d)
+                new_scope = {
+                    a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+                }
+                if node.args.vararg:
+                    new_scope.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    new_scope.add(node.args.kwarg.arg)
+                self.scopes.append(new_scope)
+                self.visit(node.body)
+                self.scopes.pop()
+
+            def _visit_comp(self, generators: list[ast.comprehension], exprs: list[ast.expr]) -> None:
+                self.scopes.append(set())
+                for idx, g in enumerate(generators):
+                    if idx == 0:
+                        cur = self.scopes.pop()
+                        self.visit(g.iter)
+                        self.scopes.append(cur)
+                    else:
+                        self.visit(g.iter)
+                    self.collect_targets(g.target)
+                    for if_ in g.ifs:
+                        self.visit(if_)
+                for expr in exprs:
+                    self.visit(expr)
+                self.scopes.pop()
+
+            def visit_ListComp(self, node: ast.ListComp) -> None:
+                self._visit_comp(node.generators, [node.elt])
+
+            def visit_SetComp(self, node: ast.SetComp) -> None:
+                self._visit_comp(node.generators, [node.elt])
+
+            def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+                self._visit_comp(node.generators, [node.elt])
+
+            def visit_DictComp(self, node: ast.DictComp) -> None:
+                self._visit_comp(node.generators, [node.key, node.value])
+
+            def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+                self.visit(node.value)
+                self.scopes[-1].add(node.target.id)
+                if len(self.scopes) >= 2:
+                    self.scopes[-2].add(node.target.id)
+
+            def visit_Name(self, node: ast.Name) -> None:
+                if isinstance(node.ctx, ast.Load) and not any(node.id in s for s in self.scopes):
+                    self.undefined.append((node.lineno, node.id))
+
+        undefined_hits: list[str] = []
+        broken_imports: list[str] = []
+        shadowed_locals: list[str] = []
+        worker_dir = REPO_ROOT / "worker"
+
+        for abs_path in sorted(worker_dir.rglob("*.py")):
+            if "tests" in abs_path.parts:
+                continue
+            rel_path = abs_path.relative_to(REPO_ROOT)
+            tree = ast.parse(abs_path.read_text(encoding="utf-8"), filename=str(rel_path))
+            future_ann = any(
+                isinstance(n, ast.ImportFrom)
+                and n.module == "__future__"
+                and any(a.name == "annotations" for a in n.names)
+                for n in tree.body
+            )
+            checker = ScopeChecker(rel_path, future_ann)
+            checker.check(tree)
+            for ln, name in sorted(set(checker.undefined)):
+                undefined_hits.append(f"{rel_path}:{ln}: undefined `{name}`")
+
+            pkg_parts = list(rel_path.with_suffix("").parts)[:-1]
+            mod_imports: set[str] = set()
+            for n in tree.body:
+                if isinstance(n, ast.Import):
+                    for a in n.names:
+                        mod_imports.add(a.asname or a.name.split(".")[0])
+                elif isinstance(n, ast.ImportFrom):
+                    for a in n.names:
+                        if a.name != "*":
+                            mod_imports.add(a.asname or a.name)
+
+            for n in ast.walk(tree):
+                if isinstance(n, ast.ImportFrom):
+                    if n.level > 0:
+                        base = pkg_parts[: len(pkg_parts) - n.level + 1]
+                        mod_name = ".".join(base + ([n.module] if n.module else []))
+                    else:
+                        mod_name = n.module or ""
+                    if mod_name == "worker" or mod_name.startswith("worker."):
+                        mod = importlib.import_module(mod_name)
+                        for alias in n.names:
+                            if alias.name != "*" and not hasattr(mod, alias.name):
+                                broken_imports.append(
+                                    f"{rel_path}:{n.lineno}: `{mod_name}` missing `{alias.name}`"
+                                )
+                    elif mod_name in (
+                        "common",
+                        "mlx_runtime",
+                        "adapters",
+                        "core",
+                        "mlx",
+                        "lora_train",
+                        "postprocess",
+                        "character",
+                    ):
+                        broken_imports.append(
+                            f"{rel_path}:{n.lineno}: bare non-worker import `{mod_name}`"
+                        )
+
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for sub in ast.walk(n):
+                        if sub is n:
+                            continue
+                        if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                            names = [
+                                a.asname or a.name.split(".")[0]
+                                for a in sub.names
+                                if a.name != "*"
+                            ]
+                            for name in names:
+                                if name in mod_imports:
+                                    shadowed_locals.append(
+                                        f"{rel_path}:{sub.lineno}: `{name}` shadows module import in `{n.name}`"
+                                    )
+
+        self.assertEqual(undefined_hits, [], "\n".join(undefined_hits))
+        self.assertEqual(broken_imports, [], "\n".join(broken_imports))
+        self.assertEqual(shadowed_locals, [], "\n".join(shadowed_locals))
+
+    def test_split_core_mlx_and_ltx_paths_execute_without_name_or_unbound_errors(self) -> None:
+        import types
+        from unittest import mock
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+
+        from worker import common, mlx_runtime
+        from worker.adapters import ltx_video
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. `_publish_file_atomic` must import & call `atomic_temp_path` cleanly (stdlib-only).
+            src_tmp = root / "src.bin"
+            dst_tmp = root / "out" / "dst.bin"
+            src_tmp.write_bytes(b"first")
+            mlx_runtime._publish_file_atomic(src_tmp, dst_tmp, "mlxtest")
+            self.assertEqual(dst_tmp.read_bytes(), b"first")
+            self.assertFalse(src_tmp.exists())
+            src_tmp.write_bytes(b"second")
+            mlx_runtime._publish_file_atomic(src_tmp, dst_tmp, "mlxtest")
+            self.assertEqual(dst_tmp.read_bytes(), b"second")
+
+            try:
+                import numpy as np
+                from PIL import Image
+            except ImportError as exc:
+                self.skipTest(f"Pillow/numpy unavailable: {exc}")
+
+            # 2. `load_image_or_video_frame` & `load_reference_image` must resolve `_VIDEO_EXTENSIONS`.
+            ref_png = root / "ref.png"
+            Image.new("RGB", (67, 51), (120, 140, 160)).save(ref_png)
+            raw_img = common.load_image_or_video_frame(ref_png, size=None, which="last")
+            self.assertEqual(raw_img.size, (67, 51))
+            ref_img = common.load_reference_image(ref_png, max_dim=48, align=16)
+            self.assertEqual(ref_img.mode, "RGB")
+            self.assertEqual(ref_img.size[0] % 16, 0)
+            self.assertEqual(ref_img.size[1] % 16, 0)
+
+            # 3. `run_mflux_image` with a reference image must execute `finally: shutil.rmtree(...)`.
+            class _FakeMfluxModel:
+                def generate_image(self, **_kwargs):
+                    return types.SimpleNamespace(image=Image.new("RGB", (32, 32), (10, 20, 30)))
+
+            handle = mlx_runtime.MlxPipelineHandle(
+                backend="mflux",
+                family="flux2_klein_kv",
+                model_id="mflux-community/flux2-klein-9b-mflux-q8",
+                system={"device": "mps", "quantization": "none"},
+                tuning={"width": 32, "height": 32, "steps": 4, "seed": 1},
+                model=_FakeMfluxModel(),
+            )
+            mlx_item = {
+                "prompt": "test cat",
+                "output_path": "outputs/mlx.png",
+                "tuning": {"width": 32, "height": 32, "steps": 4, "seed": 1},
+            }
+            mlx_out = mlx_runtime.run_mflux_image(
+                handle,
+                root,
+                mlx_item,
+                [{"path": "ref.png", "role": "reference"}],
+                {"device": "mps", "quantization": "none"},
+                lambda: False,
+                lambda *_a: None,
+            )
+            self.assertTrue(Path(mlx_out).is_file())
+
+            # 4. `MlxSeedVr2Upscaler` must resolve `is_mlx_repo_id`, `resolve_mlx_quant_bits`, `_extract_pil_image`.
+            fake_seed_init_kwargs: dict[str, object] = {}
+
+            class _FakeSeedVR2:
+                def __init__(self, **kwargs):
+                    fake_seed_init_kwargs.update(kwargs)
+
+                def generate_image(self, **_kwargs):
+                    return types.SimpleNamespace(image=Image.new("RGB", (32, 32), (40, 50, 60)))
+
+            class _FakeModelConfig:
+                @staticmethod
+                def seedvr2_3b():
+                    return "cfg-3b"
+
+            fake_seed_mod = types.ModuleType("mflux.models.seedvr2")
+            fake_seed_mod.SeedVR2 = _FakeSeedVR2
+            fake_cfg_mod = types.ModuleType("mflux.models.common.config")
+            fake_cfg_mod.ModelConfig = _FakeModelConfig
+            fake_mlx_core = types.ModuleType("mlx.core")
+            fake_mlx_core.clear_cache = lambda: None
+            fake_mlx_pkg = types.ModuleType("mlx")
+            fake_mlx_pkg.core = fake_mlx_core
+            fake_modules = {
+                "mflux": types.ModuleType("mflux"),
+                "mflux.models": types.ModuleType("mflux.models"),
+                "mflux.models.seedvr2": fake_seed_mod,
+                "mflux.models.common": types.ModuleType("mflux.models.common"),
+                "mflux.models.common.config": fake_cfg_mod,
+                "mlx": fake_mlx_pkg,
+                "mlx.core": fake_mlx_core,
+            }
+            with mock.patch.dict(sys.modules, fake_modules):
+                upscaler = mlx_runtime.MlxSeedVr2Upscaler(
+                    {"device": "mps", "quantization": "none"},
+                    custom_repo="mflux-community/seedvr2-3b-q8",
+                )
+                self.assertEqual(fake_seed_init_kwargs.get("model_path"), "mflux-community/seedvr2-3b-q8")
+                in_frame = np.zeros((16, 16, 3), dtype=np.uint8)
+                out_frames = upscaler.process_video_frames(
+                    [in_frame],
+                    32,
+                    32,
+                    is_cancelled=lambda: False,
+                    on_progress=lambda *_a: None,
+                )
+                self.assertEqual(len(out_frames), 1)
+                self.assertEqual(out_frames[0].shape, (32, 32, 3))
+
+            # 5. `ltx_video.run_item` with `(video_arr, audio_arr)` and `drop_first_frame=False`
+            #    must not hit `UnboundLocalError: atomic_temp_path`.
+            fake_torch = types.ModuleType("torch")
+
+            class _FakeCtx:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            class _FakeGen:
+                def manual_seed(self, _s):
+                    return self
+
+            fake_torch.inference_mode = lambda: _FakeCtx()
+            fake_torch.Generator = lambda _dev: _FakeGen()
+            fake_torch.float32 = "float32"
+
+            class _FakeLtxPipe:
+                vocoder = types.SimpleNamespace(config=types.SimpleNamespace(output_sampling_rate=24000))
+
+                def __call__(self, **_kwargs):
+                    vid = np.zeros((1, 2, 16, 16, 3), dtype=np.uint8)
+                    aud = np.zeros((1, 2, 1000), dtype=np.float32)
+                    return (vid, aud)
+
+            def _fake_encode_video(_vid, *, fps, audio, audio_sample_rate, output_path):
+                _ = (fps, audio, audio_sample_rate)
+                Path(output_path).write_bytes(b"fake-ltx2-mp4")
+
+            fake_export_mod = types.ModuleType("diffusers.pipelines.ltx2.export_utils")
+            fake_export_mod.encode_video = _fake_encode_video
+            fake_diffusers_utils = types.ModuleType("diffusers.utils")
+            fake_diffusers_utils.export_to_video = lambda *_a, **_kw: None
+            ltx_modules = {
+                "torch": fake_torch,
+                "diffusers": types.ModuleType("diffusers"),
+                "diffusers.utils": fake_diffusers_utils,
+                "diffusers.pipelines": types.ModuleType("diffusers.pipelines"),
+                "diffusers.pipelines.ltx2": types.ModuleType("diffusers.pipelines.ltx2"),
+                "diffusers.pipelines.ltx2.export_utils": fake_export_mod,
+            }
+            with mock.patch.dict(sys.modules, ltx_modules):
+                ltx_out = ltx_video.run_item(
+                    _FakeLtxPipe(),
+                    root,
+                    {
+                        "model_id": "Lightricks/LTX-2.5-Diffusers",
+                        "prompt": "ocean waves",
+                        "output_path": "outputs/ltx2.mp4",
+                        "tuning": {
+                            "width": 64,
+                            "height": 64,
+                            "num_frames": 9,
+                            "fps": 24,
+                            "steps": 4,
+                            "seed": 7,
+                            "drop_first_frame": False,
+                        },
+                    },
+                    [],
+                    {"device": "cpu", "dtype": "float32"},
+                    lambda: False,
+                    lambda *_a: None,
+                )
+                self.assertEqual(Path(ltx_out).read_bytes(), b"fake-ltx2-mp4")
+
 
 if __name__ == "__main__":
     unittest.main()

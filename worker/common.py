@@ -63,6 +63,7 @@ from .core.lora import (  # noqa: F401
     resolve_lora_source,
 )
 from .core.media import (  # noqa: F401
+    _VIDEO_EXTENSIONS,
     apply_classic_scheduler,
     inputs_by_role,
     load_image_or_video_frame,

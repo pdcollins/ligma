@@ -36,8 +36,6 @@ def resolve_ffprobe_bin() -> str | None:
 def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = None) -> dict[str, Any]:
     """Probes `(duration_s, fps, frame_count, has_audio)` directly from a rendered video file,
     falling back gracefully to tuning metadata if ffprobe/cv2 are unavailable (e.g. mock stubs)."""
-    import subprocess
-
     tuning = item_tuning or {}
     fallback_fps = float(tuning.get("fps") or 24.0)
     fallback_frames = int(tuning.get("num_frames") or 121)
@@ -480,7 +478,6 @@ def save_wav(out_path: Path, audio: Any, sample_rate: int) -> Path:
 
 def load_reference_audio(path: Path, target_sr: int) -> tuple[Any, int]:
     """Loads an audio reference file as float32 numpy array `(channels, samples)` at `target_sr`."""
-    import subprocess
     import numpy as np
 
     try:
@@ -631,8 +628,6 @@ def mux_video_and_audio(
 ) -> Path:
     """Merges `video_path` and `audio_path` into `out_path` via FFmpeg atomically without
     re-encoding video."""
-    import subprocess
-
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_bin = resolve_ffmpeg_bin()
     tmp_out = atomic_temp_path(out_path, "muxtmp")

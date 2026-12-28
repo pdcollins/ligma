@@ -9,8 +9,8 @@ from typing import Any, Callable
 
 from ..core.protocol import CancelledError
 from ..core.subprocess_utils import filter_kwargs as _filter_kwargs
-from .env import cleanup_mlx, configure_mlx_memory
-from .image import _import_first
+from .env import cleanup_mlx, configure_mlx_memory, is_mlx_repo_id, resolve_mlx_quant_bits
+from .image import _extract_pil_image, _import_first
 
 class MlxSeedVr2Upscaler:
     """Native Apple Silicon MLX SeedVR2 (3B / 7B) upscaler powered by `mflux`."""

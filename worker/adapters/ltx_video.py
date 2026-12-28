@@ -199,8 +199,6 @@ def run_item(
 
             # Reliable FFmpeg mux fallback (and audio-trimmed path when `drop_first_frame=True`)
             # so synchronized stereo audio is preserved instead of silently dropped.
-            from ..common import atomic_temp_path
-
             tmp_vid = atomic_temp_path(out_path, "ltx_vid").with_suffix(".mp4")
             tmp_wav = atomic_temp_path(out_path, "ltx_aud").with_suffix(".wav")
             try:
