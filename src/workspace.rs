@@ -1003,41 +1003,62 @@ pub enum SizePreset {
     Medium,
     Large,
     XLarge,
+    Max,
 }
 
 impl SizePreset {
-    pub const ALL: [SizePreset; 4] = [
+    pub const ALL: [SizePreset; 5] = [
+        SizePreset::Small,
+        SizePreset::Medium,
+        SizePreset::Large,
+        SizePreset::XLarge,
+        SizePreset::Max,
+    ];
+
+    pub const STANDARD: [SizePreset; 4] = [
         SizePreset::Small,
         SizePreset::Medium,
         SizePreset::Large,
         SizePreset::XLarge,
     ];
 
-    pub const STANDARD: [SizePreset; 3] =
-        [SizePreset::Small, SizePreset::Medium, SizePreset::Large];
-
     pub fn label(self) -> &'static str {
         match self {
             SizePreset::Small => "Small",
             SizePreset::Medium => "Medium",
             SizePreset::Large => "Large",
-            SizePreset::XLarge => "XL (2K)",
+            SizePreset::XLarge => "XL",
+            SizePreset::Max => "Max",
         }
     }
 }
 
-/// Returns the size preset tiers exposed in Simple Tuning for `adapter`.
-/// High-resolution flagship image adapters expose `XL (2K)` alongside `Small`/`Medium`/`Large`.
+/// Returns the default size preset tiers exposed in Simple Tuning for `adapter`.
+/// Every spatial adapter exposes `Small`/`Medium`/`Large`/`XL`; adapters whose native
+/// resolution ceiling exceeds `XL` also expose `Max`.
 pub fn size_presets_for_adapter(adapter: ModelAdapter) -> &'static [SizePreset] {
     match adapter {
         ModelAdapter::Flux3Klein
-        | ModelAdapter::Flux2Dev
-        | ModelAdapter::QwenImage
         | ModelAdapter::Ideogram46
-        | ModelAdapter::Flux1
+        | ModelAdapter::Flux2Dev
+        | ModelAdapter::Flux2KleinKv
+        | ModelAdapter::QwenImage
         | ModelAdapter::ZImage
-        | ModelAdapter::HiDreamI1 => &SizePreset::ALL,
+        | ModelAdapter::MiniMaxH3 => &SizePreset::ALL,
         _ => &SizePreset::STANDARD,
+    }
+}
+
+/// Model-variant-aware size preset tiers exposed in Simple Tuning.
+/// Exposes `Small`/`Medium`/`Large`/`XL` for every spatial model, plus `Max` only when the
+/// selected model/variant natively supports resolutions above `XL` (e.g. `LTX-2.x` supports
+/// 1080p/2K while `LTX-Video` 2B caps at `XL`).
+pub fn size_presets_for_model(adapter: ModelAdapter, model_id: &str) -> &'static [SizePreset] {
+    match adapter {
+        ModelAdapter::LtxVideo if crate::models::is_ltx2_repo(&model_id.to_ascii_lowercase()) => {
+            &SizePreset::ALL
+        }
+        _ => size_presets_for_adapter(adapter),
     }
 }
 
@@ -1052,229 +1073,350 @@ pub fn dimensions_for_preset(
     use AspectPreset::*;
     use SizePreset::*;
     match adapter {
-        ModelAdapter::Flux3Klein | ModelAdapter::Flux2Dev => match (aspect, size) {
+        ModelAdapter::Flux3Klein => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
             (Landscape16x9, Medium) => (1280, 720),
             (Landscape16x9, Large) => (1536, 864),
             (Landscape16x9, XLarge) => (2048, 1152),
+            (Landscape16x9, Max) => (4096, 2304),
             (Landscape4x3, Small) => (768, 576),
             (Landscape4x3, Medium) => (1152, 864),
             (Landscape4x3, Large) => (1440, 1088),
             (Landscape4x3, XLarge) => (1920, 1440),
+            (Landscape4x3, Max) => (3840, 2880),
             (Square1x1, Small) => (768, 768),
             (Square1x1, Medium) => (1024, 1024),
             (Square1x1, Large) => (1280, 1280),
             (Square1x1, XLarge) => (2048, 2048),
+            (Square1x1, Max) => (4096, 4096),
             (Portrait3x4, Small) => (576, 768),
             (Portrait3x4, Medium) => (864, 1152),
             (Portrait3x4, Large) => (1088, 1440),
             (Portrait3x4, XLarge) => (1440, 1920),
+            (Portrait3x4, Max) => (2880, 3840),
             (Portrait9x16, Small) => (512, 896),
             (Portrait9x16, Medium) => (720, 1280),
             (Portrait9x16, Large) => (864, 1536),
             (Portrait9x16, XLarge) => (1152, 2048),
+            (Portrait9x16, Max) => (2304, 4096),
         },
-        ModelAdapter::Flux2KleinKv
-        | ModelAdapter::Flux1
-        | ModelAdapter::ZImage
-        | ModelAdapter::Sd35
-        | ModelAdapter::HiDreamI1 => match (aspect, size) {
+        ModelAdapter::Flux2Dev | ModelAdapter::Flux2KleinKv => match (aspect, size) {
+            (Landscape16x9, Small) => (896, 512),
+            (Landscape16x9, Medium) => (1280, 720),
+            (Landscape16x9, Large) => (1536, 864),
+            (Landscape16x9, XLarge) => (2048, 1152),
+            (Landscape16x9, Max) => (2560, 1440),
+            (Landscape4x3, Small) => (768, 576),
+            (Landscape4x3, Medium) => (1152, 864),
+            (Landscape4x3, Large) => (1440, 1088),
+            (Landscape4x3, XLarge) => (1920, 1440),
+            (Landscape4x3, Max) => (2304, 1728),
+            (Square1x1, Small) => (768, 768),
+            (Square1x1, Medium) => (1024, 1024),
+            (Square1x1, Large) => (1280, 1280),
+            (Square1x1, XLarge) => (1536, 1536),
+            (Square1x1, Max) => (2048, 2048),
+            (Portrait3x4, Small) => (576, 768),
+            (Portrait3x4, Medium) => (864, 1152),
+            (Portrait3x4, Large) => (1088, 1440),
+            (Portrait3x4, XLarge) => (1440, 1920),
+            (Portrait3x4, Max) => (1728, 2304),
+            (Portrait9x16, Small) => (512, 896),
+            (Portrait9x16, Medium) => (720, 1280),
+            (Portrait9x16, Large) => (864, 1536),
+            (Portrait9x16, XLarge) => (1152, 2048),
+            (Portrait9x16, Max) => (1440, 2560),
+        },
+        ModelAdapter::ZImage => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
             (Landscape16x9, Medium) => (1280, 720),
             (Landscape16x9, Large) => (1536, 864),
             (Landscape16x9, XLarge) => (1920, 1088),
+            (Landscape16x9, Max) => (2560, 1440),
             (Landscape4x3, Small) => (768, 576),
             (Landscape4x3, Medium) => (1152, 864),
             (Landscape4x3, Large) => (1440, 1088),
             (Landscape4x3, XLarge) => (1792, 1344),
+            (Landscape4x3, Max) => (2304, 1728),
             (Square1x1, Small) => (768, 768),
             (Square1x1, Medium) => (1024, 1024),
             (Square1x1, Large) => (1280, 1280),
             (Square1x1, XLarge) => (1536, 1536),
+            (Square1x1, Max) => (2048, 2048),
             (Portrait3x4, Small) => (576, 768),
             (Portrait3x4, Medium) => (864, 1152),
             (Portrait3x4, Large) => (1088, 1440),
             (Portrait3x4, XLarge) => (1344, 1792),
+            (Portrait3x4, Max) => (1728, 2304),
             (Portrait9x16, Small) => (512, 896),
             (Portrait9x16, Medium) => (720, 1280),
             (Portrait9x16, Large) => (864, 1536),
             (Portrait9x16, XLarge) => (1088, 1920),
+            (Portrait9x16, Max) => (1440, 2560),
         },
+        ModelAdapter::Flux1 | ModelAdapter::Sd35 | ModelAdapter::HiDreamI1 => {
+            match (aspect, size) {
+                (Landscape16x9, Small) => (896, 512),
+                (Landscape16x9, Medium) => (1280, 720),
+                (Landscape16x9, Large) => (1536, 864),
+                (Landscape16x9, XLarge | Max) => (1920, 1088),
+                (Landscape4x3, Small) => (768, 576),
+                (Landscape4x3, Medium) => (1152, 864),
+                (Landscape4x3, Large) => (1440, 1088),
+                (Landscape4x3, XLarge | Max) => (1792, 1344),
+                (Square1x1, Small) => (768, 768),
+                (Square1x1, Medium) => (1024, 1024),
+                (Square1x1, Large) => (1280, 1280),
+                (Square1x1, XLarge | Max) => (1536, 1536),
+                (Portrait3x4, Small) => (576, 768),
+                (Portrait3x4, Medium) => (864, 1152),
+                (Portrait3x4, Large) => (1088, 1440),
+                (Portrait3x4, XLarge | Max) => (1344, 1792),
+                (Portrait9x16, Small) => (512, 896),
+                (Portrait9x16, Medium) => (720, 1280),
+                (Portrait9x16, Large) => (864, 1536),
+                (Portrait9x16, XLarge | Max) => (1088, 1920),
+            }
+        }
         ModelAdapter::Sdxl => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
             (Landscape16x9, Medium) => (1344, 768),
             (Landscape16x9, Large) => (1536, 864),
-            (Landscape16x9, XLarge) => (1792, 1024),
+            (Landscape16x9, XLarge | Max) => (1792, 1024),
             (Landscape4x3, Small) => (768, 576),
             (Landscape4x3, Medium) => (1152, 896),
             (Landscape4x3, Large) => (1344, 1008),
-            (Landscape4x3, XLarge) => (1536, 1152),
+            (Landscape4x3, XLarge | Max) => (1536, 1152),
             (Square1x1, Small) => (768, 768),
             (Square1x1, Medium) => (1024, 1024),
             (Square1x1, Large) => (1280, 1280),
-            (Square1x1, XLarge) => (1536, 1536),
+            (Square1x1, XLarge | Max) => (1536, 1536),
             (Portrait3x4, Small) => (576, 768),
             (Portrait3x4, Medium) => (896, 1152),
             (Portrait3x4, Large) => (1008, 1344),
-            (Portrait3x4, XLarge) => (1152, 1536),
+            (Portrait3x4, XLarge | Max) => (1152, 1536),
             (Portrait9x16, Small) => (512, 896),
             (Portrait9x16, Medium) => (768, 1344),
             (Portrait9x16, Large) => (864, 1536),
-            (Portrait9x16, XLarge) => (1024, 1792),
+            (Portrait9x16, XLarge | Max) => (1024, 1792),
         },
         ModelAdapter::Sd15 => match (aspect, size) {
             (Landscape16x9, Small) => (512, 288),
             (Landscape16x9, Medium) => (768, 432),
             (Landscape16x9, Large) => (896, 512),
-            (Landscape16x9, XLarge) => (1024, 576),
+            (Landscape16x9, XLarge | Max) => (1024, 576),
             (Landscape4x3, Small) => (512, 384),
             (Landscape4x3, Medium) => (640, 480),
             (Landscape4x3, Large) => (768, 576),
-            (Landscape4x3, XLarge) => (896, 672),
+            (Landscape4x3, XLarge | Max) => (896, 672),
             (Square1x1, Small) => (512, 512),
             (Square1x1, Medium) => (640, 640),
             (Square1x1, Large) => (768, 768),
-            (Square1x1, XLarge) => (896, 896),
+            (Square1x1, XLarge | Max) => (896, 896),
             (Portrait3x4, Small) => (384, 512),
             (Portrait3x4, Medium) => (480, 640),
             (Portrait3x4, Large) => (576, 768),
-            (Portrait3x4, XLarge) => (672, 896),
+            (Portrait3x4, XLarge | Max) => (672, 896),
             (Portrait9x16, Small) => (288, 512),
             (Portrait9x16, Medium) => (432, 768),
             (Portrait9x16, Large) => (512, 896),
-            (Portrait9x16, XLarge) => (576, 1024),
+            (Portrait9x16, XLarge | Max) => (576, 1024),
         },
         ModelAdapter::Ideogram46 => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
             (Landscape16x9, Medium) => (1280, 736),
             (Landscape16x9, Large) => (1536, 864),
-            (Landscape16x9, XLarge) => (1920, 1088),
+            (Landscape16x9, XLarge) => (2048, 1152),
+            (Landscape16x9, Max) => (4096, 2304),
             (Landscape4x3, Small) => (768, 576),
             (Landscape4x3, Medium) => (1152, 864),
             (Landscape4x3, Large) => (1408, 1056),
-            (Landscape4x3, XLarge) => (1792, 1344),
+            (Landscape4x3, XLarge) => (1920, 1440),
+            (Landscape4x3, Max) => (3840, 2880),
             (Square1x1, Small) => (768, 768),
             (Square1x1, Medium) => (1024, 1024),
             (Square1x1, Large) => (1280, 1280),
-            (Square1x1, XLarge) => (1536, 1536),
+            (Square1x1, XLarge) => (2048, 2048),
+            (Square1x1, Max) => (4096, 4096),
             (Portrait3x4, Small) => (576, 768),
             (Portrait3x4, Medium) => (864, 1152),
             (Portrait3x4, Large) => (1056, 1408),
-            (Portrait3x4, XLarge) => (1344, 1792),
+            (Portrait3x4, XLarge) => (1440, 1920),
+            (Portrait3x4, Max) => (2880, 3840),
             (Portrait9x16, Small) => (512, 896),
             (Portrait9x16, Medium) => (736, 1280),
             (Portrait9x16, Large) => (864, 1536),
-            (Portrait9x16, XLarge) => (1088, 1920),
+            (Portrait9x16, XLarge) => (1152, 2048),
+            (Portrait9x16, Max) => (2304, 4096),
         },
-        ModelAdapter::QwenImageEdit | ModelAdapter::QwenImage => match (aspect, size) {
+        ModelAdapter::QwenImage => match (aspect, size) {
             (Landscape16x9, Small) => (896, 512),
             (Landscape16x9, Medium) => (1280, 720),
             (Landscape16x9, Large) => (1440, 816),
             (Landscape16x9, XLarge) => (1920, 1088),
+            (Landscape16x9, Max) => (2560, 1440),
             (Landscape4x3, Small) => (768, 576),
             (Landscape4x3, Medium) => (1152, 864),
             (Landscape4x3, Large) => (1344, 1008),
             (Landscape4x3, XLarge) => (1792, 1344),
+            (Landscape4x3, Max) => (2304, 1728),
             (Square1x1, Small) => (768, 768),
             (Square1x1, Medium) => (1024, 1024),
             (Square1x1, Large) => (1280, 1280),
-            (Square1x1, XLarge) => (1792, 1792),
+            (Square1x1, XLarge) => (1536, 1536),
+            (Square1x1, Max) => (2048, 2048),
             (Portrait3x4, Small) => (576, 768),
             (Portrait3x4, Medium) => (864, 1152),
             (Portrait3x4, Large) => (1008, 1344),
             (Portrait3x4, XLarge) => (1344, 1792),
+            (Portrait3x4, Max) => (1728, 2304),
             (Portrait9x16, Small) => (512, 896),
             (Portrait9x16, Medium) => (720, 1280),
             (Portrait9x16, Large) => (816, 1440),
             (Portrait9x16, XLarge) => (1088, 1920),
+            (Portrait9x16, Max) => (1440, 2560),
         },
-        ModelAdapter::Wan22 | ModelAdapter::LtxVideo => match (aspect, size) {
+        ModelAdapter::QwenImageEdit => match (aspect, size) {
+            (Landscape16x9, Small) => (896, 512),
+            (Landscape16x9, Medium) => (1280, 720),
+            (Landscape16x9, Large) => (1440, 816),
+            (Landscape16x9, XLarge | Max) => (1920, 1088),
+            (Landscape4x3, Small) => (768, 576),
+            (Landscape4x3, Medium) => (1152, 864),
+            (Landscape4x3, Large) => (1344, 1008),
+            (Landscape4x3, XLarge | Max) => (1792, 1344),
+            (Square1x1, Small) => (768, 768),
+            (Square1x1, Medium) => (1024, 1024),
+            (Square1x1, Large) => (1280, 1280),
+            (Square1x1, XLarge | Max) => (1536, 1536),
+            (Portrait3x4, Small) => (576, 768),
+            (Portrait3x4, Medium) => (864, 1152),
+            (Portrait3x4, Large) => (1008, 1344),
+            (Portrait3x4, XLarge | Max) => (1344, 1792),
+            (Portrait9x16, Small) => (512, 896),
+            (Portrait9x16, Medium) => (720, 1280),
+            (Portrait9x16, Large) => (816, 1440),
+            (Portrait9x16, XLarge | Max) => (1088, 1920),
+        },
+        ModelAdapter::Wan22 => match (aspect, size) {
+            (Landscape16x9, Small) => (640, 384),
+            (Landscape16x9, Medium) => (832, 480),
+            (Landscape16x9, Large) => (1280, 704),
+            (Landscape16x9, XLarge | Max) => (1536, 864),
+            (Landscape4x3, Small) => (512, 384),
+            (Landscape4x3, Medium) => (768, 576),
+            (Landscape4x3, Large) => (1024, 768),
+            (Landscape4x3, XLarge | Max) => (1280, 960),
+            (Square1x1, Small) => (512, 512),
+            (Square1x1, Medium) => (704, 704),
+            (Square1x1, Large) => (960, 960),
+            (Square1x1, XLarge | Max) => (1152, 1152),
+            (Portrait3x4, Small) => (384, 512),
+            (Portrait3x4, Medium) => (576, 768),
+            (Portrait3x4, Large) => (768, 1024),
+            (Portrait3x4, XLarge | Max) => (960, 1280),
+            (Portrait9x16, Small) => (384, 640),
+            (Portrait9x16, Medium) => (480, 832),
+            (Portrait9x16, Large) => (704, 1280),
+            (Portrait9x16, XLarge | Max) => (864, 1536),
+        },
+        ModelAdapter::LtxVideo => match (aspect, size) {
             (Landscape16x9, Small) => (640, 384),
             (Landscape16x9, Medium) => (832, 480),
             (Landscape16x9, Large) => (1280, 704),
             (Landscape16x9, XLarge) => (1536, 864),
+            (Landscape16x9, Max) => (1920, 1088),
             (Landscape4x3, Small) => (512, 384),
             (Landscape4x3, Medium) => (768, 576),
             (Landscape4x3, Large) => (1024, 768),
             (Landscape4x3, XLarge) => (1280, 960),
+            (Landscape4x3, Max) => (1664, 1248),
             (Square1x1, Small) => (512, 512),
             (Square1x1, Medium) => (704, 704),
             (Square1x1, Large) => (960, 960),
             (Square1x1, XLarge) => (1152, 1152),
+            (Square1x1, Max) => (1440, 1440),
             (Portrait3x4, Small) => (384, 512),
             (Portrait3x4, Medium) => (576, 768),
             (Portrait3x4, Large) => (768, 1024),
             (Portrait3x4, XLarge) => (960, 1280),
+            (Portrait3x4, Max) => (1248, 1664),
             (Portrait9x16, Small) => (384, 640),
             (Portrait9x16, Medium) => (480, 832),
             (Portrait9x16, Large) => (704, 1280),
             (Portrait9x16, XLarge) => (864, 1536),
+            (Portrait9x16, Max) => (1088, 1920),
         },
         ModelAdapter::MiniMaxH3 => match (aspect, size) {
             (Landscape16x9, Small) => (768, 448),
             (Landscape16x9, Medium) => (1024, 576),
-            (Landscape16x9, Large) => (1280, 768),
+            (Landscape16x9, Large) => (1344, 768),
             (Landscape16x9, XLarge) => (1536, 864),
+            (Landscape16x9, Max) => (1920, 1088),
             (Landscape4x3, Small) => (640, 480),
             (Landscape4x3, Medium) => (896, 672),
             (Landscape4x3, Large) => (1152, 864),
             (Landscape4x3, XLarge) => (1280, 960),
+            (Landscape4x3, Max) => (1664, 1248),
             (Square1x1, Small) => (640, 640),
             (Square1x1, Medium) => (768, 768),
             (Square1x1, Large) => (1024, 1024),
             (Square1x1, XLarge) => (1152, 1152),
+            (Square1x1, Max) => (1440, 1440),
             (Portrait3x4, Small) => (480, 640),
             (Portrait3x4, Medium) => (672, 896),
             (Portrait3x4, Large) => (864, 1152),
             (Portrait3x4, XLarge) => (960, 1280),
+            (Portrait3x4, Max) => (1248, 1664),
             (Portrait9x16, Small) => (448, 768),
             (Portrait9x16, Medium) => (576, 1024),
-            (Portrait9x16, Large) => (768, 1280),
+            (Portrait9x16, Large) => (768, 1344),
             (Portrait9x16, XLarge) => (864, 1536),
+            (Portrait9x16, Max) => (1088, 1920),
         },
         ModelAdapter::HunyuanVideo => match (aspect, size) {
             (Landscape16x9, Small) => (640, 368),
             (Landscape16x9, Medium) => (848, 480),
             (Landscape16x9, Large) => (1280, 720),
-            (Landscape16x9, XLarge) => (1536, 864),
+            (Landscape16x9, XLarge | Max) => (1536, 864),
             (Landscape4x3, Small) => (576, 432),
             (Landscape4x3, Medium) => (768, 576),
             (Landscape4x3, Large) => (1024, 768),
-            (Landscape4x3, XLarge) => (1280, 960),
+            (Landscape4x3, XLarge | Max) => (1280, 960),
             (Square1x1, Small) => (512, 512),
             (Square1x1, Medium) => (720, 720),
             (Square1x1, Large) => (960, 960),
-            (Square1x1, XLarge) => (1152, 1152),
+            (Square1x1, XLarge | Max) => (1152, 1152),
             (Portrait3x4, Small) => (432, 576),
             (Portrait3x4, Medium) => (576, 768),
             (Portrait3x4, Large) => (768, 1024),
-            (Portrait3x4, XLarge) => (960, 1280),
+            (Portrait3x4, XLarge | Max) => (960, 1280),
             (Portrait9x16, Small) => (368, 640),
             (Portrait9x16, Medium) => (480, 848),
             (Portrait9x16, Large) => (720, 1280),
-            (Portrait9x16, XLarge) => (864, 1536),
+            (Portrait9x16, XLarge | Max) => (864, 1536),
         },
         ModelAdapter::CogVideoX => match (aspect, size) {
             (Landscape16x9, Small) => (576, 320),
             (Landscape16x9, Medium) => (720, 480),
             (Landscape16x9, Large) => (1280, 720),
-            (Landscape16x9, XLarge) => (1360, 768),
+            (Landscape16x9, XLarge | Max) => (1360, 768),
             (Landscape4x3, Small) => (512, 384),
             (Landscape4x3, Medium) => (640, 480),
             (Landscape4x3, Large) => (960, 720),
-            (Landscape4x3, XLarge) => (1152, 864),
+            (Landscape4x3, XLarge | Max) => (1152, 864),
             (Square1x1, Small) => (480, 480),
             (Square1x1, Medium) => (640, 640),
             (Square1x1, Large) => (768, 768),
-            (Square1x1, XLarge) => (960, 960),
+            (Square1x1, XLarge | Max) => (960, 960),
             (Portrait3x4, Small) => (384, 512),
             (Portrait3x4, Medium) => (480, 640),
             (Portrait3x4, Large) => (720, 960),
-            (Portrait3x4, XLarge) => (864, 1152),
+            (Portrait3x4, XLarge | Max) => (864, 1152),
             (Portrait9x16, Small) => (320, 576),
             (Portrait9x16, Medium) => (480, 720),
             (Portrait9x16, Large) => (720, 1280),
-            (Portrait9x16, XLarge) => (768, 1360),
+            (Portrait9x16, XLarge | Max) => (768, 1360),
         },
         ModelAdapter::VideoConcat
         | ModelAdapter::VideoPostProcess
@@ -1292,36 +1434,37 @@ pub fn dimensions_for_preset(
             (Landscape16x9, Small) => (768, 432),
             (Landscape16x9, Medium) => (1024, 576),
             (Landscape16x9, Large) => (1280, 720),
-            (Landscape16x9, XLarge) => (1536, 864),
+            (Landscape16x9, XLarge | Max) => (1536, 864),
             (Landscape4x3, Small) => (640, 480),
             (Landscape4x3, Medium) => (896, 672),
             (Landscape4x3, Large) => (1152, 864),
-            (Landscape4x3, XLarge) => (1440, 1088),
+            (Landscape4x3, XLarge | Max) => (1440, 1088),
             (Square1x1, Small) => (512, 512),
             (Square1x1, Medium) => (768, 768),
             (Square1x1, Large) => (1024, 1024),
-            (Square1x1, XLarge) => (1280, 1280),
+            (Square1x1, XLarge | Max) => (1280, 1280),
             (Portrait3x4, Small) => (480, 640),
             (Portrait3x4, Medium) => (672, 896),
             (Portrait3x4, Large) => (864, 1152),
-            (Portrait3x4, XLarge) => (1088, 1440),
+            (Portrait3x4, XLarge | Max) => (1088, 1440),
             (Portrait9x16, Small) => (432, 768),
             (Portrait9x16, Medium) => (576, 1024),
             (Portrait9x16, Large) => (720, 1280),
-            (Portrait9x16, XLarge) => (864, 1536),
+            (Portrait9x16, XLarge | Max) => (864, 1536),
         },
     }
 }
 
 /// Checks if `(w, h)` exactly matches one of the precomputed `(AspectPreset, SizePreset)`
-/// combinations exposed for `adapter`. Returns `None` if manually customized.
-pub fn detect_dimension_preset(
+/// combinations exposed for `(adapter, model_id)`. Returns `None` if manually customized.
+pub fn detect_dimension_preset_for_model(
     adapter: ModelAdapter,
+    model_id: &str,
     w: u32,
     h: u32,
 ) -> Option<(AspectPreset, SizePreset)> {
     for aspect in AspectPreset::ALL {
-        for &size in size_presets_for_adapter(adapter) {
+        for &size in size_presets_for_model(adapter, model_id) {
             if dimensions_for_preset(adapter, aspect, size) == (w, h) {
                 return Some((aspect, size));
             }
@@ -1896,30 +2039,111 @@ mod tests {
 
     #[test]
     fn all_model_aspect_size_presets_are_valid_aligned_and_roundtrip() {
-        let adapters = [
-            (ModelAdapter::Flux3Klein, 16u32),
-            (ModelAdapter::Flux2KleinKv, 16u32),
-            (ModelAdapter::Flux2Dev, 16u32),
-            (ModelAdapter::Flux1, 16u32),
-            (ModelAdapter::Ideogram46, 32u32),
-            (ModelAdapter::QwenImageEdit, 16u32),
-            (ModelAdapter::QwenImage, 16u32),
-            (ModelAdapter::ZImage, 16u32),
-            (ModelAdapter::Sdxl, 16u32),
-            (ModelAdapter::Sd35, 16u32),
-            (ModelAdapter::Sd15, 16u32),
-            (ModelAdapter::HiDreamI1, 16u32),
-            (ModelAdapter::Wan22, 32u32),
-            (ModelAdapter::MiniMaxH3, 32u32),
-            (ModelAdapter::LtxVideo, 32u32),
-            (ModelAdapter::HunyuanVideo, 16u32),
-            (ModelAdapter::CogVideoX, 16u32),
-            (ModelAdapter::Mock, 16u32),
+        let cases: &[(ModelAdapter, &str, u32, bool)] = &[
+            (
+                ModelAdapter::Flux3Klein,
+                "black-forest-labs/flux-3-image-klein",
+                16,
+                true,
+            ),
+            (
+                ModelAdapter::Flux2KleinKv,
+                "black-forest-labs/FLUX.2-klein-9b-kv",
+                16,
+                true,
+            ),
+            (
+                ModelAdapter::Flux2Dev,
+                "black-forest-labs/FLUX.2-dev",
+                16,
+                true,
+            ),
+            (
+                ModelAdapter::Flux1,
+                "black-forest-labs/FLUX.1-dev",
+                16,
+                false,
+            ),
+            (
+                ModelAdapter::Ideogram46,
+                "ideogram-ai/Ideogram-4.6-dev",
+                32,
+                true,
+            ),
+            (
+                ModelAdapter::QwenImageEdit,
+                "Qwen/Qwen-Image-Edit-2511",
+                16,
+                false,
+            ),
+            (ModelAdapter::QwenImage, "Qwen/Qwen-Image-2.1", 16, true),
+            (ModelAdapter::ZImage, "Tongyi-MAI/Z-Image-Turbo", 16, true),
+            (
+                ModelAdapter::Sdxl,
+                "stabilityai/stable-diffusion-xl-base-1.0",
+                16,
+                false,
+            ),
+            (
+                ModelAdapter::Sd35,
+                "stabilityai/stable-diffusion-3.5-large",
+                16,
+                false,
+            ),
+            (
+                ModelAdapter::Sd15,
+                "stable-diffusion-v1-5/stable-diffusion-v1-5",
+                16,
+                false,
+            ),
+            (
+                ModelAdapter::HiDreamI1,
+                "HiDream-ai/HiDream-I1-Full",
+                16,
+                false,
+            ),
+            (
+                ModelAdapter::Wan22,
+                "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                32,
+                false,
+            ),
+            (ModelAdapter::MiniMaxH3, "MiniMaxAI/MiniMax-H3", 32, true),
+            (
+                ModelAdapter::LtxVideo,
+                "Lightricks/LTX-2.5-Diffusers",
+                32,
+                true,
+            ),
+            (ModelAdapter::LtxVideo, "Lightricks/LTX-Video", 32, false),
+            (
+                ModelAdapter::HunyuanVideo,
+                "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+                16,
+                false,
+            ),
+            (
+                ModelAdapter::CogVideoX,
+                "zai-org/CogVideoX1.5-5B",
+                16,
+                false,
+            ),
+            (ModelAdapter::Mock, "mock/test", 16, false),
         ];
-        for (adapter, grid) in adapters {
+        for &(adapter, model_id, grid, expect_max) in cases {
+            let presets = size_presets_for_model(adapter, model_id);
+            assert!(
+                presets.contains(&SizePreset::XLarge),
+                "{adapter:?} ({model_id}) must expose XL"
+            );
+            assert_eq!(
+                presets.contains(&SizePreset::Max),
+                expect_max,
+                "{adapter:?} ({model_id}) Max exposure mismatch"
+            );
             for aspect in AspectPreset::ALL {
                 let mut prev_area = 0u64;
-                for &size in size_presets_for_adapter(adapter) {
+                for &size in presets {
                     let (w, h) = dimensions_for_preset(adapter, aspect, size);
                     assert!(w > 0 && h > 0, "{adapter:?} {aspect:?} {size:?}");
                     assert_eq!(
@@ -1932,23 +2156,35 @@ mod tests {
                         0,
                         "{adapter:?} {aspect:?} {size:?} height {h} not divisible by {grid}"
                     );
+                    if adapter == ModelAdapter::Ideogram46 {
+                        assert!(
+                            (w as u64) * (h as u64) <= 4096 * 4096,
+                            "Ideogram46 {aspect:?} {size:?} exceeds 4096x4096 hard limit"
+                        );
+                    }
                     match aspect {
                         AspectPreset::Landscape16x9 | AspectPreset::Landscape4x3 => assert!(w > h),
                         AspectPreset::Portrait9x16 | AspectPreset::Portrait3x4 => assert!(h > w),
                         AspectPreset::Square1x1 => assert_eq!(w, h),
                     }
                     let area = (w as u64) * (h as u64);
-                    assert!(area > prev_area, "Size presets must strictly grow");
+                    assert!(
+                        area > prev_area,
+                        "{adapter:?} {aspect:?} {size:?} must strictly grow ({w}x{h})"
+                    );
                     prev_area = area;
                     assert_eq!(
-                        detect_dimension_preset(adapter, w, h),
+                        detect_dimension_preset_for_model(adapter, model_id, w, h),
                         Some((aspect, size)),
-                        "preset must round-trip"
+                        "preset must round-trip for {adapter:?} ({model_id}) {aspect:?} {size:?}"
                     );
                 }
             }
             // Manual non-preset resolution must return None.
-            assert_eq!(detect_dimension_preset(adapter, 1111, 777), None);
+            assert_eq!(
+                detect_dimension_preset_for_model(adapter, model_id, 1111, 777),
+                None
+            );
         }
         let s1 = random_valid_seed();
         let s2 = random_valid_seed();

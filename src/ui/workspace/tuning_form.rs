@@ -445,7 +445,8 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         let adapter = item.adapter;
         let cur_w = item.tuning.width;
         let cur_h = item.tuning.height;
-        let matched_preset = workspace::detect_dimension_preset(adapter, cur_w, cur_h);
+        let matched_preset =
+            workspace::detect_dimension_preset_for_model(adapter, &item.model_id, cur_w, cur_h);
         let active_aspect = matched_preset.map(|(a, _)| a);
         let active_size = matched_preset.map(|(_, sz)| sz);
 
@@ -517,7 +518,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             ));
         }
 
-        // Size radio buttons (Small / Medium / Large, plus XL (2K) for flagship image models)
+        // Size radio buttons (Small / Medium / Large / XL for all models, plus Max where native ceiling > XL)
         let mut size_row = row()
             .shrink()
             .min_w(0.0)
@@ -525,7 +526,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
             .items_center()
             .flex_wrap()
             .gap(5.0);
-        for &sz in workspace::size_presets_for_adapter(adapter) {
+        for &sz in workspace::size_presets_for_model(adapter, &item.model_id) {
             let selected = active_size == Some(sz);
             let target_aspect = active_aspect.unwrap_or(
                 if item.kind == WorkItemKind::VideoGenerate && adapter != ModelAdapter::Wan22 {
@@ -541,6 +542,22 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                 SizePreset::Medium => "wi-size-medium",
                 SizePreset::Large => "wi-size-large",
                 SizePreset::XLarge => "wi-size-xlarge",
+                SizePreset::Max => "wi-size-max",
+            };
+            let tip_text = match sz {
+                SizePreset::Small | SizePreset::Medium | SizePreset::Large => format!(
+                    "Set {} resolution ({pw}×{ph}) tuned for {}",
+                    sz.label(),
+                    adapter.label()
+                ),
+                SizePreset::XLarge => format!(
+                    "Set XL high-resolution output ({pw}×{ph}) for {} (uses more VRAM/RAM; enable VAE Tiling & Slicing)",
+                    adapter.label()
+                ),
+                SizePreset::Max => format!(
+                    "Set Max native upper-limit resolution ({pw}×{ph}) for {} (high VRAM/RAM and longer runtime required)",
+                    adapter.label()
+                ),
             };
             size_row = size_row.child(tip(
                 el().key(key_name)
@@ -566,11 +583,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
                             .color(if selected { Color::WHITE } else { t.text }),
                     ),
                 tips,
-                format!(
-                    "Set {} resolution ({pw}×{ph}) tuned for {} on mid-range GPUs",
-                    sz.label(),
-                    adapter.label()
-                ),
+                tip_text,
             ));
         }
 

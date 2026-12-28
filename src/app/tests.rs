@@ -643,7 +643,7 @@ fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
     let mut rt = Runtime::new(
         init_state,
         view,
-        (1120.0, 920.0),
+        (1120.0, 1120.0),
         Env {
             system_dark: true,
             scale: 2.0,
@@ -754,6 +754,17 @@ fn workspace_horizontal_split_tree_chaining_and_editor_apply_work() {
     assert_eq!((wi0.tuning.width, wi0.tuning.height), (1280, 720));
     assert_eq!(rt.state.simple_tuning.width.text, "1280");
     assert_eq!(rt.state.simple_tuning.height.text, "720");
+
+    // Verify XL and Max size presets on FLUX.2-klein-9b-kv (4 MP ceiling) and aspect switch preservation.
+    rt.click("wi-size-xlarge");
+    let wi0 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!((wi0.tuning.width, wi0.tuning.height), (2048, 1152));
+    rt.click("wi-size-max");
+    let wi0 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!((wi0.tuning.width, wi0.tuning.height), (2560, 1440));
+    rt.click("wi-aspect-9x16");
+    let wi0 = &rt.state.active_project.as_ref().unwrap().project.work_items[0];
+    assert_eq!((wi0.tuning.width, wi0.tuning.height), (1440, 2560));
 
     let seed_before = wi0.tuning.seed;
     rt.click("wi-seed-refresh");

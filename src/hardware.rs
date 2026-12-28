@@ -1184,6 +1184,23 @@ pub fn evaluate_queue_compatibility(
                         suggestion: "Ideogram 4.6 requires width and height divisible by 32 (e.g. 1024x1024, 1344x768).".to_owned(),
                     });
                 }
+                let min_side = item.tuning.width.min(item.tuning.height);
+                let max_side = item.tuning.width.max(item.tuning.height);
+                if min_side < 256
+                    || max_side > 8192
+                    || pixels > 4096 * 4096
+                    || (min_side > 0 && (max_side as u64) > (min_side as u64) * 6)
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Critical,
+                        scope: scope.clone(),
+                        title: format!(
+                            "Ideogram 4.6 resolution {}x{} exceeds pipeline limits",
+                            item.tuning.width, item.tuning.height
+                        ),
+                        suggestion: "Ideogram 4.6 requires sides 256–8192 px, aspect ratio <= 6:1, and total area <= 4096x4096 (16.8 MP).".to_owned(),
+                    });
+                }
             }
             ModelAdapter::QwenImageEdit => {
                 // Q4_K_M ~12.8 GB + Qwen2.5-VL ~16.6 GB; full BF16 ~58 GB.
@@ -1724,7 +1741,7 @@ pub fn evaluate_queue_compatibility(
                             "Video size {}x{} is not divisible by 32",
                             item.tuning.width, item.tuning.height
                         ),
-                        suggestion: "MiniMax-H3 requires width and height divisible by 32 (e.g. 1280x768, 1024x576, 768x768).".to_owned(),
+                        suggestion: "MiniMax-H3 requires width and height divisible by 32 (e.g. 1344x768, 1024x576, 768x768).".to_owned(),
                     });
                 }
             }
@@ -2039,19 +2056,31 @@ pub fn evaluate_queue_compatibility(
             | ModelAdapter::MlxAudio => {}
         }
 
-        if vram_gb > 0.0
-            && vram_gb <= 16.0
-            && pixels > 1_600_000
+        let is_spatial_image = !matches!(
+            item.adapter,
+            ModelAdapter::Wan22
+                | ModelAdapter::MiniMaxH3
+                | ModelAdapter::LtxVideo
+                | ModelAdapter::HunyuanVideo
+                | ModelAdapter::CogVideoX
+                | ModelAdapter::VideoConcat
+                | ModelAdapter::VideoPostProcess
+                | ModelAdapter::LoraTrain
+                | ModelAdapter::Story
+                | ModelAdapter::Mock
+                | ModelAdapter::StableAudio
+                | ModelAdapter::AudioLdm2
+                | ModelAdapter::MusicGen
+                | ModelAdapter::MmAudio
+                | ModelAdapter::HunyuanFoley
+                | ModelAdapter::TangoFlux
+                | ModelAdapter::Bark
+                | ModelAdapter::MlxAudio
+        );
+        if is_spatial_image
+            && vram_gb > 0.0
+            && ((vram_gb <= 16.0 && pixels > 1_600_000) || pixels > 3_500_000)
             && (!system.vae_tiling || !system.vae_slicing)
-            && !matches!(
-                item.adapter,
-                ModelAdapter::Wan22
-                    | ModelAdapter::MiniMaxH3
-                    | ModelAdapter::LtxVideo
-                    | ModelAdapter::HunyuanVideo
-                    | ModelAdapter::CogVideoX
-                    | ModelAdapter::VideoPostProcess
-            )
         {
             warnings.push(PreflightWarning {
                 severity: WarningSeverity::Warning,
@@ -2062,6 +2091,20 @@ pub fn evaluate_queue_compatibility(
                 ),
                 suggestion:
                     "Enable VAE Tiling and VAE Slicing in System Config to avoid decode OOM spikes."
+                        .to_owned(),
+            });
+        }
+        if is_spatial_image && vram_gb > 0.0 && vram_gb <= 24.0 && pixels > 4_200_000 {
+            let mp = (pixels as f64) / 1_000_000.0;
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Warning,
+                scope: scope.clone(),
+                title: format!(
+                    "Ultra-high resolution ({}x{}, {mp:.1} MP) is very heavy on {:.0} GB VRAM",
+                    item.tuning.width, item.tuning.height, vram_gb
+                ),
+                suggestion:
+                    "Keep VAE Tiling/Slicing and CPU offload enabled, or use XL (2K) and upscale if attention/VAE runs out of memory."
                         .to_owned(),
             });
         }
@@ -2273,6 +2316,10 @@ fn auto_adjust_system_and_items(
     let mut need_vae_opts = false;
 
     for item in items.iter_mut() {
+        let item_pixels = (item.tuning.width as u64) * (item.tuning.height as u64);
+        if item_pixels > 3_500_000 {
+            need_vae_opts = true;
+        }
         match item.adapter {
             ModelAdapter::Flux3Klein
             | ModelAdapter::Flux2KleinKv
@@ -3184,5 +3231,94 @@ mod tests {
         let _ = auto_adjust_project_for_preflight(&cuda_hw, &mut cuda_proj, &[]);
         assert_eq!(cuda_proj.system.device, crate::project::DeviceMode::Auto);
         assert_eq!(cuda_proj.system.quantization, QuantizationMode::None);
+    }
+
+    #[test]
+    fn high_res_max_presets_and_ideogram_bounds_emit_preflight_warnings() {
+        let rtx_4090 = HardwareProfile {
+            backend: GpuBackend::Cuda,
+            gpu_name: Some("NVIDIA GeForce RTX 4090".to_owned()),
+            vram_mb: 24_576,
+            system_ram_mb: 65_536,
+            compute_cap: Some((8, 9)),
+            supports_bf16: true,
+            supports_fp8: true,
+            unified_memory: false,
+            tier: HardwareTier::HighVram,
+        };
+        let mut proj = crate::project::Project::new("Max Res Check");
+        proj.system.vae_tiling = false;
+        proj.system.vae_slicing = false;
+        proj.system.offload_mode = OffloadMode::GroupLeaf;
+
+        // 1. Ideogram 4.6 at exact Max (4096x4096) passes hard pipeline limits,
+        //    but triggers VAE tiling + ultra-high-res warnings on 24 GB VRAM.
+        let mut ok_max = WorkItem::new_image("img-id-max", "Ideogram Max");
+        ok_max.adapter = ModelAdapter::Ideogram46;
+        ok_max.model_id = "ideogram-ai/Ideogram-4.6-dev".to_owned();
+        ok_max.tuning.width = 4096;
+        ok_max.tuning.height = 4096;
+        let warnings_ok = evaluate_queue_compatibility(
+            &rtx_4090,
+            &proj.system,
+            &[PlannedStep {
+                item: ok_max.clone(),
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+                character_shot_id: None,
+            }],
+        );
+        assert!(
+            !warnings_ok
+                .iter()
+                .any(|w| w.title.contains("exceeds pipeline limits")),
+            "4096x4096 is within Ideogram 4.6 hard limits: {warnings_ok:?}"
+        );
+        assert!(
+            warnings_ok
+                .iter()
+                .any(|w| w.title.contains("VAE Tiling/Slicing disabled")),
+            "expected VAE tiling warning at 4096x4096: {warnings_ok:?}"
+        );
+        assert!(
+            warnings_ok
+                .iter()
+                .any(|w| w.title.contains("Ultra-high resolution")),
+            "expected ultra-high-res warning on 24 GB VRAM: {warnings_ok:?}"
+        );
+
+        // 2. Ideogram 4.6 exceeding 4096*4096 triggers Critical pipeline limits warning.
+        let mut over_max = ok_max.clone();
+        over_max.tuning.height = 4128;
+        let warnings_over = evaluate_queue_compatibility(
+            &rtx_4090,
+            &proj.system,
+            &[PlannedStep {
+                item: over_max,
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+                character_shot_id: None,
+            }],
+        );
+        assert!(
+            warnings_over.iter().any(|w| {
+                w.severity == WarningSeverity::Critical
+                    && w.title.contains("exceeds pipeline limits")
+            }),
+            "expected Critical bounds warning for 4096x4128: {warnings_over:?}"
+        );
+
+        // 3. Auto-Fix automatically enables VAE Tiling & Slicing for >3.5 MP Max presets.
+        proj.work_items.push(ok_max);
+        let _ = auto_adjust_project_for_preflight(&rtx_4090, &mut proj, &[]);
+        assert!(proj.system.vae_tiling && proj.system.vae_slicing);
     }
 }

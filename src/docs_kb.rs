@@ -298,8 +298,10 @@ Because duration, FPS, and resolution are inferred automatically from the video,
         summary: "Latent space, denoising steps, CFG vs. True CFG, Flow Matching, schedulers, seeds, and VAE tiling.",
         sections: &[
             KbSection {
-                heading: "Latent Space & VAE",
-                body: "Diffusion models operate in a compressed latent space via a Variational Autoencoder (VAE, 8x–16x smaller per side than RGB pixels). After denoising completes, the VAE decodes latents back into pixels. Because VAE decode allocates large temporary feature maps, enabling VAE Tiling and VAE Slicing prevents out-of-memory crashes at the final step.",
+                heading: "Latent Space, Output Sizes & VAE",
+                body: "Diffusion models operate in a compressed latent space via a Variational Autoencoder (VAE, 8x–16x smaller per side than RGB pixels). After denoising completes, the VAE decodes latents back into pixels. Because VAE decode allocates large temporary feature maps, enabling VAE Tiling and VAE Slicing prevents out-of-memory crashes at the final step.\n\
+• Every spatial image and video model exposes **Small**, **Medium**, **Large**, and **XL** grid-aligned Output Size presets across all 5 aspect ratios (`16:9`, `4:3`, `1:1`, `3:4`, `9:16`).\n\
+• Models whose native resolution ceiling exceeds `XL` also expose a **Max** preset (up to 4 MP on `FLUX.2-klein` / `FLUX.2-dev` / `Qwen-Image` / `Z-Image`, true 4K long-edge up to `4096×4096` on `FLUX.3 Image Klein` and `Ideogram 4.6`, and 1080p/2K on `MiniMax-H3` and `LTX-2.x`). Keep VAE Tiling & Slicing enabled when running `XL` or `Max`.",
             },
             KbSection {
                 heading: "Steps & Distilled vs. Base Models",
