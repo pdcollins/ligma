@@ -6282,17 +6282,64 @@ impl State {
         let Some(handle) = self.active_project.as_mut() else {
             return false;
         };
+        fn borrowed_current<'a>(
+            project: &'a crate::project::Project,
+            sel: &TreeSelection,
+        ) -> Option<&'a str> {
+            match sel {
+                TreeSelection::WorkItemPrompt(id) => project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map(|w| w.prompt.as_str()),
+                TreeSelection::WorkItemNegative(id) => project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map(|w| w.negative_prompt.as_str()),
+                TreeSelection::WorkItemExpandedPrompt(id) => project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map(|w| w.expanded_prompt.as_deref().unwrap_or("")),
+                TreeSelection::WorkItemExpandedNegativePrompt(id) => project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map(|w| w.expanded_negative_prompt.as_deref().unwrap_or("")),
+                TreeSelection::WorkItemAudioPrompt(id) => project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map(|w| w.audio.prompt.as_str()),
+                TreeSelection::WorkItemAudioNegative(id) => project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map(|w| w.audio.negative_prompt.as_str()),
+                TreeSelection::WorkItemAudioExpandedPrompt(id) => project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map(|w| w.audio.expanded_prompt.as_deref().unwrap_or("")),
+                TreeSelection::WorkItemAudioExpandedNegativePrompt(id) => project
+                    .work_items
+                    .iter()
+                    .find(|w| w.id == *id)
+                    .map(|w| w.audio.expanded_negative_prompt.as_deref().unwrap_or("")),
+                _ => None,
+            }
+        }
         match &self.tree_selection {
             TreeSelection::WorkItemExpandedPrompt(_)
             | TreeSelection::WorkItemExpandedNegativePrompt(_)
             | TreeSelection::WorkItemAudioExpandedPrompt(_)
             | TreeSelection::WorkItemAudioExpandedNegativePrompt(_) => {
                 // Revert any accidental edits to read-only expanded prompts while preserving selection/copy (#6).
-                if let Some(expected) =
-                    workspace::serialize_selection_for_editor(&handle.project, &self.tree_selection)
+                if let Some(expected) = borrowed_current(&handle.project, &self.tree_selection)
                     && self.editor_text.text != expected
                 {
-                    self.editor_text = TextEdit::new(&expected);
+                    self.editor_text = TextEdit::new(expected);
                     return true;
                 }
                 false
@@ -6303,6 +6350,12 @@ impl State {
             | TreeSelection::WorkItemAudioPrompt(_)
             | TreeSelection::WorkItemAudioNegative(_)
             | TreeSelection::WorkItemAudioInput { .. } => {
+                // Zero-allocation fast-path on idle frames for prompt/negative fields.
+                if let Some(cur) = borrowed_current(&handle.project, &self.tree_selection)
+                    && cur == self.editor_text.text
+                {
+                    return false;
+                }
                 let sel = self.tree_selection.clone();
                 let current = workspace::serialize_selection_for_editor(&handle.project, &sel);
                 if current.as_deref() != Some(self.editor_text.text.as_str())

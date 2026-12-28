@@ -250,23 +250,7 @@ fn poll(s: &mut State, dt: f64, _tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn has_blocking_modal(s: &State) -> bool {
-    s.notice_modal.is_some()
-        || s.delete_project_confirm.is_some()
-        || s.delete_work_item_confirm.is_some()
-        || s.delete_output_confirm.is_some()
-        || s.delete_asset_confirm.is_some()
-        || s.delete_folder_confirm.is_some()
-        || s.delete_multi_confirm.is_some()
-        || s.delete_unlinked_outputs_confirm.is_some()
-        || s.model_change_confirm.is_some()
-        || s.restore_output_modal.is_some()
-        || s.variations_modal.is_some()
-        || s.new_project_modal_open
-        || s.clear_outputs_modal_open
-        || s.hf_confirm_delete.is_some()
-        || s.hf_confirm_delete_variant.is_some()
-        || s.preflight_modal.is_some()
-        || s.tour_open
+    s.has_blocking_modal()
 }
 
 pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -331,97 +315,8 @@ pub(crate) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return s.begin_rename_focused_tree_node_tx(tx);
     }
-    if ev.key == Key::Escape {
-        // Strictly matches the top-down z-order rendered in `src/ui/mod.rs`.
-        if s.notice_modal.is_some() {
-            s.notice_modal = None;
-            return true;
-        }
-        if s.delete_project_confirm.is_some() {
-            s.delete_project_confirm = None;
-            return true;
-        }
-        if s.delete_work_item_confirm.is_some() {
-            s.delete_work_item_confirm = None;
-            return true;
-        }
-        if s.delete_output_confirm.is_some() {
-            s.delete_output_confirm = None;
-            return true;
-        }
-        if s.delete_asset_confirm.is_some() {
-            s.delete_asset_confirm = None;
-            return true;
-        }
-        if s.delete_folder_confirm.is_some() {
-            s.delete_folder_confirm = None;
-            return true;
-        }
-        if s.delete_multi_confirm.is_some() {
-            s.delete_multi_confirm = None;
-            return true;
-        }
-        if s.delete_unlinked_outputs_confirm.is_some() {
-            s.delete_unlinked_outputs_confirm = None;
-            return true;
-        }
-        if s.model_change_confirm.is_some() {
-            s.model_change_confirm = None;
-            return true;
-        }
-        if s.restore_output_modal.is_some() {
-            s.restore_output_modal = None;
-            return true;
-        }
-        if s.variations_modal.is_some() {
-            s.close_variations_modal();
-            return true;
-        }
-        if s.new_project_modal_open {
-            s.close_new_project_modal();
-            return true;
-        }
-        if s.clear_outputs_modal_open {
-            s.clear_outputs_modal_open = false;
-            return true;
-        }
-        if s.hf_confirm_delete.is_some() {
-            s.hf_confirm_delete = None;
-            return true;
-        }
-        if s.hf_confirm_delete_variant.is_some() {
-            s.hf_confirm_delete_variant = None;
-            return true;
-        }
-        if s.preflight_modal.is_some() {
-            s.preflight_modal = None;
-            return true;
-        }
-        if s.tour_open {
-            s.finish_welcome_tour();
-            return true;
-        }
-        if s.context_menu.is_some() {
-            s.context_menu = None;
-            return true;
-        }
-        if s.open_dropdown.is_some() {
-            s.open_dropdown = None;
-            s.cancel_queue_new_folder();
-            return true;
-        }
-        if s.is_renaming() {
-            s.cancel_active_rename();
-            return true;
-        }
-        if s.active_menu.is_some() {
-            s.active_menu = None;
-            return true;
-        }
-        if !s.selected_assets.is_empty() || !s.selected_outputs.is_empty() {
-            s.clear_multi_selection();
-            return true;
-        }
+    if ev.key == Key::Escape && s.dismiss_topmost_overlay() {
+        return true;
     }
     // Window-level fallback: allow arrow navigation of the workspace tree when nothing else
     // (such as a text input, modal, drawer, or dropdown) holds keyboard focus.

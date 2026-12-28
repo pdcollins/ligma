@@ -1540,3 +1540,86 @@ impl Default for State {
         }
     }
 }
+
+impl State {
+    /// Returns `true` when any modal dialog or onboarding tour blocks underlying input.
+    /// Single source of truth matching the top-down overlay stack in `src/ui/mod.rs`.
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.notice_modal.is_some()
+            || self.delete_project_confirm.is_some()
+            || self.delete_work_item_confirm.is_some()
+            || self.delete_output_confirm.is_some()
+            || self.delete_asset_confirm.is_some()
+            || self.delete_folder_confirm.is_some()
+            || self.delete_multi_confirm.is_some()
+            || self.delete_unlinked_outputs_confirm.is_some()
+            || self.model_change_confirm.is_some()
+            || self.restore_output_modal.is_some()
+            || self.variations_modal.is_some()
+            || self.new_project_modal_open
+            || self.clear_outputs_modal_open
+            || self.hf_confirm_delete.is_some()
+            || self.hf_confirm_delete_variant.is_some()
+            || self.preflight_modal.is_some()
+            || self.tour_open
+    }
+
+    /// Dismisses the single topmost visible modal, popover, rename bar, drawer, or multi-selection
+    /// in strict z-order matching `src/ui/mod.rs`. Returns `true` if something was dismissed.
+    pub(crate) fn dismiss_topmost_overlay(&mut self) -> bool {
+        if self.notice_modal.take().is_some()
+            || self.delete_project_confirm.take().is_some()
+            || self.delete_work_item_confirm.take().is_some()
+            || self.delete_output_confirm.take().is_some()
+            || self.delete_asset_confirm.take().is_some()
+            || self.delete_folder_confirm.take().is_some()
+            || self.delete_multi_confirm.take().is_some()
+            || self.delete_unlinked_outputs_confirm.take().is_some()
+            || self.model_change_confirm.take().is_some()
+            || self.restore_output_modal.take().is_some()
+        {
+            return true;
+        }
+        if self.variations_modal.is_some() {
+            self.close_variations_modal();
+            return true;
+        }
+        if self.new_project_modal_open {
+            self.close_new_project_modal();
+            return true;
+        }
+        if self.clear_outputs_modal_open {
+            self.clear_outputs_modal_open = false;
+            return true;
+        }
+        if self.hf_confirm_delete.take().is_some()
+            || self.hf_confirm_delete_variant.take().is_some()
+            || self.preflight_modal.take().is_some()
+        {
+            return true;
+        }
+        if self.tour_open {
+            self.finish_welcome_tour();
+            return true;
+        }
+        if self.context_menu.take().is_some() {
+            return true;
+        }
+        if self.open_dropdown.take().is_some() {
+            self.cancel_queue_new_folder();
+            return true;
+        }
+        if self.is_renaming() {
+            self.cancel_active_rename();
+            return true;
+        }
+        if self.active_menu.take().is_some() {
+            return true;
+        }
+        if !self.selected_assets.is_empty() || !self.selected_outputs.is_empty() {
+            self.clear_multi_selection();
+            return true;
+        }
+        false
+    }
+}
