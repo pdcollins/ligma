@@ -200,6 +200,44 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 lora: None,
             },
             CachedModel {
+                repo_id: "black-forest-labs/flux-3-image-klein".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 21_797_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux3-klein"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux3Klein),
+                supported_categories: Vec::new(),
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            CachedModel {
+                repo_id: "mflux-community/flux2-klein-9b-mflux-q8".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 17_400_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux2-klein-9b-mlx-q8"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: Vec::new(),
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            CachedModel {
                 repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
                 category: ModelCategory::ImageGeneration,
                 size_bytes: 34_725_000_000,
@@ -494,6 +532,44 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         };
         s.hf_cached_models = vec![
             CachedModel {
+                repo_id: "black-forest-labs/flux-3-image-klein".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 21_797_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux3-klein"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux3Klein),
+                supported_categories: Vec::new(),
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            CachedModel {
+                repo_id: "mflux-community/flux2-klein-9b-mflux-q8".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 17_400_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux2-klein-9b-mlx-q8"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
+                supported_categories: Vec::new(),
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            CachedModel {
                 repo_id: "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
                 category: ModelCategory::ImageGeneration,
                 size_bytes: 34_725_000_000,
@@ -615,6 +691,44 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 cached_weight_files: Vec::new(),
                 supported: true,
                 detected_adapter: None,
+                supported_categories: Vec::new(),
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            CachedModel {
+                repo_id: "black-forest-labs/flux-3-image-klein".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 21_797_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux3-klein"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux3Klein),
+                supported_categories: Vec::new(),
+                incomplete: false,
+                incomplete_bytes: 0,
+                incomplete_blob_count: 0,
+                pending_download_selection: None,
+                lora: None,
+            },
+            CachedModel {
+                repo_id: "mflux-community/flux2-klein-9b-mflux-q8".to_owned(),
+                category: ModelCategory::ImageGeneration,
+                size_bytes: 17_400_000_000,
+                snapshot_count: 1,
+                path: PathBuf::from("/cache/flux2-klein-9b-mlx-q8"),
+                gguf_files: Vec::new(),
+                gguf_variants: Vec::new(),
+                mmproj_files: Vec::new(),
+                cached_weight_files: Vec::new(),
+                supported: true,
+                detected_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
                 supported_categories: Vec::new(),
                 incomplete: false,
                 incomplete_bytes: 0,
@@ -1123,7 +1237,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             RemoteServerState::Connected(Box::new(ServerInfo {
                 server_id: srv.id.clone(),
                 server_name: srv.name.clone(),
-                hostname: "arch-desktop".to_owned(),
+                hostname: "studio-desktop".to_owned(),
                 app_version: "0.1.0".to_owned(),
                 port: 47820,
                 hardware: desktop_hw,
@@ -1408,8 +1522,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         let mut proj = demo_orange_cat_project();
         let mut ch = WorkItem::new_character_dataset("char-001", "Milo Character Studio");
         ch.select_model(
-            "black-forest-labs/FLUX.2-klein-9b-kv".to_owned(),
-            Some(crate::project::ModelAdapter::Flux2KleinKv),
+            "black-forest-labs/flux-3-image-klein".to_owned(),
+            Some(crate::project::ModelAdapter::Flux3Klein),
         );
         ch.inputs.push(WorkInput::WorkItemOutput {
             work_item_id: "img-001".to_owned(),
@@ -1423,39 +1537,66 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             "amber eyes, distinct forehead M-mark, striped ginger tabby coat, soft white chin"
                 .to_owned();
         cfg.removable_traits = "woven hearth rug, stone fireplace background".to_owned();
+        cfg.concept_tags.push(crate::project::CharacterConceptTag {
+            id: "tag-collar".to_owned(),
+            trigger_token: "milo9k_collar".to_owned(),
+            label: "Brass Bell Collar".to_owned(),
+            visual_description:
+                "deep forest-green woven leather collar with a tiny brushed brass bell".to_owned(),
+            caption_phrase: "wearing milo9k_collar".to_owned(),
+            scope: crate::project::ConceptVisibilityScope::HeadAndUp,
+            target_coverage: 0.75,
+            anchor_in_stage1: true,
+            reference_input: None,
+        });
         cfg.candidates_per_shot = 2;
-        cfg.record_candidate(
-            "s1-front",
-            "out-s1-front".to_owned(),
-            "outputs/orange-cat.png".to_owned(),
-            101,
-        );
-        cfg.record_candidate(
-            "s1-3q-left",
-            "out-s1-3q".to_owned(),
-            "outputs/orange-cat.png".to_owned(),
-            102,
-        );
-        cfg.record_candidate(
-            "s1-profile",
-            "out-s1-prof".to_owned(),
-            "outputs/orange-cat.png".to_owned(),
-            103,
-        );
-        cfg.record_candidate(
-            "s1-fullbody",
-            "out-s1-fb".to_owned(),
-            "outputs/orange-cat.png".to_owned(),
-            104,
-        );
-        cfg.toggle_anchor_promotion("s1-front", "out-s1-front");
-        cfg.toggle_anchor_promotion("s1-3q-left", "out-s1-3q");
-        for (sid, sc, yaw) in [
-            ("s1-front", 0.89_f32, "front"),
-            ("s1-3q-left", 0.82_f32, "three_quarter_left"),
-            ("s1-profile", 0.64_f32, "profile_left"),
-            ("s1-fullbody", 0.78_f32, "front"),
-        ] {
+        let stage1_scores = [
+            ("s1-front", "out-s1-front", 101, 0.89_f32, "front"),
+            (
+                "s1-3q-left",
+                "out-s1-3q-l",
+                102,
+                0.84_f32,
+                "three_quarter_left",
+            ),
+            (
+                "s1-3q-right",
+                "out-s1-3q-r",
+                103,
+                0.82_f32,
+                "three_quarter_right",
+            ),
+            ("s1-profile", "out-s1-prof-l", 104, 0.68_f32, "profile_left"),
+            (
+                "s1-profile-right",
+                "out-s1-prof-r",
+                105,
+                0.66_f32,
+                "profile_right",
+            ),
+            ("s1-fullbody", "out-s1-fb", 106, 0.79_f32, "front"),
+            (
+                "s1-fullbody-left",
+                "out-s1-fb-l",
+                107,
+                0.72_f32,
+                "profile_left",
+            ),
+            (
+                "s1-fullbody-right",
+                "out-s1-fb-r",
+                108,
+                0.71_f32,
+                "profile_right",
+            ),
+        ];
+        for (sid, oid, seed, sc, yaw) in stage1_scores {
+            cfg.record_candidate(
+                sid,
+                oid.to_owned(),
+                "outputs/orange-cat.png".to_owned(),
+                seed,
+            );
             if let Some(c) = cfg.candidates.get_mut(sid).and_then(|v| v.first_mut()) {
                 c.identity_score = Some(sc);
                 c.face_detected = true;
@@ -1463,6 +1604,9 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                 c.yaw_bucket = Some(yaw.to_owned());
             }
         }
+        cfg.toggle_anchor_promotion("s1-front", "out-s1-front");
+        cfg.toggle_anchor_promotion("s1-3q-left", "out-s1-3q-l");
+        cfg.toggle_anchor_promotion("s1-fullbody-right", "out-s1-fb-r");
         for (idx, (sid, sc1, sc2, yaw)) in [
             ("s2-01", 0.86_f32, 0.71_f32, "front"),
             ("s2-02", 0.79_f32, 0.58_f32, "three_quarter_right"),
@@ -1589,7 +1733,7 @@ She wears practical cold-weather layers suited to damp stone halls: a weathered 
         });
         s.expanded_items.insert("story-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemConfig("story-001".to_owned()));
-        demo_cat_preview(s, "outputs/orange-cat.png");
+        s.preview = PreviewContent::Empty;
         s.system_usage = demo_usage(18.0, 10_200, 32_768, Some((12.0, 2_800, 24_576)));
         s.workspace_editor_split_frac = 0.24;
     }),
