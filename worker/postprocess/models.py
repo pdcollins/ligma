@@ -307,9 +307,10 @@ def load_spandrel_model(weight_path: Path, device: str, half_precision: bool = T
     if not isinstance(desc, spandrel.ImageModelDescriptor):
         raise RuntimeError(f"Weight `{weight_path.name}` is not a supported Spandrel image model")
 
+    # Avoid Metal FP16 overflow artifacts in Conv/RRDB/CodeFormer layers on Apple Silicon MPS.
     use_half = (
         half_precision
-        and device != "cpu"
+        and device not in ("cpu", "mps")
         and getattr(desc, "supports_half", False)
     )
     dtype = torch.float16 if use_half else torch.float32

@@ -24,13 +24,15 @@ from . import mlx_audio as _mlx_audio_adapter
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
-    if should_use_mlx(model_id, system):
+    if should_use_mlx(model_id, system, tuning=tuning, require_mlx_repo=True):
         return _mlx_audio_adapter.load_pipeline(model_id, system, tuning)
     import torch
     from transformers import AutoProcessor, MusicgenForConditionalGeneration
 
     device = pick_device(torch, system)
     dtype = pick_dtype(torch, system, device)
+    if device == "mps" and dtype == torch.bfloat16:
+        dtype = torch.float32
     configure_torch_runtime(torch, system, device)
 
     processor = AutoProcessor.from_pretrained(model_id)
@@ -89,9 +91,9 @@ def run_audio(
     top_k = int(250 if tuning.get("top_k") is None else tuning["top_k"])
     seed = opt_int(tuning, "seed", 42)
 
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    from ..common import seed_all_devices
+
+    seed_all_devices(torch, seed)
 
     # Infer codec token count directly from rendered video duration.
     frame_rate = float(getattr(getattr(model.config, "audio_encoder", None), "frame_rate", 50.0) or 50.0)

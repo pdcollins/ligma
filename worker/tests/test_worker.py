@@ -2356,6 +2356,103 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(pipe.vae.encoder.hooks, [])
         self.assertEqual(pipe.vae.decoder.hooks, [])
 
+    def test_mlx_routing_never_hijacks_gguf_or_standard_repos_and_rocm_blocks_bnb(self) -> None:
+        from unittest import mock
+
+        from worker.common import attach_transformer_step_hooks, resolve_bnb_nf4, seed_all_devices
+        from worker.lora_train import detect_trainer_family
+        from worker.mlx_runtime import should_use_mlx
+
+        mlx_sys = {"device": "mlx", "quantization": "mlx_4bit"}
+        # GGUF repos/files must never route into mflux.
+        self.assertFalse(should_use_mlx("unsloth/Qwen-Image-Edit-2511-GGUF", mlx_sys))
+        self.assertFalse(
+            should_use_mlx(
+                "black-forest-labs/flux-3-image-klein",
+                mlx_sys,
+                tuning={"gguf_file": "flux3-Q4_K_M.gguf"},
+            )
+        )
+        # With require_mlx_repo=True, standard PyTorch/Diffusers audio/video repos must NOT hijack.
+        self.assertFalse(
+            should_use_mlx(
+                "stabilityai/stable-audio-open-1.0",
+                mlx_sys,
+                require_mlx_repo=True,
+            )
+        )
+        self.assertFalse(
+            should_use_mlx(
+                "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                mlx_sys,
+                require_mlx_repo=True,
+            )
+        )
+        # LoRA trainer rejects MLX repos.
+        self.assertIsNone(detect_trainer_family("mflux-community/FLUX.2-klein-9B-mlx-4bit"))
+
+        # AMD ROCm (`device="cuda"` with `torch.version.hip`) must disable bitsandbytes NF4.
+        fake_torch = mock.MagicMock()
+        fake_torch.version.hip = "6.2.0"
+        fake_torch.cuda.is_available.return_value = True
+        fake_torch.backends.mps.is_available.return_value = True
+        with mock.patch.dict("sys.modules", {"torch": fake_torch}):
+            self.assertFalse(
+                resolve_bnb_nf4({"quantization": "bnb_nf4"}, "cuda", "black-forest-labs/FLUX.1-dev")
+            )
+            with self.assertRaises(RuntimeError):
+                resolve_bnb_nf4(
+                    {"quantization": "none"},
+                    "cuda",
+                    "diffusers/FLUX.2-dev-bnb-4bit",
+                    pre_4bit=True,
+                )
+        seed_all_devices(fake_torch, 123)
+        fake_torch.manual_seed.assert_called_once_with(123)
+        fake_torch.cuda.manual_seed_all.assert_called_once_with(123)
+        fake_torch.mps.manual_seed.assert_called_once_with(123)
+
+        # Shared transformer step hook emits step progress and removes cleanly.
+        class _Tx:
+            def __init__(self) -> None:
+                self.pre: list[Any] = []
+                self.post: list[Any] = []
+
+            def register_forward_pre_hook(self, fn: Any) -> Any:
+                self.pre.append(fn)
+                return mock.MagicMock(remove=lambda: self.pre.remove(fn))
+
+            def register_forward_hook(self, fn: Any) -> Any:
+                self.post.append(fn)
+                return mock.MagicMock(remove=lambda: self.post.remove(fn))
+
+            def step(self) -> None:
+                for f in list(self.pre):
+                    f(self, ())
+                for f in list(self.post):
+                    f(self, (), None)
+
+        from types import SimpleNamespace
+
+        tx = _Tx()
+        fake_pipe = SimpleNamespace(transformer=tx)
+        seen: list[tuple[int, int, str]] = []
+        hs = attach_transformer_step_hooks(
+            fake_pipe,
+            2,
+            "MiniMax-H3",
+            lambda s, t, m: seen.append((s, t, m)),
+            lambda: False,
+            fake_torch,
+        )
+        tx.step()
+        tx.step()
+        for h in hs:
+            h.remove()
+        self.assertEqual([x[0] for x in seen], [1, 2])
+        self.assertEqual(tx.pre, [])
+        self.assertEqual(tx.post, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -78,9 +78,15 @@ class DiffusionVideoUpscaler:
 
         # On Apple Silicon macOS, prefer native MLX SeedVR2 via `mflux` when available so
         # SeedVR2 works out-of-the-box without requiring a non-standard Diffusers conversion.
+        import platform
         import sys
 
-        if self.engine == "seed_vr2" and sys.platform == "darwin":
+        if (
+            self.engine == "seed_vr2"
+            and sys.platform == "darwin"
+            and platform.machine() == "arm64"
+            and str(system.get("device", "auto")).lower() != "cpu"
+        ):
             try:
                 from ..mlx_runtime import MlxSeedVr2Upscaler
 

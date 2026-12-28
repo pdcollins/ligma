@@ -25,7 +25,7 @@ from . import mlx_audio as _mlx_audio_adapter
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
-    if should_use_mlx(model_id, system):
+    if should_use_mlx(model_id, system, tuning=tuning, require_mlx_repo=True):
         return _mlx_audio_adapter.load_pipeline(model_id, system, tuning)
     import torch
     from diffusers import StableAudioPipeline
@@ -121,12 +121,15 @@ def run_audio(
     ref_paths = inputs_by_role(project_root, audio_resolved_inputs, "audio_reference")
     if not ref_paths:
         ref_paths = inputs_by_role(project_root, audio_resolved_inputs, "reference")
-    if ref_paths and ref_paths[0].is_file():
+    if ref_paths and ref_paths[0].is_file() and (
+        "initial_audio_waveforms" in sig_params or not sig_params
+    ):
         sr_target = int(getattr(getattr(pipe, "vae", None), "sampling_rate", 44100))
         try:
             ref_arr, ref_sr = load_reference_audio(ref_paths[0], sr_target)
             call_kwargs["initial_audio_waveforms"] = torch.from_numpy(ref_arr).unsqueeze(0)
-            call_kwargs["initial_audio_sampling_rate"] = ref_sr
+            if "initial_audio_sampling_rate" in sig_params or not sig_params:
+                call_kwargs["initial_audio_sampling_rate"] = ref_sr
         except Exception as exc:
             import sys
 

@@ -24,6 +24,7 @@ from .common import (
     build_prefixed_lora_metadata,
     build_qlora_load_kwargs,
     collect_fp32_trainable_params,
+    make_grad_scaler,
     ensure_safetensors_path,
     parse_training_hyperparams,
     save_prefixed_lora_atomic,
@@ -209,6 +210,7 @@ def train_z_image_lora(
     transformer.add_adapter(LoraConfig(r=rank, lora_alpha=alpha, init_lora_weights="gaussian", target_modules=targets))
 
     trainable_params = collect_fp32_trainable_params(torch, transformer, "ZImageTransformer2DModel")
+    scaler = make_grad_scaler(torch, device, dtype)
 
     base_lr = hp["base_lr"]
     warmup_steps = hp["warmup_steps"]
@@ -268,12 +270,21 @@ def train_z_image_lora(
                 else:
                     pred = pred_out
                 loss = F.mse_loss((-pred).float(), target, reduction="mean") / float(grad_accum)
-                loss.backward()
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
                 step_loss += float(loss.detach().item())
 
+            if scaler is not None and scaler.is_enabled():
+                scaler.unscale_(optimizer)
             if max_grad_norm > 0.0:
                 torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-            optimizer.step()
+            if scaler is not None and scaler.is_enabled():
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
             ema_loss = step_loss if step == 1 else (0.95 * ema_loss + 0.05 * step_loss)
             on_progress(step, total_steps, f"Z-Image LoRA step {step}/{total_steps} · loss {ema_loss:.4f} · lr {cur_lr:.2e}")
 
@@ -444,6 +455,7 @@ def train_qwen_image_lora(
     transformer.add_adapter(LoraConfig(r=rank, lora_alpha=alpha, init_lora_weights="gaussian", target_modules=targets))
 
     trainable_params = collect_fp32_trainable_params(torch, transformer, "QwenImageTransformer2DModel")
+    scaler = make_grad_scaler(torch, device, dtype)
 
     base_lr = hp["base_lr"]
     warmup_steps = hp["warmup_steps"]
@@ -518,12 +530,21 @@ def train_qwen_image_lora(
 
                 pred = transformer(**fwd_kwargs)[0]
                 loss = F.mse_loss(pred.float(), target, reduction="mean") / float(grad_accum)
-                loss.backward()
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
                 step_loss += float(loss.detach().item())
 
+            if scaler is not None and scaler.is_enabled():
+                scaler.unscale_(optimizer)
             if max_grad_norm > 0.0:
                 torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-            optimizer.step()
+            if scaler is not None and scaler.is_enabled():
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
             ema_loss = step_loss if step == 1 else (0.95 * ema_loss + 0.05 * step_loss)
             on_progress(step, total_steps, f"Qwen-Image LoRA step {step}/{total_steps} · loss {ema_loss:.4f} · lr {cur_lr:.2e}")
 

@@ -894,14 +894,26 @@ def run_post_process_pipeline(
                 )
 
             # Build the per-source-frame generator: Decode -> Stage 1 (SR) -> Stage 2 (Face Restore)
+            def _iter_buffered_consume(frames_list: list[np.ndarray]) -> Iterator[np.ndarray]:
+                try:
+                    # Reverse-pop consumes each decoded frame once and immediately frees its RAM
+                    # instead of pinning the full raw video buffer through SR/Face/RIFE/encode.
+                    frames_list.reverse()
+                    while frames_list:
+                        yield frames_list.pop()
+                finally:
+                    frames_list.clear()
+
             def _iter_enhanced_source_frames() -> Iterator[np.ndarray]:
+                nonlocal buffered_frames
                 import numpy as np
                 from PIL import Image
 
-                raw_iter: Any = (
-                    iter(buffered_frames)
-                    if buffered_frames is not None
-                    else _iter_decoded_rgb_frames(
+                if buffered_frames is not None:
+                    raw_iter: Any = _iter_buffered_consume(buffered_frames)
+                    buffered_frames = None
+                else:
+                    raw_iter = _iter_decoded_rgb_frames(
                         ffmpeg_bin,
                         input_video_path,
                         src_w,
@@ -910,7 +922,6 @@ def run_post_process_pipeline(
                         is_cancelled,
                         fps_rational=src_fps_rational,
                     )
-                )
                 classical_need_resize = (
                     upscale_enabled and not use_spandrel_sr and not use_diffusion_vsr
                 )

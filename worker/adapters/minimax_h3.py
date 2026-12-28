@@ -84,6 +84,7 @@ class _MiniMaxH3Handle:
         mode = str(self.system.get("offload_mode", "sequential_cpu")).lower()
         load_kwargs: dict[str, Any] = {"workflow": workflow}
         use_auto_offload = is_cuda_device(device) and mode != "none"
+        use_mps_offload = device == "mps" and mode != "none"
         if use_auto_offload:
             cm = ComponentsManager()
             cm.enable_auto_cpu_offload(device=device)
@@ -93,9 +94,17 @@ class _MiniMaxH3Handle:
         pipe = ModularPipeline.from_pretrained(self.model_id, **load_kwargs)
         pipe.load_components(dtype=dtype)
         maybe_load_lora(pipe, self.tuning, self.system)
-        if not use_auto_offload and hasattr(pipe, "to"):
+        if use_mps_offload:
+            from ..common import enable_mps_staged_offload
+
+            emit_active_status(f"Configuring MPS staged offload for MiniMax-H3 ({workflow})...")
+            enable_mps_staged_offload(pipe, torch)
+        elif not use_auto_offload and hasattr(pipe, "to"):
             emit_active_status(f"Moving MiniMax-H3 ({workflow}) to {device}...")
             pipe.to(device)
+        from ..common import apply_vae_memory_opts
+
+        apply_vae_memory_opts(pipe, self.system)
         self.pipe = pipe
         self.workflow = workflow
         return pipe
@@ -237,17 +246,27 @@ def run_item(
         if last_paths:
             call_kwargs["last_image"] = load_image_or_video_frame(last_paths[0], which="first")
 
+    from ..common import attach_transformer_step_hooks
+
     stage_handles = attach_stage_status_hooks(
         active_pipe,
         lambda kind, msg: on_progress(steps, steps, msg)
         if kind == "progress"
         else emit_active_status(msg),
     )
+    step_handles = attach_transformer_step_hooks(
+        active_pipe,
+        steps,
+        f"MiniMax-H3 ({workflow})",
+        on_progress,
+        is_cancelled,
+        torch,
+    )
     try:
         with torch.inference_mode():
             out = active_pipe(**call_kwargs)
     finally:
-        for sh in stage_handles:
+        for sh in step_handles + stage_handles:
             try:
                 sh.remove()
             except Exception:
@@ -274,9 +293,11 @@ def run_item(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if audio is not None:
+        from ..common import atomic_temp_path
+
         on_progress(steps, steps, f"Encoding & muxing MiniMax-H3 MP4 ({len(frames)} frames)...")
-        tmp_vid = out_path.with_name(f".{out_path.stem}.h3_vid.mp4")
-        tmp_wav = out_path.with_name(f".{out_path.stem}.h3_aud.wav")
+        tmp_vid = atomic_temp_path(out_path, "h3_vid").with_suffix(".mp4")
+        tmp_wav = atomic_temp_path(out_path, "h3_aud").with_suffix(".wav")
         try:
             export_to_video(frames, str(tmp_vid), fps=MINIMAX_H3_FPS)
             wav_arr = _extract_audio_waveform(audio, sr)
@@ -347,18 +368,41 @@ def run_audio(
     on_progress(0, steps, "MiniMax-H3 (ref2va audio) generating...")
     active_pipe = pipe.get_pipe("ref2va") if isinstance(pipe, _MiniMaxH3Handle) else pipe
 
+    from ..common import attach_transformer_step_hooks
+
     gen = torch.Generator("cpu").manual_seed(seed)
-    with torch.inference_mode():
-        out = active_pipe(
-            prompt=prompt,
-            references=references,
-            height=448,
-            width=768,
-            num_frames=num_frames,
-            num_inference_steps=steps,
-            generator=gen,
-            output=["audio", "sampling_rate"],
-        )
+    stage_handles = attach_stage_status_hooks(
+        active_pipe,
+        lambda kind, msg: on_progress(steps, steps, msg)
+        if kind == "progress"
+        else emit_active_status(msg),
+    )
+    step_handles = attach_transformer_step_hooks(
+        active_pipe,
+        steps,
+        "MiniMax-H3 (ref2va audio)",
+        on_progress,
+        is_cancelled,
+        torch,
+    )
+    try:
+        with torch.inference_mode():
+            out = active_pipe(
+                prompt=prompt,
+                references=references,
+                height=448,
+                width=768,
+                num_frames=num_frames,
+                num_inference_steps=steps,
+                generator=gen,
+                output=["audio", "sampling_rate"],
+            )
+    finally:
+        for sh in step_handles + stage_handles:
+            try:
+                sh.remove()
+            except Exception:
+                pass
 
     if is_cancelled():
         raise CancelledError("cancelled after MiniMax-H3 audio generation")

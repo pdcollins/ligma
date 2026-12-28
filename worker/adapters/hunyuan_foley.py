@@ -301,7 +301,9 @@ def run_audio(
     seed = opt_int(tuning, "seed", 42)
     _ = target_audio_duration(audio_cfg, video_meta)
 
-    torch.manual_seed(seed)
+    from ..common import seed_all_devices
+
+    seed_all_devices(torch, seed)
     on_progress(1, 3, "Audio (HunyuanVideo-Foley) extracting SigLIP-2 & text features...")
     feat_kwargs: dict[str, Any] = {}
     if neg and "neg_prompt" in inspect.signature(feature_process).parameters:

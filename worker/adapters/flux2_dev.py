@@ -89,8 +89,46 @@ class _Flux2DevStagedHandle:
                 subfolder="text_encoder",
                 torch_dtype=self.dtype,
             )
-            emit_active_status("Moving Mistral-3 text encoder to device...")
-            text_encoder.to(self.device)
+            offload_mode = str(self.system.get("offload_mode", "sequential_cpu")).lower()
+            free_vram_gb = None
+            if is_cuda_device(self.device) and hasattr(torch, "cuda") and torch.cuda.is_available():
+                try:
+                    free_bytes, _total = torch.cuda.mem_get_info(self.device)
+                    free_vram_gb = free_bytes / float(1024**3)
+                except Exception:
+                    free_vram_gb = None
+            should_offload_te = (
+                is_cuda_device(self.device)
+                and offload_mode != "none"
+                and (free_vram_gb is None or free_vram_gb < 52.0)
+            )
+            if should_offload_te:
+                emit_active_status("Configuring staged CPU offload for Mistral-3 text encoder...")
+                offloaded = False
+                try:
+                    from diffusers.hooks import apply_group_offloading
+
+                    apply_group_offloading(
+                        text_encoder,
+                        onload_device=torch.device(self.device),
+                        offload_device=torch.device("cpu"),
+                        offload_type="leaf_level",
+                        low_cpu_mem_usage=True,
+                    )
+                    offloaded = True
+                except Exception:
+                    try:
+                        from accelerate import cpu_offload
+
+                        cpu_offload(text_encoder, execution_device=torch.device(self.device))
+                        offloaded = True
+                    except Exception:
+                        offloaded = False
+                if not offloaded:
+                    text_encoder.to(self.device)
+            else:
+                emit_active_status("Moving Mistral-3 text encoder to device...")
+                text_encoder.to(self.device)
             emit_active_status("Encoding prompt with Mistral-3 (staged)...")
             with torch.inference_mode():
                 embeds = Flux2Pipeline._get_mistral_3_small_prompt_embeds(

@@ -353,7 +353,7 @@ impl ModelAdapter {
                 }
             }
             ModelAdapter::Flux2KleinKv => {
-                let is_base = lower.contains("base");
+                let is_base = lower.contains("base") && !lower.contains("kv");
                 ModelCapabilities {
                     uses_prompt: true,
                     uses_negative_prompt: is_base,

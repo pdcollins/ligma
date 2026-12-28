@@ -20,6 +20,14 @@ def detect_trainer_family(model_id: str) -> str | None:
         return "mock"
     if "gguf" in lower:
         return None
+    if (
+        lower.startswith("mlx-community/")
+        or lower.startswith("mflux-community/")
+        or lower.startswith("argmaxinc/mlx-")
+        or "-mlx" in lower
+        or "_mlx" in lower
+    ):
+        return None
     if ("flux.2" in lower or "flux2" in lower or "flux-2" in lower) and "klein" in lower:
         return "flux2_klein"
     if (

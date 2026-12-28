@@ -149,7 +149,9 @@ def is_mlx_repo_id(model_id: str) -> bool:
 
 def is_mlx_available() -> bool:
     """Returns True when Apple's `mlx.core` module is importable on this host."""
-    if sys.platform != "darwin":
+    import platform
+
+    if sys.platform != "darwin" or platform.machine() != "arm64":
         return False
     try:
         import mlx.core  # noqa: F401
@@ -159,22 +161,38 @@ def is_mlx_available() -> bool:
         return False
 
 
-def should_use_mlx(model_id: str, system: dict[str, Any]) -> bool:
+def should_use_mlx(
+    model_id: str,
+    system: dict[str, Any],
+    tuning: dict[str, Any] | None = None,
+    *,
+    require_mlx_repo: bool = False,
+) -> bool:
     """Determines whether `model_id` + `system` should execute on the native Apple Silicon MLX backend.
 
-    Raises a clear RuntimeError if MLX execution is explicitly required on a non-macOS host.
+    Raises a clear RuntimeError if MLX execution is explicitly required on a non-Apple-Silicon host.
+    Never hijacks GGUF checkpoints or (when `require_mlx_repo=True`) standard PyTorch/Diffusers repos.
     """
+    import platform
+
+    lower = str(model_id or "").lower()
+    if "gguf" in lower or (tuning and str(tuning.get("gguf_file") or "").strip()):
+        return False
+
     device = str(system.get("device", "auto")).lower()
     quant = str(system.get("quantization", "none")).lower()
     mlx_repo = is_mlx_repo_id(model_id)
     mlx_quant = quant in ("mlx_4bit", "mlx_8bit")
-    wants_mlx = device == "mlx" or mlx_repo or (device in ("auto", "mps") and mlx_quant)
+    if require_mlx_repo:
+        wants_mlx = mlx_repo
+    else:
+        wants_mlx = device == "mlx" or mlx_repo or (device in ("auto", "mps") and mlx_quant)
     if not wants_mlx:
         return False
-    if sys.platform != "darwin":
+    if sys.platform != "darwin" or platform.machine() != "arm64":
         raise RuntimeError(
             f"Apple Silicon MLX execution was requested (`model={model_id}`, `device={device}`, "
-            f"`quantization={quant}`), which requires macOS on Apple Silicon."
+            f"`quantization={quant}`), which requires macOS on Apple Silicon (arm64)."
         )
     return True
 
@@ -399,7 +417,16 @@ def load_mflux_pipeline(
     is_custom_or_mlx_repo = is_mlx_repo_id(model_id) or Path(model_id).exists()
 
     def _build_model(cls: Any, model_cfg: Any) -> Any:
-        repo_path = model_id if is_custom_or_mlx_repo else None
+        # Always pass `model_path` when the user selected a non-default HF repo (e.g. Qwen-Image-2.1,
+        # 2512, or a community fine-tune) so mflux never silently downloads the stock default instead.
+        default_name = str(getattr(model_cfg, "model_name", "") or "").lower()
+        selected_lower = str(model_id or "").lower()
+        is_default_match = bool(default_name) and default_name == selected_lower
+        repo_path = (
+            model_id
+            if (is_custom_or_mlx_repo or (model_id and not is_default_match))
+            else None
+        )
         init_kwargs: dict[str, Any] = {
             "model_config": model_cfg,
             "quantize": quant_bits,
@@ -593,10 +620,15 @@ def run_mflux_image(
     steps = opt_int(tuning, "steps", default_steps)
     seed = opt_int(tuning, "seed", 42)
     num_images = max(1, opt_int(tuning, "num_images_per_prompt", 1))
+    is_qwen21 = handle.family == "qwen_image" and ("2.1" in model_lower or "21" in model_lower)
     guidance = (
-        opt_float(tuning, "true_cfg_scale", 4.0)
-        if handle.family in ("qwen_image", "qwen_image_edit")
-        else (None if tuning.get("guidance_scale") is None else float(tuning["guidance_scale"]))
+        None
+        if is_qwen21
+        else (
+            opt_float(tuning, "true_cfg_scale", 4.0)
+            if handle.family in ("qwen_image", "qwen_image_edit")
+            else (None if tuning.get("guidance_scale") is None else float(tuning["guidance_scale"]))
+        )
     )
     strength = None if tuning.get("strength") is None else float(tuning["strength"])
 
@@ -653,17 +685,24 @@ def run_mflux_image(
                             "height": height,
                             "guidance": f3_guidance,
                         }
+                        if is_f3_base and neg:
+                            gen_kwargs["negative_prompt"] = neg
                         raw = handle.model.generate_image(
                             **_filter_kwargs(handle.model.generate_image, gen_kwargs)
                         )
                     elif hasattr(handle.model, "_generate"):
+                        _gen_kw: dict[str, Any] = {
+                            "seed": cur_seed,
+                            "prompt": prompt,
+                            "num_inference_steps": steps,
+                            "height": height,
+                            "width": width,
+                            "guidance": f3_guidance,
+                        }
+                        if is_f3_base and neg:
+                            _gen_kw["negative_prompt"] = neg
                         raw = handle.model._generate(
-                            seed=cur_seed,
-                            prompt=prompt,
-                            num_inference_steps=steps,
-                            height=height,
-                            width=width,
-                            guidance=f3_guidance,
+                            **_filter_kwargs(handle.model._generate, _gen_kw)
                         )
                     else:
                         gen_kwargs = {
@@ -674,6 +713,8 @@ def run_mflux_image(
                             "height": height,
                             "guidance": f3_guidance,
                         }
+                        if is_f3_base and neg:
+                            gen_kwargs["negative_prompt"] = neg
                         raw = handle.model.generate_image(
                             **_filter_kwargs(handle.model.generate_image, gen_kwargs)
                         )
@@ -834,9 +875,19 @@ def run_mlx_video(
                     str(width),
                     "--num-frames",
                     str(num_frames),
+                    "--fps",
+                    str(fps),
+                    "--num-inference-steps",
+                    str(steps),
+                    "--seed",
+                    str(seed),
                     "--output-path",
                     str(tmp_out),
                 ]
+                if guidance is not None:
+                    cmd.extend(["--guidance-scale", str(guidance)])
+                if neg:
+                    cmd.extend(["--negative-prompt", neg])
                 if image_arg:
                     cmd.extend(["--image", image_arg])
                 rc, err_txt = _run_cancellable_subprocess(cmd, is_cancelled, "MLX LTX-2 video generation")
@@ -887,9 +938,25 @@ def run_mlx_video(
                     handle.model_id,
                     "--prompt",
                     prompt,
+                    "--height",
+                    str(height),
+                    "--width",
+                    str(width),
+                    "--num-frames",
+                    str(num_frames),
+                    "--fps",
+                    str(fps),
+                    "--steps",
+                    str(steps),
+                    "--seed",
+                    str(seed),
                     "--output-path",
                     str(tmp_out),
                 ]
+                if guidance is not None:
+                    cmd.extend(["--guidance-scale", str(guidance)])
+                if neg:
+                    cmd.extend(["--negative-prompt", neg])
                 if image_arg:
                     cmd.extend(["--image", image_arg])
                 rc, err_txt = _run_cancellable_subprocess(cmd, is_cancelled, "MLX Wan video generation")
@@ -982,6 +1049,11 @@ def run_mlx_ltx2_audio(
         tmp_vid = tmp_dir / "out.mp4"
         tmp_wav = tmp_dir / "out.wav"
         on_progress(0, 2, "MLX LTX-2 generating synchronized audio...")
+        audio_tuning = audio_cfg.get("tuning") if isinstance(audio_cfg.get("tuning"), dict) else {}
+        aud_steps = opt_int(audio_tuning, "steps", 0)
+        aud_guidance = audio_tuning.get("guidance_scale")
+        aud_seed = opt_int(audio_tuning, "seed", 42)
+        aud_neg = str(audio_cfg.get("negative_prompt") or item.get("negative_prompt") or "").strip()
         cmd = [
             sys.executable,
             "-m",
@@ -996,11 +1068,27 @@ def run_mlx_ltx2_audio(
             "512",
             "--num-frames",
             str(num_frames),
+            "--seed",
+            str(aud_seed),
             "--output-path",
             str(tmp_vid),
             "--output-audio",
             str(tmp_wav),
         ]
+        if video_path and video_path.is_file():
+            try:
+                frame_img = load_image_or_video_frame(video_path, size=(512, 320), which="first")
+                frame_path = tmp_dir / "first_frame.png"
+                frame_img.save(frame_path)
+                cmd.extend(["--image", str(frame_path)])
+            except Exception:
+                pass
+        if aud_steps > 0:
+            cmd.extend(["--num-inference-steps", str(aud_steps)])
+        if aud_guidance is not None:
+            cmd.extend(["--guidance-scale", str(aud_guidance)])
+        if aud_neg:
+            cmd.extend(["--negative-prompt", aud_neg])
         rc, err_txt = _run_cancellable_subprocess(cmd, is_cancelled, "MLX LTX-2 audio synthesis")
         if rc != 0 or not tmp_wav.is_file():
             raise RuntimeError(

@@ -30,6 +30,7 @@ from .common import (
     build_prefixed_lora_metadata,
     build_qlora_load_kwargs,
     collect_fp32_trainable_params,
+    make_grad_scaler,
     ensure_safetensors_path,
     parse_training_hyperparams,
     save_prefixed_lora_atomic,
@@ -574,6 +575,7 @@ def train_lora(
     transformer.add_adapter(peft_cfg)
 
     trainable_params = collect_fp32_trainable_params(torch, transformer, "Flux2Transformer2DModel")
+    scaler = make_grad_scaler(torch, device, dtype)
 
     base_lr = hp["base_lr"]
     warmup_steps = hp["warmup_steps"]
@@ -654,12 +656,21 @@ def train_lora(
                 )[0]
 
                 loss = F.mse_loss(model_pred.float(), target, reduction="mean") / float(grad_accum)
-                loss.backward()
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
                 step_loss_val += float(loss.detach().item())
 
+            if scaler is not None and scaler.is_enabled():
+                scaler.unscale_(optimizer)
             if max_grad_norm > 0.0:
                 torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
-            optimizer.step()
+            if scaler is not None and scaler.is_enabled():
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
 
             ema_loss = step_loss_val if step == 1 else (0.95 * ema_loss + 0.05 * step_loss_val)
             on_progress(

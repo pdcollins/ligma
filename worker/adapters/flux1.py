@@ -30,7 +30,7 @@ from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_imag
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
-    if should_use_mlx(model_id, system):
+    if should_use_mlx(model_id, system, tuning=tuning):
         return load_mflux_pipeline("flux1", model_id, system, tuning)
     import torch
     from diffusers import FluxPipeline
@@ -180,8 +180,12 @@ def run_item(
         call_kwargs["strength"] = float(
             0.75 if tuning.get("strength") is None else tuning["strength"]
         )
-    elif ip_adapter_active and hasattr(pipe, "set_ip_adapter_scale"):
-        pipe.set_ip_adapter_scale(0.0)
+    elif ip_adapter_active:
+        from PIL import Image
+
+        if hasattr(pipe, "set_ip_adapter_scale"):
+            pipe.set_ip_adapter_scale(0.0)
+        call_kwargs["ip_adapter_image"] = Image.new("RGB", (224, 224), (128, 128, 128))
 
     with torch.inference_mode():
         result = active_pipe(**call_kwargs)

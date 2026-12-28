@@ -44,7 +44,7 @@ def _snap_16(val: int, default: int) -> int:
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
-    if should_use_mlx(model_id, system):
+    if should_use_mlx(model_id, system, tuning=tuning):
         return load_mflux_pipeline("flux3_klein", model_id, system, tuning)
 
     import torch
@@ -222,49 +222,27 @@ def run_item(
     if is_base and has_guider:
         call_kwargs["negative_prompt"] = neg
 
-    stage_handles = attach_stage_status_hooks(
-        pipe,
-        lambda kind, msg: on_progress(steps if kind == "progress" else 0, steps, msg)
-        if kind == "progress"
-        else emit_active_status(msg),
-    )
+    from ..common import attach_transformer_step_hooks
 
     # Track per-step progress and cooperative cancellation across ModularPipeline's denoise loop.
-    tx = getattr(pipe, "transformer", None)
-    step_handles: list[Any] = []
-    if tx is not None and hasattr(tx, "register_forward_hook"):
-        passes_per_step = 2 if getattr(pipe, "requires_unconditional_embeds", False) else 1
-        counter = {"passes": 0}
-
-        def _pre_cancel(_mod: Any, _args: Any) -> None:
-            if is_cancelled():
-                raise CancelledError("cancelled during FLUX.3 denoising")
-
-        def _post_step(_mod: Any, _args: Any, _out: Any) -> None:
-            counter["passes"] += 1
-            if counter["passes"] % passes_per_step == 0:
-                cur_step = min(steps, counter["passes"] // passes_per_step)
-                if hasattr(torch, "mps") and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-                    try:
-                        torch.mps.synchronize()
-                    except Exception:
-                        pass
-                on_progress(cur_step, steps, f"FLUX.3 Image Klein step {cur_step}/{steps}")
-                if is_cancelled():
-                    raise CancelledError("cancelled during FLUX.3 denoising")
-
-        try:
-            step_handles.append(tx.register_forward_pre_hook(_pre_cancel))
-            step_handles.append(tx.register_forward_hook(_post_step))
-        except Exception:
-            pass
+    # (Stage status hooks are already attached by `worker/main.py`.)
+    passes_per_step = 2 if getattr(pipe, "requires_unconditional_embeds", False) else 1
+    step_handles = attach_transformer_step_hooks(
+        pipe,
+        steps,
+        "FLUX.3 Image Klein",
+        on_progress,
+        is_cancelled,
+        torch,
+        passes_per_step=passes_per_step,
+    )
 
     on_progress(0, steps, f"FLUX.3 Image Klein running ({steps} steps)...")
     try:
         with torch.inference_mode():
             result = pipe(**call_kwargs)
     finally:
-        for h in step_handles + stage_handles:
+        for h in step_handles:
             try:
                 h.remove()
             except Exception:

@@ -172,3 +172,16 @@ def collect_fp32_trainable_params(torch: Any, module: Any, model_name: str) -> l
     if not trainable_params:
         raise RuntimeError(f"No trainable LoRA parameters were injected into {model_name}.")
     return trainable_params
+
+
+def make_grad_scaler(torch: Any, device: str, dtype: Any) -> Any:
+    """Returns a CUDA FP16 `GradScaler` when training on FP16 CUDA backbones (no-op otherwise)."""
+    enabled = dtype == torch.float16 and is_cuda_device(device)
+    amp = getattr(torch, "amp", None)
+    scaler_cls = getattr(amp, "GradScaler", None) if amp is not None else None
+    if scaler_cls is None:
+        return None
+    try:
+        return scaler_cls("cuda", enabled=enabled)
+    except TypeError:
+        return scaler_cls(enabled=enabled)

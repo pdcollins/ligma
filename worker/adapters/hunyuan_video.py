@@ -77,9 +77,16 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             pipe = DiffusionPipeline.from_pretrained(model_id, **load_kwargs)
     else:
         try:
-            from diffusers import HunyuanVideoPipeline
+            if is_i2v_repo:
+                from diffusers import HunyuanVideoImageToVideoPipeline
 
-            pipe = HunyuanVideoPipeline.from_pretrained(model_id, **load_kwargs)
+                pipe = HunyuanVideoImageToVideoPipeline.from_pretrained(
+                    model_id, **load_kwargs
+                )
+            else:
+                from diffusers import HunyuanVideoPipeline
+
+                pipe = HunyuanVideoPipeline.from_pretrained(model_id, **load_kwargs)
         except Exception:
             pipe = DiffusionPipeline.from_pretrained(model_id, **load_kwargs)
 
@@ -159,22 +166,48 @@ def run_item(
         )
         if not isinstance(pipe, HunyuanVideo15ImageToVideoPipeline):
             active_pipe = switch_pipeline_class(HunyuanVideo15ImageToVideoPipeline, pipe)
+    elif first_paths and not is_15:
+        from diffusers import HunyuanVideoImageToVideoPipeline
 
-    # HunyuanVideo15Pipeline does not expose `callback_on_step_end`; only pass step callbacks
-    # when the active pipeline's `__call__` signature accepts them.
+        call_kwargs["image"] = load_image_or_video_frame(
+            first_paths[0], size=(width, height), which="last"
+        )
+        if not isinstance(pipe, HunyuanVideoImageToVideoPipeline):
+            active_pipe = switch_pipeline_class(HunyuanVideoImageToVideoPipeline, pipe)
+
+    # HunyuanVideo15Pipeline does not expose `callback_on_step_end`; attach transformer forward
+    # hooks as fallback so progress, cancellation, and MPS sync still run every step.
+    from ..common import attach_transformer_step_hooks
+
     try:
         sig_params = inspect.signature(active_pipe.__call__).parameters
     except (TypeError, ValueError):
         sig_params = {}
+    step_handles: list[Any] = []
     if "callback_on_step_end" in sig_params:
         call_kwargs["callback_on_step_end"] = step_cb
         if "callback_on_step_end_tensor_inputs" in sig_params:
             call_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
     else:
+        step_handles = attach_transformer_step_hooks(
+            active_pipe,
+            steps,
+            "HunyuanVideo-1.5" if is_15 else "HunyuanVideo",
+            on_progress,
+            is_cancelled,
+            torch,
+        )
         on_progress(0, steps, f"HunyuanVideo-1.5 denoising ({steps} steps)...")
 
-    with torch.inference_mode():
-        raw_frames = active_pipe(**call_kwargs).frames[0]
+    try:
+        with torch.inference_mode():
+            raw_frames = active_pipe(**call_kwargs).frames[0]
+    finally:
+        for h in step_handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
 
     frames = [to_uint8_pil(f) for f in raw_frames]
     if tuning.get("drop_first_frame", False) and len(frames) > 1:

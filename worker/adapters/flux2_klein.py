@@ -24,7 +24,7 @@ from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_imag
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
-    if should_use_mlx(model_id, system):
+    if should_use_mlx(model_id, system, tuning=tuning):
         return load_mflux_pipeline("flux2_klein_kv", model_id, system, tuning)
     import torch
     from diffusers import DiffusionPipeline, Flux2KleinKVPipeline

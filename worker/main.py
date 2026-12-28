@@ -309,6 +309,8 @@ def execute_run_item(
     set_active_status_job_id(job_id)
     try:
         pipe = manager.acquire(adapter_name, model_id, system, tuning, job_id)
+        if cancel_flag.is_set():
+            raise CancelledError("cancelled during model load")
         if adapter_name not in ("mock", "video_concat", "video_post_process", "lora_train"):
             emit_active_status("Preparing inputs & starting generation...")
 
@@ -429,12 +431,16 @@ def execute_run_item(
             audio_pipe = manager.acquire(
                 audio_adapter_name, audio_model_id, system, audio_tuning, job_id
             )
+            if cancel_flag.is_set():
+                raise CancelledError("cancelled during audio model load")
             if audio_adapter_name != "mock":
                 emit_active_status(
                     f"Generating audio ({audio_model_id}, ~{video_meta['duration_s']:.1f}s)..."
                 )
                 stage_handles = attach_stage_status_hooks(audio_pipe, on_stage)
-            audio_tmp_wav = output_abs.with_name(f".{output_abs.stem}.audio_only.wav")
+            from common import atomic_temp_path
+
+            audio_tmp_wav = atomic_temp_path(output_abs, "audio_only").with_suffix(".wav")
             audio_adapter.run_audio(
                 pipe=audio_pipe,
                 project_root=project_root,
@@ -529,9 +535,13 @@ def execute_run_item(
         if extra_output_paths:
             done_payload["extra_output_paths"] = extra_output_paths
         emit_event(done_payload)
-    except CancelledError:
+    except CancelledError as exc:
         pipe = None
         audio_pipe = None
+        try:
+            traceback.clear_frames(exc.__traceback__)
+        except Exception:
+            pass
         if not system.get("reuse_pipeline_across_items", True):
             manager.unload()
         else:

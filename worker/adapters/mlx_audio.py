@@ -35,9 +35,11 @@ def _filter_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> MlxPipelineHandle:
-    if sys.platform != "darwin":
+    import platform
+
+    if sys.platform != "darwin" or platform.machine() != "arm64":
         raise RuntimeError(
-            f"MLX Audio model `{model_id}` requires macOS on Apple Silicon (`mlx-audio`)."
+            f"MLX Audio model `{model_id}` requires macOS on Apple Silicon (arm64, `mlx-audio`)."
         )
     configure_mlx_memory(system)
     load_model = None
@@ -131,6 +133,14 @@ def run_audio(
 
     gen_fn = getattr(model, "generate", None)
     if callable(gen_fn):
+        audio_tuning = audio_cfg.get("tuning") if isinstance(audio_cfg.get("tuning"), dict) else {}
+        steps = opt_int(audio_tuning, "steps", 0) or None
+        guidance = (
+            None
+            if audio_tuning.get("guidance_scale") is None
+            else float(audio_tuning["guidance_scale"])
+        )
+        neg_prompt = str(audio_cfg.get("negative_prompt") or item.get("negative_prompt") or "").strip() or None
         call_kwargs: dict[str, Any] = {
             "text": prompt,
             "prompt": prompt,
@@ -139,6 +149,11 @@ def run_audio(
             "temperature": temperature,
             "speed": 1.0,
             "duration": duration_s,
+            "steps": steps,
+            "num_inference_steps": steps,
+            "cfg_scale": guidance,
+            "guidance_scale": guidance,
+            "negative_prompt": neg_prompt,
             "verbose": False,
         }
         result = gen_fn(**_filter_kwargs(gen_fn, call_kwargs))

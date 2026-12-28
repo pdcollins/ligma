@@ -53,7 +53,7 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         ) from exc
 
     device = pick_device(torch, system)
-    dtype = pick_dtype(torch, system, device)
+    dtype = torch.float32 if device == "mps" else pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
     variant = _variant_from_model_id(model_id)

@@ -45,7 +45,7 @@ def _is_ltx2(model_id: str) -> bool:
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
-    if _is_ltx2(model_id) and should_use_mlx(model_id, system):
+    if _is_ltx2(model_id) and should_use_mlx(model_id, system, tuning=tuning, require_mlx_repo=True):
         return load_mlx_video_pipeline("ltx_video", model_id, system, tuning)
     import torch
     from diffusers import DiffusionPipeline
@@ -88,7 +88,6 @@ def run_item(
         return run_mlx_video(pipe, project_root, item, resolved_inputs, system, is_cancelled, on_progress)
     import torch
     from diffusers.utils import export_to_video
-    from PIL import Image
 
     tuning = item.get("tuning", {})
     model_id = str(item.get("model_id", ""))
@@ -200,8 +199,10 @@ def run_item(
 
             # Reliable FFmpeg mux fallback (and audio-trimmed path when `drop_first_frame=True`)
             # so synchronized stereo audio is preserved instead of silently dropped.
-            tmp_vid = out_path.with_name(f".{out_path.stem}.ltx_vid.mp4")
-            tmp_wav = out_path.with_name(f".{out_path.stem}.ltx_aud.wav")
+            from ..common import atomic_temp_path
+
+            tmp_vid = atomic_temp_path(out_path, "ltx_vid").with_suffix(".mp4")
+            tmp_wav = atomic_temp_path(out_path, "ltx_aud").with_suffix(".wav")
             try:
                 export_to_video(frames, str(tmp_vid), fps=fps)
                 wav_arr = (

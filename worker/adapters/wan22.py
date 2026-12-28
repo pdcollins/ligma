@@ -277,7 +277,7 @@ def resolve_wan_gguf_sources(
 
 
 def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> Any:
-    if should_use_mlx(model_id, system):
+    if should_use_mlx(model_id, system, tuning=tuning, require_mlx_repo=True):
         return load_mlx_video_pipeline("wan22", model_id, system, tuning)
     try:
         import ftfy as _ftfy  # noqa: F401
@@ -358,7 +358,10 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     elif scheduler_name == "euler":
         from diffusers import FlowMatchEulerDiscreteScheduler
 
-        pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(pipe.scheduler.config)
+        flow_shift = opt_float(tuning, "flow_shift", 3.5)
+        pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(
+            pipe.scheduler.config, shift=flow_shift
+        )
     elif scheduler_name == "euler_a":
         from diffusers import EulerAncestralDiscreteScheduler
 

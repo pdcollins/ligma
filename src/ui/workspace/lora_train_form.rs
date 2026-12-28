@@ -914,7 +914,18 @@ pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent:
             t,
             |s| &mut s.simple_tuning.lora_sample_prompt,
         ));
-    if lt.sample_every_steps > 0 && lt.sample_prompt.trim().is_empty() {
+    if lt.sample_every_steps > 0
+        && crate::models::lora_train_target_adapter(&item.model_id)
+            != Some(crate::project::ModelAdapter::Flux2KleinKv)
+    {
+        form = form.child(
+            text("Note: in-memory validation previews are currently rendered only on FLUX.2-klein; other architectures save checkpoint .safetensors files.")
+                .max_w_full()
+                .font(type_::MONO_CAPTION)
+                .color(warn)
+                .wrap(),
+        );
+    } else if lt.sample_every_steps > 0 && lt.sample_prompt.trim().is_empty() {
         form = form.child(
             text(format!(
                 "Auto sample prompt: {}",

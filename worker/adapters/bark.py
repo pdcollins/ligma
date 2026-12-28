@@ -25,6 +25,8 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     device = pick_device(torch, system)
     dtype = pick_dtype(torch, system, device)
+    if device == "mps" and dtype == torch.bfloat16:
+        dtype = torch.float32
     configure_torch_runtime(torch, system, device)
 
     processor = AutoProcessor.from_pretrained(model_id)
@@ -64,9 +66,9 @@ def run_audio(
     seed = opt_int(tuning, "seed", 42)
     duration_s = target_audio_duration(audio_cfg, video_meta)
 
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    from ..common import seed_all_devices
+
+    seed_all_devices(torch, seed)
 
     on_progress(1, 2, "Audio (Bark) synthesizing speech/vocal track...")
     inputs = processor(prompt, voice_preset=voice_preset, return_tensors="pt")

@@ -383,6 +383,34 @@ pub fn infer_adapter_for_kind(kind: WorkItemKind, model_id: &str) -> ModelAdapte
     }
 }
 
+/// Returns `true` when the Python worker actually implements 4-bit `bitsandbytes` NF4
+/// quantization for `(adapter, model_id)` on NVIDIA CUDA GPUs.
+pub fn adapter_supports_bnb_nf4(adapter: ModelAdapter, model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    match adapter {
+        ModelAdapter::Flux3Klein
+        | ModelAdapter::Flux2Dev
+        | ModelAdapter::Flux1
+        | ModelAdapter::Ideogram46
+        | ModelAdapter::Sd35
+        | ModelAdapter::HiDreamI1 => true,
+        // HunyuanVideo-1.5 does not use NF4; only v1 does.
+        ModelAdapter::HunyuanVideo => !lower.contains("1.5") && !lower.contains("15"),
+        ModelAdapter::LoraTrain => {
+            matches!(
+                lora_train_target_adapter(model_id),
+                Some(
+                    ModelAdapter::Flux2KleinKv
+                        | ModelAdapter::Flux1
+                        | ModelAdapter::ZImage
+                        | ModelAdapter::QwenImage
+                )
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Required spatial pixel alignment (divisibility grid) for a model adapter.
 pub fn spatial_grid_step(adapter: ModelAdapter) -> u32 {
     match adapter {

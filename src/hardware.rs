@@ -173,7 +173,37 @@ const GPU_CATALOG: &[KnownGpuSpec] = &[
         supports_fp8: false,
     },
     KnownGpuSpec {
+        pattern: "4080 super",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "4070 ti",
+        default_vram_mb: 12_288,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "4070 super",
+        default_vram_mb: 12_288,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "3070 ti",
+        default_vram_mb: 8_192,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
         pattern: "3070",
+        default_vram_mb: 8_192,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "3060 ti",
         default_vram_mb: 8_192,
         supports_bf16: true,
         supports_fp8: false,
@@ -183,6 +213,18 @@ const GPU_CATALOG: &[KnownGpuSpec] = &[
         default_vram_mb: 12_288,
         supports_bf16: true,
         supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "l40s",
+        default_vram_mb: 49_152,
+        supports_bf16: true,
+        supports_fp8: true,
+    },
+    KnownGpuSpec {
+        pattern: "6000 ada",
+        default_vram_mb: 49_152,
+        supports_bf16: true,
+        supports_fp8: true,
     },
     KnownGpuSpec {
         pattern: "a100",
@@ -241,7 +283,25 @@ const GPU_CATALOG: &[KnownGpuSpec] = &[
         supports_fp8: false,
     },
     KnownGpuSpec {
+        pattern: "7900 gre",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
         pattern: "7800 xt",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "6900 xt",
+        default_vram_mb: 16_384,
+        supports_bf16: true,
+        supports_fp8: false,
+    },
+    KnownGpuSpec {
+        pattern: "6800 xt",
         default_vram_mb: 16_384,
         supports_bf16: true,
         supports_fp8: false,
@@ -547,29 +607,53 @@ fn detect_apple_silicon(system_ram_mb: u64) -> Option<HardwareProfile> {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn detect_amd_rocm_gpu(system_ram_mb: u64) -> Option<HardwareProfile> {
-    let out = Command::new("rocm-smi")
-        .args(["--showproductname", "--showmeminfo", "vram", "--csv"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+/// Header-aware parser for `rocm-smi --showproductname --showmeminfo vram --csv`.
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_rocm_smi_csv(stdout: &str, system_ram_mb: u64) -> Option<HardwareProfile> {
+    let mut lines = stdout.lines().filter(|l| !l.trim().is_empty());
+    let header_line = lines.next()?;
+    let headers: Vec<String> = header_line
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    let name_col = headers
+        .iter()
+        .position(|h| {
+            h.contains("card series") || h.contains("card model") || h.contains("product")
+        })
+        .or_else(|| headers.iter().position(|h| h.contains("name")));
+    let vram_col = headers
+        .iter()
+        .position(|h| h.contains("vram total") && h.contains("memory"));
+
     let mut gpu_name = None;
     let mut vram_mb = 0u64;
-    for line in stdout.lines().skip(1) {
+    for line in lines {
         let cols: Vec<&str> = line.split(',').map(str::trim).collect();
-        if cols.len() >= 2 && !cols[1].is_empty() && gpu_name.is_none() {
-            gpu_name = Some(cols[1].to_owned());
+        if gpu_name.is_none()
+            && let Some(idx) = name_col
+            && let Some(val) = cols.get(idx)
+            && !val.is_empty()
+            && val.parse::<u64>().is_err()
+        {
+            gpu_name = Some((*val).to_owned());
         }
-        for col in &cols {
-            if let Ok(bytes) = col.parse::<u64>()
+        if vram_mb == 0 {
+            if let Some(idx) = vram_col
+                && let Some(val) = cols.get(idx)
+                && let Ok(bytes) = val.parse::<u64>()
                 && bytes > 512 * 1024 * 1024
             {
                 vram_mb = bytes / (1024 * 1024);
-                break;
+            } else {
+                for col in &cols {
+                    if let Ok(bytes) = col.parse::<u64>()
+                        && bytes > 512 * 1024 * 1024
+                    {
+                        vram_mb = bytes / (1024 * 1024);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -586,6 +670,96 @@ fn detect_amd_rocm_gpu(system_ram_mb: u64) -> Option<HardwareProfile> {
         compute_cap: None,
         supports_bf16: catalog.map(|c| c.supports_bf16).unwrap_or(true),
         supports_fp8: catalog.map(|c| c.supports_fp8).unwrap_or(false),
+        unified_memory: false,
+        tier: classify_tier(GpuBackend::Rocm, vram_mb),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn detect_amd_rocm_sysfs_vram_mb() -> Option<u64> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut best_mb = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let vendor = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
+        if !vendor.trim().eq_ignore_ascii_case("0x1002") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+            && let Ok(bytes) = raw.trim().parse::<u64>()
+        {
+            best_mb = best_mb.max(bytes / (1024 * 1024));
+        }
+    }
+    (best_mb >= 512).then_some(best_mb)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_amd_rocm_sysfs_usage() -> Option<(f32, u64, u64)> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let vendor = std::fs::read_to_string(dev.join("vendor")).unwrap_or_default();
+        if !vendor.trim().eq_ignore_ascii_case("0x1002") {
+            continue;
+        }
+        let total = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024))
+            .unwrap_or(0);
+        let used = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024))
+            .unwrap_or(0);
+        let util = std::fs::read_to_string(dev.join("gpu_busy_percent"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        if total >= 512 {
+            return Some((util.clamp(0.0, 100.0), used, total));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn detect_amd_rocm_gpu(system_ram_mb: u64) -> Option<HardwareProfile> {
+    if let Ok(out) = Command::new("rocm-smi")
+        .args(["--showproductname", "--showmeminfo", "vram", "--csv"])
+        .output()
+        && out.status.success()
+        && let Some(mut hw) =
+            parse_rocm_smi_csv(&String::from_utf8_lossy(&out.stdout), system_ram_mb)
+    {
+        if hw.vram_mb == 0
+            && let Some(mb) = detect_amd_rocm_sysfs_vram_mb()
+        {
+            hw.vram_mb = mb;
+            hw.tier = classify_tier(GpuBackend::Rocm, mb);
+        }
+        return Some(hw);
+    }
+    let vram_mb = detect_amd_rocm_sysfs_vram_mb()?;
+    Some(HardwareProfile {
+        backend: GpuBackend::Rocm,
+        gpu_name: Some("AMD ROCm GPU".to_owned()),
+        vram_mb,
+        system_ram_mb,
+        compute_cap: None,
+        supports_bf16: true,
+        supports_fp8: false,
         unified_memory: false,
         tier: classify_tier(GpuBackend::Rocm, vram_mb),
     })
@@ -866,13 +1040,20 @@ pub fn evaluate_queue_compatibility(
             suggestion: "Switch Precision to float16 in System Config to avoid slow software fallback or NaN artifacts.".to_owned(),
         });
     }
-    if hw.backend == GpuBackend::Mps && system.quantization == QuantizationMode::BnbNf4 {
+    if matches!(hw.backend, GpuBackend::Mps | GpuBackend::Rocm)
+        && system.quantization == QuantizationMode::BnbNf4
+    {
+        let target = if hw.backend == GpuBackend::Rocm {
+            "AMD ROCm"
+        } else {
+            "Apple Silicon MPS"
+        };
         warnings.push(PreflightWarning {
             severity: WarningSeverity::Critical,
             scope: "System Config".to_owned(),
-            title:
-                "4-bit NF4 (bitsandbytes) is NVIDIA CUDA-only and unsupported on Apple Silicon MPS"
-                    .to_owned(),
+            title: format!(
+                "4-bit NF4 (bitsandbytes) is NVIDIA CUDA-only and unsupported on {target}"
+            ),
             suggestion: "Switch Quantization to None (full BF16/FP16) or GGUF in System Config."
                 .to_owned(),
         });
@@ -976,9 +1157,48 @@ pub fn evaluate_queue_compatibility(
         let scope = item.name.clone();
         let lower_model = item.model_id.to_ascii_lowercase();
         let is_gguf = lower_model.contains("gguf") || system.quantization == QuantizationMode::Gguf;
-        let is_nf4 =
-            system.quantization == QuantizationMode::BnbNf4 && hw.backend != GpuBackend::Mps;
+        let adapter_nf4_ok = crate::models::adapter_supports_bnb_nf4(item.adapter, &item.model_id);
+        let is_nf4 = system.quantization == QuantizationMode::BnbNf4
+            && hw.backend == GpuBackend::Cuda
+            && adapter_nf4_ok;
+        let is_mlx_effective = hw.backend == GpuBackend::Mps
+            && !is_gguf
+            && (crate::models::is_mlx_repo_id(&item.model_id)
+                || system.device == crate::project::DeviceMode::Mlx
+                || matches!(
+                    system.quantization,
+                    QuantizationMode::Mlx4Bit | QuantizationMode::Mlx8Bit
+                ));
         let pixels = (item.tuning.width as u64) * (item.tuning.height as u64);
+
+        if system.quantization == QuantizationMode::BnbNf4
+            && hw.backend == GpuBackend::Cuda
+            && !adapter_nf4_ok
+            && matches!(
+                item.adapter,
+                ModelAdapter::Flux2KleinKv
+                    | ModelAdapter::QwenImage
+                    | ModelAdapter::QwenImageEdit
+                    | ModelAdapter::ZImage
+                    | ModelAdapter::LtxVideo
+                    | ModelAdapter::HunyuanVideo
+                    | ModelAdapter::CogVideoX
+                    | ModelAdapter::Wan22
+                    | ModelAdapter::MiniMaxH3
+            )
+        {
+            warnings.push(PreflightWarning {
+                severity: WarningSeverity::Warning,
+                scope: scope.clone(),
+                title: format!(
+                    "4-bit NF4 (bitsandbytes) is not implemented for {} and will be ignored",
+                    item.adapter.label()
+                ),
+                suggestion:
+                    "Use Offload Mode (Sequential CPU / Group Leaf) or a GGUF/FP8 variant to fit in VRAM."
+                        .to_owned(),
+            });
+        }
 
         if hw.backend == GpuBackend::Mps && is_prequantized_bnb_repo(&lower_model) {
             warnings.push(PreflightWarning {
@@ -1095,21 +1315,35 @@ pub fn evaluate_queue_compatibility(
                 }
             }
             ModelAdapter::Flux2KleinKv => {
-                // Full BF16 ~29 GB VRAM; transformer ~18 GB, Qwen3 ~16 GB.
-                if hw.backend != GpuBackend::CpuOnly {
-                    if system.offload_mode == OffloadMode::None && vram_gb < 30.0 && !is_nf4 {
+                // Full BF16: 4B ~10–12 GB, 9B ~29 GB (transformer ~18 GB, Qwen3 ~16 GB).
+                let is_4b = lower_model.contains("4b");
+                let no_offload_min_gb = if is_mlx_effective {
+                    if is_4b { 5.0 } else { 11.0 }
+                } else if is_4b {
+                    12.0
+                } else {
+                    30.0
+                };
+                if hw.backend != GpuBackend::CpuOnly && !is_mlx_effective {
+                    if system.offload_mode == OffloadMode::None && vram_gb < no_offload_min_gb {
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Critical,
                             scope: scope.clone(),
                             title: format!(
-                                "FLUX.2-klein without offload needs ~29 GB VRAM (detected {:.0} GB)",
+                                "FLUX.2-klein{} without offload needs ~{:.0} GB VRAM (detected {:.0} GB)",
+                                if is_4b { "-4B" } else { "" },
+                                no_offload_min_gb,
                                 vram_gb
                             ),
-                            suggestion: "Set Offload Mode to Sequential CPU, Group Leaf, or Model CPU (20+ GB) in System Config.".to_owned(),
+                            suggestion: if hw.backend == GpuBackend::Mps {
+                                "Enable Staged Unload or switch Device to MLX (4-bit/8-bit) in System Config.".to_owned()
+                            } else {
+                                "Set Offload Mode to Sequential CPU, Group Leaf, or Model CPU in System Config.".to_owned()
+                            },
                         });
                     } else if system.offload_mode == OffloadMode::ModelCpu
+                        && !is_4b
                         && vram_gb < 19.0
-                        && !is_nf4
                         && !lower_model.contains("fp8")
                     {
                         warnings.push(PreflightWarning {
@@ -1119,7 +1353,7 @@ pub fn evaluate_queue_compatibility(
                                 "FLUX.2-klein BF16 Model CPU Offload can exceed {:.0} GB VRAM",
                                 vram_gb
                             ),
-                            suggestion: "On 12–16 GB GPUs, use Sequential CPU / Group Leaf offload or enable 4-bit NF4 quantization.".to_owned(),
+                            suggestion: "On 12–16 GB GPUs, use Sequential CPU / Group Leaf offload or FLUX.2-klein-4B.".to_owned(),
                         });
                     }
                     if lower_model.contains("fp8") && !hw.supports_fp8 {
@@ -1127,9 +1361,23 @@ pub fn evaluate_queue_compatibility(
                             severity: WarningSeverity::Warning,
                             scope: scope.clone(),
                             title: "FP8 checkpoint selected on GPU without native FP8 tensor cores".to_owned(),
-                            suggestion: "Ampere (RTX 30xx) and older GPUs lack native FP8; prefer BF16 with offload or 4-bit NF4.".to_owned(),
+                            suggestion: "Ampere (RTX 30xx) and older GPUs lack native FP8; prefer BF16 with offload or FLUX.2-klein-4B.".to_owned(),
                         });
                     }
+                } else if hw.backend == GpuBackend::Mps
+                    && is_mlx_effective
+                    && system.offload_mode == OffloadMode::None
+                    && vram_gb < no_offload_min_gb
+                {
+                    warnings.push(PreflightWarning {
+                        severity: WarningSeverity::Warning,
+                        scope: scope.clone(),
+                        title: format!(
+                            "FLUX.2-klein MLX may exceed {:.0} GB unified memory without Staged Unload",
+                            vram_gb
+                        ),
+                        suggestion: "Enable Staged Unload or use 4-bit MLX quantization in System Config.".to_owned(),
+                    });
                 }
                 if !item.tuning.width.is_multiple_of(16) || !item.tuning.height.is_multiple_of(16) {
                     warnings.push(PreflightWarning {
@@ -1235,7 +1483,7 @@ pub fn evaluate_queue_compatibility(
             }
             ModelAdapter::QwenImageEdit => {
                 // Q4_K_M ~12.8 GB + Qwen2.5-VL ~16.6 GB; full BF16 ~58 GB.
-                if hw.backend != GpuBackend::CpuOnly {
+                if hw.backend != GpuBackend::CpuOnly && !is_mlx_effective {
                     if system.offload_mode == OffloadMode::None
                         && ((is_gguf && vram_gb < 30.0) || (!is_gguf && vram_gb < 60.0))
                     {
@@ -1448,7 +1696,7 @@ pub fn evaluate_queue_compatibility(
             }
             ModelAdapter::Flux1 => {
                 // 12B DiT + T5-XXL + CLIP-L: ~32 GB BF16 full GPU; ~10-12 GB NF4 + ModelCpu.
-                if hw.backend != GpuBackend::CpuOnly {
+                if hw.backend != GpuBackend::CpuOnly && !is_mlx_effective {
                     if system.offload_mode == OffloadMode::None && vram_gb < 32.0 && !is_nf4 {
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Critical,
@@ -1489,7 +1737,7 @@ pub fn evaluate_queue_compatibility(
             }
             ModelAdapter::QwenImage => {
                 let is_21 = lower_model.contains("2.1") || lower_model.contains("2_1");
-                if hw.backend != GpuBackend::CpuOnly {
+                if hw.backend != GpuBackend::CpuOnly && !is_mlx_effective {
                     let full_need = if is_21 {
                         24.0
                     } else if is_gguf {
@@ -1538,6 +1786,7 @@ pub fn evaluate_queue_compatibility(
             ModelAdapter::ZImage => {
                 // 6B DiT + Qwen3-4B: ~18 GB full BF16; ~10-12 GB with ModelCpu.
                 if hw.backend != GpuBackend::CpuOnly
+                    && !is_mlx_effective
                     && system.offload_mode == OffloadMode::None
                     && vram_gb < 20.0
                     && !is_nf4
@@ -1779,7 +2028,7 @@ pub fn evaluate_queue_compatibility(
             ModelAdapter::LtxVideo => {
                 let is_ltx2 = crate::models::is_ltx2_repo(&lower_model);
                 let full_need = if is_ltx2 { 32.0 } else { 12.0 };
-                if hw.backend != GpuBackend::CpuOnly {
+                if hw.backend != GpuBackend::CpuOnly && !is_mlx_effective {
                     if system.offload_mode == OffloadMode::None && vram_gb < full_need && !is_nf4 {
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Critical,
@@ -2302,9 +2551,12 @@ fn auto_adjust_system_and_items(
         system.dtype = DTypeMode::Float16;
         changes.push("Precision: bfloat16 -> float16".to_owned());
     }
-    if hw.backend == GpuBackend::Mps && system.quantization == QuantizationMode::BnbNf4 {
+    if matches!(hw.backend, GpuBackend::Mps | GpuBackend::Rocm)
+        && system.quantization == QuantizationMode::BnbNf4
+    {
         system.quantization = QuantizationMode::None;
-        changes.push("Quantization: 4-bit NF4 (bitsandbytes) -> None (CUDA-only)".to_owned());
+        changes
+            .push("Quantization: 4-bit NF4 (bitsandbytes) -> None (NVIDIA CUDA-only)".to_owned());
     }
     if hw.backend != GpuBackend::Mps && system.device == crate::project::DeviceMode::Mlx {
         system.device = crate::project::DeviceMode::Auto;
@@ -2613,6 +2865,10 @@ fn auto_adjust_system_and_items(
                     && vram_gb > 0.0
                     && vram_gb < 20.0
                     && !item.model_id.to_ascii_lowercase().contains("4b")
+                    && crate::models::adapter_supports_bnb_nf4(
+                        ModelAdapter::LoraTrain,
+                        &item.model_id,
+                    )
                     && system.quantization == QuantizationMode::None
                 {
                     system.quantization = QuantizationMode::BnbNf4;
@@ -3020,6 +3276,32 @@ pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnaps
         let _ = prev_cpu;
         static WIN_TOTAL_RAM_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         snap.ram_total_mb = *WIN_TOTAL_RAM_MB.get_or_init(detect_system_ram_mb);
+        let mut cmd = Command::new("powershell");
+        crate::deps::configure_background_command(&mut cmd);
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "$os=Get-CimInstance Win32_OperatingSystem; $cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; Write-Output \"$($os.FreePhysicalMemory),$($os.TotalVisibleMemorySize),$([math]::Round([double]$cpu,1))\"",
+        ]);
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().find(|l| l.contains(',')) {
+                let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+                if parts.len() >= 3
+                    && let (Ok(free_kb), Ok(total_kb), Ok(cpu_pct)) = (
+                        parts[0].parse::<u64>(),
+                        parts[1].parse::<u64>(),
+                        parts[2].parse::<f32>(),
+                    )
+                {
+                    snap.ram_total_mb = total_kb / 1024;
+                    snap.ram_used_mb = total_kb.saturating_sub(free_kb) / 1024;
+                    snap.cpu_pct = cpu_pct.clamp(0.0, 100.0);
+                }
+            }
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -3056,6 +3338,14 @@ pub fn sample_system_usage(prev_cpu: &mut Option<CpuSample>) -> SystemUsageSnaps
                 }
                 Err(_) => {}
             }
+        }
+        #[cfg(target_os = "linux")]
+        if snap.gpu_util_pct.is_none()
+            && let Some((util, used, total)) = sample_amd_rocm_sysfs_usage()
+        {
+            snap.gpu_util_pct = Some(util);
+            snap.vram_used_mb = Some(used);
+            snap.vram_total_mb = Some(total);
         }
     }
 
@@ -3646,5 +3936,136 @@ Pages occupied by compressor:                 131072.
         assert_eq!(apple_silicon_gpu_budget_mb(131_072, Some(0)), 98_304);
         assert_eq!(apple_silicon_gpu_budget_mb(131_072, Some(114_688)), 114_688);
         assert_eq!(apple_silicon_gpu_budget_mb(131_072, Some(200_000)), 131_072);
+    }
+
+    #[test]
+    fn parses_rocm_smi_csv_by_headers_not_column_position() {
+        let csv = "\
+device,VRAM Total Memory (B),VRAM Total Used Memory (B),Card Series,Card Model
+card0,25753026560,104857600,AMD Radeon RX 7900 XTX,0x744c
+";
+        let hw = parse_rocm_smi_csv(csv, 65_536).expect("rocm parsed");
+        assert_eq!(hw.backend, GpuBackend::Rocm);
+        assert_eq!(hw.gpu_name.as_deref(), Some("AMD Radeon RX 7900 XTX"));
+        assert_eq!(hw.vram_mb, 24_560);
+        assert_eq!(hw.tier, HardwareTier::HighVram);
+    }
+
+    #[test]
+    fn preflight_guards_rocm_nf4_flux2_klein_4b_and_mlx_repos() {
+        let rocm_hw = HardwareProfile {
+            backend: GpuBackend::Rocm,
+            gpu_name: Some("AMD Radeon RX 7900 XTX".to_owned()),
+            vram_mb: 24_576,
+            system_ram_mb: 65_536,
+            compute_cap: None,
+            supports_bf16: true,
+            supports_fp8: false,
+            unified_memory: false,
+            tier: HardwareTier::HighVram,
+        };
+        let mut sys = SystemConfig {
+            quantization: QuantizationMode::BnbNf4,
+            ..Default::default()
+        };
+        let rocm_item = WorkItem::new_image("img-rocm", "ROCm Shot");
+        let rocm_w = evaluate_queue_compatibility(
+            &rocm_hw,
+            &sys,
+            &[PlannedStep {
+                item: rocm_item,
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+                character_shot_id: None,
+            }],
+        );
+        assert!(
+            rocm_w
+                .iter()
+                .any(|w| w.severity == WarningSeverity::Critical && w.title.contains("ROCm")),
+            "expected Critical ROCm NF4 warning, got: {rocm_w:?}"
+        );
+        let changes = auto_adjust_system_and_items(&rocm_hw, &mut sys, &mut []);
+        assert_eq!(sys.quantization, QuantizationMode::None);
+        assert!(!changes.is_empty());
+
+        // FLUX.2-klein-4B fits without offload on 16 GB CUDA (unlike 9B ~29 GB).
+        let cuda_16 = HardwareProfile {
+            backend: GpuBackend::Cuda,
+            gpu_name: Some("NVIDIA GeForce RTX 4080".to_owned()),
+            vram_mb: 16_384,
+            system_ram_mb: 32_768,
+            compute_cap: Some((8, 9)),
+            supports_bf16: true,
+            supports_fp8: true,
+            unified_memory: false,
+            tier: HardwareTier::MidVram,
+        };
+        let mut item_4b = WorkItem::new_image("img-4b", "Klein 4B");
+        item_4b.adapter = ModelAdapter::Flux2KleinKv;
+        item_4b.model_id = "black-forest-labs/FLUX.2-klein-4B".to_owned();
+        let no_off_sys = SystemConfig {
+            offload_mode: OffloadMode::None,
+            quantization: QuantizationMode::None,
+            ..Default::default()
+        };
+        let w_4b = evaluate_queue_compatibility(
+            &cuda_16,
+            &no_off_sys,
+            &[PlannedStep {
+                item: item_4b,
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+                character_shot_id: None,
+            }],
+        );
+        assert!(
+            !w_4b.iter().any(|w| w.severity == WarningSeverity::Critical),
+            "4B model should not emit Critical 29 GB OOM on 16 GB GPU: {w_4b:?}"
+        );
+
+        // Curated Apple Silicon MLX repo should not trigger Critical BF16 OOM warnings.
+        let mps_16 = HardwareProfile {
+            backend: GpuBackend::Mps,
+            gpu_name: Some("Apple Silicon".to_owned()),
+            vram_mb: 16_384,
+            system_ram_mb: 24_576,
+            compute_cap: None,
+            supports_bf16: true,
+            supports_fp8: false,
+            unified_memory: true,
+            tier: HardwareTier::MidVram,
+        };
+        let mut mlx_item = WorkItem::new_image("img-mlx", "Klein MLX");
+        mlx_item.adapter = ModelAdapter::Flux2KleinKv;
+        mlx_item.model_id = "mflux-community/FLUX.2-klein-4B-mlx-4bit".to_owned();
+        let w_mlx = evaluate_queue_compatibility(
+            &mps_16,
+            &no_off_sys,
+            &[PlannedStep {
+                item: mlx_item,
+                resolved_inputs: Vec::new(),
+                audio_resolved_inputs: Vec::new(),
+                skip_unchanged_output: None,
+                skip_unchanged_backup: None,
+                variation_of: None,
+                source_work_item_id: None,
+                character_shot_id: None,
+            }],
+        );
+        assert!(
+            !w_mlx
+                .iter()
+                .any(|w| w.severity == WarningSeverity::Critical),
+            "MLX 4-bit repo should not trigger Critical BF16 OOM: {w_mlx:?}"
+        );
     }
 }

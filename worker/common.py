@@ -201,28 +201,102 @@ def resolve_bnb_nf4(
 ) -> bool:
     """Returns True when 4-bit bitsandbytes NF4 quantization should be applied on `device`.
 
-    Pre-quantized bitsandbytes repos raise a clear RuntimeError on non-CUDA devices (e.g. Apple
-    Silicon MPS), while a configured `quantization='bnb_nf4'` flag logs a warning and falls back
-    to unquantized `dtype` loading so macOS projects stay runnable without crashing on import.
+    Pre-quantized bitsandbytes repos raise a clear RuntimeError on non-CUDA/ROCm devices (e.g.
+    Apple Silicon MPS or AMD ROCm), while a configured `quantization='bnb_nf4'` flag logs a
+    warning and falls back to unquantized `dtype` loading so projects stay runnable without
+    crashing on import.
     """
+    is_rocm = False
+    if is_cuda_device(device):
+        try:
+            import torch as _torch
+
+            is_rocm = bool(getattr(getattr(_torch, "version", None), "hip", None))
+        except Exception:
+            is_rocm = False
+    bnb_supported = is_cuda_device(device) and not is_rocm
+
     lower = model_id.lower()
     is_pre_bnb = pre_4bit or "-bnb" in lower or "_bnb" in lower or "bitsandbytes" in lower
-    if is_pre_bnb and not is_cuda_device(device):
+    if is_pre_bnb and not bnb_supported:
+        target = "AMD ROCm" if is_rocm else device
         raise RuntimeError(
             f"Model `{model_id}` is pre-quantized with bitsandbytes (NVIDIA CUDA only) "
-            f"and cannot run on `{device}`. Select the standard BF16/FP16 Diffusers checkpoint "
+            f"and cannot run on `{target}`. Select the standard BF16/FP16 Diffusers checkpoint "
             f"(or a GGUF variant where supported) instead."
         )
     quant = str(system.get("quantization", "none")).lower()
     if quant != "bnb_nf4":
         return False
-    if not is_cuda_device(device):
+    if not bnb_supported:
+        target = "AMD ROCm" if is_rocm else device
         sys.stderr.write(
-            f"[ligma-worker] note: 4-bit NF4 (bitsandbytes) is CUDA-only; ignoring on `{device}` "
+            f"[ligma-worker] note: 4-bit NF4 (bitsandbytes) is NVIDIA CUDA-only; ignoring on `{target}` "
             f"and loading `{model_id or 'model'}` in {system.get('dtype', 'bfloat16')}.\n"
         )
         return False
     return True
+
+
+def seed_all_devices(torch_mod: Any, seed: int) -> None:
+    """Seeds CPU, CUDA, and Apple Silicon MPS PRNGs deterministically."""
+    torch_mod.manual_seed(seed)
+    try:
+        if hasattr(torch_mod, "cuda") and torch_mod.cuda.is_available():
+            torch_mod.cuda.manual_seed_all(seed)
+    except Exception:
+        pass
+    try:
+        mps_backend = getattr(getattr(torch_mod, "backends", None), "mps", None)
+        if mps_backend is not None and mps_backend.is_available() and hasattr(torch_mod, "mps"):
+            torch_mod.mps.manual_seed(seed)
+    except Exception:
+        pass
+
+
+def attach_transformer_step_hooks(
+    pipe: Any,
+    steps: int,
+    label: str,
+    on_progress: Callable[[int, int, str], None],
+    is_cancelled: Callable[[], bool],
+    torch_mod: Any,
+    *,
+    passes_per_step: int = 1,
+) -> list[Any]:
+    """Attaches lightweight pre/post forward hooks on `pipe.transformer` for pipelines that
+    do not accept `callback_on_step_end` (e.g. `ModularPipeline`, `HunyuanVideo15Pipeline`)."""
+    tx = getattr(pipe, "transformer", None)
+    if tx is None or not hasattr(tx, "register_forward_hook"):
+        return []
+    step_handles: list[Any] = []
+    denom = max(1, int(passes_per_step))
+    counter = {"passes": 0}
+
+    def _pre_cancel(_mod: Any, _args: Any) -> None:
+        if is_cancelled():
+            raise CancelledError(f"cancelled during {label} denoising")
+
+    def _post_step(_mod: Any, _args: Any, _out: Any) -> None:
+        counter["passes"] += 1
+        if counter["passes"] % denom == 0:
+            cur_step = min(steps, counter["passes"] // denom)
+            mps_backend = getattr(getattr(torch_mod, "backends", None), "mps", None)
+            if mps_backend is not None and mps_backend.is_available() and hasattr(torch_mod, "mps"):
+                try:
+                    torch_mod.mps.synchronize()
+                except Exception:
+                    pass
+            on_progress(cur_step, steps, f"{label} step {cur_step}/{steps}")
+            if is_cancelled():
+                raise CancelledError(f"cancelled during {label} denoising")
+
+    try:
+        step_handles.append(tx.register_forward_pre_hook(_pre_cancel))
+        step_handles.append(tx.register_forward_hook(_post_step))
+    except Exception:
+        pass
+    return step_handles
 
 
 def cuda_device_index(device: str) -> int:
@@ -317,11 +391,16 @@ _MPS_STAGE_COMPONENT_NAMES = (
     "text_encoder",
     "text_encoder_2",
     "text_encoder_3",
+    "text_encoder_4",
+    "language_model",
+    "projection_model",
     "image_encoder",
+    "connectors",
     "transformer",
     "transformer_2",
     "unet",
     "vae",
+    "audio_vae",
     "vocoder",
 )
 
@@ -446,8 +525,8 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
                 pass
         _attach_pre_hook(comp, name, comp)
         # Pipelines invoke `vae.encode(...)` / `vae.decode(...)` rather than `vae.__call__`;
-        # hook encoder/decoder submodules too so parent `vae` stages onto MPS cleanly.
-        if name == "vae":
+        # hook encoder/decoder submodules too so parent `vae` / `audio_vae` stages onto MPS cleanly.
+        if name in ("vae", "audio_vae"):
             for sub_attr in ("encoder", "decoder"):
                 sub = getattr(comp, sub_attr, None)
                 if sub is not None and hasattr(sub, "register_forward_pre_hook"):

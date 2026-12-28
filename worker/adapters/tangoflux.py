@@ -66,9 +66,9 @@ def run_audio(
     guidance = float(4.5 if tuning.get("guidance_scale") is None else tuning["guidance_scale"])
     seed = opt_int(tuning, "seed", 42)
 
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    from ..common import seed_all_devices
+
+    seed_all_devices(torch, seed)
 
     on_progress(1, 2, f"Audio (TangoFlux) generating {duration_s:.1f}s ({steps} steps)...")
     with torch.inference_mode():
