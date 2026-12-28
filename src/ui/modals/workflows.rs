@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rune::tok::{self, Theme, radius, type_};
+use rune::tok::{Theme, radius, type_};
 use rune::{Color, Cursor, El, FileDialogOptions, ScrollSpec, col, el, hairline, icon, row, text};
 
 use super::{modal_backdrop, modal_card, modal_footer_with_esc};
@@ -21,8 +21,9 @@ pub(crate) fn preflight_warning_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
-    let warn_color = tok::accent(3, dark);
+    let sem = crate::ui::widgets::semantic_colors(dark);
+    let danger = sem.danger;
+    let warn_color = sem.warn;
 
     let mut list = col()
         .w_full()
@@ -106,7 +107,7 @@ pub(crate) fn preflight_warning_modal(
                 "preflight-auto-adjust",
                 "Auto-Adjust & Run",
                 accent,
-                Color::WHITE,
+                t.knob,
                 |s: &mut State| s.auto_adjust_and_run_queue(),
             ),
             tips,
@@ -294,7 +295,7 @@ pub(crate) fn new_project_modal(s: &State, t: Theme, accent: Color) -> El {
             text(err.clone())
                 .key("modal-project-error")
                 .font(type_::MONO_CAPTION)
-                .color(tok::accent(2, s.config.dark_mode))
+                .color(crate::ui::widgets::semantic_colors(s.config.dark_mode).danger)
                 .wrap(),
         );
     }
@@ -439,7 +440,7 @@ pub(crate) fn generate_variations_modal(
             text(err.clone())
                 .key("modal-variations-error")
                 .font(type_::MONO_CAPTION)
-                .color(tok::accent(2, s.config.dark_mode))
+                .color(crate::ui::widgets::semantic_colors(s.config.dark_mode).danger)
                 .wrap(),
         );
     }

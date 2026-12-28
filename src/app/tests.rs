@@ -850,7 +850,7 @@ fn simple_advanced_modes_model_specific_fields_tooltips_rename_and_reports_work(
     assert!(rt.find("dd-wi-model-1").is_some());
     rt.click("tree-wi-1-config");
     assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Simple);
-    assert!(rt.find("simple-tuning-config").is_some());
+    assert!(rt.find("simple-tuning-config-vid-001").is_some());
     assert!(rt.find("dd-wi-model").is_none());
     assert!(rt.find("wi-model-locked").is_some());
     assert!(rt.find("wi-true-cfg").is_none());
@@ -862,7 +862,7 @@ fn simple_advanced_modes_model_specific_fields_tooltips_rename_and_reports_work(
 
     rt.click("editor-mode-simple");
     assert_eq!(rt.state.editor_config_mode, ConfigEditMode::Simple);
-    assert!(rt.find("simple-tuning-config").is_some());
+    assert!(rt.find("simple-tuning-config-vid-001").is_some());
 
     // Collapse vid-001 and expand img-002 (Qwen-Image-Edit) -> Negative Prompt shown.
     rt.click("tree-wi-expand-1");
@@ -1807,7 +1807,7 @@ fn video_audio_section_is_collapsible_ordered_and_hides_video_inferred_controls(
     rt.pointer_down(cfg_btn.0, cfg_btn.1);
     rt.pointer_up(cfg_btn.0, cfg_btn.1);
     rt.frame(0.016);
-    assert!(rt.find("simple-audio-tuning-config").is_some());
+    assert!(rt.find("simple-audio-tuning-config-vid-1").is_some());
     assert!(rt.find("wi-audio-enabled").is_none());
     assert!(rt.find("wi-audio-inferred-summary").is_some());
     assert!(rt.find("wi-audio-seed").is_some());
@@ -7284,7 +7284,7 @@ fn video_post_process_dropdown_tuning_presets_codec_sync_and_context_menu_work()
         TreeSelection::WorkItemConfig("vid-1".to_owned())
     );
     assert!(rt.find("tree-wi-0-prompt").is_none());
-    assert!(rt.find("simple-post-process-config").is_some());
+    assert!(rt.find("simple-post-process-config-vid-1").is_some());
     assert!(rt.find("pp-summary-banner").is_some());
 
     // Collapse Upscaling & VFI sections so Encoding & Audio comes into view, then switch
@@ -8662,7 +8662,7 @@ fn concat_and_multiclip_post_process_ui_reorder_per_join_override_and_multi_drop
         },
     );
     rt_c.frame(0.0);
-    assert!(rt_c.find("simple-concat-config").is_some());
+    assert!(rt_c.find("simple-concat-config-concat-1").is_some());
     assert!(rt_c.find("concat-transitions-card").is_some());
     assert!(rt_c.find("concat-encoding-card").is_some());
     assert!(rt_c.find("wi-fps-match").is_some());
@@ -8802,7 +8802,10 @@ fn lora_train_work_item_ui_workflow_and_downstream_chaining() {
         },
     );
     rt.frame(0.0);
-    assert!(rt.find("simple-lora-train-config").is_some());
+    assert!(
+        rt.find(&format!("simple-lora-train-config-{lora_id}"))
+            .is_some()
+    );
     assert!(rt.find("lt-preset-character").is_some());
     assert!(rt.find("lt-preset-style").is_some());
     assert!(rt.find("lt-rank-16").is_some());

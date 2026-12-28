@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use rune::tok::{self, Theme, radius, type_};
+use rune::tok::{Theme, radius, type_};
 use rune::{Color, Cursor, El, PayloadHoverPhase, ScrollSpec, Tx, col, el, hairline, row, text};
 
 use crate::project::{
@@ -20,7 +20,7 @@ use crate::ui::widgets::{
 use crate::workspace;
 use crate::{DragHoverTarget, LigmaDragItem, State};
 
-const LABEL_W: f32 = 124.0;
+const LABEL_W: f32 = 108.0;
 
 fn mutate_concat(s: &mut State, item_id: &str, f: impl FnOnce(&mut ConcatConfig)) {
     s.mutate_work_item_autosave(item_id, |wi| {
@@ -282,7 +282,7 @@ pub(super) fn video_clips_card(
                 .wrap(),
         );
     } else {
-        let danger = tok::accent(2, s.config.dark_mode);
+        let danger = crate::ui::widgets::semantic_colors(s.config.dark_mode).danger;
         let clip_count = item.inputs.len();
         for (inp_idx, inp) in item.inputs.iter().enumerate() {
             let desc = match inp {
@@ -855,7 +855,7 @@ pub(super) fn simple_concat_view(s: &State, item_id: &str, t: Theme, accent: Col
     );
 
     let mut form = col()
-        .key("simple-concat-config")
+        .key(format!("simple-concat-config-{item_id}"))
         .grow(1.0)
         .w_full()
         .min_h(0.0)
@@ -863,7 +863,7 @@ pub(super) fn simple_concat_view(s: &State, item_id: &str, t: Theme, accent: Col
         .padding(12.0)
         .gap(10.0)
         .child(section_header_with_help(
-            "VIDEO CONCAT & TRANSITIONS",
+            "VIDEO CONCAT & TRANSITIONS (CAT)",
             "post-process",
             "Open Knowledge Base: Video Post-Processing & Multi-Clip Stitching Guide",
             tips,

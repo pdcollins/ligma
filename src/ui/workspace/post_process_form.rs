@@ -191,7 +191,7 @@ pub(super) fn simple_post_process_view(s: &State, item_id: &str, t: Theme, accen
     let eff_models = s.effective_cached_models();
 
     let mut form = col()
-        .key("simple-post-process-config")
+        .key(format!("simple-post-process-config-{}", item.id))
         .grow(1.0)
         .w_full()
         .min_h(0.0)

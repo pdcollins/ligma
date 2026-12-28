@@ -70,7 +70,7 @@ pub(super) fn simple_audio_tuning_view(s: &State, item_id: &str, t: Theme, accen
     };
 
     let mut form = col()
-        .key("simple-audio-tuning-config")
+        .key(format!("simple-audio-tuning-config-{item_id}"))
         .grow(1.0)
         .w_full()
         .min_h(0.0)

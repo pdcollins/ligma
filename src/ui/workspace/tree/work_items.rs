@@ -122,7 +122,7 @@ pub(super) fn render_work_items_section(
                         s.add_work_item(item);
                     }),
                     tips,
-                    "Add a new image generation or editing work item (FLUX.2, FLUX.1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1)",
+                    "Add a new image generation or editing work item (FLUX.3/2/1, Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1)",
                 ))
                 .child(tip(
                     compact_button("wi-add-video", "+ Video", t, accent, |s| {
@@ -152,7 +152,7 @@ pub(super) fn render_work_items_section(
                         s.add_work_item(item);
                     }),
                     tips,
-                    "Add a new video generation work item (Wan 2.2/2.1, MiniMax-H3, LTX-2/LTX-Video, HunyuanVideo, CogVideoX)",
+                    "Add a new video generation or Video Post-Process work item (Wan 2.2/2.1, MiniMax-H3, LTX-2/LTX-Video, HunyuanVideo, CogVideoX, Video Post-Process)",
                 ))
                 .child(tip(
                     compact_button("wi-add-audio", "+ Audio", t, accent, |s| {
@@ -181,7 +181,7 @@ pub(super) fn render_work_items_section(
                         s.add_work_item(item);
                     }),
                     tips,
-                    "Add a standalone audio generation work item (AudioLDM 2, Stable Audio Open, MusicGen, MMAudio, TangoFlux, Bark, HunyuanVideo-Foley)",
+                    "Add a standalone audio generation work item (AudioLDM 2, Stable Audio Open, MusicGen, MMAudio, TangoFlux, Bark, HunyuanVideo-Foley, MLX Audio)",
                 ))
                 .child(tip(
                     compact_button("wi-add-concat", "+ Concat", t, accent, |s| {
@@ -209,7 +209,7 @@ pub(super) fn render_work_items_section(
                         s.add_work_item(item);
                     }),
                     tips,
-                    "Add an ffmpeg lossless video concatenation step to join prior video clips",
+                    "Add a video concatenation step to join clips losslessly or with 12 transitions including RIFE Optical-Flow Morph",
                 ))
                 .child(tip(
                     compact_button("wi-add-lora", "+ LoRA", t, accent, |s| {

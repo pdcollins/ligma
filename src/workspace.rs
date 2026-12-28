@@ -285,11 +285,19 @@ impl TreeSelection {
                 format!("Expanded Negative Prompt — {name}")
             }
             TreeSelection::WorkItemConfig(id) => {
-                let name = project
-                    .and_then(|p| p.work_items.iter().find(|w| w.id == *id))
-                    .map(|w| w.name.as_str())
-                    .unwrap_or(id.as_str());
-                format!("Tuning — {name}")
+                if let Some(wi) = project.and_then(|p| p.work_items.iter().find(|w| w.id == *id)) {
+                    let prefix = match wi.kind {
+                        crate::project::WorkItemKind::Story => "Story Studio",
+                        crate::project::WorkItemKind::CharacterDataset => "Character Studio",
+                        crate::project::WorkItemKind::LoraTrain => "LoRA Trainer",
+                        crate::project::WorkItemKind::VideoConcat => "Video Concat",
+                        _ if wi.is_video_post_process() => "Video Post-Process",
+                        _ => "Tuning",
+                    };
+                    format!("{prefix} — {}", wi.name)
+                } else {
+                    format!("Tuning — {id}")
+                }
             }
             TreeSelection::WorkItemInput { work_item_id, .. } => {
                 let name = project

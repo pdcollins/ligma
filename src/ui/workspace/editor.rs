@@ -206,7 +206,11 @@ pub(super) fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
                 |s: &mut State| s.apply_workspace_editor(),
             ),
             tips,
-            "Validate and apply edited JSON to project.json (Ctrl+S)",
+            if cfg!(target_os = "macos") {
+                "Validate and apply edited JSON to project.json (Cmd+S)"
+            } else {
+                "Validate and apply edited JSON to project.json (Ctrl+S)"
+            },
         ));
     } else if is_readonly_expanded {
         header = header.child(tip(
@@ -282,7 +286,7 @@ pub(super) fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
             type_::BODY
         };
         let placeholder_text = if is_readonly_expanded {
-            "No expanded prompt generated yet. Enable Expand Prompt and run the queue to populate."
+            "No expanded prompt generated yet. Enable Prompt Expansion and run the queue to populate."
         } else if matches!(
             s.tree_selection,
             TreeSelection::WorkItemInput { .. } | TreeSelection::WorkItemAudioInput { .. }
@@ -305,7 +309,11 @@ pub(super) fn workspace_editor_view(s: &State, t: Theme, accent: Color) -> El {
             .gap(8.0);
         if is_readonly_expanded {
             editor_col = editor_col.child(
-                text("Read-only LLM output — select & copy freely (Ctrl+C). Update the base Prompt above to regenerate.")
+                text(if cfg!(target_os = "macos") {
+                    "Read-only LLM output — select & copy freely (Cmd+C). Update the base Prompt above to regenerate."
+                } else {
+                    "Read-only LLM output — select & copy freely (Ctrl+C). Update the base Prompt above to regenerate."
+                })
                     .font(type_::MONO_CAPTION)
                     .color(t.text_secondary)
                     .wrap(),

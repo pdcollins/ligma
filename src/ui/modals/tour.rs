@@ -89,7 +89,14 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
             let (gpu_summary, ram_summary) = if let Some(hw) = s.hardware.as_ref() {
                 let gpu = if let Some(name) = hw.gpu_name.as_deref() {
                     if hw.vram_mb > 0 {
-                        format!("{name} ({:.1} GB VRAM)", hw.vram_mb as f64 / 1024.0)
+                        if hw.unified_memory {
+                            format!(
+                                "{name} ({:.1} GB unified memory / GMEM)",
+                                hw.vram_mb as f64 / 1024.0
+                            )
+                        } else {
+                            format!("{name} ({:.1} GB VRAM)", hw.vram_mb as f64 / 1024.0)
+                        }
                     } else {
                         name.to_owned()
                     }
@@ -117,7 +124,7 @@ pub(crate) fn welcome_tour_modal(s: &State, t: Theme, accent: Color) -> El {
                         .color(t.text),
                 )
                 .child(
-                    text("Local Image Generation and Media Application — a native Rust GPU-rendered studio for local image, video, and audio generation (FLUX.2, Ideogram 4.6, Qwen-Image, Z-Image, SDXL/3.5, Wan 2.2, MiniMax-H3, LTX-2, MMAudio, MusicGen), Vision I2T & local LLM prompt expansion, and LAN offloading.")
+                    text("Local Image Generation and Media Application — a native Rust GPU-rendered studio for local image, video, and audio generation (FLUX.3/2/1, Ideogram 4.6, Qwen-Image, Z-Image, SDXL/3.5, Wan 2.2, MiniMax-H3, LTX-2, MMAudio, MusicGen, MLX Audio), Apple Silicon MLX, Story & Character Studios, built-in LoRA training, Video Post-Processing, Vision I2T & local LLM prompt expansion, and LAN offloading.")
                         .font(type_::BODY)
                         .color(t.text_secondary)
                         .wrap(),

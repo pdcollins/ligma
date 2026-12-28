@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rune::tok::{self, Theme, radius, type_};
+use rune::tok::{Theme, radius, type_};
 use rune::{Color, Cursor, El, PayloadHoverPhase, ScrollSpec, Tx, col, el, hairline, row, text};
 
 use crate::project::{
@@ -16,7 +16,7 @@ use crate::ui::widgets::{
 use crate::workspace::TreeSelection;
 use crate::{DragHoverTarget, LigmaDragItem, State};
 
-const LABEL_W: f32 = 124.0;
+const LABEL_W: f32 = 108.0;
 
 fn mutate_lora_train(s: &mut State, item_id: &str, f: impl FnOnce(&mut LoraTrainConfig)) {
     s.mutate_work_item_autosave(item_id, |wi| {
@@ -39,8 +39,9 @@ fn pill_row(
 pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent: Color) -> El {
     let tips = s.config.enable_tooltips;
     let dark = s.config.dark_mode;
-    let warn = tok::accent(1, dark);
-    let danger = tok::accent(2, dark);
+    let sem = crate::ui::widgets::semantic_colors(dark);
+    let warn = sem.warn;
+    let danger = sem.danger;
     let Some(handle) = &s.active_project else {
         return col();
     };
@@ -55,7 +56,7 @@ pub(super) fn simple_lora_train_view(s: &State, item_id: &str, t: Theme, accent:
     let eff_phrase = lt.effective_trigger_phrase();
 
     let mut form = col()
-        .key("simple-lora-train-config")
+        .key(format!("simple-lora-train-config-{}", item.id))
         .grow(1.0)
         .w_full()
         .min_h(0.0)

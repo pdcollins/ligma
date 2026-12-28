@@ -1,7 +1,7 @@
 //! Confirmation modals for destructive actions, model changes, output clearing, and restores.
 
-use rune::tok::{self, Theme, radius, type_};
-use rune::{Color, Cursor, El, col, el, hairline, row, text};
+use rune::tok::{Theme, radius, type_};
+use rune::{Color, El, col, hairline, row, text};
 
 use super::{danger_button, modal_backdrop, modal_card, modal_checkbox_row, modal_footer_with_esc};
 use crate::hf::cache::{self, CachedModel, ModelCategory};
@@ -20,7 +20,7 @@ pub(crate) fn delete_project_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let name_exp = confirm.name.clone();
     let path_exp = confirm.path.clone();
 
@@ -57,7 +57,7 @@ pub(crate) fn delete_project_confirm_modal(
                 "Delete Project",
                 "Confirm delete project",
                 danger,
-                Color::WHITE,
+                t.knob,
                 |s: &mut State| {
                     if let Some(c) = s.delete_project_confirm.clone() {
                         s.execute_delete_project(c.path);
@@ -101,7 +101,7 @@ pub(crate) fn delete_work_item_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let deps_list = confirm.dependent_names.join(", ");
 
     let actions = row()
@@ -118,7 +118,7 @@ pub(crate) fn delete_work_item_confirm_modal(
             "Delete All",
             "Confirm delete work item and dependents",
             danger,
-            Color::WHITE,
+            t.knob,
             |s: &mut State| s.confirm_delete_work_item_cascade(),
         ));
 
@@ -170,7 +170,7 @@ pub(crate) fn delete_output_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let actions = row()
         .gap(8.0)
         .child(secondary_button(
@@ -185,7 +185,7 @@ pub(crate) fn delete_output_confirm_modal(
             "Delete Output",
             "Confirm delete output",
             danger,
-            Color::WHITE,
+            t.knob,
             |s: &mut State| {
                 if let Some(c) = s.delete_output_confirm.clone() {
                     s.execute_delete_output(c.rel_path, c.output_record_id, c.dont_ask_again);
@@ -238,7 +238,7 @@ pub(crate) fn delete_asset_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let actions = row()
         .gap(8.0)
         .child(secondary_button(
@@ -253,7 +253,7 @@ pub(crate) fn delete_asset_confirm_modal(
             "Delete Copy",
             "Confirm delete asset copy",
             danger,
-            Color::WHITE,
+            t.knob,
             |s: &mut State| {
                 if let Some(c) = s.delete_asset_confirm.clone() {
                     s.execute_delete_asset(c.rel_path, c.dont_ask_again);
@@ -306,7 +306,7 @@ pub(crate) fn delete_folder_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let sec_label = confirm.section.label();
     let mut parts = Vec::new();
     if confirm.descendant_item_count > 0 {
@@ -347,7 +347,7 @@ pub(crate) fn delete_folder_confirm_modal(
             "Delete Folder & Contents",
             "Confirm delete folder and contents",
             danger,
-            Color::WHITE,
+            t.knob,
             |s: &mut State| {
                 if let Some(c) = s.delete_folder_confirm.clone() {
                     s.execute_delete_folder(c.section, c.folder_id, true);
@@ -387,7 +387,7 @@ pub(crate) fn delete_unlinked_outputs_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let count = confirm.targets.len();
     let size_suffix = if confirm.total_bytes > 0 {
         format!(" ({})", cache::format_bytes(confirm.total_bytes))
@@ -424,7 +424,7 @@ pub(crate) fn delete_unlinked_outputs_confirm_modal(
             &btn_label,
             "Confirm delete unlinked outputs",
             danger,
-            Color::WHITE,
+            t.knob,
             |s: &mut State| s.execute_delete_unlinked_outputs(),
         ));
 
@@ -487,7 +487,7 @@ pub(crate) fn delete_multi_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let count = confirm.keys.len();
     let (title, body_msg, note_msg, btn_label) = match confirm.section {
         crate::project::TreeSectionKind::Assets => (
@@ -531,25 +531,18 @@ pub(crate) fn delete_multi_confirm_modal(
             accent,
             |s: &mut State| s.delete_multi_confirm = None,
         ))
-        .child(
-            el().key("delete-multi-confirm")
-                .role("button")
-                .label(btn_label.clone())
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(14.0)
-                .py(7.0)
-                .radius(radius::SM)
-                .fill(danger)
-                .hover_fill(danger.mix(Color::WHITE, 0.14))
-                .press_fill(danger.mix(Color::BLACK, 0.14))
-                .on_press(|s: &mut State| {
-                    if let Some(c) = s.delete_multi_confirm.clone() {
-                        s.execute_delete_selected(c.section, c.keys);
-                    }
-                })
-                .child(text(btn_label).font(type_::LABEL).color(Color::WHITE)),
-        );
+        .child(danger_button(
+            "delete-multi-confirm",
+            btn_label,
+            "Confirm delete selected items",
+            danger,
+            t.knob,
+            |s: &mut State| {
+                if let Some(c) = s.delete_multi_confirm.clone() {
+                    s.execute_delete_selected(c.section, c.keys);
+                }
+            },
+        ));
 
     let dialog = modal_card("delete-multi-confirm-modal", 480.0, danger.alpha(0.55), t)
         .child(text(title).font(type_::TITLE).color(danger))
@@ -586,7 +579,7 @@ pub(crate) fn model_change_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let warn = tok::accent(3, dark);
+    let warn = crate::ui::widgets::semantic_colors(dark).warn;
     let title = if confirm.is_audio {
         "Change Audio Model & Reset Tuning?"
     } else {
@@ -611,7 +604,7 @@ pub(crate) fn model_change_confirm_modal(
             "model-change-confirm",
             "Change Model",
             warn,
-            Color::WHITE,
+            t.knob,
             |s: &mut State| {
                 if let Some(c) = s.model_change_confirm.clone() {
                     s.execute_model_change(
@@ -686,7 +679,7 @@ pub(crate) fn restore_output_modal(modal: &RestoreOutputModalState, t: Theme, ac
             "restore-chain-btn",
             "Restore Entire Chain",
             accent,
-            Color::WHITE,
+            t.knob,
             |s: &mut State| {
                 if let Some(m) = s.restore_output_modal.clone() {
                     s.execute_restore_from_output(m.record_id, false, m.make_default);
@@ -734,7 +727,7 @@ pub(crate) fn restore_output_modal(modal: &RestoreOutputModalState, t: Theme, ac
 }
 
 pub(crate) fn clear_outputs_confirm_modal(s: &State, t: Theme, accent: Color) -> El {
-    let danger = tok::accent(2, s.config.dark_mode);
+    let danger = crate::ui::widgets::semantic_colors(s.config.dark_mode).danger;
     let file_count = s.project_files.outputs.len();
     let hist_count = s
         .active_project
@@ -787,7 +780,7 @@ pub(crate) fn hf_delete_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let model_to_delete = model.clone();
     let size_label = cache::format_bytes(model.size_bytes);
 
@@ -838,7 +831,7 @@ pub(crate) fn hf_delete_variant_confirm_modal(
     t: Theme,
     accent: Color,
 ) -> El {
-    let danger = tok::accent(2, dark);
+    let danger = crate::ui::widgets::semantic_colors(dark).danger;
     let req_to_delete = req.clone();
     let size_label = cache::format_bytes(req.size_bytes);
     let extra_note = if req.model.category == ModelCategory::Lora || req.model.lora.is_some() {

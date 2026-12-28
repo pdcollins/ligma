@@ -165,7 +165,7 @@ pub(super) fn workspace_tree_view(s: &State, t: Theme, accent: Color) -> El {
         .key("workspace-tree")
         .grow(s.workspace_editor_split_frac)
         .w_full()
-        .min_h(110.0)
+        .min_h(0.0)
         .scroll(ScrollSpec::default())
         .scroll_margin(16.0)
         .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| s.handle_workspace_tree_key(ev, tx))

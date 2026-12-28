@@ -65,7 +65,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
     let eff_models = s.effective_cached_models();
 
     let mut form = col()
-        .key("simple-tuning-config")
+        .key(format!("simple-tuning-config-{}", item.id))
         .grow(1.0)
         .w_full()
         .min_h(0.0)
@@ -75,7 +75,7 @@ pub(super) fn simple_tuning_view(s: &State, item_id: &str, t: Theme, accent: Col
         .child(section_header_with_help(
             format!("MODEL & OUTPUT ({})", item.kind.badge()),
             "models",
-            "Open Knowledge Base: Supported Models Deep Dive (FLUX, Ideogram 4.6, Qwen-Image, Z-Image, SDXL/3.5/1.5, HiDream-I1, Wan 2.2, LTX, HunyuanVideo, CogVideoX)",
+            "Open Knowledge Base: Supported Models Deep Dive (FLUX.3/2/1, Ideogram 4.6, Qwen-Image, Z-Image, SDXL/3.5/1.5, HiDream-I1, Wan 2.2, MiniMax-H3, LTX, HunyuanVideo, CogVideoX, MLX Audio)",
             tips,
             t,
             accent,

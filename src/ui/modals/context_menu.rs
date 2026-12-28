@@ -48,6 +48,14 @@ pub(crate) fn context_menu_overlay(
             let report_key = s.report_key_for_work_item(&item.id);
             let has_report = report_key.is_some();
             let is_story = item.kind == project::WorkItemKind::Story;
+            let edit_tuning_label = match item.kind {
+                project::WorkItemKind::Story => "Edit Story Studio",
+                project::WorkItemKind::CharacterDataset => "Edit Character Studio",
+                project::WorkItemKind::LoraTrain => "Edit LoRA Trainer",
+                project::WorkItemKind::VideoConcat => "Edit Video Concat",
+                _ if item.is_video_post_process() => "Edit Video Post-Process",
+                _ => "Edit Tuning",
+            };
             let supports_variations = !matches!(
                 item.kind,
                 project::WorkItemKind::VideoConcat
@@ -128,11 +136,7 @@ pub(crate) fn context_menu_overlay(
                 ))
                 .child(context_menu_item(
                     "ctx-open-tuning",
-                    if is_story {
-                        "Edit Story"
-                    } else {
-                        "Edit Tuning"
-                    },
+                    edit_tuning_label,
                     t.text,
                     t.hover,
                     move |s| {
@@ -245,7 +249,7 @@ pub(crate) fn context_menu_overlay(
             let is_image_file = project::is_image_path(rel_path);
             c = c.child(context_menu_item_tx(
                 "ctx-output-rename",
-                "Rename...",
+                "Rename",
                 t.text,
                 t.hover,
                 move |s, tx| {
@@ -534,7 +538,7 @@ pub(crate) fn context_menu_overlay(
             c = c
                 .child(context_menu_item_tx(
                     "ctx-asset-rename",
-                    "Rename...",
+                    "Rename",
                     t.text,
                     t.hover,
                     move |s, tx| s.begin_rename_asset_tx(rel_rename.clone(), from_prev, tx),
