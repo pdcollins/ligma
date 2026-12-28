@@ -87,23 +87,62 @@ impl Default for RememberedServer {
     }
 }
 
+/// Fills `buf` with cryptographically strong random bytes from the OS CSPRNG.
+pub fn fill_crypto_random_bytes(buf: &mut [u8]) {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = fs::File::open("/dev/urandom")
+            && f.read_exact(buf).is_ok()
+        {
+            return;
+        }
+    }
+    // Cross-platform OS-seeded fallback (`RandomState::new()` draws from OS entropy on
+    // Windows `BCryptGenRandom`, macOS `arc4random`, and Linux `getrandom`).
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut offset = 0usize;
+    let mut counter = 0u64;
+    while offset < buf.len() {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(counter);
+        h.write_u32(std::process::id());
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            h.write_u128(d.as_nanos());
+        }
+        let chunk = h.finish().to_le_bytes();
+        let take = (buf.len() - offset).min(chunk.len());
+        buf[offset..offset + take].copy_from_slice(&chunk[..take]);
+        offset += take;
+        counter = counter.wrapping_add(1);
+    }
+}
+
 /// Generates a 256-bit random hex pairing token for LAN server bearer authentication.
 pub fn generate_lan_auth_token() -> String {
-    let a = crate::project::new_uuid_v4().replace('-', "");
-    let b = crate::project::new_uuid_v4().replace('-', "");
-    format!("{a}{b}")
+    let mut bytes = [0u8; 32];
+    fill_crypto_random_bytes(&mut bytes);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Constant-time byte slice equality check for comparing authentication tokens.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let max_len = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
     }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Cross-platform user home directory (`HOME` on Unix/macOS, `USERPROFILE` on Windows).
@@ -533,5 +572,19 @@ mod tests {
             "test default_config_path must stay inside temp_dir, got: {}",
             p.display()
         );
+    }
+
+    #[test]
+    fn constant_time_eq_and_lan_auth_token_behave_safely() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"short", b"much-longer"));
+        assert!(constant_time_eq(b"", b""));
+
+        let t1 = generate_lan_auth_token();
+        let t2 = generate_lan_auth_token();
+        assert_eq!(t1.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
     }
 }

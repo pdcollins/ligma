@@ -309,6 +309,16 @@ fn extract_bundle_files<R: Read>(
     let mut buf = [0u8; 64 * 1024];
     for entry in files {
         let safe_rel = validate_bundle_rel_path(&entry.rel_path)?;
+        // Reject any pre-existing symlink along the target path prefix to prevent symlink traversal.
+        let mut prefix = dest_dir.to_path_buf();
+        for comp in safe_rel.components() {
+            prefix.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&prefix)
+                && meta.file_type().is_symlink()
+            {
+                return Err(BundleError::UnsafePath(entry.rel_path.clone()));
+            }
+        }
         let out_path = dest_dir.join(&safe_rel);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
@@ -452,11 +462,17 @@ pub fn unpack_project_bundle(
     project.system.sanitize_untrusted_binaries();
     let sanitize_item = |item: &mut crate::project::WorkItem| {
         item.tuning.post_process.sanitize();
+        if item.kind == crate::project::WorkItemKind::VideoConcat {
+            item.tuning.concat.sanitize();
+        }
         if item.kind == crate::project::WorkItemKind::LoraTrain {
             item.tuning.lora_train.sanitize();
         }
         if item.kind == crate::project::WorkItemKind::CharacterDataset {
             item.tuning.character_dataset.sanitize();
+        }
+        if item.kind == crate::project::WorkItemKind::Story {
+            item.tuning.story.sanitize();
         }
     };
     for item in &mut project.work_items {
@@ -650,10 +666,8 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
         if !step.item.audio.model_id.trim().is_empty() {
             validate_untrusted_model_id(&step.item.audio.model_id)?;
         }
-        if let Some(gf) = step.item.tuning.gguf_file.as_deref()
-            && !gf.trim().is_empty()
-        {
-            validate_bundle_rel_path(gf)?;
+        if step.item.kind == crate::project::WorkItemKind::VideoConcat {
+            step.item.tuning.concat.sanitize();
         }
         if step.item.kind == crate::project::WorkItemKind::LoraTrain {
             step.item.tuning.lora_train.sanitize();
@@ -661,38 +675,29 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
         if step.item.kind == crate::project::WorkItemKind::CharacterDataset {
             step.item.tuning.character_dataset.sanitize();
         }
-        // Validate optional IP-Adapter overrides from untrusted LAN clients.
-        if let Some(repo) = step
-            .item
-            .tuning
-            .extra
-            .get("ip_adapter_repo")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if crate::project::is_local_weight_file_path(repo) {
-                validate_bundle_rel_path(repo)?;
-            } else {
+        if step.item.kind == crate::project::WorkItemKind::Story {
+            step.item.tuning.story.sanitize();
+        }
+        if step.item.is_video_post_process() {
+            step.item.tuning.post_process.sanitize();
+            if let Some(repo) = step
+                .item
+                .tuning
+                .post_process
+                .upscale
+                .custom_model_repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !crate::project::is_local_weight_file_path(repo)
+            {
                 validate_untrusted_model_id(repo)?;
             }
         }
-        if let Some(enc) = step
-            .item
-            .tuning
-            .extra
-            .get("ip_adapter_image_encoder")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if crate::project::is_local_weight_file_path(enc) {
-                validate_bundle_rel_path(enc)?;
-            } else {
-                validate_untrusted_model_id(enc)?;
-            }
-        }
-        for key in ["ip_adapter_subfolder", "ip_adapter_weight_name"] {
+        crate::project::validate_work_item_paths(&step.item)
+            .map_err(|e| BundleError::Project(e.to_string()))?;
+        // Validate optional non-local HF repo IDs from untrusted LAN clients.
+        for key in ["ip_adapter_repo", "ip_adapter_image_encoder"] {
             if let Some(val) = step
                 .item
                 .tuning
@@ -701,41 +706,9 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                && !crate::project::is_local_weight_file_path(val)
             {
-                validate_bundle_rel_path(val)?;
-            }
-        }
-        for lora in &step.item.tuning.loras {
-            let repo = lora.repo_id.trim();
-            if !repo.is_empty() {
-                if crate::project::is_local_weight_file_path(repo) {
-                    validate_bundle_rel_path(repo)?;
-                } else {
-                    validate_untrusted_model_id(repo)?;
-                }
-            }
-        }
-        if step.item.is_video_post_process() {
-            step.item.tuning.post_process.sanitize();
-            if let Some(lut) = step.item.tuning.post_process.polish.lut_path.as_deref()
-                && !lut.trim().is_empty()
-            {
-                validate_bundle_rel_path(lut)?;
-            }
-            if let Some(repo) = step
-                .item
-                .tuning
-                .post_process
-                .upscale
-                .custom_model_repo
-                .as_deref()
-                && !repo.trim().is_empty()
-            {
-                if crate::project::is_local_weight_file_path(repo) {
-                    validate_bundle_rel_path(repo)?;
-                } else {
-                    validate_untrusted_model_id(repo)?;
-                }
+                validate_untrusted_model_id(val)?;
             }
         }
         for inp in step
@@ -746,11 +719,9 @@ pub fn unpack_job_bundle_from_reader<R: Read>(
             validate_bundle_rel_path(&inp.path)?;
         }
         for lora in step.item.tuning.effective_loras() {
-            validate_untrusted_model_id(&lora.repo_id)?;
-            if let Some(wn) = lora.weight_name.as_deref()
-                && !wn.trim().is_empty()
-            {
-                validate_bundle_rel_path(wn)?;
+            let repo = lora.repo_id.trim();
+            if !repo.is_empty() && !crate::project::is_local_weight_file_path(repo) {
+                validate_untrusted_model_id(repo)?;
             }
         }
     }
@@ -1137,5 +1108,34 @@ mod tests {
 
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_bundle_files_rejects_existing_symlink_prefix() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink-reject");
+        let outside = temp_dir("symlink-outside");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let link_assets = dir.join("assets");
+        symlink(&outside, &link_assets).unwrap();
+
+        let payload = b"evil-overwrite";
+        let files = vec![BundleFileEntry {
+            rel_path: "assets/pwn.png".to_owned(),
+            size_bytes: payload.len() as u64,
+            fnv1a_64: crate::project::fnv1a_64_update(
+                crate::project::FNV1A_64_OFFSET_BASIS,
+                payload,
+            ),
+        }];
+        let err = extract_bundle_files(&mut payload.as_slice(), &files, &dir).unwrap_err();
+        assert!(matches!(err, BundleError::UnsafePath(_)), "got: {err:?}");
+        assert!(!outside.join("pwn.png").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

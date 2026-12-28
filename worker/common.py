@@ -1661,6 +1661,7 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                 text=True,
                 check=False,
                 timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 info = json.loads(proc.stdout)
@@ -1836,6 +1837,7 @@ def probe_video_metadata(video_path: Path, item_tuning: dict[str, Any] | None = 
                 text=True,
                 check=False,
                 timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             stderr = proc.stderr or ""
             audio_match = re.search(r"Audio:\s*([a-zA-Z0-9_]+)", stderr)
@@ -2117,8 +2119,15 @@ def load_reference_audio(path: Path, target_sr: int) -> tuple[Any, int]:
         ],
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        check=True,
+        check=False,
+        timeout=60,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"ffmpeg reference audio decode failed (exit {proc.returncode}): {err[-800:]}"
+        )
     raw = np.frombuffer(proc.stdout, dtype=np.float32)
     frames = raw.size // 2
     arr = raw[: frames * 2].reshape(frames, 2).T.copy()
@@ -2228,7 +2237,13 @@ def mux_video_and_audio(
     )
     try:
         proc = subprocess.run(
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             raise RuntimeError(

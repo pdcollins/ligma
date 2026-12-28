@@ -28,9 +28,10 @@ impl GpuBackend {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareTier {
+    #[default]
     Unsupported,
     LowVram,     // < 10 GB
     MidVram,     // 10–16 GB (e.g. RTX 3060 12G, RTX 3080 Ti 12G, RTX 4070/4080 16G)

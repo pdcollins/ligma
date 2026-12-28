@@ -264,17 +264,19 @@ pub(crate) fn spawn_llama_server(
 
     // Wrap via `worker/supervise.py` when present so llama-server is guaranteed to exit
     // if `ligma` itself is killed (including SIGKILL).
+    let resolved_server_bin = crate::deps::resolve_executable_path(server_bin);
     let (mut cmd, is_supervised) = if let Some(sup) = resolve_supervisor_script() {
         let py = crate::worker::resolve_python_bin("");
         let mut c = Command::new(py);
-        c.arg("-u").arg(sup).arg("--").arg(server_bin);
+        c.arg("-u").arg(sup).arg("--").arg(&resolved_server_bin);
         c.args(&llama_args);
         (c, true)
     } else {
-        let mut c = Command::new(server_bin);
+        let mut c = Command::new(&resolved_server_bin);
         c.args(&llama_args);
         (c, false)
     };
+    crate::deps::configure_background_command(&mut cmd);
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())

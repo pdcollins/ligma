@@ -21,9 +21,10 @@ pub(crate) static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 static PENDING_JOB_LOCK: Mutex<()> = Mutex::new(());
 static PENDING_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobOwner {
+    #[default]
     Local,
     Remote {
         client_name: String,
@@ -50,9 +51,10 @@ impl JobOwner {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobPhase {
+    #[default]
     Queued,
     Running,
     Completed,
@@ -139,7 +141,8 @@ impl QueuedJobItemSummary {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QueuedJobSummary {
     pub job_id: String,
     pub owner: JobOwner,
@@ -167,7 +170,8 @@ pub struct RemoteOutputMeta {
     pub upstream_items: Vec<WorkItem>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteReferenceDescription {
     pub work_item_id: String,
     pub input_idx: usize,
@@ -176,7 +180,8 @@ pub struct RemoteReferenceDescription {
     pub source_hash: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RemoteJobStatus {
     pub summary: QueuedJobSummary,
     pub item_states: BTreeMap<String, WorkItemRunState>,
@@ -189,7 +194,8 @@ pub struct RemoteJobStatus {
     pub outputs: Vec<RemoteOutputMeta>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DiscoveryBeacon {
     pub server_id: String,
     pub server_name: String,

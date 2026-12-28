@@ -62,6 +62,8 @@ impl LanServerHandle {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let staging_root = lan_server_staging_root();
+        sweep_stale_staging_dirs(&staging_root);
 
         // Optional UDP LAN discovery responder (non-fatal if discovery port is busy).
         let (udp_thread, discovery_active, actual_disc_port) =
@@ -682,11 +684,12 @@ fn handle_http_connection(
                 "gif" => "gif",
                 _ => "png",
             };
-            let tmp_img = std::env::temp_dir().join(format!(
-                "ligma-remote-ref-{}.{ext}",
+            let tmp_img = lan_server_staging_root().join(format!(
+                "ref-{}-{}.{ext}",
+                std::process::id(),
                 crate::project::new_uuid_v4()
             ));
-            if let Err(e) = fs::write(&tmp_img, &img_bytes) {
+            if let Err(e) = write_private_temp_file(&tmp_img, &img_bytes) {
                 let msg = format!("Server failed to stage reference image: {e}");
                 llm_guard.finish_err(msg.clone());
                 let resp = RemoteVisionDescribeResponse {
@@ -701,6 +704,12 @@ fn handle_http_connection(
             let snap = node.read().map(|g| g.clone()).unwrap_or_default();
             let hub_dir = crate::hf::cache::resolve_hf_hub_dir(snap.hf_home.as_deref());
             let cancel = llm_guard.cancel_flag();
+            let write_secs = req
+                .vision_llm
+                .request_timeout_secs
+                .saturating_add(60)
+                .max(300);
+            let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(write_secs)));
             let res = crate::prompt_expand::describe_single_reference_image(
                 &req.vision_llm,
                 &hub_dir,
@@ -767,6 +776,12 @@ fn handle_http_connection(
             req.local_llm.extra_args.clear();
             req.local_llm.startup_timeout_secs = req.local_llm.startup_timeout_secs.clamp(10, 300);
             req.local_llm.request_timeout_secs = req.local_llm.request_timeout_secs.clamp(15, 600);
+            let write_secs = req
+                .local_llm
+                .request_timeout_secs
+                .saturating_add(60)
+                .max(300);
+            let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(write_secs)));
             if let Err(msg) = sanitize_untrusted_llm_model_fields(
                 &req.local_llm.model_id,
                 req.local_llm.gguf_file.as_deref(),
@@ -899,6 +914,12 @@ fn handle_http_connection(
             req.local_llm.extra_args.clear();
             req.local_llm.startup_timeout_secs = req.local_llm.startup_timeout_secs.clamp(10, 300);
             req.local_llm.request_timeout_secs = req.local_llm.request_timeout_secs.clamp(15, 600);
+            let write_secs = req
+                .local_llm
+                .request_timeout_secs
+                .saturating_add(60)
+                .max(300);
+            let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(write_secs)));
             req.story.sanitize();
             if let Err(msg) = sanitize_untrusted_llm_model_fields(
                 &req.local_llm.model_id,
@@ -987,9 +1008,8 @@ fn handle_http_connection(
                 .get_ref()
                 .set_read_timeout(Some(Duration::from_secs(300)));
             let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-            let staging_dir = std::env::temp_dir()
-                .join("ligma-server-jobs")
-                .join(format!("stage-{}-{seq}", std::process::id()));
+            let staging_dir =
+                lan_server_staging_root().join(format!("stage-{}-{seq}", std::process::id()));
             let unpack_res = if head.chunked {
                 let chunked = ChunkedBodyReader::new(reader, MAX_JOB_BUNDLE_BYTES);
                 bundle::unpack_job_bundle_from_reader(chunked, &staging_dir)
@@ -1202,6 +1222,46 @@ fn handle_http_connection(
             );
         }
     }
+}
+
+fn lan_server_staging_root() -> std::path::PathBuf {
+    let base = std::env::temp_dir().join(format!("ligma-server-jobs-{}", std::process::id()));
+    let _ = fs::create_dir_all(&base);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+    }
+    base
+}
+
+fn sweep_stale_staging_dirs(staging_root: &std::path::Path) {
+    let Ok(entries) = fs::read_dir(staging_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("stage-") {
+            let _ = fs::remove_dir_all(&path);
+        } else if name_str.starts_with("ref-") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn write_private_temp_file(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.flush()
 }
 
 fn decode_url_component(input: &str) -> String {

@@ -175,6 +175,7 @@ def _run_cancellable_ffmpeg(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     drain = _StderrDrain(proc.stderr)
     try:
@@ -233,6 +234,7 @@ def _iter_decoded_rgb_frames(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     drain = _StderrDrain(proc.stderr)
     assert proc.stdout is not None
@@ -330,6 +332,7 @@ def _open_ffmpeg_encoder_pipe(
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 
@@ -524,6 +527,7 @@ def _stabilize_single_clip_to_file(
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     drain = _StderrDrain(proc.stderr)
     assert proc.stdin is not None

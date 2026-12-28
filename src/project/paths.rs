@@ -280,6 +280,12 @@ pub(crate) fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectErr
     {
         validate_relative_path("work_item.tuning.gguf_file", gf)?;
     }
+    if let Some(legacy_lora) = item.tuning.lora_weights.as_deref()
+        && !legacy_lora.trim().is_empty()
+        && super::is_local_weight_file_path(legacy_lora.trim())
+    {
+        validate_relative_path("work_item.tuning.lora_weights", legacy_lora.trim())?;
+    }
     for lora in &item.tuning.loras {
         let repo = lora.repo_id.trim();
         if !repo.is_empty() && super::is_local_weight_file_path(repo) {
@@ -348,6 +354,18 @@ pub(crate) fn validate_work_item_paths(item: &WorkItem) -> Result<(), ProjectErr
                 "work_item.tuning.character_dataset.concept_tags.reference_input.path",
                 path,
             )?;
+        }
+    }
+    if let Some(profile) = &item.tuning.story.extracted_profile {
+        for tag in &profile.signature_concepts {
+            if let Some(super::WorkInput::AssetFile { path, .. }) = &tag.reference_input
+                && !path.trim().is_empty()
+            {
+                validate_relative_path(
+                    "work_item.tuning.story.extracted_profile.signature_concepts.reference_input.path",
+                    path,
+                )?;
+            }
         }
     }
     Ok(())

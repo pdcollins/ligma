@@ -2991,3 +2991,92 @@ fn custom_stage2_shot_count_procedural_generation_and_story_handoff() {
     assert_eq!(from_story.stage2_shot_count(), 40);
     assert_eq!(from_story.shots.len(), 48);
 }
+
+#[test]
+fn concept_tag_reference_is_preserved_in_provenance_and_marks_output_linked() {
+    let root = unique_temp_dir("concept-tag-provenance");
+    let mut handle = Project::create(&root, "Concept Tag Prov").unwrap();
+    let ref_rel = "assets/red_boots.png";
+    let ref_abs = root.join(ref_rel);
+    fs::create_dir_all(ref_abs.parent().unwrap()).unwrap();
+    fs::write(&ref_abs, b"boots-ref-bytes").unwrap();
+
+    let out_rel = "outputs/glasses.png";
+    let out_abs = root.join(out_rel);
+    fs::create_dir_all(out_abs.parent().unwrap()).unwrap();
+    fs::write(&out_abs, b"glasses-output-bytes").unwrap();
+    let mut hero = WorkItem::new_image("img-hero", "Hero");
+    hero.output_path = "outputs/hero.png".to_owned();
+    let out_rec = OutputRecord {
+        id: "out-glasses-1".to_owned(),
+        work_item_id: "img-glasses".to_owned(),
+        work_item_name: "Glasses".to_owned(),
+        path: out_rel.to_owned(),
+        size_bytes: 20,
+        work_item_snapshot: WorkItem::new_image("img-glasses", "Glasses"),
+        ..OutputRecord::default()
+    };
+    handle.project.output_history.push(out_rec);
+
+    let mut ch = WorkItem::new_character_dataset("char-1", "Mira");
+    ch.tuning.character_dataset.concept_tags.push(
+        crate::project::character_dataset::CharacterConceptTag {
+            id: "tag-boots".to_owned(),
+            label: "Red Boots".to_owned(),
+            trigger_token: "mira_boots".to_owned(),
+            visual_description: "tall red leather boots".to_owned(),
+            caption_phrase: "wearing mira_boots".to_owned(),
+            reference_input: Some(WorkInput::AssetFile {
+                path: ref_rel.to_owned(),
+                role: InputRole::Reference,
+            }),
+            ..Default::default()
+        },
+    );
+    ch.tuning.character_dataset.concept_tags.push(
+        crate::project::character_dataset::CharacterConceptTag {
+            id: "tag-glasses".to_owned(),
+            label: "Glasses".to_owned(),
+            trigger_token: "mira_glasses".to_owned(),
+            visual_description: "round gold eyeglasses".to_owned(),
+            caption_phrase: "wearing mira_glasses".to_owned(),
+            reference_input: Some(WorkInput::OutputRef {
+                output_id: "out-glasses-1".to_owned(),
+                role: InputRole::Reference,
+            }),
+            ..Default::default()
+        },
+    );
+    handle.project.work_items = vec![hero, ch];
+
+    let (linked_ids, linked_paths) = handle
+        .project
+        .collect_linked_output_refs(&BTreeMap::new(), &BTreeMap::new());
+    assert!(linked_ids.contains("out-glasses-1"));
+    assert!(linked_paths.contains(ref_rel));
+    assert!(linked_paths.contains(out_rel));
+
+    let changed = handle
+        .project
+        .preserve_reference_on_work_items(&root, Some(ref_rel), None);
+    assert!(changed);
+    let blob_path = match handle.project.work_items[1]
+        .tuning
+        .character_dataset
+        .concept_tags[0]
+        .reference_input
+        .as_ref()
+    {
+        Some(WorkInput::AssetFile { path, .. }) => path.clone(),
+        other => panic!("expected preserved AssetFile, got {other:?}"),
+    };
+    assert!(is_preserved_input_path(&blob_path));
+    assert!(
+        handle
+            .project
+            .collect_active_item_provenance_blobs()
+            .contains(&blob_path)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

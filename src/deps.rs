@@ -71,6 +71,11 @@ impl DependencyReport {
                             | "mmaudio"
                             | "hunyuan_foley"
                             | "tangoflux"
+                            | "bitsandbytes"
+                            | "mlx"
+                            | "mflux"
+                            | "mlx_audio"
+                            | "mlx_video"
                     )
             })
     }
@@ -179,8 +184,93 @@ pub fn find_venv_python() -> Option<PathBuf> {
     None
 }
 
+/// Suppresses console window flashing on Windows GUI builds for background child processes.
+pub(crate) fn configure_background_command(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
+/// Resolves an executable name, checking standard Homebrew paths on macOS so packaged
+/// `.app` bundles launched from Finder/Spotlight find `ffmpeg`, `llama-server`, and `brew`.
+pub(crate) fn resolve_executable_path(bin: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let p = Path::new(bin);
+        if p.components().count() == 1 && !p.is_absolute() {
+            for prefix in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                let candidate = Path::new(prefix).join(bin);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    bin.to_owned()
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    configure_background_command(cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return None;
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn command_version(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
+    let resolved = resolve_executable_path(bin);
+    let mut cmd = Command::new(resolved);
+    cmd.args(args);
+    let out = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(10))?;
     if !out.status.success() {
         return None;
     }
@@ -204,7 +294,7 @@ fn probe_python_modules(python_bin: &str) -> serde_json::Map<String, serde_json:
     let script = r#"
 import importlib.metadata, importlib.util, json
 mods = [
-    "torch", "torchaudio", "diffusers", "transformers", "accelerate",
+    "torch", "torchaudio", "diffusers", "transformers", "accelerate", "peft",
     "PIL", "gguf", "cv2", "imageio", "imageio_ffmpeg",
     "huggingface_hub", "bitsandbytes", "ftfy",
     "spandrel", "spandrel_extra_arches",
@@ -257,7 +347,7 @@ for m in mods:
     except Exception as exc:
         out[m] = f"error: {exc}"
 git_pkgs = {}
-for dist_name in ("diffusers", "mmaudio", "hunyuanvideo-foley", "tangoflux"):
+for dist_name in ("diffusers", "mmaudio", "hunyuanvideo-foley", "audiotools", "tangoflux"):
     try:
         dist = importlib.metadata.distribution(dist_name)
         raw = dist.read_text("direct_url.json")
@@ -272,7 +362,9 @@ out["__git_pkgs__"] = git_pkgs
 print(json.dumps(out))
 "#;
 
-    let Ok(out) = Command::new(python_bin).args(["-c", script]).output() else {
+    let mut cmd = Command::new(python_bin);
+    cmd.args(["-c", script]);
+    let Some(out) = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(25)) else {
         return serde_json::Map::new();
     };
     if !out.status.success() {
@@ -318,10 +410,9 @@ pub fn parse_git_ls_remote_head(stdout: &str) -> Option<String> {
 }
 
 fn check_pip_outdated(python_bin: &str) -> std::collections::BTreeMap<String, String> {
-    let Ok(out) = Command::new(python_bin)
-        .args(["-m", "pip", "list", "--outdated", "--format=json"])
-        .output()
-    else {
+    let mut cmd = Command::new(python_bin);
+    cmd.args(["-m", "pip", "list", "--outdated", "--format=json"]);
+    let Some(out) = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(30)) else {
         return std::collections::BTreeMap::new();
     };
     if !out.status.success() {
@@ -337,7 +428,9 @@ fn check_git_package_update(
     let entry = mods.get("__git_pkgs__")?.get(pkg)?;
     let url = entry.get("url")?.as_str()?;
     let installed_sha = entry.get("commit")?.as_str()?;
-    let mut child = Command::new("git")
+    let mut cmd = Command::new("git");
+    configure_background_command(&mut cmd);
+    let mut child = cmd
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["ls-remote", "--", url, "HEAD"])
         .stdin(Stdio::null())
@@ -424,9 +517,12 @@ pub fn check_dependencies_with_updates(
     };
 
     let (torch_ok, torch_det) = mod_status("torch");
+    let (torchaudio_ok, torchaudio_det) = mod_status("torchaudio");
     let (diffusers_ok, diffusers_det) = mod_status("diffusers");
     let (transformers_ok, transformers_det) = mod_status("transformers");
     let (accel_ok, accel_det) = mod_status("accelerate");
+    let (peft_ok, peft_det) = mod_status("peft");
+    let (hf_hub_ok, hf_hub_det) = mod_status("huggingface_hub");
     let (pil_ok, pil_det) = mod_status("PIL");
     let (gguf_ok, gguf_det) = mod_status("gguf");
     let (cv2_ok, cv2_det) = mod_status("cv2");
@@ -452,18 +548,11 @@ pub fn check_dependencies_with_updates(
     let (mlx_audio_ok, mlx_audio_det) = mod_status("mlx_audio");
     #[cfg(target_os = "macos")]
     let (mlx_video_ok, mlx_video_det) = mod_status("mlx_video");
-    let audio_io_ok = sf_ok && scipy_ok && sde_ok && librosa_ok;
+    let audio_io_ok = sf_ok && scipy_ok && sde_ok && librosa_ok && av_ok && torchaudio_ok;
     let audio_io_det = if audio_io_ok {
-        let mut parts = vec![
-            format!("soundfile {sf_det}"),
-            format!("scipy {scipy_det}"),
-            "torchsde".to_owned(),
-            "librosa".to_owned(),
-        ];
-        if av_ok {
-            parts.push(format!("av {av_det}"));
-        }
-        parts.join(", ")
+        format!(
+            "soundfile {sf_det}, scipy {scipy_det}, torchsde, librosa, av {av_det}, torchaudio {torchaudio_det}"
+        )
     } else {
         let mut missing = Vec::new();
         if !sf_ok {
@@ -477,6 +566,12 @@ pub fn check_dependencies_with_updates(
         }
         if !librosa_ok {
             missing.push("librosa");
+        }
+        if !av_ok {
+            missing.push("av");
+        }
+        if !torchaudio_ok {
+            missing.push("torchaudio");
         }
         format!("missing {} (click Install)", missing.join("/"))
     };
@@ -506,6 +601,7 @@ pub fn check_dependencies_with_updates(
     };
     let hvf_update = if check_updates && hvf_ok {
         check_git_package_update(&mods, "hunyuanvideo-foley")
+            .or_else(|| check_git_package_update(&mods, "audiotools"))
             .or_else(|| find_pypi_update(&["hunyuanvideo-foley"]))
     } else {
         None
@@ -568,7 +664,7 @@ pub fn check_dependencies_with_updates(
             installed: diffusers_ok,
             detail: diffusers_det,
             tooltip: Cow::Borrowed(
-                "Hugging Face diffusion pipeline library (FLUX.2, FLUX.1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1, Wan 2.2, MiniMax-H3, LTX-2/LTX-Video, HunyuanVideo, CogVideoX).",
+                "Hugging Face diffusion pipeline library (FLUX.3, FLUX.2, FLUX.1/Kontext, Ideogram 4.6, Qwen-Image/Edit, Z-Image, SDXL, SD 3.5, SD 1.5, HiDream-I1, Wan 2.2, MiniMax-H3, LTX-2/LTX-Video, HunyuanVideo, CogVideoX).",
             ),
             update_available: diffusers_update,
         },
@@ -598,6 +694,36 @@ pub fn check_dependencies_with_updates(
             ),
             update_available: if accel_ok {
                 find_pypi_update(&["accelerate"])
+            } else {
+                None
+            },
+        },
+        DependencyItem {
+            id: Cow::Borrowed("peft"),
+            name: Cow::Borrowed("PEFT (LoRA)"),
+            required: true,
+            installed: peft_ok,
+            detail: peft_det,
+            tooltip: Cow::Borrowed(
+                "Required by Diffusers LoRA loading and built-in + LoRA training across FLUX.2-klein, FLUX.1, Z-Image, Qwen-Image, and SDXL.",
+            ),
+            update_available: if peft_ok {
+                find_pypi_update(&["peft"])
+            } else {
+                None
+            },
+        },
+        DependencyItem {
+            id: Cow::Borrowed("huggingface_hub"),
+            name: Cow::Borrowed("Hugging Face Hub"),
+            required: true,
+            installed: hf_hub_ok,
+            detail: hf_hub_det,
+            tooltip: Cow::Borrowed(
+                "Model & LoRA snapshot download and caching client used by the Python worker.",
+            ),
+            update_available: if hf_hub_ok {
+                find_pypi_update(&["huggingface-hub"])
             } else {
                 None
             },
@@ -676,7 +802,7 @@ pub fn check_dependencies_with_updates(
                 "Required by Ideogram 4.6 image preprocessing, YuNet face detection, optical-flow stabilization, and video frame utilities.",
             ),
             update_available: if cv2_ok {
-                find_pypi_update(&["opencv-python"])
+                find_pypi_update(&["opencv-python-headless", "opencv-python"])
             } else {
                 None
             },
@@ -826,7 +952,7 @@ pub fn check_dependencies_with_updates(
                 "optional (installed via Install/Update on Apple Silicon)".to_owned()
             },
             tooltip: Cow::Borrowed(
-                "Native Apple Silicon MLX image & SeedVR2 upscaling engine for FLUX.2-klein, FLUX.1, Qwen-Image/Edit, Z-Image-Turbo, and SeedVR2 with 4/8-bit quantization.",
+                "Native Apple Silicon MLX image & SeedVR2 upscaling engine for FLUX.3 Image Klein, FLUX.2-klein, FLUX.1, Qwen-Image/Edit, Z-Image-Turbo, and SeedVR2 with 4/8-bit quantization.",
             ),
             update_available: if mflux_ok {
                 find_pypi_update(&["mflux"])
@@ -921,7 +1047,9 @@ where
     F: FnMut(String),
 {
     on_line(format!("$ {} {}", bin, args.join(" ")));
-    let mut cmd = Command::new(bin);
+    let resolved = resolve_executable_path(bin);
+    let mut cmd = Command::new(resolved);
+    configure_background_command(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1009,38 +1137,85 @@ where
 }
 
 /// Picks the best Python interpreter on the system for creating `.venv` (prefers 3.12/3.13
-/// when installed alongside bleeding-edge 3.14, and supports `python` on Windows).
-fn pick_bootstrap_python() -> String {
+/// when installed alongside bleeding-edge 3.14, and supports the `py` launcher on Windows).
+fn pick_bootstrap_python() -> (String, Vec<String>) {
     #[cfg(target_os = "windows")]
-    let candidates = [
-        "python3.12",
-        "python3.13",
-        "python3.11",
-        "python",
-        "python3",
-    ];
-    #[cfg(not(target_os = "windows"))]
-    let candidates = [
-        "python3.12",
-        "python3.13",
-        "python3.11",
-        "python3",
-        "python",
-    ];
-
-    for cand in candidates {
-        if command_version(cand, &["--version"]).is_some() {
-            return cand.to_owned();
+    {
+        for args in [
+            vec!["-3.12".to_owned()],
+            vec!["-3.13".to_owned()],
+            vec!["-3.11".to_owned()],
+        ] {
+            let arg_refs: Vec<&str> = args
+                .iter()
+                .map(String::as_str)
+                .chain(["--version"])
+                .collect();
+            if command_version("py", &arg_refs).is_some() {
+                return ("py".to_owned(), args);
+            }
         }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "python".to_owned()
+        for cand in [
+            "python3.12",
+            "python3.13",
+            "python3.11",
+            "python",
+            "python3",
+        ] {
+            if let Some(ver) = command_version(cand, &["--version"])
+                && ver.to_ascii_lowercase().starts_with("python")
+            {
+                return (cand.to_owned(), Vec::new());
+            }
+        }
+        ("python".to_owned(), Vec::new())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        "python3".to_owned()
+        for cand in [
+            "python3.12",
+            "python3.13",
+            "python3.11",
+            "python3",
+            "python",
+        ] {
+            if command_version(cand, &["--version"]).is_some() {
+                return (cand.to_owned(), Vec::new());
+            }
+        }
+        ("python3".to_owned(), Vec::new())
     }
+}
+
+/// Captures installed `torch`/`torchvision`/`torchaudio` versions into a temporary pip
+/// constraints file so subsequent PyPI installs cannot overwrite CUDA/ROCm wheels with CPU wheels.
+fn write_torch_constraints_file(python_bin: &str) -> Option<PathBuf> {
+    let script = r#"
+import importlib.metadata as m
+lines = []
+for pkg in ("torch", "torchvision", "torchaudio"):
+    try:
+        lines.append(f"{pkg}=={m.version(pkg)}")
+    except Exception:
+        pass
+print("\n".join(lines))
+"#;
+    let mut cmd = Command::new(python_bin);
+    cmd.args(["-c", script]);
+    let out = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(15))?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "ligma-torch-constraints-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&path, format!("{text}\n")).ok()?;
+    Some(path)
 }
 
 /// One-click installer creating `.venv/` and installing PyTorch, Diffusers, Transformers,
@@ -1073,7 +1248,7 @@ pub fn install_dependencies_blocking<F>(
             p
         }
         None => {
-            let boot_py = pick_bootstrap_python();
+            let (boot_py, boot_prefix) = pick_bootstrap_python();
             let venv_dir = default_venv_dir();
             if let Some(parent) = venv_dir.parent()
                 && !parent.as_os_str().is_empty()
@@ -1081,11 +1256,11 @@ pub fn install_dependencies_blocking<F>(
                 let _ = std::fs::create_dir_all(parent);
             }
             let venv_str = venv_dir.to_string_lossy().into_owned();
-            if let Err(err) =
-                run_streaming_step(&boot_py, &["-m", "venv", &venv_str], cancel, &mut |line| {
-                    on_event(DepInstallEvent::LogLine(line))
-                })
-            {
+            let mut venv_args: Vec<&str> = boot_prefix.iter().map(String::as_str).collect();
+            venv_args.extend(["-m", "venv", &venv_str]);
+            if let Err(err) = run_streaming_step(&boot_py, &venv_args, cancel, &mut |line| {
+                on_event(DepInstallEvent::LogLine(line))
+            }) {
                 let fallback = venv_python_path(&venv_dir).to_string_lossy().into_owned();
                 let report = check_dependencies(&fallback);
                 on_event(DepInstallEvent::Finished {
@@ -1199,6 +1374,73 @@ pub fn install_dependencies_blocking<F>(
         return;
     }
 
+    // Freeze exact installed torch/torchvision/torchaudio versions so subsequent PyPI installs
+    // cannot silently overwrite CUDA/ROCm PyTorch wheels with CPU-only wheels.
+    let constraints_path = write_torch_constraints_file(&py);
+    let constraints_str = constraints_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    struct ConstraintsGuard(Option<PathBuf>);
+    impl Drop for ConstraintsGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _constraints_guard = ConstraintsGuard(constraints_path.clone());
+    let with_constraints = |base: &[&str]| -> Vec<String> {
+        let mut args: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+        if let Some(c) = &constraints_str
+            && args.len() >= 3
+            && args[1] == "pip"
+            && args[2] == "install"
+            && !args.iter().any(|a| a == "--no-deps")
+        {
+            args.push("-c".to_owned());
+            args.push(c.clone());
+        }
+        args
+    };
+
+    // On Apple Silicon macOS, install optional MLX packages BEFORE upgrading `transformers`
+    // and `diffusers` from git HEAD so any upper pin in MLX packages cannot downgrade them.
+    let mut optional_warnings: Vec<&'static str> = Vec::new();
+    #[cfg(target_os = "macos")]
+    if hw.backend == GpuBackend::Mps {
+        emit_progress(
+            4,
+            "Installing/updating optional Apple Silicon MLX stack (mlx, mflux, mlx-audio, mlx-video)...",
+            &mut on_event,
+        );
+        for (label, pkg) in [
+            ("MLX", "mlx"),
+            ("mflux", "mflux"),
+            ("mlx-audio", "mlx-audio"),
+            ("mlx-video", "mlx-video-with-audio"),
+        ] {
+            if cancel.load(Ordering::Relaxed) {
+                let report = check_dependencies(&py);
+                on_event(DepInstallEvent::Finished {
+                    report,
+                    ok: false,
+                    summary: "Installation cancelled by user.".to_owned(),
+                });
+                return;
+            }
+            let owned = with_constraints(&["-m", "pip", "install", "--upgrade", pkg]);
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+            if let Err(err) = run_streaming_step(&py, &refs, cancel, &mut |line| {
+                on_event(DepInstallEvent::LogLine(line))
+            }) {
+                on_event(DepInstallEvent::LogLine(format!(
+                    "Warning: optional Apple Silicon {label} install failed ({err}); continuing..."
+                )));
+                optional_warnings.push(label);
+            }
+        }
+    }
+
     // Step 4: Install / upgrade core diffusion, vision, GGUF, audio, and video/FFmpeg packages.
     emit_progress(
         4,
@@ -1214,7 +1456,7 @@ pub fn install_dependencies_blocking<F>(
         "accelerate",
         "pillow",
         "gguf",
-        "opencv-python",
+        "opencv-python-headless",
         "imageio",
         "imageio-ffmpeg",
         "huggingface_hub",
@@ -1238,7 +1480,9 @@ pub fn install_dependencies_blocking<F>(
     {
         pkg_args.push("bitsandbytes");
     }
-    if let Err(err) = run_streaming_step(&py, &pkg_args, cancel, &mut |line| {
+    let constrained_pkg_args = with_constraints(&pkg_args);
+    let pkg_arg_refs: Vec<&str> = constrained_pkg_args.iter().map(String::as_str).collect();
+    if let Err(err) = run_streaming_step(&py, &pkg_arg_refs, cancel, &mut |line| {
         on_event(DepInstallEvent::LogLine(line))
     }) {
         let report = check_dependencies(&py);
@@ -1295,7 +1539,6 @@ pub fn install_dependencies_blocking<F>(
         "Installing/updating optional MMAudio (V2A Foley)...",
         &mut on_event,
     );
-    let mut optional_warnings: Vec<&'static str> = Vec::new();
     let mut handle_optional = |step: usize,
                                progress_msg: &str,
                                label: &'static str,
@@ -1312,7 +1555,9 @@ pub fn install_dependencies_blocking<F>(
             });
             return false;
         }
-        if let Err(err) = run_streaming_step(&py, deps, cancel, &mut |line| {
+        let constrained_deps = with_constraints(deps);
+        let dep_refs: Vec<&str> = constrained_deps.iter().map(String::as_str).collect();
+        if let Err(err) = run_streaming_step(&py, &dep_refs, cancel, &mut |line| {
             on_event(DepInstallEvent::LogLine(line))
         }) {
             if cancel.load(Ordering::Relaxed) {
@@ -1401,14 +1646,10 @@ pub fn install_dependencies_blocking<F>(
         "importlib-resources",
         "julius",
         "ffmpy",
-        "ipython",
-        "matplotlib",
         "pystoi",
         "torch-stoi",
         "flatten-dict",
-        "markdown2",
         "randomname",
-        "tensorboard",
     ];
     if !handle_optional(
         6,
@@ -1450,43 +1691,14 @@ pub fn install_dependencies_blocking<F>(
         return;
     }
 
-    // Step 8: Optional Apple Silicon MLX packages + Homebrew ffmpeg + final verification.
+    // Step 8: Ensure Homebrew ffmpeg is present on macOS & run final verification.
     #[cfg(target_os = "macos")]
     {
-        if hw.backend == GpuBackend::Mps {
-            emit_progress(
-                8,
-                "Installing/updating optional Apple Silicon MLX stack (mlx, mflux, mlx-audio, mlx-video)...",
-                &mut on_event,
-            );
-            for (label, pkg) in [
-                ("MLX", "mlx"),
-                ("mflux", "mflux"),
-                ("mlx-audio", "mlx-audio"),
-                ("mlx-video", "mlx-video-with-audio"),
-            ] {
-                if cancel.load(Ordering::Relaxed) {
-                    let report = check_dependencies(&py);
-                    on_event(DepInstallEvent::Finished {
-                        report,
-                        ok: false,
-                        summary: "Installation cancelled by user.".to_owned(),
-                    });
-                    return;
-                }
-                if let Err(err) = run_streaming_step(
-                    &py,
-                    &["-m", "pip", "install", "--upgrade", pkg],
-                    cancel,
-                    &mut |line| on_event(DepInstallEvent::LogLine(line)),
-                ) {
-                    on_event(DepInstallEvent::LogLine(format!(
-                        "Warning: optional Apple Silicon {label} install failed ({err}); continuing..."
-                    )));
-                    optional_warnings.push(label);
-                }
-            }
-        }
+        emit_progress(
+            8,
+            "Verifying installed dependencies & FFmpeg...",
+            &mut on_event,
+        );
         if command_version("ffmpeg", &["-version"]).is_none()
             && command_version("brew", &["--version"]).is_some()
         {

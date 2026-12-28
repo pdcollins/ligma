@@ -3232,18 +3232,132 @@ impl State {
     }
 
     /// Executes a confirmed bulk deletion of all unlinked outputs in the selected scope.
+    /// Disk removals run off the Rune UI thread when a `Waker` is attached.
     pub(crate) fn execute_delete_unlinked_outputs(&mut self) {
         let Some(confirm) = self.delete_unlinked_outputs_confirm.take() else {
             return;
         };
+        // Release any preview media handle referencing a target so Windows doesn't hit ERROR_SHARING_VIOLATION.
+        if let Some(active_media) = self.media_player_path.clone()
+            && confirm.targets.iter().any(|(rel, _)| rel == &active_media)
+        {
+            self.clear_media_preview();
+        }
+        let mut to_remove_files: Vec<std::path::PathBuf> =
+            Vec::with_capacity(confirm.targets.len());
         let mut deleted_count = 0usize;
-        let mut errors = Vec::new();
-        for (rel, oid) in confirm.targets {
-            match self.execute_delete_output_inner(rel, oid, true) {
-                Ok(_) => deleted_count += 1,
-                Err(e) => errors.push(e),
+        let mut all_removed_ids: Vec<String> = Vec::new();
+        let mut all_removed_paths: Vec<String> = Vec::new();
+        let mut clear_selection = false;
+        let mut clear_preview = false;
+        let mut cancel_rename = false;
+        let root: std::path::PathBuf;
+        {
+            let Some(handle) = self.active_project.as_mut() else {
+                return;
+            };
+            root = handle.root.clone();
+            for (rel_path, output_record_id) in confirm.targets {
+                let abs = root.join(&rel_path);
+                let _ = handle.project.preserve_reference_on_work_items(
+                    &root,
+                    Some(&rel_path),
+                    output_record_id.as_deref(),
+                );
+                to_remove_files.push(abs.clone());
+                let removed_ids: Vec<String> = handle
+                    .project
+                    .output_history
+                    .iter()
+                    .filter(|r| {
+                        r.path == rel_path
+                            || output_record_id.as_deref().is_some_and(|oid| r.id == oid)
+                    })
+                    .map(|r| r.id.clone())
+                    .collect();
+                handle.project.output_history.retain(|r| {
+                    r.path != rel_path && output_record_id.as_deref().is_none_or(|oid| r.id != oid)
+                });
+                for rid in &removed_ids {
+                    handle.project.outputs_tree.remove_item(rid);
+                    self.selected_outputs.remove(rid);
+                    self.completed_queue_outputs
+                        .retain(|_, rec_id| rec_id != rid);
+                }
+                handle.project.outputs_tree.remove_item(&rel_path);
+                self.selected_outputs.remove(&rel_path);
+                if let Some(oid) = output_record_id.as_deref() {
+                    handle.project.outputs_tree.remove_item(oid);
+                    self.selected_outputs.remove(oid);
+                    self.completed_queue_outputs
+                        .retain(|_, rec_id| rec_id != oid);
+                    if self
+                        .restore_output_modal
+                        .as_ref()
+                        .is_some_and(|m| m.record_id == oid)
+                    {
+                        self.restore_output_modal = None;
+                    }
+                }
+                all_removed_ids.extend(removed_ids);
+                if let Some(oid) = output_record_id
+                    && !all_removed_ids.iter().any(|id| id == &oid)
+                {
+                    all_removed_ids.push(oid);
+                }
+                handle.project.assets_tree.remove_item(&rel_path);
+                self.selected_assets.remove(&rel_path);
+                self.preview_image_lru.retain(|e| e.abs_path != abs);
+                if matches!(
+                    &self.active_rename,
+                    Some(ActiveRenameTarget::Output { rel_path: rp, .. }) if rp == &rel_path
+                ) {
+                    cancel_rename = true;
+                }
+                if self.tree_selection == TreeSelection::AssetFile(rel_path.clone())
+                    || self.tree_selection == TreeSelection::OutputFile(rel_path.clone())
+                {
+                    clear_selection = true;
+                    clear_preview = true;
+                }
+                match &self.preview {
+                    PreviewContent::Image { rel_path: p, .. }
+                    | PreviewContent::Video { rel_path: p, .. }
+                    | PreviewContent::Audio { rel_path: p, .. }
+                    | PreviewContent::Missing(p)
+                        if *p == rel_path =>
+                    {
+                        clear_preview = true;
+                    }
+                    _ => {}
+                }
+                all_removed_paths.push(rel_path);
+                deleted_count += 1;
+            }
+            for wi in &mut handle.project.work_items {
+                if wi.kind == WorkItemKind::CharacterDataset {
+                    wi.tuning
+                        .character_dataset
+                        .prune_missing_outputs(&all_removed_ids, &all_removed_paths);
+                }
             }
         }
+        self.inspected_character_candidates
+            .retain(|_, oid| !all_removed_ids.iter().any(|r| r == oid));
+        if cancel_rename {
+            self.cancel_active_rename();
+        }
+        if clear_selection {
+            self.select_tree_node(TreeSelection::SystemConfig);
+        }
+        if clear_preview {
+            self.clear_media_preview();
+            self.preview = PreviewContent::Empty;
+        }
+        self.sync_json_editor_from_selection();
+        self.mark_project_dirty();
+        self.spawn_save_project();
+
         let freed_str = if confirm.total_bytes > 0 {
             format!(
                 " ({} freed)",
@@ -3252,22 +3366,72 @@ impl State {
         } else {
             String::new()
         };
-        self.status_text = if errors.is_empty() {
-            format!(
-                "Deleted {deleted_count} unlinked output(s){freed_str} from {}",
-                confirm.scope_label
-            )
+        let scope_label = confirm.scope_label;
+        if let Some(waker) = self.waker.clone() {
+            let proj_bg = self
+                .active_project
+                .as_ref()
+                .map(|h| h.project.clone())
+                .unwrap();
+            let extra_live = self.collect_inflight_provenance_blobs_for(&root);
+            let expected_epoch = project::current_provenance_epoch();
+            let tx = self.event_tx.clone();
+            let root_bg = root.clone();
+            self.status_text = format!("Deleting {deleted_count} unlinked output(s)...");
+            let _ = rune::task::spawn("delete-unlinked-outputs", move || {
+                let mut errors = Vec::new();
+                for abs in to_remove_files {
+                    if abs.is_file()
+                        && let Err(err) = std::fs::remove_file(&abs)
+                    {
+                        errors.push(format!("{}: {err}", abs.display()));
+                    }
+                }
+                let _ = project::prune_project_provenance_blobs_with_extra(
+                    &root_bg,
+                    &proj_bg,
+                    &extra_live,
+                    Some(expected_epoch),
+                );
+                let snapshot = ProjectFilesSnapshot::scan(&root_bg, &proj_bg);
+                let _ = tx.send(AppEvent::ProjectFilesScanned {
+                    project_root: root_bg,
+                    snapshot,
+                });
+                let msg = if errors.is_empty() {
+                    format!(
+                        "Deleted {deleted_count} unlinked output(s){freed_str} from {scope_label}"
+                    )
+                } else {
+                    format!(
+                        "Deleted {deleted_count} unlinked output(s) from {scope_label} ({} failed: {})",
+                        errors.len(),
+                        errors[0]
+                    )
+                };
+                let _ = tx.send(AppEvent::StatusMessage(msg));
+                waker();
+            });
         } else {
-            format!(
-                "Deleted {deleted_count} unlinked output(s) from {} ({} failed: {})",
-                confirm.scope_label,
-                errors.len(),
-                errors[0]
-            )
-        };
-        self.mark_project_dirty();
-        self.spawn_save_project();
-        self.spawn_prune_provenance_and_rescan();
+            let mut errors = Vec::new();
+            for abs in to_remove_files {
+                if abs.is_file()
+                    && let Err(err) = std::fs::remove_file(&abs)
+                {
+                    errors.push(format!("{}: {err}", abs.display()));
+                }
+            }
+            self.status_text = if errors.is_empty() {
+                format!("Deleted {deleted_count} unlinked output(s){freed_str} from {scope_label}")
+            } else {
+                format!(
+                    "Deleted {deleted_count} unlinked output(s) from {scope_label} ({} failed: {})",
+                    errors.len(),
+                    errors[0]
+                )
+            };
+            self.spawn_prune_provenance_and_rescan();
+        }
     }
 
     pub(crate) fn dragged_entries_for_section(

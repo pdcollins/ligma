@@ -49,13 +49,18 @@ def _run_cancellable_subprocess(
 ) -> tuple[int, str]:
     """Runs a subprocess with `stdin=DEVNULL` while polling `is_cancelled()` so
     worker JSONL stdin is never stolen and cancellation terminates the child promptly."""
+    from collections import deque
+
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    stderr_chunks: list[bytes] = []
+    stderr_chunks: deque[bytes] = deque()
+    stderr_total = [0]
+    stderr_cap = 65536
 
     def _drain_stderr() -> None:
         if proc.stderr is None:
@@ -66,6 +71,10 @@ def _run_cancellable_subprocess(
                 if not data:
                     break
                 stderr_chunks.append(data)
+                stderr_total[0] += len(data)
+                while stderr_total[0] > stderr_cap and len(stderr_chunks) > 1:
+                    removed = stderr_chunks.popleft()
+                    stderr_total[0] -= len(removed)
         except Exception:
             pass
         finally:

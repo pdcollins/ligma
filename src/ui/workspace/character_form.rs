@@ -1698,6 +1698,12 @@ fn render_concept_tags_card(
                                         .border(1.0, t.card_border)
                                         .color(t.text)
                                         .on_edit(move |s: &mut State| {
+                                            if s.simple_tuning.char_concept_tags.len() <= idx {
+                                                s.simple_tuning.char_concept_tags.resize_with(
+                                                    idx + 1,
+                                                    Default::default,
+                                                );
+                                            }
                                             &mut s.simple_tuning.char_concept_tags[idx]
                                                 .trigger_token
                                         })
@@ -1733,6 +1739,12 @@ fn render_concept_tags_card(
                                         .border(1.0, t.card_border)
                                         .color(t.text)
                                         .on_edit(move |s: &mut State| {
+                                            if s.simple_tuning.char_concept_tags.len() <= idx {
+                                                s.simple_tuning.char_concept_tags.resize_with(
+                                                    idx + 1,
+                                                    Default::default,
+                                                );
+                                            }
                                             &mut s.simple_tuning.char_concept_tags[idx]
                                                 .visual_description
                                         })
@@ -1770,6 +1782,12 @@ fn render_concept_tags_card(
                                         .border(1.0, t.card_border)
                                         .color(t.text)
                                         .on_edit(move |s: &mut State| {
+                                            if s.simple_tuning.char_concept_tags.len() <= idx {
+                                                s.simple_tuning.char_concept_tags.resize_with(
+                                                    idx + 1,
+                                                    Default::default,
+                                                );
+                                            }
                                             &mut s.simple_tuning.char_concept_tags[idx]
                                                 .caption_phrase
                                         })

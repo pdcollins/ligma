@@ -179,6 +179,7 @@ fn invoke_character_cli_json(
         .map_err(|e| format!("failed serializing character CLI request: {e}"))?;
     let cli_script = resolve_character_cli_script()?;
     let mut cmd = Command::new(python_bin);
+    crate::deps::configure_background_command(&mut cmd);
     cmd.arg("-u")
         .arg(&cli_script)
         .stdin(Stdio::piped())

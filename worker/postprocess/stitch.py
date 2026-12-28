@@ -218,6 +218,7 @@ def _run_cancellable_cmd(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     stderr_chunks: list[bytes] = []
     import threading
@@ -304,6 +305,7 @@ def _extract_frame_rgb_bytes(
         capture_output=True,
         check=False,
         timeout=20,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     expected = out_w * out_h * 3
     if proc.returncode == 0 and len(proc.stdout) >= expected:
@@ -515,6 +517,7 @@ def _synthesize_rife_morph_bridges(
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             raw_payload = b"".join(
                 np.ascontiguousarray(bf, dtype=np.uint8).tobytes() for bf in bridge_frames

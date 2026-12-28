@@ -514,7 +514,7 @@ impl State {
             .active_project
             .as_ref()
             .map(|h| h.project.system.python_bin.clone())
-            .unwrap_or_else(|| ".venv/bin/python".to_owned());
+            .unwrap_or_else(|| crate::project::SystemConfig::default().python_bin);
         let tx = self.event_tx.clone();
         let _ = rune::task::spawn("deps-check", move || {
             let rep = deps::check_dependencies_with_updates(&configured_py, check_updates);

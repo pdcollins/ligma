@@ -45,6 +45,8 @@ def _terminate_child(proc: subprocess.Popen[bytes], lock: threading.Lock) -> Non
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             else:
                 proc.terminate()
@@ -84,11 +86,15 @@ def main() -> int:
     orig_ppid = os.getppid()
     _install_linux_pdeathsig()
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    popen_kwargs: dict[str, object] = {"stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
     stop_event = threading.Event()
     kill_lock = threading.Lock()
 

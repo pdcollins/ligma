@@ -604,6 +604,10 @@ impl State {
                 }
                 updated
             }
+            AppEvent::StatusMessage(msg) => {
+                self.status_text = msg;
+                true
+            }
             AppEvent::OutputsCleared {
                 project_root,
                 result,

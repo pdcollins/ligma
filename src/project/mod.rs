@@ -668,9 +668,32 @@ impl Project {
             }
         };
 
+        fn item_all_inputs(wi: &WorkItem) -> Vec<&WorkInput> {
+            let mut out = Vec::with_capacity(
+                wi.inputs.len()
+                    + wi.audio.inputs.len()
+                    + wi.tuning.character_dataset.concept_tags.len(),
+            );
+            out.extend(wi.inputs.iter());
+            out.extend(wi.audio.inputs.iter());
+            for tag in &wi.tuning.character_dataset.concept_tags {
+                if let Some(inp) = tag.reference_input.as_ref() {
+                    out.push(inp);
+                }
+            }
+            if let Some(profile) = wi.tuning.story.extracted_profile.as_ref() {
+                for tag in &profile.signature_concepts {
+                    if let Some(inp) = tag.reference_input.as_ref() {
+                        out.push(inp);
+                    }
+                }
+            }
+            out
+        }
+
         let mut source_path: Option<String> = None;
         for wi in &self.work_items {
-            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+            for inp in item_all_inputs(wi) {
                 if let Some(p) = resolve_path(inp) {
                     source_path = Some(p);
                     break;
@@ -683,7 +706,7 @@ impl Project {
         if source_path.is_none() {
             for q in &self.queued_items {
                 for wi in std::iter::once(&q.item).chain(q.upstream_snapshots.iter()) {
-                    for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                    for inp in item_all_inputs(wi) {
                         if let Some(p) = resolve_path(inp) {
                             source_path = Some(p);
                             break;
@@ -716,29 +739,46 @@ impl Project {
             .map(|r| r.id.clone())
             .collect();
 
-        let rewrite_inputs = |inputs: &mut [WorkInput]| -> bool {
-            let mut changed = false;
-            for inp in inputs.iter_mut() {
-                let role = match inp {
-                    WorkInput::AssetFile { path, role }
-                        if match_rel_path.is_some_and(|p| p == path.as_str()) =>
-                    {
-                        Some(*role)
-                    }
-                    WorkInput::OutputRef { output_id, role }
-                        if match_output_id.is_some_and(|oid| oid == output_id.as_str())
-                            || matching_output_ids.contains(output_id) =>
-                    {
-                        Some(*role)
-                    }
-                    _ => None,
+        let rewrite_one_input = |inp: &mut WorkInput| -> bool {
+            let role = match inp {
+                WorkInput::AssetFile { path, role }
+                    if match_rel_path.is_some_and(|p| p == path.as_str()) =>
+                {
+                    Some(*role)
+                }
+                WorkInput::OutputRef { output_id, role }
+                    if match_output_id.is_some_and(|oid| oid == output_id.as_str())
+                        || matching_output_ids.contains(output_id) =>
+                {
+                    Some(*role)
+                }
+                _ => None,
+            };
+            if let Some(role) = role {
+                *inp = WorkInput::AssetFile {
+                    path: blob_rel.clone(),
+                    role,
                 };
-                if let Some(role) = role {
-                    *inp = WorkInput::AssetFile {
-                        path: blob_rel.clone(),
-                        role,
-                    };
-                    changed = true;
+                true
+            } else {
+                false
+            }
+        };
+        let rewrite_work_item = |wi: &mut WorkItem| -> bool {
+            let mut changed = false;
+            for inp in wi.inputs.iter_mut().chain(wi.audio.inputs.iter_mut()) {
+                changed |= rewrite_one_input(inp);
+            }
+            for tag in &mut wi.tuning.character_dataset.concept_tags {
+                if let Some(inp) = tag.reference_input.as_mut() {
+                    changed |= rewrite_one_input(inp);
+                }
+            }
+            if let Some(profile) = wi.tuning.story.extracted_profile.as_mut() {
+                for tag in &mut profile.signature_concepts {
+                    if let Some(inp) = tag.reference_input.as_mut() {
+                        changed |= rewrite_one_input(inp);
+                    }
                 }
             }
             changed
@@ -746,15 +786,12 @@ impl Project {
 
         let mut any_changed = false;
         for wi in &mut self.work_items {
-            any_changed |= rewrite_inputs(&mut wi.inputs);
-            any_changed |= rewrite_inputs(&mut wi.audio.inputs);
+            any_changed |= rewrite_work_item(wi);
         }
         for q in &mut self.queued_items {
-            any_changed |= rewrite_inputs(&mut q.item.inputs);
-            any_changed |= rewrite_inputs(&mut q.item.audio.inputs);
+            any_changed |= rewrite_work_item(&mut q.item);
             for up in &mut q.upstream_snapshots {
-                any_changed |= rewrite_inputs(&mut up.inputs);
-                any_changed |= rewrite_inputs(&mut up.audio.inputs);
+                any_changed |= rewrite_work_item(up);
             }
         }
         any_changed
@@ -784,7 +821,36 @@ impl Project {
             {
                 live.insert(pf.clone());
             }
-            for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+            if let Some(lut) = wi.tuning.post_process.polish.lut_path.as_deref()
+                && is_preserved_input_path(lut)
+            {
+                live.insert(lut.to_owned());
+            }
+            for lora in wi.tuning.effective_loras() {
+                if is_preserved_input_path(&lora.repo_id) {
+                    live.insert(lora.repo_id.clone());
+                }
+            }
+            let concept_refs = wi
+                .tuning
+                .character_dataset
+                .concept_tags
+                .iter()
+                .filter_map(|t| t.reference_input.as_ref());
+            let story_concept_refs = wi
+                .tuning
+                .story
+                .extracted_profile
+                .iter()
+                .flat_map(|p| p.signature_concepts.iter())
+                .filter_map(|t| t.reference_input.as_ref());
+            for inp in wi
+                .inputs
+                .iter()
+                .chain(wi.audio.inputs.iter())
+                .chain(concept_refs)
+                .chain(story_concept_refs)
+            {
                 if let WorkInput::AssetFile { path, .. } = inp
                     && is_preserved_input_path(path)
                 {
@@ -853,7 +919,26 @@ impl Project {
 
         let collect_item_inputs =
             |wi: &WorkItem, ids: &mut HashSet<String>, paths: &mut HashSet<String>| {
-                for inp in wi.inputs.iter().chain(wi.audio.inputs.iter()) {
+                let concept_refs = wi
+                    .tuning
+                    .character_dataset
+                    .concept_tags
+                    .iter()
+                    .filter_map(|t| t.reference_input.as_ref());
+                let story_concept_refs = wi
+                    .tuning
+                    .story
+                    .extracted_profile
+                    .iter()
+                    .flat_map(|p| p.signature_concepts.iter())
+                    .filter_map(|t| t.reference_input.as_ref());
+                for inp in wi
+                    .inputs
+                    .iter()
+                    .chain(wi.audio.inputs.iter())
+                    .chain(concept_refs)
+                    .chain(story_concept_refs)
+                {
                     match inp {
                         WorkInput::OutputRef { output_id, .. } => mark_id(output_id, ids, paths),
                         WorkInput::AssetFile { path, .. } => mark_path(path, ids, paths),
@@ -889,19 +974,6 @@ impl Project {
                             if cand.selected || cand.promoted_anchor {
                                 mark_id(&cand.output_id, &mut linked_ids, &mut linked_paths);
                                 mark_path(&cand.rel_path, &mut linked_ids, &mut linked_paths);
-                            }
-                        }
-                    }
-                    for tag in &wi.tuning.character_dataset.concept_tags {
-                        if let Some(ref_inp) = &tag.reference_input {
-                            match ref_inp {
-                                WorkInput::OutputRef { output_id, .. } => {
-                                    mark_id(output_id, &mut linked_ids, &mut linked_paths);
-                                }
-                                WorkInput::AssetFile { path, .. } => {
-                                    mark_path(path, &mut linked_ids, &mut linked_paths);
-                                }
-                                WorkInput::WorkItemOutput { .. } => {}
                             }
                         }
                     }

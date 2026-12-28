@@ -146,6 +146,7 @@ pub(crate) enum AppEvent {
         project_root: PathBuf,
         result: Result<usize, String>,
     },
+    StatusMessage(String),
     FileRevealed(Result<String, String>),
     PreviewLoaded {
         project_root: PathBuf,

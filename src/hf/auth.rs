@@ -2,10 +2,8 @@
 //! (`rune::credentials`), automatic refresh-token rotation, and `whoami-v2` verification
 //! (always invoked off the UI thread).
 
-use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -523,29 +521,7 @@ pub fn pkce_s256_challenge(verifier: &str) -> String {
 }
 
 fn fill_random_bytes(buf: &mut [u8]) {
-    #[cfg(unix)]
-    if let Ok(mut f) = fs::File::open("/dev/urandom")
-        && f.read_exact(buf).is_ok()
-    {
-        return;
-    }
-    // Cross-platform OS-seeded fallback (`RandomState::new()` draws from OS entropy on
-    // Windows `BCryptGenRandom`, macOS `arc4random`, and Linux `getrandom`).
-    let mut offset = 0usize;
-    let mut counter = 0u64;
-    while offset < buf.len() {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(counter);
-        h.write_u32(std::process::id());
-        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            h.write_u128(d.as_nanos());
-        }
-        let chunk = h.finish().to_le_bytes();
-        let take = (buf.len() - offset).min(chunk.len());
-        buf[offset..offset + take].copy_from_slice(&chunk[..take]);
-        offset += take;
-        counter = counter.wrapping_add(1);
-    }
+    crate::config::fill_crypto_random_bytes(buf);
 }
 
 /// Generates a random PKCE `(code_verifier, code_challenge)` pair plus a CSRF `state` token.

@@ -384,6 +384,7 @@ impl ManagedWorker {
         hf_home: Option<&Path>,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(python_bin);
+        crate::deps::configure_background_command(&mut cmd);
         cmd.arg("-u")
             .arg(script)
             .stdin(Stdio::piped())
