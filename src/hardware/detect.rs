@@ -393,12 +393,10 @@ pub(super) fn detect_system_ram_mb() -> u64 {
             ])
             .output()
             && out.status.success()
+            && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+            && bytes > 0
         {
-            if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
-                && bytes > 0
-            {
-                return bytes / (1024 * 1024);
-            }
+            return bytes / (1024 * 1024);
         }
         if let Ok(out) = Command::new("wmic")
             .args(["ComputerSystem", "get", "TotalPhysicalMemory", "/value"])

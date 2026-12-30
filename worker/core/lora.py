@@ -24,7 +24,7 @@ def maybe_load_ip_adapter(
     enabled = bool(extra.get("ip_adapter_enabled", False))
     custom_repo = str(extra.get("ip_adapter_repo") or "").strip()
     if not enabled and not custom_repo:
-        setattr(pipe, "_ligma_ip_adapter_active", False)
+        pipe._ligma_ip_adapter_active = False
         return False
 
     repo = custom_repo or default_repo
@@ -49,7 +49,7 @@ def maybe_load_ip_adapter(
         sys.stderr.write(
             f"[ligma-worker] note: pipeline `{type(pipe).__name__}` does not support load_ip_adapter; falling back to standard img2img.\n"
         )
-        setattr(pipe, "_ligma_ip_adapter_active", False)
+        pipe._ligma_ip_adapter_active = False
         return False
 
     try:
@@ -83,7 +83,7 @@ def maybe_load_ip_adapter(
         pipe.load_ip_adapter(repo, **kwargs)
         if hasattr(pipe, "set_ip_adapter_scale"):
             pipe.set_ip_adapter_scale(scale)
-        setattr(pipe, "_ligma_ip_adapter_active", True)
+        pipe._ligma_ip_adapter_active = True
         sys.stderr.write(
             f"[ligma-worker] loaded IP-Adapter `{repo}` (weight={weight_name}, scale={scale:.2f})\n"
         )
@@ -92,7 +92,7 @@ def maybe_load_ip_adapter(
         sys.stderr.write(
             f"[ligma-worker] warning: failed loading IP-Adapter `{repo}` ({exc}); falling back to img2img.\n"
         )
-        setattr(pipe, "_ligma_ip_adapter_active", False)
+        pipe._ligma_ip_adapter_active = False
         return False
 
 
@@ -484,15 +484,15 @@ def maybe_load_lora(
                 load_kwargs["load_into_transformer_2"] = True
                 used_transformer_2 = True
 
-        def _invoke_load(kwargs: dict[str, Any]) -> str:
+        def _invoke_load(kwargs: dict[str, Any], _source: Any = source) -> str:
             try:
-                pipe.load_lora_weights(source, **kwargs)
+                pipe.load_lora_weights(_source, **kwargs)
                 return str(kwargs.get("adapter_name", "default_0"))
             except TypeError:
                 # Fallback for custom pipelines whose `load_lora_weights` doesn't accept `adapter_name`.
                 fallback = dict(kwargs)
                 fallback.pop("adapter_name", None)
-                pipe.load_lora_weights(source, **fallback)
+                pipe.load_lora_weights(_source, **fallback)
                 return "default_0"
 
         try:

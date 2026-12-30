@@ -14,9 +14,11 @@ mod tests;
 
 pub use auto_adjust::{auto_adjust_project_for_preflight, auto_adjust_queued_items_for_preflight};
 pub use compatibility::{PreflightWarning, WarningSeverity, evaluate_queue_compatibility};
+#[cfg(any(target_os = "macos", test))]
+pub use detect::apple_silicon_gpu_budget_mb;
 #[cfg(test)]
 pub use detect::parse_rocm_smi_csv;
-pub use detect::{apple_silicon_gpu_budget_mb, detect_hardware, parse_nvidia_smi_csv};
+pub use detect::{detect_hardware, parse_nvidia_smi_csv};
 pub use telemetry::{SystemUsageSnapshot, sample_system_usage};
 #[cfg(test)]
 pub use telemetry::{

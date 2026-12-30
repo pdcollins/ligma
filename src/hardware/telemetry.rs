@@ -2,10 +2,12 @@ use std::process::Command;
 
 #[cfg(target_os = "macos")]
 use super::apple_silicon_gpu_budget_mb;
+#[cfg(target_os = "macos")]
+use super::detect::detect_macos_wired_limit_mb;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use super::detect::detect_system_ram_mb;
 #[cfg(target_os = "linux")]
 use super::detect::sample_amd_rocm_sysfs_usage;
-#[cfg(target_os = "macos")]
-use super::detect::{detect_macos_wired_limit_mb, detect_system_ram_mb};
 
 /// Live CPU / RAM / GPU / VRAM utilization snapshot sampled off the UI thread (#1).
 #[derive(Clone, Debug, Default, PartialEq)]

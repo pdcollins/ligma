@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKER_MAIN = REPO_ROOT / "worker" / "main.py"
@@ -451,7 +453,7 @@ class WorkerProtocolTests(unittest.TestCase):
         pipe = types.SimpleNamespace(language_model=FakeLM())
         self.assertFalse(hasattr(pipe.language_model, "_update_model_kwargs_for_generation"))
         _patch_language_model_compat(pipe)
-        self.assertTrue(callable(getattr(pipe.language_model, "_update_model_kwargs_for_generation")))
+        self.assertTrue(callable(pipe.language_model._update_model_kwargs_for_generation))
 
         # Verify cache key fallback works without torch tensors when attention_mask is omitted.
         fake_outputs = {"cache": "dummy_dynamic_cache"}
@@ -2165,13 +2167,16 @@ class WorkerProtocolTests(unittest.TestCase):
                 transformer = object()
                 vae = object()
 
+                def __init__(self, log: list[str]) -> None:
+                    self._log = log
+
                 def enable_model_cpu_offload(self, device=None) -> None:
-                    events.append(f"offload:{device}")
+                    self._log.append(f"offload:{device}")
 
                 def to(self, dev) -> None:
-                    events.append(f"to:{dev}")
+                    self._log.append(f"to:{dev}")
 
-            apply_offload(_MpsPipe(), torch, {"offload_mode": mode}, "mps")
+            apply_offload(_MpsPipe(events), torch, {"offload_mode": mode}, "mps")
             self.assertEqual(events, ["offload:mps"], f"offload_mode={mode} should stage on MPS")
 
         none_events: list[str] = []

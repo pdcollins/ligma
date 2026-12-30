@@ -257,10 +257,10 @@ def _iter_decoded_rgb_frames(
         if eof_clean and not is_cancelled():
             try:
                 proc.wait(timeout=10.0)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 _terminate_proc(proc)
                 drain.finish()
-                raise RuntimeError("FFmpeg video decode timed out after EOF")
+                raise RuntimeError("FFmpeg video decode timed out after EOF") from exc
             stderr_txt = drain.finish()
             if proc.returncode != 0:
                 raise RuntimeError(

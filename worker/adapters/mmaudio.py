@@ -148,7 +148,6 @@ def run_audio(
     feature_utils = pipe["feature_utils"]
     model_cfg = pipe["model_cfg"]
     device = pipe["device"]
-    dtype = pipe["dtype"]
 
     prompt = resolve_audio_prompt_text(item, audio_cfg, project_root=project_root)
     neg = resolve_audio_negative_prompt(audio_cfg)

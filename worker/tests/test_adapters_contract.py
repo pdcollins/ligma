@@ -14,7 +14,6 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest import mock
 
 @contextlib.contextmanager
 def _patch_modules(overrides: dict[str, object]):
@@ -665,7 +664,7 @@ class AdapterContractTests(unittest.TestCase):
 
             # Optional external audio adapters (mmaudio, hunyuan_foley, tangoflux) raise actionable ImportError when absent
             # and mlx_audio guards non-arm64 hosts cleanly.
-            for opt_name, mid in [
+            for opt_name, _mid in [
                 ("mmaudio", "hkchengrex/MMAudio"),
                 ("hunyuan_foley", "tencent/HunyuanVideo-Foley"),
                 ("tangoflux", "declare-lab/TangoFlux"),

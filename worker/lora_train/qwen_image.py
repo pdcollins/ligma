@@ -288,7 +288,7 @@ def train_qwen_image_lora(
                     hidden_dim = int(pe_items[0].shape[-1])
                     prompt_embeds = torch.zeros((batch_size, max_seq, hidden_dim), device=device, dtype=dtype)
                     prompt_mask = torch.zeros((batch_size, max_seq), device=device, dtype=pm_items[0].dtype)
-                    for bi, (pe, pm) in enumerate(zip(pe_items, pm_items)):
+                    for bi, (pe, pm) in enumerate(zip(pe_items, pm_items, strict=True)):
                         slen = int(pe.shape[0])
                         prompt_embeds[bi, :slen] = pe.to(device=device, dtype=dtype)
                         prompt_mask[bi, :slen] = pm.to(device=device)

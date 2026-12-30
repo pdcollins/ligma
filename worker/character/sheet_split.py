@@ -103,7 +103,7 @@ def split_turnaround_2x2(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     saved: list[dict[str, Any]] = []
-    for (shot_id, suffix), box in zip(TURNAROUND_QUADRANT_SHOT_IDS, boxes):
+    for (shot_id, suffix), box in zip(TURNAROUND_QUADRANT_SHOT_IDS, boxes, strict=True):
         panel = _trim_panel_borders(img.crop(box))
         dest = out_dir / f"{safe_prefix}_{suffix}.png"
         tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")

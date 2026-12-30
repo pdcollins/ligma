@@ -318,7 +318,7 @@ def _raw_rgb_mad(a: bytes, b: bytes) -> float:
     n = min(len(a), len(b))
     if n == 0:
         return 1.0
-    total = sum(abs(x - y) for x, y in zip(a[:n], b[:n]))
+    total = sum(abs(x - y) for x, y in zip(a[:n], b[:n], strict=True))
     return total / (n * 255.0)
 
 
@@ -524,12 +524,12 @@ def _synthesize_rife_morph_bridges(
             )
             try:
                 _, err_b = enc.communicate(input=raw_payload, timeout=60)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 enc.kill()
                 _, err_b = enc.communicate()
                 raise RuntimeError(
                     f"RIFE morph bridge encode timed out: {err_b.decode('utf-8', errors='replace')[-800:]}"
-                )
+                ) from exc
             if enc.returncode != 0:
                 raise RuntimeError(
                     f"RIFE morph bridge encode failed: {err_b.decode('utf-8', errors='replace')[-800:]}"

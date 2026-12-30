@@ -361,7 +361,7 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
         staged_names.append(name)
         if not hasattr(comp, "_hf_hook"):
             try:
-                setattr(comp, "_hf_hook", _LigmaMpsExecutionHook(mps_device))
+                comp._hf_hook = _LigmaMpsExecutionHook(mps_device)
                 hook_comps.append(comp)
             except Exception:
                 pass
@@ -374,9 +374,9 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
                 if sub is not None and hasattr(sub, "register_forward_pre_hook"):
                     _attach_pre_hook(sub, name, comp)
 
-    setattr(pipe, "_ligma_mps_stage_handles", handles)
-    setattr(pipe, "_ligma_mps_stage_state", state)
-    setattr(pipe, "_ligma_mps_hook_comps", hook_comps)
+    pipe._ligma_mps_stage_handles = handles
+    pipe._ligma_mps_stage_state = state
+    pipe._ligma_mps_hook_comps = hook_comps
     return staged_names
 
 

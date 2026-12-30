@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from worker.character.cli import _handle_request
@@ -449,7 +450,7 @@ class CharacterIdentityTests(unittest.TestCase):
 
     def test_polish_small_faces_unpacks_spandrel_tuple_and_skips_unmodified(self) -> None:
         try:
-            import numpy as np
+            import numpy as _np  # noqa: F401
             import torch
             from PIL import Image
         except ImportError:

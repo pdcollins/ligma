@@ -290,9 +290,7 @@ class LoraTrainDatasetTests(unittest.TestCase):
         except ImportError:
             self.skipTest("torch/peft/safetensors not installed")
 
-        from worker.lora_train import qwen_image as qwen_tr
         from worker.lora_train import sdxl as sdxl_tr
-        from worker.lora_train import z_image as z_tr
         from worker.lora_train.common import (
             build_prefixed_lora_metadata,
             collect_fp32_trainable_params,
