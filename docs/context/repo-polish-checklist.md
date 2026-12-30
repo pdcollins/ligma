@@ -86,7 +86,13 @@ Before committing or cutting a release:
 
 ## Standard Verification Suite
 
-Run all checks before finishing any task:
+Run all checks before finishing any task (or run `./scripts/pre-push-check.sh` to execute the entire local CI suite including all-scenes zero-warning verification):
+
+```sh
+./scripts/pre-push-check.sh
+```
+
+Individual commands:
 
 ```sh
 cargo fmt --check

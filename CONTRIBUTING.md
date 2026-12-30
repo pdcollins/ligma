@@ -25,7 +25,13 @@ Thank you for considering contributing to **ligma**! We welcome bug reports, doc
 
 ## Verification Checklist (Before Opening a PR)
 
-Run the full local suite — all checks run headlessly without a display server or GPU:
+Run the full local suite — all checks run headlessly without a display server or GPU (or run `./scripts/pre-push-check.sh` to execute every check in one command):
+
+```sh
+./scripts/pre-push-check.sh
+```
+
+Or run individual checks manually:
 
 ```sh
 cargo fmt --check

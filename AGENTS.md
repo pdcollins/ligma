@@ -57,7 +57,9 @@ cargo run -- --snap target/ligma.png                  # render default scene hea
 cargo run -- --snap target/tuning.png --scene tuning  # render named scene headless
 cargo run -- --tree target/tree.json --settle         # dump element + accessibility tree
 python3 -m compileall -q worker                       # Python worker syntax check
+ruff check worker                                     # Python worker lint (matches CI)
 python3 -m unittest discover -s worker/tests -v       # Python worker unit tests
+./scripts/pre-push-check.sh                           # full local CI preflight suite
 ```
 
 Linux runtime packages for windowed runs (loaded via `dlopen`): Arch `sudo pacman -S libxkbcommon wayland` (plus optional `gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav` for native MP4 video preview); Ubuntu/Debian `sudo apt install libxkbcommon0 libwayland-client0` (plus optional `gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav`). Headless `--snap` and `--tree` require no display server.
@@ -75,4 +77,8 @@ Linux runtime packages for windowed runs (loaded via `dlopen`): Arch `sudo pacma
 - Follow [`docs/context/repo-polish-checklist.md`](docs/context/repo-polish-checklist.md) on every feature, UI, dependency, or workflow change (`CHANGELOG.md`, `docs/dependencies.md`, `docs/architecture.md`, `src/docs_kb.rs`, `README.md`, `docs/media/` screenshots & `tour.gif`).
 - Follow [`docs/context/adding-models.md`](docs/context/adding-models.md) whenever adding support for any new model or adapter.
 - Always commit completed work locally (never push unless explicitly asked) grouped cleanly by feature, bugfix, docs, or chore using Conventional Commit messages on `main` (drives automated SemVer tag & release bumping in `.github/workflows/release.yml`): `feat!:` / `BREAKING CHANGE:` → **major**, `feat:` → **minor**, `fix:` / `chore:` / `docs:` / `refactor:` → **patch** (add `[skip release]` to skip cutting a release). When follow-up review edits are requested afterwards, either add a new commit or amend the unpushed local commit depending on the scope of the change.
+- **Mandatory Pre-Push Protocol (whenever the user asks to push to `main`):** Never push directly to `main` without completing both gates first:
+  1. **Local pre-push suite:** Run `./scripts/pre-push-check.sh` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, all-scenes zero-warning `--tree --settle`, `python3 -m compileall -q worker`, `ruff check worker`, and both bare-stdlib + `.venv` worker unit tests) and fix any failures.
+  2. **GitHub Actions cross-OS shadow run (`ci/preflight`):** Push `HEAD` to the throwaway shadow branch (`git push -f origin HEAD:refs/heads/ci/preflight`), which triggers `.github/workflows/ci.yml` across **Ubuntu, macOS, and Windows** without touching `main` or firing `.github/workflows/release.yml`. Wait for that CI run to pass via `gh run watch` (inspecting `--log-failed` and fixing any Linux/Windows `#[cfg(target_os = ...)]` or test issues before retrying).
+  3. **Promote & clean up:** Only once `ci/preflight` passes on all three OSes, push `main` (`git push origin main`) and delete the shadow branch (`git push origin --delete ci/preflight`).
 - Keep `docs/context/*.md` terse and factual when updating library versions or APIs.
