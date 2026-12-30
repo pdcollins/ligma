@@ -108,7 +108,7 @@ def attach_transformer_step_hooks(
 ) -> list[Any]:
     """Attaches lightweight pre/post forward hooks on `pipe.transformer` for pipelines that
     do not accept `callback_on_step_end` (e.g. `ModularPipeline`, `HunyuanVideo15Pipeline`)."""
-    tx = getattr(pipe, "transformer", None)
+    tx = getattr(pipe, "transformer", None) or getattr(pipe, "transformer_ref", None)
     if tx is None or not hasattr(tx, "register_forward_hook"):
         return []
     step_handles: list[Any] = []
@@ -235,16 +235,54 @@ _MPS_STAGE_COMPONENT_NAMES = (
     "text_encoder_3",
     "text_encoder_4",
     "language_model",
+    "prompt_upsampler",
     "projection_model",
     "image_encoder",
     "connectors",
     "transformer",
     "transformer_2",
+    "transformer_ref",
     "unet",
     "vae",
     "audio_vae",
     "vocoder",
 )
+
+_MPS_VAE_ENTRY_SUBMODULES = (
+    "encoder",
+    "decoder",
+    "quant_conv",
+    "post_quant_conv",
+    "dec_in_proj",
+    "pre_block",
+    "conv_in",
+)
+
+_MPS_TEXT_ENCODER_ENTRY_SUBMODULES = (
+    "text_model",
+    "text_projection",
+    "text_encoder",
+)
+
+
+def _supports_native_mps_cpu_offload(pipe: Any) -> bool:
+    """Returns True when `pipe.enable_model_cpu_offload(device="mps")` is supported natively."""
+    fn = getattr(pipe, "enable_model_cpu_offload", None)
+    if not callable(fn):
+        return False
+    if getattr(pipe, "model_cpu_offload_seq", None):
+        return True
+    # Custom overrides (e.g. `AudioLDM2Pipeline`) define their own offload sequence without
+    # `model_cpu_offload_seq`, whereas legacy overrides like `MusicLDMPipeline(gpu_id=0)` lack `device`.
+    cls_fn = getattr(type(pipe), "enable_model_cpu_offload", None)
+    if cls_fn is None or getattr(cls_fn, "__qualname__", "").startswith("DiffusionPipeline."):
+        return False
+    try:
+        import inspect
+
+        return "device" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _move_tensors_to_device(obj: Any, target_device: Any, torch_mod: Any) -> Any:
@@ -265,10 +303,29 @@ def _move_tensors_to_device(obj: Any, target_device: Any, torch_mod: Any) -> Any
 
 class _LigmaMpsExecutionHook:
     """Minimal Accelerate-compatible `_hf_hook` shim so `DiffusionPipeline._execution_device`
-    returns `mps` (instead of `cpu`) when manual MPS staging hooks are active."""
+    returns `mps` (instead of `cpu`) and Diffusers' `@apply_forward_hook` (on `vae.encode`,
+    `vae.decode`, `audio_vae.encode`, `audio_vae.decode`, etc.) stages the component onto
+    `mps` before any sub-layer such as `post_quant_conv` or `dec_in_proj` runs."""
 
-    def __init__(self, execution_device: Any) -> None:
+    def __init__(
+        self,
+        execution_device: Any,
+        on_pre_forward: Callable[[], None] | None = None,
+        torch_mod: Any = None,
+    ) -> None:
         self.execution_device = execution_device
+        self._on_pre_forward = on_pre_forward
+        self._torch_mod = torch_mod
+
+    def pre_forward(self, module: Any, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
+        if self._on_pre_forward is not None:
+            self._on_pre_forward()
+        if self._torch_mod is not None and (args or kwargs):
+            return (
+                _move_tensors_to_device(args, self.execution_device, self._torch_mod),
+                _move_tensors_to_device(kwargs, self.execution_device, self._torch_mod),
+            )
+        return args, kwargs
 
 
 def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
@@ -283,11 +340,7 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
     hooks `vae.encode`/`vae.decode`), falling back to hardened manual pre-hooks for custom
     pipelines that lack `model_cpu_offload_seq`.
     """
-    if (
-        hasattr(pipe, "enable_model_cpu_offload")
-        and callable(pipe.enable_model_cpu_offload)
-        and getattr(pipe, "model_cpu_offload_seq", None)
-    ):
+    if _supports_native_mps_cpu_offload(pipe):
         try:
             pipe.enable_model_cpu_offload(device="mps")
             staged = [
@@ -302,10 +355,23 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
             )
 
     components: list[tuple[str, Any]] = []
+    seen_names: set[str] = set()
     for name in _MPS_STAGE_COMPONENT_NAMES:
         comp = getattr(pipe, name, None)
         if comp is not None and hasattr(comp, "to") and hasattr(comp, "register_forward_pre_hook"):
             components.append((name, comp))
+            seen_names.add(name)
+    pipe_comps = getattr(pipe, "components", None)
+    if isinstance(pipe_comps, dict):
+        for name, comp in pipe_comps.items():
+            if (
+                name not in seen_names
+                and comp is not None
+                and hasattr(comp, "to")
+                and hasattr(comp, "register_forward_pre_hook")
+            ):
+                components.append((name, comp))
+                seen_names.add(name)
     if not components:
         if hasattr(pipe, "to"):
             pipe.to("mps")
@@ -336,6 +402,12 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
         state["active_name"] = comp_name
         state["active_mod"] = comp_mod
 
+    def _make_activator(comp_name: str, comp_mod: Any) -> Callable[[], None]:
+        def _activate() -> None:
+            _activate_stage(comp_name, comp_mod)
+
+        return _activate
+
     def _attach_pre_hook(target_mod: Any, comp_name: str, comp_mod: Any) -> None:
         def _pre_hook_kw(_mod: Any, args: Any, kwargs: Any) -> tuple[Any, Any]:
             _activate_stage(comp_name, comp_mod)
@@ -361,15 +433,26 @@ def enable_mps_staged_offload(pipe: Any, torch_mod: Any) -> list[str]:
         staged_names.append(name)
         if not hasattr(comp, "_hf_hook"):
             try:
-                comp._hf_hook = _LigmaMpsExecutionHook(mps_device)
+                comp._hf_hook = _LigmaMpsExecutionHook(
+                    mps_device,
+                    on_pre_forward=_make_activator(name, comp),
+                    torch_mod=torch_mod,
+                )
                 hook_comps.append(comp)
             except Exception:
                 pass
         _attach_pre_hook(comp, name, comp)
-        # Pipelines invoke `vae.encode(...)` / `vae.decode(...)` rather than `vae.__call__`;
-        # hook encoder/decoder submodules too so parent `vae` / `audio_vae` stages onto MPS cleanly.
+        # Pipelines invoke `vae.encode(...)` / `vae.decode(...)` rather than `vae.__call__`,
+        # often entering `post_quant_conv`, `quant_conv`, or `dec_in_proj` before `encoder`/`decoder`;
+        # CLAP/VITS text encoders similarly call `get_text_features()` -> `text_model`/`text_projection`
+        # without invoking `text_encoder.__call__`. Hook these entry submodules so the parent stages cleanly.
         if name in ("vae", "audio_vae"):
-            for sub_attr in ("encoder", "decoder"):
+            for sub_attr in _MPS_VAE_ENTRY_SUBMODULES:
+                sub = getattr(comp, sub_attr, None)
+                if sub is not None and hasattr(sub, "register_forward_pre_hook"):
+                    _attach_pre_hook(sub, name, comp)
+        elif name.startswith("text_encoder"):
+            for sub_attr in _MPS_TEXT_ENCODER_ENTRY_SUBMODULES:
                 sub = getattr(comp, sub_attr, None)
                 if sub is not None and hasattr(sub, "register_forward_pre_hook"):
                     _attach_pre_hook(sub, name, comp)

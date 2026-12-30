@@ -1904,6 +1904,221 @@ class WorkerProtocolTests(unittest.TestCase):
         release_pipeline_hooks(cp)
         self.assertFalse(hasattr(cp.text_encoder, "_hf_hook"))
 
+    def test_mps_staged_offload_minimax_h3_vae_apply_forward_hook_and_transformer_ref(
+        self,
+    ) -> None:
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from worker.common import (
+            attach_stage_status_hooks,
+            attach_transformer_step_hooks,
+            enable_mps_staged_offload,
+            release_pipeline_hooks,
+        )
+
+        class _FakeTensor:
+            def __init__(self, device: str = "cpu") -> None:
+                self.device = device
+
+            def to(self, dev: str) -> "_FakeTensor":
+                return _FakeTensor(str(dev))
+
+        class _FakeTorch:
+            Tensor = _FakeTensor
+
+            @staticmethod
+            def device(name: str) -> str:
+                return name
+
+            class mps:
+                clears = 0
+
+                @classmethod
+                def empty_cache(cls) -> None:
+                    cls.clears += 1
+
+        class _FakeMod:
+            def __init__(self) -> None:
+                self.device = "cpu"
+                self.pre_hooks: list[tuple[object, bool]] = []
+                self.fwd_hooks: list[object] = []
+
+            def to(self, dev: str) -> "_FakeMod":
+                self.device = str(dev)
+                return self
+
+            def register_forward_pre_hook(self, fn, with_kwargs: bool = False):
+                self.pre_hooks.append((fn, with_kwargs))
+
+                class _H:
+                    def remove(self_h) -> None:
+                        pass
+
+                return _H()
+
+            def register_forward_hook(self, fn):
+                self.fwd_hooks.append(fn)
+
+                class _H:
+                    def remove(self_h) -> None:
+                        pass
+
+                return _H()
+
+        class _FakeMiniMaxVae(_FakeMod):
+            def __init__(self) -> None:
+                super().__init__()
+                self.encoder = _FakeMod()
+                self.decoder = _FakeMod()
+                self.quant_conv = _FakeMod()
+                self.post_quant_conv = _FakeMod()
+
+            def to(self, dev: str) -> "_FakeMiniMaxVae":
+                super().to(dev)
+                self.encoder.to(dev)
+                self.decoder.to(dev)
+                self.quant_conv.to(dev)
+                self.post_quant_conv.to(dev)
+                return self
+
+            def decode(self, z: _FakeTensor) -> str:
+                # Simulates Diffusers `@apply_forward_hook` calling `_hf_hook.pre_forward(self)`
+                # before `self.post_quant_conv(z)` runs inside `AutoencoderKLMiniMaxH3.decode`.
+                if hasattr(self, "_hf_hook") and hasattr(self._hf_hook, "pre_forward"):
+                    self._hf_hook.pre_forward(self)
+                if self.post_quant_conv.device != z.device:
+                    raise RuntimeError(
+                        f"weight is on {self.post_quant_conv.device}, input is on {z.device}"
+                    )
+                return self.post_quant_conv.device
+
+        class _FakeMiniMaxAudioVae(_FakeMod):
+            def __init__(self) -> None:
+                super().__init__()
+                self.encoder = _FakeMod()
+                self.decoder = _FakeMod()
+                self.dec_in_proj = _FakeMod()
+                self.pre_block = _FakeMod()
+
+            def to(self, dev: str) -> "_FakeMiniMaxAudioVae":
+                super().to(dev)
+                self.encoder.to(dev)
+                self.decoder.to(dev)
+                self.dec_in_proj.to(dev)
+                self.pre_block.to(dev)
+                return self
+
+            def decode(self, z: _FakeTensor) -> str:
+                if hasattr(self, "_hf_hook") and hasattr(self._hf_hook, "pre_forward"):
+                    self._hf_hook.pre_forward(self)
+                if self.dec_in_proj.device != z.device:
+                    raise RuntimeError(
+                        f"weight is on {self.dec_in_proj.device}, input is on {z.device}"
+                    )
+                return self.dec_in_proj.device
+
+        class _FakeMiniMaxRefPipe:
+            def __init__(self) -> None:
+                self.text_encoder = _FakeMod()
+                self.transformer_ref = _FakeMod()
+                self.vae = _FakeMiniMaxVae()
+                self.audio_vae = _FakeMiniMaxAudioVae()
+                self.custom_extra = _FakeMod()
+                self.components = {
+                    "text_encoder": self.text_encoder,
+                    "transformer_ref": self.transformer_ref,
+                    "vae": self.vae,
+                    "audio_vae": self.audio_vae,
+                    "custom_extra": self.custom_extra,
+                }
+
+        pipe = _FakeMiniMaxRefPipe()
+        staged = enable_mps_staged_offload(pipe, _FakeTorch)
+        self.assertEqual(
+            staged,
+            ["text_encoder", "transformer_ref", "vae", "audio_vae", "custom_extra"],
+        )
+        # 1. `transformer_ref` stages onto MPS and is discovered by step/stage hooks.
+        tx_hook, _ = pipe.transformer_ref.pre_hooks[0]
+        tx_hook(pipe.transformer_ref, (_FakeTensor("cpu"),), {})
+        self.assertEqual(pipe.transformer_ref.device, "mps")
+        # 2. `vae.decode` via `@apply_forward_hook` offloads `transformer_ref` -> cpu
+        #    and moves `vae` + `post_quant_conv` -> mps before `post_quant_conv` executes.
+        self.assertEqual(pipe.vae.decode(_FakeTensor("mps")), "mps")
+        self.assertEqual(pipe.transformer_ref.device, "cpu")
+        self.assertEqual(pipe.vae.post_quant_conv.device, "mps")
+        self.assertTrue(pipe.vae.post_quant_conv.pre_hooks)
+        # 3. `audio_vae.decode` offloads `vae` -> cpu and stages `audio_vae` + `dec_in_proj` -> mps.
+        self.assertEqual(pipe.audio_vae.decode(_FakeTensor("mps")), "mps")
+        self.assertEqual(pipe.vae.device, "cpu")
+        self.assertEqual(pipe.audio_vae.dec_in_proj.device, "mps")
+        self.assertTrue(pipe.audio_vae.dec_in_proj.pre_hooks)
+        # 4. Step & stage status hooks bind to `transformer_ref` when `transformer` is absent.
+        step_handles = attach_transformer_step_hooks(
+            pipe, 10, "MiniMax-H3 (ref2va)", lambda *_: None, lambda: False, _FakeTorch
+        )
+        self.assertEqual(len(step_handles), 2)
+        stage_events: list[tuple[str, str]] = []
+        stage_handles = attach_stage_status_hooks(pipe, lambda k, m: stage_events.append((k, m)))
+        self.assertTrue(stage_handles)
+        pipe.transformer_ref.pre_hooks[-1][0](pipe.transformer_ref, ())
+        self.assertTrue(any("denoising" in msg.lower() for _, msg in stage_events))
+        release_pipeline_hooks(pipe)
+        self.assertFalse(hasattr(pipe.vae, "_hf_hook"))
+        self.assertFalse(hasattr(pipe.audio_vae, "_hf_hook"))
+        self.assertFalse(hasattr(pipe.transformer_ref, "_hf_hook"))
+
+        # 5. Custom `enable_model_cpu_offload(device=...)` overrides without `model_cpu_offload_seq`
+        #    (e.g. `AudioLDM2Pipeline`) take the native MPS path, while legacy CUDA-only overrides
+        #    (`MusicLDMPipeline(gpu_id=0)`) fall back to manual staging and hook CLAP's `text_model`.
+        native_calls: list[str] = []
+
+        class _AudioLDM2LikePipe:
+            model_cpu_offload_seq = None
+            text_encoder = _FakeMod()
+            unet = _FakeMod()
+            vae = _FakeMod()
+
+            def enable_model_cpu_offload(self, gpu_id=None, device="cuda"):
+                native_calls.append(str(device))
+
+        staged_aldm = enable_mps_staged_offload(_AudioLDM2LikePipe(), _FakeTorch)
+        self.assertEqual(native_calls, ["mps"])
+        self.assertEqual(staged_aldm, ["text_encoder", "unet", "vae"])
+
+        class _FakeClap(_FakeMod):
+            def __init__(self) -> None:
+                super().__init__()
+                self.text_model = _FakeMod()
+                self.text_projection = _FakeMod()
+
+            def to(self, dev: str) -> "_FakeClap":
+                super().to(dev)
+                self.text_model.to(dev)
+                self.text_projection.to(dev)
+                return self
+
+        class _MusicLDMLikePipe:
+            model_cpu_offload_seq = None
+
+            def __init__(self) -> None:
+                self.text_encoder = _FakeClap()
+                self.unet = _FakeMod()
+
+            def enable_model_cpu_offload(self, gpu_id=0):
+                raise AssertionError("legacy CUDA-only override must not be called on MPS")
+
+        mldm = _MusicLDMLikePipe()
+        staged_mldm = enable_mps_staged_offload(mldm, _FakeTorch)
+        self.assertEqual(staged_mldm, ["text_encoder", "unet"])
+        self.assertTrue(mldm.text_encoder.text_model.pre_hooks)
+        tm_hook, _ = mldm.text_encoder.text_model.pre_hooks[0]
+        moved_args, _ = tm_hook(mldm.text_encoder.text_model, (_FakeTensor("cpu"),), {})
+        self.assertEqual(mldm.text_encoder.device, "mps")
+        self.assertEqual(mldm.text_encoder.text_projection.device, "mps")
+        self.assertEqual(moved_args[0].device, "mps")
+        release_pipeline_hooks(mldm)
+
     def test_hunyuan15_and_stable_audio_callback_signature_guards(self) -> None:
         try:
             import numpy as np

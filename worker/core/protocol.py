@@ -90,7 +90,9 @@ def attach_stage_status_hooks(
             "Encoding input frames (VAE)...",
         )
     _hook_module(
-        getattr(pipe, "transformer", None) or getattr(pipe, "unet", None),
+        getattr(pipe, "transformer", None)
+        or getattr(pipe, "transformer_ref", None)
+        or getattr(pipe, "unet", None),
         "transformer",
         "status",
         "Starting denoising (staging model & compiling GPU kernels)...",
