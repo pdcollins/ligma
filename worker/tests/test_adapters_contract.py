@@ -538,6 +538,7 @@ class AdapterContractTests(unittest.TestCase):
             sys_cfg = {"device": "cpu", "dtype": "float32", "offload_mode": "none", "quantization": "none"}
             mods = {
                 "torch": _make_fake_torch(np),
+                "ftfy": types.ModuleType("ftfy"),
                 **_make_diffusers_modules(_result, img_factory=lambda: frame),
                 **_make_transformers_module(np),
             }
