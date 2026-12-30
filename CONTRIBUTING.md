@@ -31,6 +31,8 @@ Run the full local suite — all checks run headlessly without a display server 
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+python3 -m compileall -q worker
+ruff check worker
 python3 -m unittest discover -s worker/tests -v
 ```
 

@@ -55,37 +55,37 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
   </tr>
   <tr>
     <td width="50%">
-      <strong>Character Consistency Studio (`+ Character`)</strong><br />
+      <strong>Character Consistency Studio (<code>+ Character</code>)</strong><br />
       <a href="docs/media/character-studio.png"><img src="docs/media/character-studio.png" alt="Character Consistency Studio" /></a>
     </td>
     <td width="50%">
-      <strong>Story Director (`+ Story`)</strong><br />
+      <strong>Story Director (<code>+ Story</code>)</strong><br />
       <a href="docs/media/story-studio.png"><img src="docs/media/story-studio.png" alt="Story Director Studio" /></a>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <strong>Built-In LoRA Trainer (`+ LoRA`)</strong><br />
+      <strong>Built-In LoRA Trainer (<code>+ LoRA</code>)</strong><br />
       <a href="docs/media/lora-train.png"><img src="docs/media/lora-train.png" alt="Built-In LoRA Trainer" /></a>
     </td>
     <td width="50%">
-      <strong>Video Post-Processing (`POST`)</strong><br />
+      <strong>Video Post-Processing (<code>POST</code>)</strong><br />
       <a href="docs/media/post-process.png"><img src="docs/media/post-process.png" alt="Video Post-Processing" /></a>
     </td>
   </tr>
 </table>
 
 <details>
-<summary><strong>More Screenshots</strong> (Video Concat, Audio Tuning, Hugging Face, LoRAs, LAN Mode, Output History, Knowledge Base, Preflight Warnings, Light Theme)</summary>
+<summary><strong>More Screenshots</strong> (Video Concat, Audio Tuning, Hugging Face, LoRAs, Output History, Knowledge Base, Preflight Warnings, Light Theme &amp; Apple Silicon GMEM)</summary>
 <br />
 
-| Video Concat &amp; Transitions | Video Soundtracks &amp; Audio Tuning | Hugging Face Model Manager | Hugging Face LoRAs &amp; Stacking | LAN Client / Server Mode |
-| :---: | :---: | :---: | :---: | :---: |
-| <img src="docs/media/concat.png" alt="Video Concat and Transitions" /> | <img src="docs/media/audio-tuning.png" alt="Video Audio Soundtracks and Tuning" /> | <img src="docs/media/huggingface.png" alt="Hugging Face Model Manager" /> | <img src="docs/media/hf-loras.png" alt="Hugging Face LoRAs Tab and Simple Tuning LoRA Stacking" /> | <img src="docs/media/networking.png" alt="Client Server LAN Mode and Working Queue" /> |
-
-| Output History &amp; One-Click Restore | In-App Knowledge Base | Hardware Preflight Warnings | Light Theme |
+| Video Concat &amp; Transitions | Video Soundtracks &amp; Audio Tuning | Hugging Face Model Manager | Hugging Face LoRAs &amp; Stacking |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/media/outputs-history.png" alt="Retained Output History and References" /> | <img src="docs/media/knowledge-base.png" alt="Knowledge Base Wiki" /> | <img src="docs/media/preflight-warnings.png" alt="Queue Preflight Warnings" /> | <img src="docs/media/light-theme.png" alt="Light Theme" /> |
+| <img src="docs/media/concat.png" alt="Video Concat and Transitions" /> | <img src="docs/media/audio-tuning.png" alt="Video Audio Soundtracks and Tuning" /> | <img src="docs/media/huggingface.png" alt="Hugging Face Model Manager" /> | <img src="docs/media/hf-loras.png" alt="Hugging Face LoRAs Tab and Simple Tuning" /> |
+
+| Output History &amp; One-Click Restore | In-App Knowledge Base | Hardware Preflight Warnings | Light Theme &amp; Apple Silicon GMEM |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/media/outputs-history.png" alt="Retained Output History and Virtual Folders" /> | <img src="docs/media/knowledge-base.png" alt="Knowledge Base Wiki" /> | <img src="docs/media/preflight-warnings.png" alt="Queue Preflight Warnings" /> | <img src="docs/media/light-theme.png" alt="Light Theme with Apple Silicon GMEM Telemetry" /> |
 
 </details>
 
@@ -98,6 +98,8 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 <br />
 
 > **LoRA &amp; LoKr Support:** Multi-LoRA stacking (with per-LoRA strength sliders, multi-file weight selectors, and automatic unquoted trigger words) is supported across all 17 Diffusers LoRA-capable image and video adapters (`FLUX.3 Image Klein`, `FLUX.2-klein`, `FLUX.2-dev`, `FLUX.1` / `Kontext`, `Ideogram 4.6`, `Qwen-Image` / `2.1` / `Edit`, `Z-Image`, `HiDream-I1`, `SDXL`, `SD 3.5`, `SD 1.5`, `Wan 2.2`, `MiniMax-H3`, `LTX-2` / `LTX-Video`, `HunyuanVideo` v1, and `CogVideoX`).
+>
+> **Apple Silicon Native MLX:** On macOS Apple Silicon, ligma transparently accelerates `FLUX.3 Image Klein`, `FLUX.2-klein`, `FLUX.1` / `Kontext`, `Qwen-Image` / `Edit`, `Z-Image`, `LTX-2`, `Wan 2.x`, `Stable Audio`, `SeedVR2`, and `MLX Audio` via native MLX (`4-bit` / `8-bit` MLX quantization &amp; unified-memory `Staged Unload`).
 
 ### Image
 
@@ -136,7 +138,7 @@ Most local AI tools are browser wrappers that lose your prompt history, require 
 | **AudioLDM 2 &amp; MusicLDM** | Lightweight, ungated sound effects and music |
 | **MusicGen** (`small`, `medium`, `large`, `stereo`, `melody`) | Music generation and melody-conditioned scoring |
 | **Bark** (`small`, base) | Expressive speech and vocal cues |
-| **MLX Audio** (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`, `MiniMax Music`) | Native Apple Silicon MLX speech, voice cloning & music *(plus native MLX image/video/SeedVR2 acceleration for FLUX, Qwen-Image, Z-Image, LTX-2, Wan 2.x & Stable Audio on macOS)* |
+| **MLX Audio** (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`, `MiniMax Music`) | Native Apple Silicon MLX speech, voice cloning, and music |
 
 ### Local LLMs (Prompt Expansion &amp; Vision)
 
@@ -179,7 +181,7 @@ cargo run --release
 
 #### 3. Install Python ML Dependencies (One Click)
 
-Open **Settings → Runtime Dependencies → Install Required Dependencies** (or use **Check** / **Update** anytime). ligma creates an isolated Python environment, detects CUDA / ROCm / Apple Silicon MPS automatically, and installs PyTorch, Diffusers, Transformers, audio libraries, and optional Foley/flow adapters for you. See [`docs/dependencies.md`](docs/dependencies.md) for the complete package list or manual setup.
+Open **Settings → Runtime Dependencies → Install Required Dependencies** (or use **Check** / **Update** anytime). ligma creates an isolated Python environment, detects CUDA / ROCm / Apple Silicon MPS automatically, and installs PyTorch, Diffusers, Transformers, PEFT (LoRA training), Spandrel (Video Post-Processing), audio libraries, Apple Silicon MLX packages on macOS, and optional Foley/flow adapters for you. Install `ffmpeg` (for video/audio muxing &amp; concat) and optionally `llama.cpp` (for local prompt expansion) via [`docs/dependencies.md`](docs/dependencies.md).
 
 ---
 
@@ -201,9 +203,10 @@ Once connected, model lists, hardware checks, prompt expansion, and your working
 <summary><strong>Common Questions (Gated Models, LoRAs &amp; Black Images, VRAM Offload, Linux Display, LAN Firewalls)</strong></summary>
 <br />
 
-- **Gated Hugging Face models (e.g. Ideogram 4.6, FLUX.2):** Accept the model license on huggingface.co, then click **Sign in with Hugging Face** in the **HF** sidebar drawer (or expand **Or paste token** to use a Fine-Grained Read token).
+- **Gated Hugging Face models (e.g. FLUX.3, FLUX.2, Ideogram 4.6):** Accept the model license on huggingface.co, then click **Sign in with Hugging Face** in the **HF** sidebar drawer (or expand **Or paste token** to use a Fine-Grained Read token).
 - **Adding custom local LoRAs &amp; troubleshooting black images:** Drop custom `.safetensors` LoRAs into your local Hugging Face hub cache folder and click **Refresh** in **HF → LoRAs**. If a LoRA generation ever produces a black image, verify `bfloat16` precision in `System Config`, lower stacked LoRA strengths (e.g. `0.5`–`0.8` on 4-step distilled models), or open the in-app **Knowledge Base → LoRA Adapters, Built-In LoRA Training &amp; Troubleshooting** guide.
 - **Running on 12–16 GB VRAM GPUs:** Keep **Offload Mode** set to *Sequential CPU Offload* or *Group Leaf Offload* in `System Config`, and enable *4-bit NF4* quantization for large models like Ideogram 4.6. The Queue Preflight dialog flags unsafe combinations before a run starts.
+- **Running on Apple Silicon (M1–M5+):** Select **`Staged Unload`** in `System Config` (instead of CUDA-style CPU offload) and use native **`MLX`** / **`4-bit MLX`** quantization for supported models; live unified GPU memory displays as **`GMEM`** in the bottom-right telemetry bar.
 - **Linux windowed startup error (`libxkbcommon` / `wayland`):** Install `libxkbcommon` and `wayland`; headless `--snap` and `--tree` runs require no display server.
 - **LAN server not discovered automatically:** Verify both machines are on the same subnet and that TCP `47820` + UDP `47821` are open, or add `<server-ip>:47820` manually in **Settings → Client / Server Networking**.
 
@@ -225,6 +228,8 @@ docs/           Architecture, dependencies, model guides, and screenshots
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+python3 -m compileall -q worker
+ruff check worker
 python3 -m unittest discover -s worker/tests -v
 
 # Headless UI snapshots & accessibility tree dumps
@@ -234,7 +239,7 @@ cargo run -- --snap target/networking.png --scene networking
 cargo run -- --tree target/tree.json --settle
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the full module map and data flow, and [`CHANGELOG.md`](CHANGELOG.md) for recent changes.
+**Documentation:** [User Guide](docs/user-guide.md) · [Dependencies &amp; Install](docs/dependencies.md) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md)
 
 ---
 

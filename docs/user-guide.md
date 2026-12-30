@@ -2,7 +2,7 @@
 
 Welcome to **ligma** — a native desktop studio for local image generation, consistent character dataset & LoRA creation, video and audio synthesis, video post-processing, local LLM prompt expansion, and LAN GPU offloading.
 
-> **How this guide is organized:** Section 1 walks you step-by-step through the **Character Consistency & LoRA Dataset Studio** workflow (turning a single generated character image into a reusable character LoRA). Sections 2–11 cover every other capability in **ligma** so you can use this document as a complete end-to-end manual.
+> **How this guide is organized:** Section 1 walks you step-by-step through the **Character Consistency & LoRA Dataset Studio** workflow (turning a single generated character image into a reusable character LoRA). Sections 2–12 cover every other capability in **ligma** so you can use this document as a complete end-to-end manual.
 
 ---
 
@@ -26,6 +26,8 @@ Welcome to **ligma** — a native desktop studio for local image generation, con
 ## 1. How to Use: Character Consistency & LoRA Dataset Studio
 
 **Goal:** Start with **one single character image** (generated in ligma or imported from disk), synthesize **15–25 consistent, varied photos** of that exact character across angles, expressions, lighting, and outfits, verify identity mathematically, and train a **reusable `.safetensors` LoRA** you can drop into any future scene.
+
+![Character Consistency Studio](media/character-studio.png)
 
 ### At a Glance
 
@@ -96,7 +98,7 @@ Why Stage 1 first? Generating 20 scenes straight from a single frontal portrait 
    - Click **`Re-roll`** on any angle that drifted.
    - Click **`Anchor`** on your **1–3 strongest views** (typically Front + 3/4 Left + Full-Body or Side Profile) so they turn green (`Anchored`).
 
-> **How anchors work in Stage 2:** Multi-Ref models (`FLUX.2-klein`, `Qwen-Image-Edit`, `FLUX.2-dev`, `Ideogram 4.6`) receive `[Hero, Promoted Anchors...]` together on every Stage 2 shot. Single-Ref models (`FLUX.1-Kontext`) automatically route each Stage 2 shot to its closest-angle promoted anchor (profiles use your profile anchor; full-body shots use your full-body anchor).
+> **How anchors work in Stage 2:** Multi-Ref models (`FLUX.3 Image Klein`, `FLUX.2-klein`, `Qwen-Image-2.1`, `Qwen-Image-Edit`, `FLUX.2-dev`, `Ideogram 4.6`) receive `[Hero, Promoted Anchors...]` together on every Stage 2 shot. Single-Ref models (`FLUX.1-Kontext`) automatically route each Stage 2 shot to its closest-angle promoted anchor (profiles use your profile anchor; full-body shots use your full-body anchor).
 
 #### Step 4 — Run Stage 2 (Diverse LoRA Dataset)
 1. Pick a **Dataset Pack** size:
@@ -145,7 +147,7 @@ When the batch finishes (if **Auto-Score After Run** is ON) — or whenever you 
 
 | Symptom | Fix |
 | --- | --- |
-| Every generated photo copies the Hero's original shirt or background | Make sure **Keep Signature Outfit** is **OFF**, click **Analyze Hero (VLM)** (or type the hero shirt/background into **Removable Hero Traits**), and prefer `FLUX.2-klein-9b-kv` or `Qwen-Image-Edit-2511`. |
+| Every generated photo copies the Hero's original shirt or background | Make sure **Keep Signature Outfit** is **OFF**, click **Analyze Hero (VLM)** (or type the hero shirt/background into **Removable Hero Traits**), and prefer `FLUX.3 Image Klein`, `FLUX.2-klein-9b-kv`, or `Qwen-Image-Edit-2511`. |
 | Side profiles look like a different person | Run Stage 1 first, re-roll **Anchor: Side Profile** until faithful, click **`Anchor`** on it, then run Stage 2. |
 | "No human face was detected" during scoring | Normal for anime, creatures, robots, or heavily stylized 3D characters. Switch **Scoring Engine** to **`Auto (SFace + VLM)`** or **`Vision LLM`** with a Vision GGUF configured in System Config. |
 | Full-body shots have soft/blurry faces | Click **`Polish Small Faces`** in the Stage 2 toolbar before clicking **`-> LoRA`**. |
@@ -154,6 +156,8 @@ When the batch finishes (if **Auto-Score After Run** is ON) — or whenever you 
 ---
 
 ## 2. Story Director (`+ Story` -> Character Dataset)
+
+![Story Director Studio](media/story-studio.png)
 
 Turn multi-paragraph story prose (setting, genre, character traits, recurring environments, wardrobe, lighting, and emotional tone) into a fully tailored 1:1 **`+ Character`** work item:
 
@@ -187,6 +191,8 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 
 ## 4. Projects, Workspace Tree, Folders & History Restore
 
+![Retained Output History and Virtual Folders](media/outputs-history.png)
+
 - **Portable Projects:** Every project lives in a self-contained folder with `project.json`, `assets/`, `outputs/`, and `.provenance/`. Open or create projects from the **Projects** drawer (folder icon on the left rail).
 - **Work Items:** Add items via **`+ Image`**, **`+ Video`**, **`+ Audio`**, **`+ Concat`**, **`+ LoRA`**, **`+ Character`**, and **`+ Story`**. Drag any work item onto another work item (or its `References` row) to chain outputs automatically in a DAG.
 - **Recursive Virtual Folders, Multi-Select & Cleanup:** Organize **ASSETS** and **OUTPUTS** into nested collapsible folders. Use `Cmd/Ctrl+Click`, `Shift+Click`, or `Cmd/Ctrl+A` to multi-select items, drag groups together into folders or onto work items, bulk-delete, or right-click → **`Train LoRA from Selected...`** / **`Train LoRA from Folder...`**. Right-click the **Outputs** header or any Outputs folder → **`Delete Unlinked Outputs...`** to preview reclaimable disk space and bulk-delete orphaned renders while preserving every output tied to a live or queued work item.
@@ -197,13 +203,15 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 ## 5. Image Generation, Reference Editing & Local AI Prompting
 
 - **Simple vs. Advanced JSON Mode:** Select any work item's **Tuning** node to use clean, model-aware sliders, aspect presets (`16:9`, `4:3`, `1:1`, `3:4`, `9:16`), **`Small` / `Medium` / `Large` / `XL` / `Max`** output size tiers (`Max` exposes native 4K on `FLUX.3` & `Ideogram 4.6`, 4 MP on `FLUX.2` / `Qwen-Image` / `Z-Image`, and 1080p/2K on `MiniMax-H3` & `LTX-2.x`), LoRA pickers, and toggles — or switch the header toggle to **Advanced** to edit raw JSON directly (`Cmd+S` / `Ctrl+S` saves immediately; Simple controls autosave automatically).
-- **Reference-Guided Editing:** Attach 1 or more images to **References** (drag from Assets, Outputs, upstream work items, or OS Finder/Explorer). Multi-reference editors (`FLUX.2-klein-9b-kv`, `FLUX.2-dev`, `Qwen-Image-Edit-2511`, `Ideogram-4.6-dev`) condition on all attached references simultaneously.
+- **Reference-Guided Editing:** Attach 1 or more images to **References** (drag from Assets, Outputs, upstream work items, or OS Finder/Explorer). Multi-reference editors (`FLUX.3 Image Klein`, `FLUX.2-klein-9b-kv`, `FLUX.2-dev`, `Qwen-Image-2.1`, `Qwen-Image-Edit-2511`, `Ideogram-4.6-dev`) condition on all attached references simultaneously.
 - **Vision I2T Reference Descriptions:** With **Vision LLM** configured, select any attached reference in the tree and click **Generate** (or enable `Auto-Generate on Queue`) to write model-aligned reference descriptions automatically.
 - **Local LLM Prompt Expansion:** Toggle **Prompt Expansion** under a work item's prompt (or click **Expand Now** in the editor) to expand short ideas into model-specific prompts (including structured `bbox` / `instruction_caption` JSON for **Ideogram 4.6** and 4-layer motion prompts for **Wan 2.2**) while keeping your original prompt untouched.
 
 ---
 
 ## 6. Built-In LoRA Training (`+ LoRA`) & Multi-LoRA Stacking
+
+![Built-In LoRA Trainer](media/lora-train.png)
 
 ### Training Custom LoRAs (`+ LoRA`)
 1. Click **`+ LoRA`** in the Work Items header (or hand off automatically from **`+ Character`**).
@@ -235,6 +243,8 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 
 ## 8. Video Concatenation, Transitions & Video Post-Processing (`+ Concat`, `POST`)
 
+![Video Post-Processing](media/post-process.png)
+
 - **Video Concat (`+ Concat`):** Drag multiple video clips in order, choose **Hard Cut** (automatic zero-reencode lossless stream copy when clips match!) or 12 transitions including **`RIFE Optical-Flow Morph`** (synthesizes smooth motion-interpolated bridge frames across AI cuts), plus **Drop Duplicate Bridge Frame** and head/tail seam trimming.
 - **Standalone Video Post-Processing (`POST`):** Right-click any video Output/Asset → **`Post-Process Video...`** (or select `Video Post-Process` in a `+ Video` item's model dropdown). Supports single or multi-clip direct stitching plus:
   - **Super-Resolution:** 40+ Spandrel realistic/anime upscalers (`SPAN`, `Real-ESRGAN`, `4x-UltraSharp`, `Nomos8kSC`) or temporal diffusion VSR (**SeedVR2**, **FlashVSR**).
@@ -257,7 +267,7 @@ Click **System Config** at the top of the Workspace tree to configure project-le
 
 ## 10. Apple Silicon Guide (PyTorch MPS & Native MLX)
 
-On macOS Apple Silicon (M1–M4+), ligma provides first-class unified-memory optimization:
+On macOS Apple Silicon (M1–M5+), ligma provides first-class unified-memory optimization:
 - **Live `GMEM` & CPU Telemetry:** The bottom-right System Monitor samples Metal GPU compute utilization, unified GPU memory (**`GMEM`** against Metal's working-set limit), and host CPU usage natively without `sudo`.
 - **Unified-Memory `Staged Unload`:** In `System Config`, select **`Staged Unload`** offloading to stage inactive components off Metal between encoding, denoising, and VAE decode instead of wasteful CUDA-style CPU offloading.
 - **Native MLX Acceleration:** Select **Device = `MLX`** (or download any `mlx-community/*` / `mflux-community/*` repo, or pick **`4-bit MLX`** / **`8-bit MLX`** quantization) to accelerate **FLUX.3 Image Klein**, **FLUX.2-klein**, **FLUX.1 / Kontext**, **Qwen-Image / Edit**, **Z-Image**, **SeedVR2**, **LTX-2**, **Wan 2.x**, and **MLX Audio** (`Kokoro`, `Qwen3-TTS`, `Dia`, `Chatterbox`, `F5-TTS`, `Stable Audio`, `MiniMax Music`) natively on Apple Silicon.
@@ -267,8 +277,10 @@ On macOS Apple Silicon (M1–M4+), ligma provides first-class unified-memory opt
 
 ## 11. LAN Client / Server Offloading & Portable Bundles
 
+![LAN Client / Server Mode and Working Queue](media/networking.png)
+
 - **Running a LAN GPU Server:** On your desktop GPU machine, open **Settings → Client / Server Networking**, toggle **Enable LAN Server** ON, and note the advertised address and **Access Token** (or rely on UDP auto-discovery).
-- **Connecting from a Laptop:** Open **Settings → Client / Server Networking**, select your discovered server (or add manually with Host/Port/Access Token), and connect. Your laptop automatically sees the server's GPU telemetry and cached models, offloads **Run Queue**, **Expand Now**, **Generate** (Vision I2T), and **`+ Character`** batches transparently via `.ligma-bundle`, and downloads outputs straight back into your local project (with automatic reconnect after laptop sleep/restart!).
+- **Connecting from a Laptop:** Open **Settings → Client / Server Networking**, select your discovered server (or add manually with Host/Port/Access Token), and connect. Your laptop automatically sees the server's GPU telemetry and cached models, offloads **Run Queue**, **Expand Now**, **Generate** (Vision I2T), **`+ Story`** (`Generate Character from Story (LLM)`), and **`+ Character`** batches transparently via `.ligma-bundle`, and downloads outputs straight back into your local project (with automatic reconnect after laptop sleep/restart!).
 - **Portable `.ligma-bundle` Archives:** Export or import complete projects with all assets, references, and local LoRAs from the **Projects** drawer.
 
 ---

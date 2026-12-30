@@ -11,7 +11,7 @@
 - [ ] `cargo fmt --check` passes
 - [ ] `cargo clippy --all-targets -- -D warnings` passes
 - [ ] `cargo test` passes
-- [ ] `python3 -m compileall -q worker && python3 -m unittest discover -s worker/tests -v` passes
+- [ ] `python3 -m compileall -q worker && ruff check worker && python3 -m unittest discover -s worker/tests -v` passes
 - [ ] No `unsafe` code, secrets, local paths, or model weights committed
 - [ ] Updated `CHANGELOG.md` (`[Unreleased]`) and `docs/dependencies.md` if crates/packages/models/ports changed
 - [ ] Followed `docs/context/adding-models.md` if adding a new model/adapter

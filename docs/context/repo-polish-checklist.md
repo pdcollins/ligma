@@ -33,7 +33,7 @@ Keep [`README.md`](../../README.md) concise, scannable, and focused on **what an
 
 ## Refreshing Screenshots & `docs/media/tour.gif`
 
-Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use the `"Orange Cat by the Fireplace"` demo project + [`docs/media/demo-orange-cat.jpg`](../media/demo-orange-cat.jpg) so screenshots stay cohesive, visually populated, and free of personal paths, usernames, or hostnames.
+Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use cohesive synthetic demo projects (`"Orange Cat by the Fireplace"` + [`docs/media/demo-orange-cat.jpg`](../media/demo-orange-cat.jpg) and `"Blackwood Manor"` + [`docs/media/demo-elena-ward.jpg`](../media/demo-elena-ward.jpg)) so screenshots stay visually diverse, populated, and free of personal paths, usernames, or hostnames.
 
 1. Build and re-render all 14 showcase scenes headlessly (no display server required):
    ```sh
@@ -54,25 +54,23 @@ Showcase scenes live in [`src/scenes.rs`](../../src/scenes.rs) and use the `"Ora
    ./target/debug/ligma --snap docs/media/light-theme.png --scene light
    ```
 2. **Inspect every re-rendered PNG** to check for clipped text, overlapping controls, empty preview panes, or personal info leakage.
-3. Regenerate `docs/media/tour.gif` (10 frames) and `docs/media/social-banner.png` when flagship UI screens change (using `.venv/bin/python` or system Python with Pillow):
+3. Regenerate `docs/media/tour.gif` (11 frames at native `14:9` aspect ratio `1120×720` with per-frame local palettes so badge and meter colors stay exact) and `docs/media/social-banner.png` when flagship UI screens change (using `ffmpeg` for crisp per-frame palettes):
    ```sh
-   .venv/bin/python -c "
-   from PIL import Image
-   frames = [
-       'docs/media/workspace-tuning.png',
-       'docs/media/character-studio.png',
-       'docs/media/story-studio.png',
-       'docs/media/lora-train.png',
-       'docs/media/post-process.png',
-       'docs/media/audio-tuning.png',
-       'docs/media/networking.png',
-       'docs/media/huggingface.png',
-       'docs/media/knowledge-base.png',
-       'docs/media/light-theme.png',
-   ]
-   imgs = [Image.open(f).convert('RGB').resize((960, 600), Image.Resampling.LANCZOS).quantize(colors=256, method=Image.Quantize.MEDIANCUT) for f in frames]
-   imgs[0].save('docs/media/tour.gif', save_all=True, append_images=imgs[1:], duration=2200, loop=0, optimize=True)
-   "
+   ffmpeg -y -f concat -safe 0 -i <(printf "file '%s'\nduration 2.2\n" \
+     "$PWD/docs/media/workspace-tuning.png" \
+     "$PWD/docs/media/story-studio.png" \
+     "$PWD/docs/media/character-studio.png" \
+     "$PWD/docs/media/lora-train.png" \
+     "$PWD/docs/media/post-process.png" \
+     "$PWD/docs/media/concat.png" \
+     "$PWD/docs/media/outputs-history.png" \
+     "$PWD/docs/media/networking.png" \
+     "$PWD/docs/media/huggingface.png" \
+     "$PWD/docs/media/knowledge-base.png" \
+     "$PWD/docs/media/light-theme.png"; \
+     printf "file '%s'\n" "$PWD/docs/media/light-theme.png") \
+     -vf "scale=1120:720:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=single[p];[s1][p]paletteuse=new=1:dither=sierra2_4a" \
+     -loop 0 docs/media/tour.gif
    ```
 
 ---
@@ -96,5 +94,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run -- --tree target/tree.json --settle
 python3 -m compileall -q worker
+ruff check worker
 python3 -m unittest discover -s worker/tests -v
 ```

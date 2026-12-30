@@ -25,8 +25,8 @@ pub(crate) type SceneEntry = (&'static str, fn(&mut State));
 
 const DEMO_CAT_PROMPT: &str = "A cozy orange tabby cat curled up peacefully asleep on a soft woven rug in front of a crackling stone fireplace, warm golden firelight reflecting on its fur, shallow depth of field, photorealistic, high detail";
 
-fn demo_cat_preview(s: &mut State, rel_path: &str) {
-    let path = PathBuf::from("docs/media/demo-orange-cat.jpg");
+fn demo_image_preview(s: &mut State, file_path: &str, rel_path: &str) {
+    let path = PathBuf::from(file_path);
     if !path.is_file() {
         return;
     }
@@ -41,6 +41,43 @@ fn demo_cat_preview(s: &mut State, rel_path: &str) {
         image: img,
         bytes_len,
     };
+}
+
+fn demo_cat_preview(s: &mut State, rel_path: &str) {
+    demo_image_preview(s, "docs/media/demo-orange-cat.jpg", rel_path);
+}
+
+fn demo_apple_silicon_hardware() -> HardwareProfile {
+    HardwareProfile {
+        backend: hardware::GpuBackend::Mps,
+        gpu_name: Some("Apple M4 Max".to_owned()),
+        vram_mb: 98_304,
+        system_ram_mb: 131_072,
+        compute_cap: None,
+        supports_bf16: true,
+        supports_fp8: false,
+        unified_memory: true,
+        tier: hardware::HardwareTier::Workstation,
+    }
+}
+
+fn demo_blackwood_manor_project() -> Project {
+    let mut proj = Project::new("Blackwood Manor");
+    let mut hero = WorkItem::new_image("img-elena-hero", "Elena Ward Hero");
+    hero.prompt = "Cinematic 35mm film still portrait of Elena Ward, a 31-year-old architectural archivist standing inside Blackwood Manor during an autumn storm, wearing a weathered dark-green waxed field coat over a charcoal cable-knit turtleneck, warm brass sconce glow and cold blue moonlight through rain-streaked mullioned windows, 85mm lens.".to_owned();
+    hero.expand_prompt = true;
+    hero.output_path = "outputs/elena-hero.png".to_owned();
+    let mut vid = WorkItem::new_video("vid-attic", "Storm Attic Clip");
+    vid.prompt = "Elena Ward raises her brass flashlight through the shadowy Victorian attic hallway as rain lashes the gothic gable window. Slow push-in camera, flickering warm beam against cold blue moonlight.".to_owned();
+    vid.inputs.push(WorkInput::WorkItemOutput {
+        work_item_id: "img-elena-hero".to_owned(),
+        role: InputRole::FirstFrame,
+    });
+    vid.output_path = "outputs/blackwood-hallway.mp4".to_owned();
+    proj.work_items = vec![hero, vid];
+    proj.system.local_llm.enabled = true;
+    proj.system.local_llm.model_id = "Qwen/Qwen3-8B-GGUF".to_owned();
+    proj
 }
 
 fn demo_usage(
@@ -375,26 +412,6 @@ pub(crate) const SCENES: &[SceneEntry] = &[
                     path: "Qwen3-30B-A3B-UD-Q4_K_M-00002-of-00002.gguf".to_owned(),
                     size_bytes: 8 * gib,
                 },
-                RepoFileEntry {
-                    path: "Qwen3-30B-A3B-Q5_K_M.gguf".to_owned(),
-                    size_bytes: 22 * gib,
-                },
-                RepoFileEntry {
-                    path: "Qwen3-30B-A3B-Q6_K.gguf".to_owned(),
-                    size_bytes: 25 * gib,
-                },
-                RepoFileEntry {
-                    path: "Qwen3-30B-A3B-Q8_0.gguf".to_owned(),
-                    size_bytes: 33 * gib,
-                },
-                RepoFileEntry {
-                    path: "Qwen3-30B-A3B-BF16-00001-of-00002.gguf".to_owned(),
-                    size_bytes: 32 * gib,
-                },
-                RepoFileEntry {
-                    path: "Qwen3-30B-A3B-BF16-00002-of-00002.gguf".to_owned(),
-                    size_bytes: 30 * gib,
-                },
             ],
         );
         s.hf_manifests.insert(
@@ -429,7 +446,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         ];
         s.hardware =
             crate::hardware::parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080 Ti, 12288, 8.6", 65_536);
-        s.status_text = "Inspected Qwen/Qwen3-30B-A3B-GGUF: 7 variants, 183.1 GB total".to_owned();
+        s.status_text = "Inspected Qwen/Qwen3-30B-A3B-GGUF: 3 variants, 41.1 GB total".to_owned();
     }),
     ("hf-suggested", |s| {
         let proj = demo_orange_cat_project();
@@ -497,7 +514,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             project: proj,
         });
         s.expanded_items.insert("img-001".to_owned());
-        s.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
+        s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
         demo_cat_preview(s, "outputs/orange-cat.png");
         s.system_usage = demo_usage(14.0, 14_336, 65_536, Some((16.0, 3_072, 12_288)));
         s.active_menu = Some(MenuTab::HuggingFace);
@@ -657,19 +674,20 @@ pub(crate) const SCENES: &[SceneEntry] = &[
     }),
     ("light", |s| {
         s.config.dark_mode = false;
-        s.config.server.server_name = "gpu-workstation".to_owned();
+        s.config.server.server_name = "mac-studio-m4".to_owned();
         s.sync_settings_edits();
         let proj = demo_orange_cat_project();
         s.active_project = Some(ProjectHandle {
             root: PathBuf::from("/projects/orange-cat-fireplace"),
             project: proj,
         });
+        s.hardware = Some(demo_apple_silicon_hardware());
         s.expanded_items.insert("img-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
         demo_cat_preview(s, "outputs/orange-cat.png");
-        s.system_usage = demo_usage(19.0, 14_336, 65_536, Some((28.0, 6_144, 12_288)));
+        s.system_usage = demo_usage(19.0, 34_816, 131_072, Some((28.0, 18_842, 98_304)));
         s.active_menu = Some(MenuTab::Settings);
-        s.status_text = "Light theme enabled".to_owned();
+        s.status_text = "Light theme · Apple M4 Max (96 GB GMEM)".to_owned();
     }),
     ("tuning", |s| {
         let mut proj = demo_orange_cat_project();
@@ -831,6 +849,8 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             .insert("img-001".to_owned(), WorkItemRunState::Completed);
         s.expanded_items.insert("vid-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemConfig("vid-001".to_owned()));
+        s.workspace_editor_split_frac = 0.36;
+        s.preview_queue_split_frac = 0.54;
         s.project_files.project_total_bytes = 6_480_000;
         s.project_files.outputs_bytes = 5_240_000;
         s.project_files.assets_bytes = 1_240_000;
@@ -951,10 +971,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.expanded_items.insert("vid-001".to_owned());
         s.expanded_audio_sections.insert("vid-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemAudioConfig("vid-001".to_owned()));
-        s.preview = PreviewContent::Video {
-            rel_path: "outputs/warm-firelight-clip.mp4".to_owned(),
-            bytes_len: 12_800_000,
-        };
+        demo_cat_preview(s, "outputs/warm-firelight-clip.png");
         s.system_usage = demo_usage(18.0, 16_384, 65_536, Some((24.0, 5_120, 12_288)));
         s.status_text = "Editing Audio Tuning (Simple mode)".to_owned();
     }),
@@ -1262,113 +1279,70 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.select_tree_node(TreeSelection::SystemConfig);
         demo_cat_preview(s, "outputs/orange-cat.png");
         s.system_usage = demo_usage(18.0, 14_336, 32_768, Some((84.0, 10_854, 12_288)));
-        s.coordinator_queue = vec![
-            QueuedJobSummary {
-                job_id: "local-0001".to_owned(),
-                owner: network::JobOwner::Local,
-                project_name: "Studio Pack".to_owned(),
-                phase: JobPhase::Completed,
-                total_items: 2,
-                completed_items: 2,
-                failed_items: 0,
-                active_item_name: None,
-                active_message: "2 done, 0 failed".to_owned(),
-                active_step: 0,
-                active_total: 0,
-                items: vec![
-                    network::QueuedJobItemSummary {
-                        item_id: "loc-1".to_owned(),
-                        source_work_item_id: None,
-                        is_variation: false,
-                        name: "Studio Backdrop".to_owned(),
-                        kind_badge: "IMG".to_owned(),
-                        subtitle: "FLUX.2-klein-9b-kv · seed 42 · 1024×1024".to_owned(),
-                        state: WorkItemRunState::Completed,
-                        output_path: Some("outputs/backdrop.png".to_owned()),
-                        elapsed_ms: Some(3_400),
-                        finish_seq: 1,
-                        dismissed: false,
-                    },
-                    network::QueuedJobItemSummary {
-                        item_id: "loc-2".to_owned(),
-                        source_work_item_id: None,
-                        is_variation: false,
-                        name: "Hero Turnaround".to_owned(),
-                        kind_badge: "VID".to_owned(),
-                        subtitle: "Wan2.2-TI2V-5B · seed 99 · 81f".to_owned(),
-                        state: WorkItemRunState::Completed,
-                        output_path: Some("outputs/turnaround.mp4".to_owned()),
-                        elapsed_ms: Some(18_200),
-                        finish_seq: 2,
-                        dismissed: false,
-                    },
-                ],
+        s.coordinator_queue = vec![QueuedJobSummary {
+            job_id: "remote-0002".to_owned(),
+            owner: network::JobOwner::Remote {
+                client_name: "studio-laptop".to_owned(),
+                client_addr: "192.168.1.77".to_owned(),
             },
-            QueuedJobSummary {
-                job_id: "remote-0002".to_owned(),
-                owner: network::JobOwner::Remote {
-                    client_name: "studio-laptop".to_owned(),
-                    client_addr: "192.168.1.77".to_owned(),
+            project_name: "Orange Cat by the Fireplace".to_owned(),
+            phase: JobPhase::Running,
+            total_items: 3,
+            completed_items: 1,
+            failed_items: 0,
+            active_item_name: Some("Warm Firelight Clip".to_owned()),
+            active_message: "Denoising".to_owned(),
+            active_step: 14,
+            active_total: 30,
+            items: vec![
+                network::QueuedJobItemSummary {
+                    item_id: "rem-1".to_owned(),
+                    source_work_item_id: None,
+                    is_variation: false,
+                    name: "Sleeping Orange Cat".to_owned(),
+                    kind_badge: "IMG".to_owned(),
+                    subtitle: "FLUX.2-klein-9b-kv · seed 42 · 1024×1024".to_owned(),
+                    state: WorkItemRunState::Completed,
+                    output_path: Some("outputs/orange-cat.png".to_owned()),
+                    elapsed_ms: Some(4_100),
+                    finish_seq: 1,
+                    dismissed: false,
                 },
-                project_name: "Orange Cat by the Fireplace".to_owned(),
-                phase: JobPhase::Running,
-                total_items: 3,
-                completed_items: 1,
-                failed_items: 0,
-                active_item_name: Some("Warm Firelight Clip".to_owned()),
-                active_message: "Denoising".to_owned(),
-                active_step: 14,
-                active_total: 30,
-                items: vec![
-                    network::QueuedJobItemSummary {
-                        item_id: "rem-1".to_owned(),
-                        source_work_item_id: None,
-                        is_variation: false,
-                        name: "Sleeping Orange Cat".to_owned(),
-                        kind_badge: "IMG".to_owned(),
-                        subtitle: "FLUX.2-klein-9b-kv · seed 42 · 1024×1024".to_owned(),
-                        state: WorkItemRunState::Completed,
-                        output_path: Some("outputs/orange-cat.png".to_owned()),
-                        elapsed_ms: Some(4_100),
-                        finish_seq: 3,
-                        dismissed: false,
+                network::QueuedJobItemSummary {
+                    item_id: "rem-2".to_owned(),
+                    source_work_item_id: None,
+                    is_variation: false,
+                    name: "Warm Firelight Clip".to_owned(),
+                    kind_badge: "VID".to_owned(),
+                    subtitle: "Wan2.2-TI2V-5B · seed 77 · 81f · +audio".to_owned(),
+                    state: WorkItemRunState::Running {
+                        step: 14,
+                        total: 30,
+                        message: "Denoising".to_owned(),
                     },
-                    network::QueuedJobItemSummary {
-                        item_id: "rem-2".to_owned(),
-                        source_work_item_id: None,
-                        is_variation: false,
-                        name: "Warm Firelight Clip".to_owned(),
-                        kind_badge: "VID".to_owned(),
-                        subtitle: "Wan2.2-TI2V-5B · seed 77 · 81f · +audio".to_owned(),
-                        state: WorkItemRunState::Running {
-                            step: 14,
-                            total: 30,
-                            message: "Denoising".to_owned(),
-                        },
-                        output_path: None,
-                        elapsed_ms: None,
-                        finish_seq: 0,
-                        dismissed: false,
-                    },
-                    network::QueuedJobItemSummary {
-                        item_id: "rem-3".to_owned(),
-                        source_work_item_id: None,
-                        is_variation: false,
-                        name: "Hearth Ambience".to_owned(),
-                        kind_badge: "AUD".to_owned(),
-                        subtitle: "stable-audio-open-1.0 · seed 7 · 10.0s".to_owned(),
-                        state: WorkItemRunState::Queued,
-                        output_path: None,
-                        elapsed_ms: None,
-                        finish_seq: 0,
-                        dismissed: false,
-                    },
-                ],
-            },
-        ];
+                    output_path: None,
+                    elapsed_ms: None,
+                    finish_seq: 0,
+                    dismissed: false,
+                },
+                network::QueuedJobItemSummary {
+                    item_id: "rem-3".to_owned(),
+                    source_work_item_id: None,
+                    is_variation: false,
+                    name: "Hearth Ambience".to_owned(),
+                    kind_badge: "AUD".to_owned(),
+                    subtitle: "stable-audio-open-1.0 · seed 7 · 10.0s".to_owned(),
+                    state: WorkItemRunState::Queued,
+                    output_path: None,
+                    elapsed_ms: None,
+                    finish_seq: 0,
+                    dismissed: false,
+                },
+            ],
+        }];
         s.active_menu = Some(MenuTab::Settings);
         s.drawer_width = 370.0;
-        s.preview_queue_split_frac = 0.42;
+        s.preview_queue_split_frac = 0.36;
         s.status_text = "Connected to LAN server: Desktop RTX".to_owned();
     }),
     ("variations", |s| {
@@ -1378,25 +1352,25 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             project: proj,
         });
         s.expanded_items.insert("img-001".to_owned());
-        s.select_tree_node(TreeSelection::WorkItemConfig("img-001".to_owned()));
+        s.select_tree_node(TreeSelection::WorkItemPrompt("img-001".to_owned()));
         demo_cat_preview(s, "outputs/orange-cat.png");
         s.system_usage = demo_usage(14.0, 11_264, 32_768, Some((0.0, 1_024, 12_288)));
         s.open_variations_modal("img-001".to_owned());
     }),
     ("post-process", |s| {
-        let mut proj = demo_orange_cat_project();
-        let mut post = WorkItem::new_video_post_process("post-001", "4K 60fps Master");
+        let mut proj = demo_blackwood_manor_project();
+        let mut post = WorkItem::new_video_post_process("post-001", "Blackwood 4K 60fps Master");
         post.tuning.post_process = crate::project::VideoPostProcessConfig::from_preset(
             crate::project::PostProcessPreset::Realistic4kSmooth60,
         );
         post.inputs.push(WorkInput::WorkItemOutput {
-            work_item_id: "vid-001".to_owned(),
+            work_item_id: "vid-attic".to_owned(),
             role: InputRole::VideoClip,
         });
-        post.output_path = "outputs/warm-firelight-4k60.mp4".to_owned();
+        post.output_path = "outputs/blackwood-hallway-4k60.mp4".to_owned();
         proj.work_items.push(post);
         s.active_project = Some(ProjectHandle {
-            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            root: PathBuf::from("/projects/blackwood-manor"),
             project: proj,
         });
         s.expanded_items.insert("post-001".to_owned());
@@ -1409,7 +1383,11 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         .into_iter()
         .collect();
         s.select_tree_node(TreeSelection::WorkItemConfig("post-001".to_owned()));
-        demo_cat_preview(s, "outputs/orange-cat.png");
+        demo_image_preview(
+            s,
+            "docs/media/demo-elena-attic.jpg",
+            "outputs/blackwood-hallway-4k60.png",
+        );
         s.system_usage = demo_usage(22.0, 13_400, 32_768, Some((64.0, 4_200, 12_288)));
         s.workspace_editor_split_frac = 0.34;
     }),
@@ -1447,44 +1425,43 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         s.workspace_editor_split_frac = 0.34;
     }),
     ("lora-train", |s| {
-        let mut proj = demo_orange_cat_project();
-        let mut lt = WorkItem::new_lora_train("lora-001", "Orange Cat Character LoRA");
+        let mut proj = demo_blackwood_manor_project();
+        let mut lt = WorkItem::new_lora_train("lora-001", "Elena Ward Character LoRA");
         lt.select_model(
             "black-forest-labs/FLUX.2-klein-base-9B".to_owned(),
             Some(crate::project::ModelAdapter::LoraTrain),
         );
-        lt.tuning.lora_train.trigger_word = "milo9k".to_owned();
-        lt.tuning.lora_train.class_token = "orange tabby cat".to_owned();
+        lt.tuning.lora_train.trigger_word = "elena9k".to_owned();
+        lt.tuning.lora_train.class_token = "woman".to_owned();
         lt.inputs.push(WorkInput::WorkItemOutput {
-            work_item_id: "img-001".to_owned(),
+            work_item_id: "img-elena-hero".to_owned(),
             role: InputRole::TrainingSample,
         });
         lt.inputs.push(WorkInput::AssetFile {
-            path: "assets/milo_portrait_front.png".to_owned(),
+            path: "assets/elena_3q_sconce.png".to_owned(),
             role: InputRole::TrainingSample,
         });
         lt.inputs.push(WorkInput::AssetFile {
-            path: "assets/milo_side_profile.png".to_owned(),
+            path: "assets/elena_attic_flashlight.png".to_owned(),
             role: InputRole::TrainingSample,
         });
         lt.input_descriptions = vec![
             String::new(),
-            "milo9k orange tabby cat sitting on a sunlit windowsill, warm morning light, 85mm lens"
+            "elena9k woman in three-quarter portrait beside a rain-streaked Victorian window, warm sconce sidelight, 85mm lens"
                 .to_owned(),
-            "milo9k orange tabby cat in side profile on a woven rug, soft studio sidelight"
+            "elena9k woman holding a lit brass flashlight in a shadowy timber attic hallway, cold blue moonlight"
                 .to_owned(),
         ];
-        lt.output_path = "outputs/milo-character.safetensors".to_owned();
+        lt.output_path = "outputs/elena-character.safetensors".to_owned();
         proj.work_items.push(lt);
         proj.system.vision_llm.enabled = true;
         proj.system.vision_llm.model_id = "Qwen/Qwen2.5-VL-7B-Instruct-GGUF".to_owned();
         s.active_project = Some(ProjectHandle {
-            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            root: PathBuf::from("/projects/blackwood-manor"),
             project: proj,
         });
-        s.expanded_items.insert("lora-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemConfig("lora-001".to_owned()));
-        let sample_path = PathBuf::from("docs/media/demo-orange-cat.jpg");
+        let sample_path = PathBuf::from("docs/media/demo-elena-attic.jpg");
         let sample_img = if sample_path.is_file() {
             let cache = s
                 .image_cache
@@ -1496,54 +1473,56 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             None
         };
         s.preview = PreviewContent::Lora {
-            rel_path: "outputs/milo-character.safetensors".to_owned(),
+            rel_path: "outputs/elena-character.safetensors".to_owned(),
             bytes_len: 142_600_000,
             summary: Some(Box::new(crate::hf::cache::SafetensorsLoraSummary {
                 base_model: Some("black-forest-labs/FLUX.2-klein-base-9B".to_owned()),
                 architecture: Some("flux2-klein-9b".to_owned()),
-                trigger_word: Some("milo9k orange tabby cat".to_owned()),
+                trigger_word: Some("elena9k woman".to_owned()),
                 rank: Some(16),
                 alpha: Some(16),
                 preset: Some("character".to_owned()),
                 steps: Some(1000),
-                final_loss: Some("0.04120".to_owned()),
-                preview_image: Some("outputs/milo-character_preview.png".to_owned()),
+                final_loss: Some("0.03840".to_owned()),
+                preview_image: Some("outputs/elena-character_preview.png".to_owned()),
                 target_adapter: Some(crate::project::ModelAdapter::Flux2KleinKv),
                 target_variant: Some("klein-9b".to_owned()),
                 target_label: "FLUX.2-klein 9B".to_owned(),
             })),
             preview_image: sample_img,
-            preview_image_rel: Some("outputs/milo-character_preview.png".to_owned()),
+            preview_image_rel: Some("outputs/elena-character_preview.png".to_owned()),
         };
         s.system_usage = demo_usage(34.0, 18_200, 32_768, Some((92.0, 14_800, 24_576)));
-        s.workspace_editor_split_frac = 0.30;
+        s.workspace_editor_split_frac = 0.24;
+        s.preview_queue_split_frac = 0.72;
     }),
     ("character-studio", |s| {
-        let mut proj = demo_orange_cat_project();
-        let mut ch = WorkItem::new_character_dataset("char-001", "Milo Character Studio");
+        let mut proj = demo_blackwood_manor_project();
+        let mut ch = WorkItem::new_character_dataset("char-001", "Elena Ward Character Studio");
         ch.select_model(
             "black-forest-labs/flux-3-image-klein".to_owned(),
             Some(crate::project::ModelAdapter::Flux3Klein),
         );
         ch.inputs.push(WorkInput::WorkItemOutput {
-            work_item_id: "img-001".to_owned(),
+            work_item_id: "img-elena-hero".to_owned(),
             role: InputRole::Reference,
         });
         let cfg = &mut ch.tuning.character_dataset;
-        cfg.character_name = "Milo".to_owned();
-        cfg.trigger_word = "milo9k".to_owned();
-        cfg.class_token = "orange tabby cat".to_owned();
+        cfg.character_name = "Elena Ward".to_owned();
+        cfg.trigger_word = "elena9k".to_owned();
+        cfg.class_token = "woman".to_owned();
         cfg.identity_summary =
-            "amber eyes, distinct forehead M-mark, striped ginger tabby coat, soft white chin"
+            "31-year-old woman, hazel eyes, faint freckles, dark brown hair loosely pinned back"
                 .to_owned();
-        cfg.removable_traits = "woven hearth rug, stone fireplace background".to_owned();
+        cfg.removable_traits =
+            "dark timber wainscoting, mullioned window, brass wall sconce".to_owned();
         cfg.concept_tags.push(crate::project::CharacterConceptTag {
-            id: "tag-collar".to_owned(),
-            trigger_token: "milo9k_collar".to_owned(),
-            label: "Brass Bell Collar".to_owned(),
+            id: "tag-coat".to_owned(),
+            trigger_token: "elena9k_coat".to_owned(),
+            label: "Waxed Field Coat".to_owned(),
             visual_description:
-                "deep forest-green woven leather collar with a tiny brushed brass bell".to_owned(),
-            caption_phrase: "wearing milo9k_collar".to_owned(),
+                "weathered dark-green waxed field coat with brass snaps over a charcoal cable-knit turtleneck".to_owned(),
+            caption_phrase: "wearing elena9k_coat".to_owned(),
             scope: crate::project::ConceptVisibilityScope::HeadAndUp,
             target_coverage: 0.75,
             anchor_in_stage1: true,
@@ -1551,42 +1530,42 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         });
         cfg.candidates_per_shot = 2;
         let stage1_scores = [
-            ("s1-front", "out-s1-front", 101, 0.89_f32, "front"),
+            ("s1-front", "out-s1-front", 101, 0.91_f32, "front"),
             (
                 "s1-3q-left",
                 "out-s1-3q-l",
                 102,
-                0.84_f32,
+                0.86_f32,
                 "three_quarter_left",
             ),
             (
                 "s1-3q-right",
                 "out-s1-3q-r",
                 103,
-                0.82_f32,
+                0.85_f32,
                 "three_quarter_right",
             ),
-            ("s1-profile", "out-s1-prof-l", 104, 0.68_f32, "profile_left"),
+            ("s1-profile", "out-s1-prof-l", 104, 0.73_f32, "profile_left"),
             (
                 "s1-profile-right",
                 "out-s1-prof-r",
                 105,
-                0.66_f32,
+                0.72_f32,
                 "profile_right",
             ),
-            ("s1-fullbody", "out-s1-fb", 106, 0.79_f32, "front"),
+            ("s1-fullbody", "out-s1-fb", 106, 0.82_f32, "front"),
             (
                 "s1-fullbody-left",
                 "out-s1-fb-l",
                 107,
-                0.72_f32,
+                0.76_f32,
                 "profile_left",
             ),
             (
                 "s1-fullbody-right",
                 "out-s1-fb-r",
                 108,
-                0.71_f32,
+                0.75_f32,
                 "profile_right",
             ),
         ];
@@ -1594,7 +1573,7 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             cfg.record_candidate(
                 sid,
                 oid.to_owned(),
-                "outputs/orange-cat.png".to_owned(),
+                "outputs/elena-hero.png".to_owned(),
                 seed,
             );
             if let Some(c) = cfg.candidates.get_mut(sid).and_then(|v| v.first_mut()) {
@@ -1608,11 +1587,11 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         cfg.toggle_anchor_promotion("s1-3q-left", "out-s1-3q-l");
         cfg.toggle_anchor_promotion("s1-fullbody-right", "out-s1-fb-r");
         for (idx, (sid, sc1, sc2, yaw)) in [
-            ("s2-01", 0.86_f32, 0.71_f32, "front"),
-            ("s2-02", 0.79_f32, 0.58_f32, "three_quarter_right"),
-            ("s2-03", 0.81_f32, 0.74_f32, "three_quarter_left"),
-            ("s2-04", 0.61_f32, 0.44_f32, "profile_right"),
-            ("s2-05", 0.75_f32, 0.52_f32, "three_quarter_left"),
+            ("s2-01", 0.89_f32, 0.74_f32, "front"),
+            ("s2-02", 0.84_f32, 0.62_f32, "three_quarter_right"),
+            ("s2-03", 0.85_f32, 0.76_f32, "three_quarter_left"),
+            ("s2-04", 0.69_f32, 0.49_f32, "profile_right"),
+            ("s2-05", 0.81_f32, 0.58_f32, "three_quarter_left"),
         ]
         .into_iter()
         .enumerate()
@@ -1622,13 +1601,13 @@ pub(crate) const SCENES: &[SceneEntry] = &[
             cfg.record_candidate(
                 sid,
                 oid1,
-                "outputs/orange-cat.png".to_owned(),
+                "outputs/elena-attic.png".to_owned(),
                 201 + idx as u64,
             );
             cfg.record_candidate(
                 sid,
                 oid2,
-                "outputs/orange-cat.png".to_owned(),
+                "outputs/elena-hero.png".to_owned(),
                 401 + idx as u64,
             );
             if let Some(list) = cfg.candidates.get_mut(sid) {
@@ -1647,17 +1626,21 @@ pub(crate) const SCENES: &[SceneEntry] = &[
         proj.system.vision_llm.enabled = true;
         proj.system.vision_llm.model_id = "Qwen/Qwen2.5-VL-7B-Instruct-GGUF".to_owned();
         s.active_project = Some(ProjectHandle {
-            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            root: PathBuf::from("/projects/blackwood-manor"),
             project: proj,
         });
-        s.expanded_items.insert("char-001".to_owned());
+        s.hardware = Some(demo_apple_silicon_hardware());
         s.select_tree_node(TreeSelection::WorkItemConfig("char-001".to_owned()));
-        demo_cat_preview(s, "outputs/orange-cat.png");
-        s.system_usage = demo_usage(22.0, 12_400, 32_768, Some((18.0, 4_200, 24_576)));
-        s.workspace_editor_split_frac = 0.24;
+        demo_image_preview(
+            s,
+            "docs/media/demo-elena-ward.jpg",
+            "outputs/elena-hero.png",
+        );
+        s.system_usage = demo_usage(22.0, 39_117, 131_072, Some((36.0, 24_576, 98_304)));
+        s.workspace_editor_split_frac = 0.22;
     }),
     ("story", |s| {
-        let mut proj = demo_orange_cat_project();
+        let mut proj = demo_blackwood_manor_project();
         proj.system.local_llm.enabled = true;
         proj.system.local_llm.model_id = "Qwen/Qwen3-8B-GGUF".to_owned();
 
@@ -1728,13 +1711,16 @@ She wears practical cold-weather layers suited to damp stone halls: a weathered 
         proj.work_items.insert(0, ch);
         proj.work_items.insert(0, story);
         s.active_project = Some(ProjectHandle {
-            root: PathBuf::from("/projects/orange-cat-fireplace"),
+            root: PathBuf::from("/projects/blackwood-manor"),
             project: proj,
         });
-        s.expanded_items.insert("story-001".to_owned());
         s.select_tree_node(TreeSelection::WorkItemConfig("story-001".to_owned()));
-        s.preview = PreviewContent::Empty;
+        demo_image_preview(
+            s,
+            "docs/media/demo-elena-ward.jpg",
+            "outputs/elena-hero.png",
+        );
         s.system_usage = demo_usage(18.0, 10_200, 32_768, Some((12.0, 2_800, 24_576)));
-        s.workspace_editor_split_frac = 0.24;
+        s.workspace_editor_split_frac = 0.22;
     }),
 ];
