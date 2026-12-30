@@ -441,7 +441,7 @@ pub(super) fn render_identity_profile_section(
     } else if gpu_busy {
         "Disabled while another GPU task is running. Wait for it to finish or cancel it first."
     } else {
-        "Use your Local LLM to adapt all enabled Stage 2 prompts, outfits, and anti-bleed captions to the Scene Theme above"
+        "Use your Local LLM to rewrite Stage 2 shot titles, scenes, outfits, and anti-bleed captions to match the Scene Theme above while respecting active signature concept tags"
     };
     form = form.child(
         row()
@@ -451,7 +451,7 @@ pub(super) fn render_identity_profile_section(
             .items_center()
             .gap(8.0)
             .child(
-                text("Rewrite Stage 2 environments & outfits to match Scene Theme while keeping camera angles balanced.")
+                text("Rewrite Stage 2 titles, scenes & outfits to match Scene Theme while keeping camera angles and signature concepts conflict-free.")
                     .shrink()
                     .min_w(0.0)
                     .font(type_::MONO_CAPTION)

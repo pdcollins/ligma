@@ -335,6 +335,7 @@ pub(crate) fn simple_character_dataset_view(
         ref_support,
         hero_ref_count,
         max_stage2_anchors,
+        model_profile.max_references,
         can_run,
         can_run_stage1,
         &shot_statuses,

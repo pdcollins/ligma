@@ -3080,3 +3080,249 @@ fn concept_tag_reference_is_preserved_in_provenance_and_marks_output_linked() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn character_concept_conflict_stripping_ref_slots_contrast_and_tailoring_prompts() {
+    // 1. Expanded footwear conflict stripping covers oxfords, low-tops, runners, "with ...",
+    //    un-comma'd "jeans and boots", and standalone footwear outfits.
+    assert_eq!(
+        strip_conflicting_footwear(
+            "wearing a navy tailored blazer, white tee, tailored slate trousers, and leather oxfords"
+        ),
+        "wearing a navy tailored blazer, white tee, and tailored slate trousers"
+    );
+    assert_eq!(
+        strip_conflicting_footwear(
+            "wearing a forest-green knit sweater, relaxed indigo jeans, and canvas low-tops"
+        ),
+        "wearing a forest-green knit sweater, and relaxed indigo jeans"
+    );
+    assert_eq!(
+        strip_conflicting_footwear(
+            "wearing a slate windbreaker, charcoal cargo trousers, and grey trail runners"
+        ),
+        "wearing a slate windbreaker, and charcoal cargo trousers"
+    );
+    assert_eq!(
+        strip_conflicting_footwear("wearing black jeans with worn leather combat boots"),
+        "wearing black jeans"
+    );
+    assert_eq!(
+        strip_conflicting_footwear("wearing a dark jacket, jeans and brown leather boots"),
+        "wearing a dark jacket, and jeans"
+    );
+    assert_eq!(strip_conflicting_footwear("wearing leather boots"), "");
+
+    // 2. Non-footwear categories (e.g. Outerwear, Neckwear) strip conflicting garments cleanly.
+    assert_eq!(
+        strip_conflicting_outfit_categories(
+            "wearing an olive canvas field jacket over a white tee",
+            &[ConceptCategory::Outerwear]
+        ),
+        "wearing a white tee"
+    );
+    assert_eq!(
+        strip_conflicting_outfit_categories(
+            "wearing a charcoal wool coat with upturned collar",
+            &[ConceptCategory::Outerwear]
+        ),
+        ""
+    );
+    assert_eq!(
+        strip_conflicting_outfit_categories(
+            "wearing a camel wool overcoat and knit scarf",
+            &[ConceptCategory::Outerwear]
+        ),
+        "wearing knit scarf"
+    );
+    assert_eq!(
+        strip_conflicting_outfit_categories(
+            "wearing a camel wool overcoat and a knit scarf",
+            &[ConceptCategory::Outerwear]
+        ),
+        "wearing a knit scarf"
+    );
+    assert_eq!(
+        strip_conflicting_outfit_categories(
+            "wearing a white heavy cotton tee and subtle silver chain",
+            &[ConceptCategory::Neckwear]
+        ),
+        "wearing a white heavy cotton tee"
+    );
+
+    // 3. Dedicated concept tag reference photos occupy slots AFTER character references so
+    //    identity leads never mislabel a shoe photo as a character face, removable_traits
+    //    don't contradict active tags, and double "wearing" is prevented.
+    let mut proj = Project::new("Concept Ref Slots Test");
+    let mut wi = WorkItem::new_character_dataset("char-slots", "Elena");
+    wi.select_model(
+        "Qwen/Qwen-Image-Edit-2511".to_owned(),
+        Some(ModelAdapter::QwenImageEdit),
+    );
+    wi.inputs.push(WorkInput::AssetFile {
+        path: "assets/hero.png".to_owned(),
+        role: InputRole::Reference,
+    });
+    wi.tuning.character_dataset.trigger_word = "elena9k".to_owned();
+    wi.tuning.character_dataset.class_token = "woman".to_owned();
+    wi.tuning.character_dataset.removable_traits =
+        "red sneakers, blue hoodie, white studio wall".to_owned();
+
+    let tag_id = wi.tuning.character_dataset.add_concept_tag();
+    {
+        let tag = &mut wi.tuning.character_dataset.concept_tags[0];
+        tag.trigger_token = "elena9k_shoes".to_owned();
+        tag.visual_description = "wearing crimson leather high-top sneakers".to_owned();
+        tag.caption_phrase = "wearing elena9k_shoes".to_owned();
+        tag.scope = ConceptVisibilityScope::FullBody;
+        tag.target_coverage = 0.75;
+        tag.anchor_in_stage1 = true;
+        tag.reference_input = Some(WorkInput::AssetFile {
+            path: "assets/crimson_shoes.png".to_owned(),
+            role: InputRole::Reference,
+        });
+    }
+    wi.tuning.character_dataset.assign_concept_tags_to_shots();
+
+    // Promote a Stage 1 full-body anchor (which carries the shoes tag).
+    let s1_fb_rec = proj.record_output(
+        "outputs/s1_fb.png".to_owned(),
+        512,
+        WorkItem::new_image("s1-fullbody", "Full-Body Anchor"),
+        Vec::new(),
+    );
+    wi.tuning.character_dataset.record_candidate(
+        "s1-fullbody",
+        s1_fb_rec.id.clone(),
+        s1_fb_rec.path.clone(),
+        104,
+    );
+    assert!(
+        wi.tuning
+            .character_dataset
+            .toggle_anchor_promotion("s1-fullbody", &s1_fb_rec.id)
+    );
+
+    let tagged_id = wi
+        .tuning
+        .character_dataset
+        .shots
+        .iter()
+        .find(|s| s.stage == CharacterStage::Stage2Dataset && s.concept_tag_ids.contains(&tag_id))
+        .unwrap()
+        .id
+        .clone();
+    let contrast_id = wi
+        .tuning
+        .character_dataset
+        .shots
+        .iter()
+        .find(|s| {
+            s.stage == CharacterStage::Stage2Dataset
+                && s.category == CharacterShotCategory::FullBody
+                && !s.concept_tag_ids.contains(&tag_id)
+        })
+        .unwrap()
+        .id
+        .clone();
+
+    // Turnaround 2x2 grid prompt includes Stage 1 anchored signature shoes.
+    let grid_prompt = wi
+        .tuning
+        .character_dataset
+        .compose_turnaround_grid_prompt(ModelAdapter::QwenImageEdit, "Qwen/Qwen-Image-Edit-2511");
+    assert!(grid_prompt.contains("crimson leather high-top sneakers"));
+    assert!(!grid_prompt.contains("wearing wearing"));
+
+    proj.work_items.push(wi);
+
+    // Enqueue tagged full-body shot on Qwen-Image-Edit (max 3 refs):
+    // Slot 1 = Hero, Slot 2 = Promoted s1-fullbody anchor, Slot 3 = crimson_shoes.png!
+    let tagged_q = proj
+        .enqueue_character_shots_with_active(
+            "char-slots",
+            &CharacterRunMode::SingleShot {
+                shot_id: tagged_id.clone(),
+                reroll_seed: false,
+            },
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let p_tagged = &tagged_q[0].item.prompt;
+    assert_eq!(tagged_q[0].item.inputs.len(), 3);
+    assert!(matches!(
+        &tagged_q[0].item.inputs[2],
+        WorkInput::AssetFile { path, .. } if path == "assets/crimson_shoes.png"
+    ));
+    assert!(
+        p_tagged.contains("Picture 1 (cross-referenced with Picture 2)"),
+        "character lead must only reference character slots 1..2, got: {p_tagged}"
+    );
+    assert!(
+        !p_tagged.contains("cross-referenced with Picture 2, Picture 3"),
+        "shoe photo in Picture 3 must not be cited as a character face reference"
+    );
+    assert!(
+        p_tagged.contains(
+            "Clearly wearing the exact same crimson leather high-top sneakers from Picture 3."
+        ),
+        "tag clause should cite Picture 3 without double 'wearing', got: {p_tagged}"
+    );
+    assert!(
+        !p_tagged.contains("Replace the original reference's red sneakers"),
+        "removable_traits must strip conflicting footwear when signature footwear tag is active: {p_tagged}"
+    );
+    assert!(p_tagged.contains("blue hoodie"));
+
+    // Enqueue untagged contrast full-body shot: gets positive contrast cue WITHOUT naming crimson sneakers!
+    let contrast_q = proj
+        .enqueue_character_shots_with_active(
+            "char-slots",
+            &CharacterRunMode::SingleShot {
+                shot_id: contrast_id.clone(),
+                reroll_seed: false,
+            },
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let p_contrast = &contrast_q[0].item.prompt;
+    assert!(!p_contrast.contains("crimson leather"));
+    assert!(p_contrast.contains("Wear different everyday footwear matching the current outfit"));
+
+    // 4. LLM tailoring message builder & parser include `label` rewriting and signature tag rules.
+    let ch_cfg = &proj.work_items[0].tuning.character_dataset;
+    let s2_sample: Vec<CharacterShotSpec> = ch_cfg
+        .shots
+        .iter()
+        .filter(|s| s.id == tagged_id || s.id == contrast_id)
+        .cloned()
+        .collect();
+    let (sys_msg, user_msg) = crate::prompt_expand::build_tailor_character_shots_messages(
+        "cyberpunk neon courier",
+        CharacterDomainPreset::Cinematic,
+        false,
+        &ch_cfg.class_token,
+        &ch_cfg.identity_summary,
+        &ch_cfg.concept_tags,
+        &s2_sample,
+        &["Neon Rooftop Close-Up".to_owned()],
+        0,
+        1,
+    );
+    assert!(sys_msg.contains("Rewrite `label`"));
+    assert!(sys_msg.contains("elena9k_shoes"));
+    assert!(sys_msg.contains("Anti-Conflict & Anti-Bleed Rules"));
+    assert!(user_msg.contains("active_concept_tags"));
+    assert!(user_msg.contains("contrast_for_concepts"));
+    assert!(user_msg.contains("Neon Rooftop Close-Up"));
+
+    let parsed = crate::prompt_expand::parse_tailored_shots_json(
+        r#"{"shots":[{"id":"s2-05","label":"Neon Alley Stride","prompt_body":"Full-body walking shot down a glowing alley.","caption_template":"full-body neon alley stride","outfit_hint":"wearing a cropped techwear jacket and dark cargos"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].label, "Neon Alley Stride");
+    assert!(parsed[0].prompt_body.contains("{outfit}"));
+    assert!(parsed[0].caption_template.contains("{trigger}"));
+    assert!(parsed[0].caption_template.contains("{outfit}"));
+}

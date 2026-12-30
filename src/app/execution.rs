@@ -796,6 +796,18 @@ impl State {
                 self.status_text = "Open a project first.".to_owned();
                 return;
             };
+            // Auto-apply any pending signature concept tags before enqueueing so newly added tags
+            // are never silently omitted from generated Stage 1 / Stage 2 shots.
+            if let Some(wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == work_item_id)
+                && wi.tuning.character_dataset.plan_needs_rebuild
+                && !wi.tuning.character_dataset.concept_tags.is_empty()
+            {
+                wi.tuning.character_dataset.assign_concept_tags_to_shots();
+            }
             let root = handle.root.clone();
             let history = handle.project.output_history.clone();
             match handle.project.enqueue_character_shots_with_active(
@@ -1236,7 +1248,7 @@ impl State {
         });
     }
 
-    /// Runs Local LLM once to tailor Stage 2 shot prompts/captions/outfits to `cfg.theme_hint`.
+    /// Runs Local LLM once to tailor Stage 2 shot titles, prompts, captions, and outfits to `cfg.theme_hint`.
     pub(crate) fn spawn_tailor_character_shots(&mut self, work_item_id: String) {
         self.flush_active_editor_into_project();
         if self.is_gpu_busy() {
@@ -1245,44 +1257,73 @@ impl State {
                     .to_owned();
             return;
         }
-        let Some(handle) = self.active_project.as_ref() else {
-            return;
+        let mut auto_applied_tags = false;
+        let (
+            project_root,
+            llm_cfg,
+            theme,
+            domain,
+            keep_outfit,
+            class_token,
+            identity_summary,
+            concept_tags,
+            stage2_shots,
+        ) = {
+            let Some(handle) = self.active_project.as_mut() else {
+                return;
+            };
+            let Some(wi) = handle
+                .project
+                .work_items
+                .iter_mut()
+                .find(|w| w.id == work_item_id)
+            else {
+                return;
+            };
+            let ch = &mut wi.tuning.character_dataset;
+            let theme = ch.theme_hint.trim().to_owned();
+            if theme.is_empty() {
+                self.status_text =
+                    "Enter a theme (e.g. '1920s noir detective') before clicking Tailor Shots."
+                        .to_owned();
+                return;
+            }
+            // Auto-apply pending concept tags so the LLM receives accurate tagged vs contrast shots.
+            if ch.plan_needs_rebuild && !ch.concept_tags.is_empty() {
+                ch.assign_concept_tags_to_shots();
+                auto_applied_tags = true;
+            }
+            let stage2_shots: Vec<project::CharacterShotSpec> = ch
+                .shots
+                .iter()
+                .filter(|s| s.stage == project::CharacterStage::Stage2Dataset && s.enabled)
+                .cloned()
+                .collect();
+            if stage2_shots.is_empty() {
+                self.status_text = "No enabled Stage 2 shots to tailor.".to_owned();
+                return;
+            }
+            (
+                handle.root.clone(),
+                handle.project.system.local_llm.clone(),
+                theme,
+                ch.domain,
+                ch.keep_signature_outfit,
+                ch.class_token.clone(),
+                ch.identity_summary.clone(),
+                ch.concept_tags.clone(),
+                stage2_shots,
+            )
         };
-        let Some(wi) = handle
-            .project
-            .work_items
-            .iter()
-            .find(|w| w.id == work_item_id)
-        else {
-            return;
-        };
-        let ch = &wi.tuning.character_dataset;
-        let theme = ch.theme_hint.trim().to_owned();
-        if theme.is_empty() {
-            self.status_text =
-                "Enter a theme (e.g. '1920s noir detective') before clicking Tailor Shots."
-                    .to_owned();
-            return;
-        }
-        let stage2_shots: Vec<project::CharacterShotSpec> = ch
-            .shots
-            .iter()
-            .filter(|s| s.stage == project::CharacterStage::Stage2Dataset && s.enabled)
-            .cloned()
-            .collect();
-        if stage2_shots.is_empty() {
-            self.status_text = "No enabled Stage 2 shots to tailor.".to_owned();
-            return;
+        if auto_applied_tags {
+            self.sync_json_editor_if_clean();
+            self.mark_project_dirty();
         }
         let Some(waker) = self.waker.clone() else {
             return;
         };
         let tx = self.event_tx.clone();
-        let project_root = handle.root.clone();
-        let llm_cfg = handle.project.system.local_llm.clone();
         let hf_home = self.config.hf_cache_dir.clone();
-        let domain = ch.domain;
-        let keep_outfit = ch.keep_signature_outfit;
         let cancel = Arc::new(AtomicBool::new(false));
         self.on_demand_gpu_task = Some(format!("Tailoring shots for '{theme}' with Local LLM..."));
         self.on_demand_gpu_cancel = Some(cancel.clone());
@@ -1302,6 +1343,9 @@ impl State {
                 &theme,
                 domain,
                 keep_outfit,
+                &class_token,
+                &identity_summary,
+                &concept_tags,
                 &stage2_shots,
                 &cancel,
             );

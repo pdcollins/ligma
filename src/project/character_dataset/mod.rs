@@ -134,6 +134,254 @@ impl Default for CharacterConceptTag {
     }
 }
 
+/// Broad wardrobe/accessory category inferred from a `CharacterConceptTag` so conflicting
+/// default/LLM-tailored items in the same slot (e.g., generic sneakers when a signature shoes tag
+/// is active, or a generic jacket when a signature coat tag is active) are stripped cleanly from
+/// both generation prompts and LoRA captions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConceptCategory {
+    Footwear,
+    Outerwear,
+    Bottomwear,
+    Eyewear,
+    Headwear,
+    Neckwear,
+    Bag,
+    Gloves,
+    Jewelry,
+    Other,
+}
+
+impl ConceptCategory {
+    /// Human-readable category name for LLM prompts and contrast-shot instructions.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Footwear => "footwear",
+            Self::Outerwear => "outerwear/jacket",
+            Self::Bottomwear => "trousers/bottomwear",
+            Self::Eyewear => "eyewear/glasses",
+            Self::Headwear => "headwear/hat",
+            Self::Neckwear => "neckwear/scarf/necklace",
+            Self::Bag => "bag/pack",
+            Self::Gloves => "gloves",
+            Self::Jewelry => "jewelry/watch",
+            Self::Other => "accessory/prop",
+        }
+    }
+
+    /// Plain singular/mass noun used in natural-language contrast guidance.
+    pub fn contrast_noun(self) -> &'static str {
+        match self {
+            Self::Footwear => "footwear",
+            Self::Outerwear => "outerwear",
+            Self::Bottomwear => "bottoms",
+            Self::Eyewear => "eyewear",
+            Self::Headwear => "headwear",
+            Self::Neckwear => "neckwear",
+            Self::Bag => "bag",
+            Self::Gloves => "gloves",
+            Self::Jewelry => "jewelry",
+            Self::Other => "accessory",
+        }
+    }
+
+    pub fn keywords(self) -> &'static [&'static str] {
+        match self {
+            Self::Footwear => &[
+                "shoe",
+                "boot",
+                "bootie",
+                "sneaker",
+                "loafer",
+                "heel",
+                "sandal",
+                "footwear",
+                "trainer",
+                "oxford",
+                "low-top",
+                "low top",
+                "high-top",
+                "high top",
+                "mid-top",
+                "mid top",
+                "runner",
+                "clog",
+                "slipper",
+                "mule",
+                "pump",
+                "stiletto",
+                "moccasin",
+                "brogue",
+                "derby",
+                "espadrille",
+                "wedge",
+                "flip-flop",
+                "flip flop",
+                "cleat",
+                "kick",
+                "chelsea",
+                "wingtip",
+                "chukka",
+                "platform",
+                "mary jane",
+                "ballet flat",
+                "flats",
+                "barefoot",
+            ],
+            Self::Outerwear => &[
+                "jacket",
+                "coat",
+                "overcoat",
+                "trench",
+                "parka",
+                "blazer",
+                "cardigan",
+                "hoodie",
+                "windbreaker",
+                "bomber",
+                "vest",
+                "cape",
+                "cloak",
+                "poncho",
+                "peacoat",
+                "overshirt",
+                "anorak",
+                "duster",
+                "trenchcoat",
+                "raincoat",
+                "greatcoat",
+                "shacket",
+            ],
+            Self::Bottomwear => &[
+                "jeans",
+                "trouser",
+                "pant",
+                "chino",
+                "jogger",
+                "skirt",
+                "shorts",
+                "legging",
+                "slacks",
+                "cargo pant",
+                "denim pant",
+                "culotte",
+            ],
+            Self::Eyewear => &[
+                "glasses",
+                "eyeglass",
+                "sunglass",
+                "spectacle",
+                "goggle",
+                "monocle",
+                "eyewear",
+                "shades",
+            ],
+            Self::Headwear => &[
+                "hat",
+                "cap",
+                "beanie",
+                "beret",
+                "fedora",
+                "helmet",
+                "crown",
+                "tiara",
+                "headband",
+                "bandana",
+                "turban",
+                "visor",
+                "trilby",
+                "stetson",
+                "sombrero",
+                "bonnet",
+                "headscarf",
+            ],
+            Self::Neckwear => &[
+                "scarf",
+                "necklace",
+                "pendant",
+                "choker",
+                "locket",
+                "chain",
+                "necktie",
+                "bowtie",
+                "bow tie",
+                "cravat",
+                "ascot",
+                "medallion",
+                "amulet",
+                "tie",
+                "bandanna",
+            ],
+            Self::Bag => &[
+                "bag",
+                "backpack",
+                "satchel",
+                "purse",
+                "handbag",
+                "tote",
+                "briefcase",
+                "messenger bag",
+                "crossbody",
+                "duffel",
+                "clutch",
+                "rucksack",
+                "knapsack",
+                "fanny pack",
+                "pouch",
+                "holster",
+            ],
+            Self::Gloves => &["glove", "mitten", "gauntlet", "bracer"],
+            Self::Jewelry => &[
+                "earring",
+                "bracelet",
+                "bangle",
+                "ring",
+                "wristwatch",
+                "watch",
+                "brooch",
+                "anklet",
+                "cufflink",
+            ],
+            Self::Other => &[],
+        }
+    }
+}
+
+/// Checks whether `text` contains any keyword in `terms` on ASCII word boundaries
+/// (accepting regular plural `-s` / `-es` suffixes so e.g. `"shoe"` matches `"shoes"` and
+/// `"hat"` does NOT falsely match `"that"` or `"ring"` inside `"wearing"`).
+pub(crate) fn contains_word_term(text: &str, terms: &[&str]) -> bool {
+    if text.is_empty() || terms.is_empty() {
+        return false;
+    }
+    let low = text.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    for &term in terms {
+        let tb = term.as_bytes();
+        if tb.is_empty() || tb.len() > bytes.len() {
+            continue;
+        }
+        let mut start = 0usize;
+        while let Some(rel) = low[start..].find(term) {
+            let pos = start + rel;
+            let end = pos + tb.len();
+            let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let right_ok = (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+                || (bytes[end] == b's'
+                    && (end + 1 == bytes.len() || !bytes[end + 1].is_ascii_alphanumeric()))
+                || (end + 1 < bytes.len()
+                    && bytes[end] == b'e'
+                    && bytes[end + 1] == b's'
+                    && (end + 2 == bytes.len() || !bytes[end + 2].is_ascii_alphanumeric()));
+            if left_ok && right_ok {
+                return true;
+            }
+            start = pos + 1;
+        }
+    }
+    false
+}
+
 impl CharacterConceptTag {
     pub fn display_name(&self) -> String {
         if !self.trigger_token.trim().is_empty() {
@@ -161,20 +409,39 @@ impl CharacterConceptTag {
         }
     }
 
-    pub fn is_footwear_like(&self) -> bool {
-        if self.scope == ConceptVisibilityScope::FullBody {
-            return true;
-        }
+    /// Infers the broad wardrobe/accessory category for conflict stripping and LLM guidance.
+    pub fn category(&self) -> ConceptCategory {
+        // Normalize underscores in trigger tokens (e.g. `ohwx_shoes` -> `ohwx shoes`) so
+        // word-boundary matching recognizes token suffixes cleanly.
         let combined = format!(
-            "{} {} {}",
-            self.trigger_token, self.label, self.visual_description
-        )
-        .to_ascii_lowercase();
-        [
-            "boot", "shoe", "sneaker", "loafer", "heel", "sandal", "footwear",
-        ]
-        .iter()
-        .any(|kw| combined.contains(kw))
+            "{} {} {} {}",
+            self.trigger_token.replace('_', " "),
+            self.label.replace('_', " "),
+            self.visual_description,
+            self.caption_phrase.replace('_', " ")
+        );
+        const ORDERED: [ConceptCategory; 9] = [
+            ConceptCategory::Footwear,
+            ConceptCategory::Eyewear,
+            ConceptCategory::Headwear,
+            ConceptCategory::Bag,
+            ConceptCategory::Gloves,
+            ConceptCategory::Neckwear,
+            ConceptCategory::Jewelry,
+            ConceptCategory::Bottomwear,
+            ConceptCategory::Outerwear,
+        ];
+        for cat in ORDERED {
+            if contains_word_term(&combined, cat.keywords()) {
+                return cat;
+            }
+        }
+        if self.scope == ConceptVisibilityScope::FullBody
+            && self.visual_description.trim().is_empty()
+        {
+            return ConceptCategory::Footwear;
+        }
+        ConceptCategory::Other
     }
 
     pub fn sanitize(&mut self) {
@@ -404,61 +671,349 @@ impl CharacterModelProfile {
     }
 }
 
-/// Strips trailing footwear clauses from an `outfit_hint` when a footwear/full-body signature
-/// concept tag is active, preventing contradictory prompts and anti-bleed caption leakage.
-pub fn strip_conflicting_footwear(outfit: &str) -> String {
-    let trimmed = outfit.trim();
-    if trimmed.is_empty() {
-        return String::new();
+fn part_conflicts_with_categories(part: &str, categories: &[ConceptCategory]) -> bool {
+    // Never strip framing cues like `"footwear profile"` in Stage 1 side-profile prompts.
+    let low = part.to_ascii_lowercase();
+    if low.contains("footwear profile") {
+        return false;
     }
-    const FOOTWEAR_KEYWORDS: &[&str] = &[
-        "sneaker", "boot", "shoe", "loafer", "heel", "sandal", "footwear", "trainer",
-    ];
-    let has_footwear = |part: &str| {
-        let low = part.to_ascii_lowercase();
-        FOOTWEAR_KEYWORDS.iter().any(|kw| low.contains(kw))
-    };
-    if !has_footwear(trimmed) {
+    categories
+        .iter()
+        .any(|&cat| contains_word_term(part, cat.keywords()))
+}
+
+fn split_ascii_ci_once<'a>(s: &'a str, needle_lower: &str) -> Option<(&'a str, &'a str)> {
+    let low = s.to_ascii_lowercase();
+    let idx = low.find(needle_lower)?;
+    Some((&s[..idx], &s[idx + needle_lower.len()..]))
+}
+
+fn rsplit_ascii_ci_once<'a>(s: &'a str, needle_lower: &str) -> Option<(&'a str, &'a str)> {
+    let low = s.to_ascii_lowercase();
+    let idx = low.rfind(needle_lower)?;
+    Some((&s[..idx], &s[idx + needle_lower.len()..]))
+}
+
+/// Strips clauses matching any of `categories` from an `outfit_hint` string (e.g. removing
+/// sneakers/boots/oxfords when a signature footwear tag is active, or removing jackets/coats when
+/// a signature outerwear tag is active), preserving grammatical `"wearing ..."` structure.
+pub fn strip_conflicting_outfit_categories(outfit: &str, categories: &[ConceptCategory]) -> String {
+    let trimmed = outfit.trim();
+    if trimmed.is_empty() || categories.is_empty() {
+        return trimmed.to_owned();
+    }
+    if !part_conflicts_with_categories(trimmed, categories) {
         return trimmed.to_owned();
     }
 
-    // Handle comma-separated clauses first ("wearing a jacket, dark jeans, and work boots").
-    if trimmed.contains(',') {
-        let parts: Vec<&str> = trimmed.split(',').collect();
-        let mut kept: Vec<String> = Vec::new();
-        for raw in parts {
-            let p = raw.trim();
-            if p.is_empty() {
-                continue;
-            }
-            let stripped_and = p
-                .strip_prefix("and ")
-                .or_else(|| p.strip_prefix("with "))
-                .unwrap_or(p)
-                .trim();
-            if has_footwear(stripped_and) {
-                continue;
-            }
-            kept.push(p.to_owned());
+    // Preserve any leading `"wearing "` / `"in "` / `"dressed in "` verb phrase while stripping items.
+    let lower = trimmed.to_ascii_lowercase();
+    let (prefix, rest) = if lower.starts_with("wearing ") {
+        (&trimmed[..8], trimmed[8..].trim())
+    } else if lower.starts_with("dressed in ") {
+        (&trimmed[..11], trimmed[11..].trim())
+    } else if lower.starts_with("in ") {
+        (&trimmed[..3], trimmed[3..].trim())
+    } else {
+        ("", trimmed)
+    };
+
+    // Break comma-separated clauses AND internal connectors (` paired with `, ` finished with `,
+    // ` and `, ` with `, ` plus `, ` over `) into clean sub-items.
+    let mut kept: Vec<String> = Vec::new();
+    for raw_comma in rest.split(',') {
+        let mut piece = raw_comma.trim();
+        if piece.is_empty() {
+            continue;
         }
-        if !kept.is_empty() {
-            if kept.len() == 1 {
-                return kept.into_iter().next().unwrap_or_default();
+        // Strip leading conjunction on list items (`"and suede boots"`, `"with clean sneakers"`).
+        for lead in ["and ", "paired with ", "finished with ", "with ", "plus "] {
+            if piece.to_ascii_lowercase().starts_with(lead) {
+                piece = piece[lead.len()..].trim();
+                break;
             }
+        }
+        if piece.is_empty() {
+            continue;
+        }
+
+        // First check if the piece is `<outerwear> over <innerwear>` where the left side conflicts
+        // (e.g. `"tan trench coat over black trousers and leather boots"` with Outerwear active ->
+        // keep `"black trousers and leather boots"`, then continue checking the right side!).
+        if let Some((left, right)) = split_ascii_ci_once(piece, " over ") {
+            let left_bad = part_conflicts_with_categories(left, categories);
+            let right_bad = part_conflicts_with_categories(right, categories);
+            if left_bad && !right_bad {
+                kept.push(right.trim().to_owned());
+                continue;
+            } else if left_bad && right_bad {
+                // Both sides have a conflict; try cleaning the right side individually below.
+                piece = right.trim();
+            } else if !left_bad && right_bad {
+                // Keep left and try stripping just the conflicting tail off the right side
+                // (e.g. `"tan trench coat over black trousers and leather boots"` with Footwear).
+                if let Some((r_head, r_tail)) = rsplit_ascii_ci_once(right, " and ")
+                    && !part_conflicts_with_categories(r_head, categories)
+                    && part_conflicts_with_categories(r_tail, categories)
+                {
+                    kept.push(format!("{} over {}", left.trim(), r_head.trim()));
+                    continue;
+                }
+                if let Some((r_head, r_tail)) = rsplit_ascii_ci_once(right, " with ")
+                    && !part_conflicts_with_categories(r_head, categories)
+                    && part_conflicts_with_categories(r_tail, categories)
+                {
+                    kept.push(format!("{} over {}", left.trim(), r_head.trim()));
+                    continue;
+                }
+                kept.push(left.trim().to_owned());
+                continue;
+            }
+        }
+
+        if !part_conflicts_with_categories(piece, categories) {
+            kept.push(piece.to_owned());
+            continue;
+        }
+
+        // Piece itself conflicts — check if it joins a clean part and a conflicting part via
+        // `" paired with "`, `" finished with "`, `" and "`, `" with "`, or `" plus "`.
+        let mut salvaged = false;
+        for conn in [
+            " paired with ",
+            " finished with ",
+            " and ",
+            " with ",
+            " plus ",
+        ] {
+            if let Some((head, tail)) = rsplit_ascii_ci_once(piece, conn) {
+                let head_bad = part_conflicts_with_categories(head, categories);
+                let tail_bad = part_conflicts_with_categories(tail, categories);
+                if !head_bad && tail_bad {
+                    let h = head.trim();
+                    if !h.is_empty() {
+                        kept.push(h.to_owned());
+                    }
+                    salvaged = true;
+                    break;
+                } else if head_bad && !tail_bad {
+                    // Only salvage `"<bad> and <good>"` or `"<bad> plus <good>"` (NOT `"wool coat with upturned collar"` where `tail` is a detail of the coat!).
+                    if matches!(conn, " and " | " plus ") {
+                        let t = tail.trim();
+                        if !t.is_empty() {
+                            kept.push(t.to_owned());
+                        }
+                    }
+                    salvaged = true;
+                    break;
+                }
+            }
+        }
+        let _ = salvaged;
+    }
+
+    if kept.is_empty() {
+        return String::new();
+    }
+    let joined = match kept.len() {
+        1 => kept.into_iter().next().unwrap_or_default(),
+        2 => {
+            if trimmed.contains(',') {
+                format!("{}, and {}", kept[0], kept[1])
+            } else {
+                format!("{} and {}", kept[0], kept[1])
+            }
+        }
+        _ => {
             let last = kept.pop().unwrap_or_default();
-            let last_clean = last.strip_prefix("and ").unwrap_or(&last).trim();
-            return format!("{}, and {last_clean}", kept.join(", "));
+            format!("{}, and {last}", kept.join(", "))
+        }
+    };
+    if prefix.is_empty() {
+        joined
+    } else {
+        format!("{prefix}{joined}")
+    }
+}
+
+/// Strips trailing/inline footwear clauses from an `outfit_hint` when a footwear signature
+/// concept tag is active, preventing contradictory prompts and anti-bleed caption leakage.
+#[cfg(test)]
+pub fn strip_conflicting_footwear(outfit: &str) -> String {
+    strip_conflicting_outfit_categories(outfit, &[ConceptCategory::Footwear])
+}
+
+/// Strips conflicting wardrobe/accessory sub-clauses from freeform `prompt_body` or
+/// `caption_template` text when active signature concept tags own those categories,
+/// without disturbing framing, camera angle, lighting, `{trigger}`, or `{outfit}` tokens.
+pub fn strip_conflicting_scene_clauses(
+    text: &str,
+    categories: &[ConceptCategory],
+    visual_descriptions_to_strip: &[&str],
+) -> String {
+    let mut working = text.trim().to_owned();
+    if working.is_empty() {
+        return working;
+    }
+
+    // 1. Remove any verbatim anti-bleed visual descriptions (used for LoRA captions).
+    for &desc in visual_descriptions_to_strip {
+        let d = desc.trim().trim_end_matches('.');
+        if d.len() < 4 {
+            continue;
+        }
+        let low = working.to_ascii_lowercase();
+        let needle = d.to_ascii_lowercase();
+        if let Some(pos) = low.find(&needle) {
+            let end = pos + needle.len();
+            // Also consume an immediately preceding `"wearing "` / `"in "` / `"with "` if present.
+            let before = &working[..pos];
+            let trimmed_before = before.trim_end();
+            let cut_start = ["wearing", "carrying", "holding", "sporting"]
+                .iter()
+                .find_map(|verb| {
+                    let b_low = trimmed_before.to_ascii_lowercase();
+                    if b_low.ends_with(verb) {
+                        let idx = trimmed_before.len() - verb.len();
+                        if idx == 0 || !trimmed_before.as_bytes()[idx - 1].is_ascii_alphanumeric() {
+                            return Some(idx);
+                        }
+                    }
+                    None
+                })
+                .unwrap_or(pos);
+            working = format!("{}{}", &working[..cut_start], &working[end..]);
         }
     }
 
-    // Handle non-comma " and <footwear>" suffix ("wearing a tan trench coat over black trousers and leather boots").
-    if let Some(idx) = trimmed.to_ascii_lowercase().rfind(" and ") {
-        let tail = &trimmed[idx + 5..];
-        if has_footwear(tail) {
-            return trimmed[..idx].trim_end_matches(',').trim().to_owned();
+    if categories.is_empty() || !part_conflicts_with_categories(&working, categories) {
+        return cleanup_clause_punctuation(&working);
+    }
+
+    // Scene/framing words that indicate a comma clause describes camera/environment rather than
+    // purely a conflicting garment item.
+    const SCENE_ANCHOR_WORDS: &[&str] = &[
+        "portrait",
+        "close-up",
+        "closeup",
+        "full-body",
+        "waist-up",
+        "profile",
+        "shot",
+        "view",
+        "camera",
+        "lens",
+        "light",
+        "lighting",
+        "shadow",
+        "backdrop",
+        "background",
+        "street",
+        "alley",
+        "sidewalk",
+        "room",
+        "studio",
+        "park",
+        "window",
+        "smile",
+        "expression",
+        "gaze",
+        "posture",
+        "stance",
+        "stride",
+        "walking",
+        "standing",
+        "seated",
+        "sitting",
+        "leaning",
+        "turned",
+        "facing",
+        "looking",
+        "silhouette",
+    ];
+
+    let had_trailing_period = working.ends_with('.');
+    let body_no_dot = working.trim_end_matches('.');
+    let mut kept_clauses: Vec<String> = Vec::new();
+    for raw_clause in body_no_dot.split(',') {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        if clause.contains("{trigger}") || clause.contains("{outfit}") {
+            kept_clauses.push(clause.to_owned());
+            continue;
+        }
+        if !part_conflicts_with_categories(clause, categories) {
+            kept_clauses.push(clause.to_owned());
+            continue;
+        }
+        // If this clause has NO scene/camera words, clean it as an outfit clause directly!
+        if !contains_word_term(clause, SCENE_ANCHOR_WORDS) {
+            let cleaned = strip_conflicting_outfit_categories(clause, categories);
+            if !cleaned.is_empty() {
+                kept_clauses.push(cleaned);
+            }
+            continue;
+        }
+        // Otherwise it's a mixed scene clause like `"Full-body walking shot in combat boots"` or
+        // `"walking down a rainy alley wearing leather boots"` — strip only a trailing wardrobe
+        // prepositional phrase if the tail is purely conflicting.
+        let mut trimmed_clause = clause.to_owned();
+        for prep in [
+            " wearing ",
+            " paired with ",
+            " finished with ",
+            " sporting ",
+            " dressed in ",
+            " in ",
+            " with ",
+        ] {
+            if let Some((head, tail)) = rsplit_ascii_ci_once(&trimmed_clause, prep)
+                && !head.trim().is_empty()
+                && !contains_word_term(tail, SCENE_ANCHOR_WORDS)
+                && part_conflicts_with_categories(tail, categories)
+            {
+                let cleaned_tail = strip_conflicting_outfit_categories(tail, categories);
+                trimmed_clause = if cleaned_tail.is_empty() {
+                    head.trim().to_owned()
+                } else {
+                    format!("{}{prep}{cleaned_tail}", head.trim())
+                };
+                break;
+            }
+        }
+        if !trimmed_clause.is_empty() {
+            kept_clauses.push(trimmed_clause);
         }
     }
-    trimmed.to_owned()
+
+    let mut out = kept_clauses.join(", ");
+    if had_trailing_period && !out.is_empty() && !out.ends_with('.') {
+        out.push('.');
+    }
+    cleanup_clause_punctuation(&out)
+}
+
+/// Cleans stray comma/space punctuation artifacts left after removing optional `{outfit}` or
+/// conflicting clauses (e.g. `", , "` -> `", "`, `", ."` -> `"."`).
+pub(crate) fn cleanup_clause_punctuation(raw: &str) -> String {
+    let mut s = raw.trim().to_owned();
+    while s.contains("  ") {
+        s = s.replace("  ", " ");
+    }
+    while s.contains(", ,") {
+        s = s.replace(", ,", ",");
+    }
+    s = s.replace(" ,", ",");
+    s = s.replace(", .", ".");
+    s = s.replace(",.", ".");
+    s = s.replace("..", ".");
+    s = s
+        .trim_start_matches([',', ' '])
+        .trim_end_matches([',', ' '])
+        .to_owned();
+    s
 }
 
 /// Visual domain preset governing prompt phrasing and default consistency scoring behavior.
@@ -1121,7 +1676,9 @@ impl CharacterDatasetConfig {
         for shot in &mut self.shots {
             shot.concept_tag_ids.retain(|id| id != tag_id);
         }
-        self.plan_needs_rebuild = !self.concept_tags.is_empty();
+        if self.concept_tags.is_empty() {
+            self.plan_needs_rebuild = false;
+        }
     }
 
     /// Toggles `tag_id` on a single shot card without rebuilding the entire shot list.

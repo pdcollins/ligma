@@ -642,7 +642,7 @@ impl SimpleTuningEdits {
         true
     }
 
-    pub(crate) fn apply_to(&self, item: &mut WorkItem) -> Result<(), String> {
+    pub(crate) fn apply_to(&mut self, item: &mut WorkItem) -> Result<(), String> {
         // CharacterDataset renders its own 6 text fields and never exposes generic
         // seed/dimensions/output_path text inputs, so apply only its character fields.
         if item.kind == crate::project::WorkItemKind::CharacterDataset {
@@ -670,7 +670,7 @@ impl SimpleTuningEdits {
                         Some(neg_trimmed.to_owned());
                 }
             }
-            for ed in &self.char_concept_tags {
+            for ed in &mut self.char_concept_tags {
                 if let Some(tag) = item
                     .tuning
                     .character_dataset
@@ -678,9 +678,22 @@ impl SimpleTuningEdits {
                     .iter_mut()
                     .find(|t| t.id == ed.id)
                 {
+                    let old_tok = tag.trigger_token.trim().to_owned();
                     let new_tok = ed.trigger_token.text.trim().to_owned();
                     let new_vis = ed.visual_description.text.trim().to_owned();
-                    let new_cap = ed.caption_phrase.text.trim().to_owned();
+                    let mut new_cap = ed.caption_phrase.text.trim().to_owned();
+                    // If the user renamed `trigger_token` and `caption_phrase` is still the
+                    // auto-generated `wearing <old_tok>`, keep them in sync so LoRA captions
+                    // never emit stale tokens like `wearing ohwx_item1 ohwx_shoes`.
+                    if !old_tok.is_empty()
+                        && !new_tok.is_empty()
+                        && !old_tok.eq_ignore_ascii_case(&new_tok)
+                        && (new_cap.eq_ignore_ascii_case(&format!("wearing {old_tok}"))
+                            || new_cap.eq_ignore_ascii_case(&old_tok))
+                    {
+                        new_cap = format!("wearing {new_tok}");
+                        ed.caption_phrase = TextEdit::new(&new_cap);
+                    }
                     if tag.trigger_token != new_tok
                         || tag.visual_description != new_vis
                         || tag.caption_phrase != new_cap

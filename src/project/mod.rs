@@ -1718,6 +1718,11 @@ impl Project {
             cfg.character_name.trim().to_owned()
         };
 
+        let model_profile =
+            CharacterModelProfile::resolve(source.adapter, &source.model_id, cfg.domain);
+        let max_total_refs = model_profile.max_references.max(1);
+        let effective_neg = cfg.effective_negative_prompt(source.adapter, &source.model_id);
+
         // Special path: Stage 1 2x2 turnaround grid auto-split mode (for Stage1Anchors and AllEnabled).
         let use_grid_stage1 = cfg.use_turnaround_grid_stage1
             && matches!(
@@ -1730,6 +1735,7 @@ impl Project {
             grid_item.kind = WorkItemKind::ImageGenerate;
             grid_item.name = format!("{clean_char_name} — Turnaround 2x2");
             grid_item.prompt = cfg.compose_turnaround_grid_prompt(source.adapter, &source.model_id);
+            grid_item.negative_prompt = effective_neg.clone();
             grid_item.prompt_file = None;
             grid_item.expanded_prompt = None;
             grid_item.expanded_negative_prompt = None;
@@ -1741,11 +1747,27 @@ impl Project {
             grid_item.tuning.width = crate::models::snap_dimension_to_grid(source.adapter, 1536);
             grid_item.tuning.height = crate::models::snap_dimension_to_grid(source.adapter, 1536);
             grid_item.tuning.num_images_per_prompt = 1;
+            if grid_item.tuning.max_reference_dim.is_none() {
+                grid_item.tuning.max_reference_dim = Some(model_profile.default_max_ref_dim);
+            }
             let mut grid_inputs: Vec<WorkInput> = hero_inputs
                 .iter()
                 .take(1)
                 .map(|inp| inp.with_role(InputRole::Reference))
                 .collect();
+            if ref_support == crate::models::ReferenceSupport::MultiRef {
+                for tag in &cfg.concept_tags {
+                    if tag.anchor_in_stage1
+                        && let Some(ref_inp) = &tag.reference_input
+                        && grid_inputs.len() < max_total_refs
+                    {
+                        let norm = ref_inp.with_role(InputRole::Reference);
+                        if !grid_inputs.contains(&norm) {
+                            grid_inputs.push(norm);
+                        }
+                    }
+                }
+            }
             for inp in &source.inputs {
                 if inp.role() == InputRole::Lora {
                     grid_inputs.push(inp.clone());
@@ -1852,50 +1874,54 @@ impl Project {
             added.push(grid_entry);
         }
 
-        let model_profile =
-            CharacterModelProfile::resolve(source.adapter, &source.model_id, cfg.domain);
-        let max_total_refs = model_profile.max_references.max(1);
-        let effective_neg = cfg.effective_negative_prompt(source.adapter, &source.model_id);
-
         for shot in &mut target_shots {
             let shot_k = k_for_shot(shot);
             // Collect optional dedicated reference photos for secondary concept tags active on this shot.
-            let mut tag_ref_inputs: Vec<WorkInput> = Vec::new();
+            // Keep `(tag_id, WorkInput)` pairs so we can assign exact 1-based reference slots AFTER
+            // character references (`[Hero(s), Promoted Anchors..., Tag Refs...]`).
+            let mut tag_ref_entries: Vec<(String, WorkInput)> = Vec::new();
             if ref_support == crate::models::ReferenceSupport::MultiRef {
                 for tag in cfg.active_tags_for_shot(shot) {
                     if let Some(ref_inp) = &tag.reference_input {
                         let normalized = ref_inp.with_role(InputRole::Reference);
-                        if !tag_ref_inputs.contains(&normalized) {
-                            tag_ref_inputs.push(normalized);
-                        }
+                        tag_ref_entries.push((tag.id.clone(), normalized));
                     }
                 }
             }
-
-            // Determine reference inputs for this shot:
-            // - Stage 1 anchors on the primary Hero reference(s) (+ any active concept tag ref photo).
-            // - Stage 2 multi-ref models get [Hero, Tag Refs..., Closest Promoted Anchors...] up to
-            //   `model_profile.max_references` (e.g. 4 on FLUX.2-klein, 8 on FLUX.3 / Qwen-Image-2.1).
-            // - Stage 2 single-ref models pick the closest-angle promoted anchor matching scale/yaw,
-            //   otherwise the primary Hero reference.
-            let mut shot_inputs: Vec<WorkInput> = Vec::new();
+            // Count distinct dedicated tag reference inputs not already in `hero_inputs` so we reserve
+            // their slots before filling remaining slots with promoted Stage 1 anchors.
             let max_hero_refs = if ref_support == crate::models::ReferenceSupport::MultiRef {
                 2.min(max_total_refs)
             } else {
                 1
             };
+            let hero_slice: Vec<WorkInput> = hero_inputs
+                .iter()
+                .take(max_hero_refs)
+                .map(|inp| inp.with_role(InputRole::Reference))
+                .collect();
+            let mut unique_tag_refs: Vec<WorkInput> = Vec::new();
+            for (_, inp) in &tag_ref_entries {
+                if !hero_slice.contains(inp) && !unique_tag_refs.contains(inp) {
+                    unique_tag_refs.push(inp.clone());
+                }
+            }
+            let reserved_tag_slots = unique_tag_refs
+                .len()
+                .min(max_total_refs.saturating_sub(hero_slice.len().max(1)));
+            let max_char_refs = max_total_refs.saturating_sub(reserved_tag_slots).max(1);
+
+            // Determine reference inputs for this shot:
+            // - Character references ALWAYS occupy slots `1..=char_ref_count` (`Hero(s)` + closest
+            //   promoted Stage 1 anchors).
+            // - Dedicated concept tag reference photos occupy slots `(char_ref_count + 1)..=total_refs`,
+            //   so identity leads (`Picture 1/2/3`, `<image1>`, `image 1..N`) only cite character
+            //   references and each tag clause cites its exact accessory reference image slot!
+            let mut shot_inputs: Vec<WorkInput> = Vec::new();
             if shot.stage == CharacterStage::Stage2Dataset && !promoted_anchors.is_empty() {
                 if ref_support == crate::models::ReferenceSupport::MultiRef {
-                    for inp in hero_inputs.iter().take(max_hero_refs) {
-                        shot_inputs.push(inp.with_role(InputRole::Reference));
-                    }
-                    for tag_inp in &tag_ref_inputs {
-                        if shot_inputs.len() >= max_total_refs {
-                            break;
-                        }
-                        if !shot_inputs.contains(tag_inp) {
-                            shot_inputs.push(tag_inp.clone());
-                        }
+                    for inp in hero_slice.iter().take(max_char_refs) {
+                        shot_inputs.push(inp.clone());
                     }
                     // Prioritize closest-angle & matching-scale promoted anchors (full-body L/R/Front
                     // anchors prioritized for FullBody shots; face anchors prioritized for portraits).
@@ -1939,7 +1965,7 @@ impl Project {
                         .collect();
                     ranked_anchors.sort_by_key(|&(prio, idx, _)| (prio, idx));
                     for (_, _, anchor_out_id) in ranked_anchors {
-                        if shot_inputs.len() >= max_total_refs {
+                        if shot_inputs.len() >= max_char_refs {
                             break;
                         }
                         shot_inputs.push(WorkInput::OutputRef {
@@ -1981,16 +2007,22 @@ impl Project {
                     }
                 }
             } else {
-                for inp in hero_inputs.iter().take(max_hero_refs) {
-                    shot_inputs.push(inp.with_role(InputRole::Reference));
+                for inp in hero_slice.iter().take(max_char_refs) {
+                    shot_inputs.push(inp.clone());
                 }
-                for tag_inp in &tag_ref_inputs {
-                    if shot_inputs.len() >= max_total_refs {
-                        break;
-                    }
-                    if !shot_inputs.contains(tag_inp) {
-                        shot_inputs.push(tag_inp.clone());
-                    }
+            }
+
+            let char_ref_count = shot_inputs.len().max(1);
+
+            // Append dedicated concept tag reference photos AFTER character references and record
+            // their exact 1-based image slot indices.
+            let mut tag_ref_slots: Vec<(String, usize)> = Vec::new();
+            for (tag_id, tag_inp) in &tag_ref_entries {
+                if let Some(pos) = shot_inputs.iter().position(|x| x == tag_inp) {
+                    tag_ref_slots.push((tag_id.clone(), pos + 1));
+                } else if shot_inputs.len() < max_total_refs {
+                    shot_inputs.push(tag_inp.clone());
+                    tag_ref_slots.push((tag_id.clone(), shot_inputs.len()));
                 }
             }
 
@@ -2005,9 +2037,13 @@ impl Project {
                 .iter()
                 .filter(|i| i.role() == InputRole::Reference)
                 .count();
-            let anchor_count = ref_count.max(1);
-            let composed_prompt =
-                cfg.compose_shot_prompt(source.adapter, &source.model_id, shot, anchor_count);
+            let composed_prompt = cfg.compose_shot_prompt_with_refs(
+                source.adapter,
+                &source.model_id,
+                shot,
+                char_ref_count,
+                &tag_ref_slots,
+            );
             let snapped_w = crate::models::snap_dimension_to_grid(source.adapter, shot.width);
             let snapped_h = crate::models::snap_dimension_to_grid(source.adapter, shot.height);
 

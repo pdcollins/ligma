@@ -9103,12 +9103,13 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
         .count();
     assert_eq!(lora_count, 2);
 
-    // 5. Local LLM shot tailoring event patches Stage 2 shots & switches pack to Custom.
+    // 5. Local LLM shot tailoring event patches Stage 2 shot titles, prompts, outfits, and switches pack to Custom.
     rt.state.apply_event(AppEvent::CharacterShotsTailored {
         project_root: dir.clone(),
         work_item_id: char_id.clone(),
         result: Ok(vec![crate::prompt_expand::TailoredShotPatch {
             id: "s2-01".to_owned(),
+            label: "Noir Blind Shadows Close-Up".to_owned(),
             prompt_body: "Tight noir close-up under venetian blind shadows, {outfit}.".to_owned(),
             caption_template: "{trigger}, noir close-up under blind shadows, {outfit}".to_owned(),
             outfit_hint: "wearing a 1920s tweed trench coat".to_owned(),
@@ -9132,6 +9133,7 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
             .iter()
             .find(|s| s.id == "s2-01")
             .unwrap();
+        assert_eq!(s2_01.label, "Noir Blind Shadows Close-Up");
         assert!(s2_01.prompt_body.contains("venetian blind shadows"));
         assert_eq!(s2_01.outfit_hint, "wearing a 1920s tweed trench coat");
         assert_eq!(
@@ -9238,12 +9240,13 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
         work_item_id: char_id.clone(),
         result: Ok(vec![crate::prompt_expand::TailoredShotPatch {
             id: "s2-01".to_owned(),
+            label: "Rainy Noir Alley Close-Up".to_owned(),
             prompt_body: "Rainy noir alley close-up, {outfit}.".to_owned(),
             caption_template: "{trigger}, rainy noir alley close-up, {outfit}".to_owned(),
             outfit_hint: "wearing a belted trench coat".to_owned(),
         }]),
     });
-    let tailored_body = rt
+    let tailored_s2_01 = rt
         .state
         .active_project
         .as_ref()
@@ -9259,9 +9262,9 @@ fn character_dataset_studio_ui_workflow_scoring_and_lora_handoff() {
         .iter()
         .find(|s| s.id == "s2-01")
         .unwrap()
-        .prompt_body
         .clone();
-    assert!(tailored_body.contains("Rainy noir alley"));
+    assert_eq!(tailored_s2_01.label, "Rainy Noir Alley Close-Up");
+    assert!(tailored_s2_01.prompt_body.contains("Rainy noir alley"));
 
     // 8. Updating an existing linked LoRA preserves custom rank/steps instead of clobbering them.
     {
@@ -10213,7 +10216,7 @@ fn character_concept_tags_and_model_tuning_ui_workflow() {
     let mut rt = rune::Runtime::new(init_state, view, (1280.0, 2600.0), Env::default());
     rt.frame(1.0 / 60.0);
 
-    // 1. Add a Concept Tag via UI button, fill token/visual/caption, and apply to shot plan.
+    // 1. Add a Concept Tag via UI button; renaming trigger_token auto-syncs default caption_phrase.
     assert!(rt.find("char-add-concept-tag").is_some());
     rt.click("char-add-concept-tag");
     assert_eq!(
@@ -10229,9 +10232,22 @@ fn character_concept_tags_and_model_tuning_ui_workflow() {
         rune::TextEdit::new("mira9k_sneakers");
     rt.state.simple_tuning.char_concept_tags[0].visual_description =
         rune::TextEdit::new("red canvas high-top sneakers with white toe caps");
-    rt.state.simple_tuning.char_concept_tags[0].caption_phrase =
-        rune::TextEdit::new("wearing mira9k_sneakers");
+    // Leave caption_phrase at auto-generated `wearing mira9k_item1` to verify auto-sync!
     rt.state.autosave_simple_tuning_from_edits();
+    assert_eq!(
+        rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset
+            .concept_tags[0]
+            .caption_phrase,
+        "wearing mira9k_sneakers"
+    );
+    assert_eq!(
+        rt.state.simple_tuning.char_concept_tags[0]
+            .caption_phrase
+            .text,
+        "wearing mira9k_sneakers"
+    );
     rt.frame(1.0 / 60.0);
 
     assert!(rt.find("char-apply-plan-tags").is_some());
@@ -10243,6 +10259,55 @@ fn character_concept_tags_and_model_tuning_ui_workflow() {
     let (s1_t, s2_t, s2_c) = ch.concept_tag_coverage("tag-1");
     assert_eq!(s1_t, 3);
     assert!(s2_t > 0 && s2_c > 0);
+
+    // 1b. Tailoring a tagged full-body shot rewrites title AND strips conflicting shoes from
+    // both generation prompts AND LoRA captions (including leaked visual descriptions).
+    let tagged_fb_id = ch
+        .shots
+        .iter()
+        .find(|s| {
+            s.stage == project::CharacterStage::Stage2Dataset
+                && s.concept_tag_ids.contains(&"tag-1".to_owned())
+        })
+        .unwrap()
+        .id
+        .clone();
+    rt.state.apply_event(AppEvent::CharacterShotsTailored {
+        project_root: dir.clone(),
+        work_item_id: "char-ui-1".to_owned(),
+        result: Ok(vec![crate::prompt_expand::TailoredShotPatch {
+            id: tagged_fb_id.clone(),
+            label: "Cyberpunk Alley Stride".to_owned(),
+            prompt_body: "Full-body walking shot down a rain-slicked neon alley in heavy combat boots, {outfit}.".to_owned(),
+            caption_template: "{trigger}, full-body neon alley stride, wearing red canvas high-top sneakers with white toe caps, black leather boots, {outfit}".to_owned(),
+            outfit_hint: "wearing a matte techwear jacket, cargo trousers, and black leather oxfords".to_owned(),
+        }]),
+    });
+    {
+        let ch_after = &rt.state.active_project.as_ref().unwrap().project.work_items[0]
+            .tuning
+            .character_dataset;
+        let sh = ch_after
+            .shots
+            .iter()
+            .find(|s| s.id == tagged_fb_id)
+            .unwrap();
+        assert_eq!(sh.label, "Cyberpunk Alley Stride");
+        let composed = ch_after.compose_shot_prompt(
+            project::ModelAdapter::Flux2KleinKv,
+            "black-forest-labs/FLUX.2-klein-base-9B",
+            sh,
+            2,
+        );
+        let caption = ch_after.build_anti_bleed_caption(sh);
+        assert!(composed.contains("red canvas high-top sneakers with white toe caps"));
+        assert!(!composed.to_ascii_lowercase().contains("combat boots"));
+        assert!(!composed.to_ascii_lowercase().contains("oxfords"));
+        assert!(caption.contains("wearing mira9k_sneakers"));
+        assert!(!caption.to_ascii_lowercase().contains("oxfords"));
+        assert!(!caption.to_ascii_lowercase().contains("leather boots"));
+        assert!(!caption.to_ascii_lowercase().contains("white toe caps"));
+    }
 
     // 2. Toggle collapsible Model Generation Tuning card and verify negative prompt input appears for base-9B.
     assert!(rt.find("char-model-tuning-toggle").is_some());

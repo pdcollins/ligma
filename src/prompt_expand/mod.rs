@@ -11,6 +11,8 @@ pub use server::{
     TailoredShotPatch, expand_batch_prompts, expand_single_audio_prompt,
     expand_single_work_item_prompt, tailor_character_shots_with_llm,
 };
+#[cfg(test)]
+pub use server::{build_tailor_character_shots_messages, parse_tailored_shots_json};
 pub use story::synthesize_character_from_story;
 pub use vision::{
     CharacterHeroAnalysis, analyze_character_hero_image, describe_batch_references,

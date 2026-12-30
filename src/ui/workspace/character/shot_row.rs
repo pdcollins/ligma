@@ -676,22 +676,19 @@ pub(super) fn render_shot_row(
     if is_expanded {
         let model_profile =
             CharacterModelProfile::resolve(item.adapter, &item.model_id, cfg.domain);
-        let anchor_cnt = if is_stage1 {
-            hero_ref_count.clamp(1, 2)
-        } else {
-            match ref_support {
-                ReferenceSupport::MultiRef => {
-                    let h = hero_ref_count.min(2);
-                    let a = cfg
-                        .promoted_anchor_outputs()
-                        .len()
-                        .min(model_profile.max_references.saturating_sub(h));
-                    (h + a).max(1)
-                }
-                ReferenceSupport::SingleRef | ReferenceSupport::Img2ImgOnly => 1,
-            }
-        };
-        let composed = cfg.compose_shot_prompt(item.adapter, &item.model_id, shot, anchor_cnt);
+        let (char_ref_cnt, tag_ref_slots) = cfg.preview_ref_plan_for_shot(
+            shot,
+            ref_support,
+            hero_ref_count,
+            model_profile.max_references,
+        );
+        let composed = cfg.compose_shot_prompt_with_refs(
+            item.adapter,
+            &item.model_id,
+            shot,
+            char_ref_cnt,
+            &tag_ref_slots,
+        );
         let caption = cfg.build_anti_bleed_caption(shot);
         let eff_neg = cfg.effective_negative_prompt(item.adapter, &item.model_id);
         let mut details = col()

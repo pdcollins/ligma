@@ -39,6 +39,7 @@ pub(super) fn render_stage1_section(
     ref_support: ReferenceSupport,
     hero_ref_count: usize,
     max_stage2_anchors: usize,
+    max_total_refs: usize,
     can_run: bool,
     can_run_stage1: bool,
     shot_statuses: &BTreeMap<String, ShotLiveStatus>,
@@ -125,7 +126,7 @@ pub(super) fn render_stage1_section(
             "char-stage1-grid",
             "char-stage1-grid-knob",
             "2x2 Sheet Auto-Split",
-            "OFF (recommended): generates 6 full-resolution individual studio angles (front, 3/4 left & right, left & right profiles, full-body). ON: renders a fast single-pass 2x2 turnaround grid (front, 3/4 left, left profile, full-body) and auto-splits it into 4 anchors.",
+            "OFF (recommended): generates 8 full-resolution individual studio angles (front, 3/4 left & right, left & right profiles, full-body front & left/right profiles). ON: renders a fast single-pass 2x2 turnaround grid (front, 3/4 left, left profile, full-body) and auto-splits it into 4 anchors.",
             cfg.use_turnaround_grid_stage1,
             tips,
             t,
@@ -150,7 +151,7 @@ pub(super) fn render_stage1_section(
     if ref_support == ReferenceSupport::MultiRef && cov.promoted_anchors > max_stage2_anchors {
         form = form.child(
             text(format!(
-                "Note: {0} anchors promoted — Stage 2 MultiRef automatically selects the closest-angle {max_stage2_anchors} anchor(s) per shot alongside {1} Hero reference(s) (4 total max).",
+                "Note: {0} anchors promoted — Stage 2 MultiRef automatically selects the closest-angle {max_stage2_anchors} anchor(s) per shot alongside {1} Hero reference(s) ({max_total_refs} total max).",
                 cov.promoted_anchors,
                 hero_ref_count.min(2)
             ))

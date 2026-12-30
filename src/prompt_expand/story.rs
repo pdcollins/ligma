@@ -479,7 +479,28 @@ pub fn build_story_shots_chunk_messages(
     let outfit_rule = if keep_signature_outfit {
         "Set `outfit_hint` to `\"\"` because Signature Outfit lock is ON, while still placing literal `{outfit}` inside `prompt_body` and `caption_template`."
     } else {
-        "Give each shot a distinct, story-authentic `outfit_hint` starting with `wearing ...` (falling back to natural everyday clothing only if the story gives no wardrobe cues), and include literal `{outfit}` inside `prompt_body` and `caption_template`."
+        "Give each shot a distinct, story-authentic `outfit_hint` starting with `wearing ...` (falling back to natural everyday clothing only if the story gives no wardrobe cues), and include literal `{outfit}` inside `prompt_body` and `caption_template`. NEVER hardcode clothing, footwear, or accessories directly inside `prompt_body` or `caption_template` — keep variable wardrobe inside `outfit_hint`."
+    };
+
+    let concept_rule = if profile.signature_concepts.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = profile
+            .signature_concepts
+            .iter()
+            .map(|t| {
+                format!(
+                    "`{}` ({}, scope: {})",
+                    t.display_name(),
+                    t.category().label(),
+                    t.scope.short_label()
+                )
+            })
+            .collect();
+        format!(
+            "\n7. Signature Concept Tags ({}) will be automatically injected onto matching shots at generation/training time: NEVER hardcode conflicting items of those categories inside `prompt_body` or `caption_template`, and NEVER leak their physical/visual descriptions into `caption_template`.",
+            items.join(", ")
+        )
     };
 
     let system = format!(
@@ -491,11 +512,22 @@ Strict Rules:\n\
 3. Place every shot inside a distinct environment and lighting mood from the Story Bible; vary actions, props, and compositions across shots so no two shots look repetitive. If any aspect is missing from the story, fall back cleanly to the slot's default blueprint.\n\
 4. `label` must be a concise 2–5 word title reflecting the story scene and angle (e.g. `Fearful Attic Close-Up`, `Boardroom 3/4 Right`).\n\
 5. {outfit_rule}\n\
-6. Start `caption_template` with `{{trigger}}, ` and describe ONLY variable scene, framing, yaw/angle, expression, pose, `{{outfit}}`, environment, and lighting details — NEVER include immutable face/eye/hair/skin traits in `caption_template`.\n\
-7. Output ONLY the raw JSON object (no markdown fences, no commentary).",
+6. Start `caption_template` with `{{trigger}}, ` and describe ONLY variable scene, framing, yaw/angle, expression, pose, `{{outfit}}`, environment, and lighting details — NEVER include immutable face/eye/hair/skin traits in `caption_template`.{concept_rule}\n\
+8. Output ONLY the raw JSON object (no markdown fences, no commentary).",
         domain.label()
     );
 
+    let sig_concepts_json: Vec<serde_json::Value> = profile
+        .signature_concepts
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "trigger_token": t.display_name(),
+                "category": t.category().label(),
+                "scope": t.scope.short_label(),
+            })
+        })
+        .collect();
     let bible_json = serde_json::json!({
         "character_name": profile.character_name,
         "class_token": profile.class_token,
@@ -505,6 +537,7 @@ Strict Rules:\n\
         "outfits": profile.outfits,
         "lighting_moods": profile.lighting_moods,
         "props_and_actions": profile.props_and_actions,
+        "signature_concepts": sig_concepts_json,
     });
     let compact_slots: Vec<serde_json::Value> = chunk
         .iter()

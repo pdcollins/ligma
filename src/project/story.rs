@@ -2,7 +2,7 @@
 //!
 //! Turns multi-paragraph prose (setting, genre, character traits, environments, outfits,
 //! emotional beats) into a 1:1 linked `WorkItemKind::CharacterDataset` work item populated
-//! with angle-balanced, story-driven Stage 2 shots, clean 6-angle Stage 1 studio anchors,
+//! with angle-balanced, story-driven Stage 2 shots, clean 8-angle Stage 1 studio anchors,
 //! deterministic default fallbacks for any gaps, and an editable Hero portrait prompt.
 
 use serde::{Deserialize, Serialize};
@@ -347,7 +347,7 @@ pub fn resolve_story_domain_and_outfit(
     (domain, keep_signature_outfit)
 }
 
-/// Builds a fresh `CharacterDatasetConfig` populated with all 6 canonical Stage 1 studio anchors
+/// Builds a fresh `CharacterDatasetConfig` populated with all 8 canonical Stage 1 studio anchors
 /// plus the story-synthesized Stage 2 shots (with deterministic blueprint fallbacks for any gaps).
 pub fn build_character_config_from_story(
     story: &StoryConfig,

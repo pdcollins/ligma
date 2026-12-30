@@ -509,16 +509,91 @@ impl State {
                                 &str,
                                 &crate::prompt_expand::TailoredShotPatch,
                             > = patches.iter().map(|p| (p.id.as_str(), p)).collect();
+                            let keep_outfit = wi.tuning.character_dataset.keep_signature_outfit;
+                            let tags_snapshot = wi.tuning.character_dataset.concept_tags.clone();
                             for shot in &mut wi.tuning.character_dataset.shots {
                                 if let Some(patch) = by_id.get(shot.id.as_str()) {
-                                    shot.prompt_body = patch.prompt_body.clone();
-                                    if !patch.caption_template.is_empty() {
-                                        shot.caption_template = patch.caption_template.clone();
+                                    let active_tags: Vec<&crate::project::CharacterConceptTag> =
+                                        shot.concept_tag_ids
+                                            .iter()
+                                            .filter_map(|tid| {
+                                                tags_snapshot.iter().find(|t| &t.id == tid)
+                                            })
+                                            .collect();
+                                    let active_cats: Vec<crate::project::ConceptCategory> =
+                                        active_tags
+                                            .iter()
+                                            .map(|t| t.category())
+                                            .filter(|&c| {
+                                                c != crate::project::ConceptCategory::Other
+                                            })
+                                            .collect();
+                                    let active_visuals: Vec<&str> = active_tags
+                                        .iter()
+                                        .map(|t| t.visual_description.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+
+                                    let lbl = patch.label.trim();
+                                    if !lbl.is_empty() {
+                                        shot.label = if lbl.chars().count() > 52 {
+                                            let s: String = lbl.chars().take(51).collect();
+                                            format!("{s}…")
+                                        } else {
+                                            lbl.to_owned()
+                                        };
                                     }
-                                    if !wi.tuning.character_dataset.keep_signature_outfit
-                                        && !patch.outfit_hint.is_empty()
-                                    {
-                                        shot.outfit_hint = patch.outfit_hint.clone();
+
+                                    let clean_body =
+                                        crate::project::strip_conflicting_scene_clauses(
+                                            &patch.prompt_body,
+                                            &active_cats,
+                                            &[],
+                                        );
+                                    if !clean_body.is_empty() {
+                                        shot.prompt_body = if clean_body.contains("{outfit}") {
+                                            clean_body
+                                        } else if let Some(stem) = clean_body.strip_suffix('.') {
+                                            format!("{stem}, {{outfit}}.")
+                                        } else {
+                                            format!("{clean_body}, {{outfit}}.")
+                                        };
+                                    }
+
+                                    if !patch.caption_template.is_empty() {
+                                        let clean_cap =
+                                            crate::project::strip_conflicting_scene_clauses(
+                                                &patch.caption_template,
+                                                &active_cats,
+                                                &active_visuals,
+                                            );
+                                        if !clean_cap.is_empty() {
+                                            let with_trig = if clean_cap.contains("{trigger}") {
+                                                clean_cap
+                                            } else {
+                                                format!("{{trigger}}, {clean_cap}")
+                                            };
+                                            shot.caption_template =
+                                                if with_trig.contains("{outfit}") {
+                                                    with_trig
+                                                } else {
+                                                    format!(
+                                                        "{}, {{outfit}}",
+                                                        with_trig.trim_end_matches(['.', ','])
+                                                    )
+                                                };
+                                        }
+                                    }
+
+                                    if !keep_outfit && !patch.outfit_hint.is_empty() {
+                                        let clean_outfit =
+                                            crate::project::strip_conflicting_outfit_categories(
+                                                &patch.outfit_hint,
+                                                &active_cats,
+                                            );
+                                        if !clean_outfit.is_empty() {
+                                            shot.outfit_hint = clean_outfit;
+                                        }
                                     }
                                     applied += 1;
                                 }
