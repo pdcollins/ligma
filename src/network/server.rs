@@ -62,8 +62,11 @@ impl LanServerHandle {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let staging_root = lan_server_staging_root();
-        sweep_stale_staging_dirs(&staging_root);
+        static STAGING_SWEEP_ONCE: std::sync::Once = std::sync::Once::new();
+        STAGING_SWEEP_ONCE.call_once(|| {
+            let staging_root = lan_server_staging_root();
+            sweep_stale_staging_dirs(&staging_root);
+        });
 
         // Optional UDP LAN discovery responder (non-fatal if discovery port is busy).
         let (udp_thread, discovery_active, actual_disc_port) =
