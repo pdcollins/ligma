@@ -19,6 +19,7 @@ from ..common import (
     pick_dtype,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
     switch_pipeline_class,
 )
 from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_image, should_use_mlx
@@ -37,9 +38,23 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     try:
         from diffusers import ZImagePipeline
 
-        pipe = ZImagePipeline.from_pretrained(model_id, torch_dtype=dtype)
+        pipe = staged_from_pretrained(
+            ZImagePipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            torch_dtype=dtype,
+        )
     except Exception:
-        pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+        pipe = staged_from_pretrained(
+            DiffusionPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            torch_dtype=dtype,
+        )
 
     maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)

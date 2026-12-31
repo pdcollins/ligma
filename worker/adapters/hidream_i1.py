@@ -20,6 +20,7 @@ from ..common import (
     resolve_bnb_nf4,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
 )
 
 
@@ -53,9 +54,23 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     try:
         from diffusers import HiDreamImagePipeline
 
-        pipe = HiDreamImagePipeline.from_pretrained(model_id, **load_kwargs)
+        pipe = staged_from_pretrained(
+            HiDreamImagePipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            **load_kwargs,
+        )
     except Exception:
-        pipe = DiffusionPipeline.from_pretrained(model_id, **load_kwargs)
+        pipe = staged_from_pretrained(
+            DiffusionPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            **load_kwargs,
+        )
 
     maybe_load_lora(pipe, tuning, system)
     if use_bnb_nf4 and is_cuda_device(device):

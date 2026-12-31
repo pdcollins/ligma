@@ -204,8 +204,18 @@ pub(crate) fn auto_adjust_system_and_items(
                 }
             }
             ModelAdapter::MiniMaxH3 => {
-                if hw.backend != GpuBackend::CpuOnly && vram_gb < 80.0 {
-                    need_offload_upgrade = true;
+                if hw.backend != GpuBackend::CpuOnly {
+                    if (vram_gb < 140.0 || hw.backend == GpuBackend::Mps)
+                        && !system.precompute_and_unload_text_encoder
+                    {
+                        system.precompute_and_unload_text_encoder = true;
+                        changes.push(
+                            "Enabled Precompute & Unload Text Encoder for MiniMax-H3".to_owned(),
+                        );
+                    }
+                    if vram_gb < 140.0 || hw.backend == GpuBackend::Mps {
+                        need_offload_upgrade = true;
+                    }
                 }
                 let nw = ((item.tuning.width.max(32) + 16) / 32) * 32;
                 let nh = ((item.tuning.height.max(32) + 16) / 32) * 32;

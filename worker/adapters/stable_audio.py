@@ -18,6 +18,7 @@ from ..common import (
     resolve_audio_prompt_text,
     resolve_standalone_audio_context,
     save_wav,
+    staged_from_pretrained,
     target_audio_duration,
 )
 from ..mlx_runtime import MlxPipelineHandle, should_use_mlx
@@ -34,7 +35,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     dtype = pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
-    pipe = StableAudioPipeline.from_pretrained(model_id, torch_dtype=dtype)
+    pipe = staged_from_pretrained(
+        StableAudioPipeline,
+        model_id,
+        device=device,
+        dtype=dtype,
+        system=system,
+        torch_dtype=dtype,
+    )
     apply_offload(pipe, torch, system, device)
     return pipe
 

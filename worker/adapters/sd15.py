@@ -20,6 +20,7 @@ from ..common import (
     pick_dtype,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
     switch_pipeline_class,
 )
 
@@ -32,7 +33,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     dtype = pick_dtype(torch, system, device)
     configure_torch_runtime(torch, system, device)
 
-    pipe = StableDiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+    pipe = staged_from_pretrained(
+        StableDiffusionPipeline,
+        model_id,
+        device=device,
+        dtype=dtype,
+        system=system,
+        torch_dtype=dtype,
+    )
     apply_classic_scheduler(pipe, tuning.get("scheduler"))
     maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)

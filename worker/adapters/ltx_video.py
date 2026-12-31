@@ -25,6 +25,7 @@ from ..common import (
     resolve_audio_prompt_text,
     resolve_prompt_text,
     save_wav,
+    staged_from_pretrained,
     switch_pipeline_class,
     target_audio_duration,
     to_uint8_pil,
@@ -58,16 +59,44 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         try:
             from diffusers import LTX2Pipeline
 
-            pipe = LTX2Pipeline.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = staged_from_pretrained(
+                LTX2Pipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                torch_dtype=dtype,
+            )
         except Exception:
-            pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = staged_from_pretrained(
+                DiffusionPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                torch_dtype=dtype,
+            )
     else:
         try:
             from diffusers import LTXPipeline
 
-            pipe = LTXPipeline.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = staged_from_pretrained(
+                LTXPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                torch_dtype=dtype,
+            )
         except Exception:
-            pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = staged_from_pretrained(
+                DiffusionPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                torch_dtype=dtype,
+            )
 
     maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)

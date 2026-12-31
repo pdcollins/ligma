@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from ..common import (
     CancelledError,
+    cleanup_gpu,
     configure_torch_runtime,
     is_cuda_device,
     opt_int,
@@ -18,6 +19,7 @@ from ..common import (
     resolve_standalone_audio_context,
     save_wav,
     seed_all_devices,
+    should_use_disk_staged_unload,
     target_audio_duration,
 )
 
@@ -302,7 +304,27 @@ def run_audio(
     seed = opt_int(tuning, "seed", 42)
     _ = target_audio_duration(audio_cfg, video_meta)
 
+    dev = pipe["device"]
+    stage_submodels = should_use_disk_staged_unload(system, str(dev)) and isinstance(
+        model_dict, dict
+    )
+    feat_keys = ("siglip2_model", "synchformer_model", "clap_model")
+    denoise_keys = ("foley_model", "dac_model")
+
+    def _move_keys(keys: tuple[str, ...], target: Any) -> None:
+        for k in keys:
+            mod = model_dict.get(k)
+            if mod is not None and hasattr(mod, "to"):
+                try:
+                    mod.to(target)
+                except Exception:
+                    pass
+
     seed_all_devices(torch, seed)
+    if stage_submodels:
+        _move_keys(denoise_keys, "cpu")
+        cleanup_gpu()
+        _move_keys(feat_keys, dev)
     on_progress(1, 3, "Audio (HunyuanVideo-Foley) extracting SigLIP-2 & text features...")
     feat_kwargs: dict[str, Any] = {}
     if neg and "neg_prompt" in inspect.signature(feature_process).parameters:
@@ -314,6 +336,10 @@ def run_audio(
     if is_cancelled():
         raise CancelledError("cancelled during HunyuanVideo-Foley feature extraction")
 
+    if stage_submodels:
+        _move_keys(feat_keys, "cpu")
+        cleanup_gpu()
+        _move_keys(denoise_keys, dev)
     on_progress(2, 3, f"Audio (HunyuanVideo-Foley) denoising ({steps} steps)...")
     denoise_kwargs: dict[str, Any] = {
         "guidance_scale": guidance,

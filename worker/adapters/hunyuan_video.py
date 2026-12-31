@@ -22,6 +22,7 @@ from ..common import (
     pick_dtype,
     resolve_bnb_nf4,
     resolve_prompt_text,
+    staged_from_pretrained,
     switch_pipeline_class,
     to_uint8_pil,
 )
@@ -67,29 +68,67 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             if is_i2v_repo:
                 from diffusers import HunyuanVideo15ImageToVideoPipeline
 
-                pipe = HunyuanVideo15ImageToVideoPipeline.from_pretrained(
-                    model_id, **load_kwargs
+                pipe = staged_from_pretrained(
+                    HunyuanVideo15ImageToVideoPipeline,
+                    model_id,
+                    device=device,
+                    dtype=dtype,
+                    system=system,
+                    **load_kwargs,
                 )
             else:
                 from diffusers import HunyuanVideo15Pipeline
 
-                pipe = HunyuanVideo15Pipeline.from_pretrained(model_id, **load_kwargs)
+                pipe = staged_from_pretrained(
+                    HunyuanVideo15Pipeline,
+                    model_id,
+                    device=device,
+                    dtype=dtype,
+                    system=system,
+                    **load_kwargs,
+                )
         except Exception:
-            pipe = DiffusionPipeline.from_pretrained(model_id, **load_kwargs)
+            pipe = staged_from_pretrained(
+                DiffusionPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                **load_kwargs,
+            )
     else:
         try:
             if is_i2v_repo:
                 from diffusers import HunyuanVideoImageToVideoPipeline
 
-                pipe = HunyuanVideoImageToVideoPipeline.from_pretrained(
-                    model_id, **load_kwargs
+                pipe = staged_from_pretrained(
+                    HunyuanVideoImageToVideoPipeline,
+                    model_id,
+                    device=device,
+                    dtype=dtype,
+                    system=system,
+                    **load_kwargs,
                 )
             else:
                 from diffusers import HunyuanVideoPipeline
 
-                pipe = HunyuanVideoPipeline.from_pretrained(model_id, **load_kwargs)
+                pipe = staged_from_pretrained(
+                    HunyuanVideoPipeline,
+                    model_id,
+                    device=device,
+                    dtype=dtype,
+                    system=system,
+                    **load_kwargs,
+                )
         except Exception:
-            pipe = DiffusionPipeline.from_pretrained(model_id, **load_kwargs)
+            pipe = staged_from_pretrained(
+                DiffusionPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                **load_kwargs,
+            )
 
     if not is_15:
         maybe_load_lora(pipe, tuning, system)

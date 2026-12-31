@@ -263,7 +263,7 @@ impl Default for SystemConfig {
             device: DeviceMode::Auto,
             dtype: DTypeMode::Bfloat16,
             cuda_alloc_conf: "expandable_segments:True".to_owned(),
-            cuda_memory_fraction: Some(0.92),
+            cuda_memory_fraction: None,
             allow_tf32: true,
             offload_mode: OffloadMode::SequentialCpu,
             group_offload_non_blocking: true,

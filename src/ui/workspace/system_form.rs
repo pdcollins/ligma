@@ -87,7 +87,7 @@ pub(super) fn simple_system_config_view(s: &State, t: Theme, accent: Color) -> E
         (
             "StagedUnload".to_owned(),
             OffloadMode::StagedUnload.label().to_owned(),
-            "Apple Silicon unified-memory staging: keeps inactive components (Text Encoder, Transformer, VAE) off Metal / enables MLX `--low-ram` stage unloading to cut peak wired GPU memory without CUDA PCIe overhead.".to_owned(),
+            "True disk-backed stage-by-stage load/unload: loads only one heavy component (Text Encoder, Transformer, Transformer 2, VAE) into RAM/Metal at a time and evicts previous stages completely from RAM (also enables MLX `--low-ram`). Prevents unified-memory swap panics on large models like MiniMax-H3, FLUX.2-dev, and Wan 2.2.".to_owned(),
         ),
     ];
     let quant_opts: Vec<(String, String, String)> = vec![

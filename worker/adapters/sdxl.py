@@ -21,6 +21,7 @@ from ..common import (
     pick_dtype,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
     switch_pipeline_class,
 )
 
@@ -36,13 +37,33 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     load_kwargs: dict[str, Any] = {"torch_dtype": dtype, "use_safetensors": True}
     if dtype == torch.float16:
         try:
-            pipe = StableDiffusionXLPipeline.from_pretrained(
-                model_id, variant="fp16", **load_kwargs
+            pipe = staged_from_pretrained(
+                StableDiffusionXLPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                variant="fp16",
+                **load_kwargs,
             )
         except Exception:
-            pipe = StableDiffusionXLPipeline.from_pretrained(model_id, **load_kwargs)
+            pipe = staged_from_pretrained(
+                StableDiffusionXLPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                **load_kwargs,
+            )
     else:
-        pipe = StableDiffusionXLPipeline.from_pretrained(model_id, **load_kwargs)
+        pipe = staged_from_pretrained(
+            StableDiffusionXLPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            **load_kwargs,
+        )
 
     apply_classic_scheduler(pipe, tuning.get("scheduler"))
     maybe_load_lora(pipe, tuning, system)

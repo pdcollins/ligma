@@ -716,3 +716,73 @@ fn preflight_guards_rocm_nf4_flux2_klein_4b_and_mlx_repos() {
         "MLX 4-bit repo should not trigger Critical BF16 OOM: {w_mlx:?}"
     );
 }
+
+#[test]
+fn minimax_h3_preflight_requires_staged_unload_on_128gb_mac_and_flags_64gb_mac() {
+    let mac_128 = HardwareProfile {
+        backend: GpuBackend::Mps,
+        gpu_name: Some("Apple M5 Max".to_owned()),
+        vram_mb: 98_304,
+        system_ram_mb: 131_072,
+        unified_memory: true,
+        compute_cap: None,
+        supports_bf16: true,
+        supports_fp8: false,
+        tier: HardwareTier::Workstation,
+    };
+    let mut item = WorkItem::new_video("vid-h3", "MiniMax H3");
+    item.adapter = ModelAdapter::MiniMaxH3;
+    item.model_id = "MiniMaxAI/MiniMax-H3".to_owned();
+    item.tuning.width = 1024;
+    item.tuning.height = 576;
+    item.tuning.num_frames = Some(124);
+    item.tuning.fps = Some(24);
+
+    // Without offload on 128 GB Mac (96 GB Metal budget), ~129 GB simultaneous weights must warn Critical.
+    let mut proj = crate::project::Project::new("H3 Test");
+    proj.system.offload_mode = OffloadMode::None;
+    proj.system.precompute_and_unload_text_encoder = false;
+    proj.work_items = vec![item.clone()];
+    let step = PlannedStep {
+        item: item.clone(),
+        resolved_inputs: Vec::new(),
+        audio_resolved_inputs: Vec::new(),
+        skip_unchanged_output: None,
+        skip_unchanged_backup: None,
+        variation_of: None,
+        source_work_item_id: None,
+        character_shot_id: None,
+    };
+    let w_none = evaluate_queue_compatibility(&mac_128, &proj.system, std::slice::from_ref(&step));
+    assert!(
+        w_none
+            .iter()
+            .any(|w| w.severity == WarningSeverity::Critical),
+        "expected Critical warning for MiniMax-H3 with Offload=None on 128 GB Mac: {w_none:?}"
+    );
+
+    // Auto-adjust enables StagedUnload + precompute_and_unload_text_encoder -> zero Critical warnings on 128 GB Mac.
+    let changes = auto_adjust_project_for_preflight(&mac_128, &mut proj, &[]);
+    assert!(!changes.is_empty());
+    assert_eq!(proj.system.offload_mode, OffloadMode::StagedUnload);
+    assert!(proj.system.precompute_and_unload_text_encoder);
+    let w_fixed = evaluate_queue_compatibility(&mac_128, &proj.system, std::slice::from_ref(&step));
+    assert!(
+        !w_fixed
+            .iter()
+            .any(|w| w.severity == WarningSeverity::Critical),
+        "expected zero Critical warnings after StagedUnload auto-fix on 128 GB Mac: {w_fixed:?}"
+    );
+
+    // Even with StagedUnload, a 64 GB Mac cannot fit a 62 GB DiT + activations (~70-77 GB peak).
+    let mac_64 = HardwareProfile {
+        vram_mb: 49_152,
+        system_ram_mb: 65_536,
+        ..mac_128
+    };
+    let w_64 = evaluate_queue_compatibility(&mac_64, &proj.system, &[step]);
+    assert!(
+        w_64.iter().any(|w| w.severity == WarningSeverity::Critical),
+        "expected Critical warning for MiniMax-H3 on 64 GB Mac: {w_64:?}"
+    );
+}

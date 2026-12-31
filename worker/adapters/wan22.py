@@ -25,6 +25,8 @@ from ..common import (
     pick_device,
     pick_dtype,
     resolve_prompt_text,
+    should_use_disk_staged_unload,
+    staged_from_pretrained,
     switch_pipeline_class,
     to_uint8_pil,
 )
@@ -332,22 +334,35 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             )
             gc.collect()
 
-    text_encoder = UMT5EncoderModel.from_pretrained(
-        base_repo, subfolder="text_encoder", torch_dtype=dtype, low_cpu_mem_usage=True
-    )
-    gc.collect()
-    vae = AutoencoderKLWan.from_pretrained(
-        base_repo, subfolder="vae", torch_dtype=torch.float32, low_cpu_mem_usage=True
-    )
     pipe_cls = WanImageToVideoPipeline if _is_i2v_only_repo(model_id) else WanPipeline
-    pipe = pipe_cls.from_pretrained(
-        base_repo,
-        text_encoder=text_encoder,
-        vae=vae,
-        torch_dtype=dtype,
-        low_cpu_mem_usage=True,
-        **pipe_extra,
-    )
+    if should_use_disk_staged_unload(system, device, model_id=base_repo):
+        pipe = staged_from_pretrained(
+            pipe_cls,
+            base_repo,
+            device=device,
+            dtype=dtype,
+            system=system,
+            component_dtypes={"vae": torch.float32},
+            torch_dtype=dtype,
+            low_cpu_mem_usage=True,
+            **pipe_extra,
+        )
+    else:
+        text_encoder = UMT5EncoderModel.from_pretrained(
+            base_repo, subfolder="text_encoder", torch_dtype=dtype, low_cpu_mem_usage=True
+        )
+        gc.collect()
+        vae = AutoencoderKLWan.from_pretrained(
+            base_repo, subfolder="vae", torch_dtype=torch.float32, low_cpu_mem_usage=True
+        )
+        pipe = pipe_cls.from_pretrained(
+            base_repo,
+            text_encoder=text_encoder,
+            vae=vae,
+            torch_dtype=dtype,
+            low_cpu_mem_usage=True,
+            **pipe_extra,
+        )
 
     scheduler_name = str(tuning.get("scheduler") or "unipc").lower()
     if scheduler_name == "unipc":
@@ -409,10 +424,12 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             if getattr(pipe, "image_encoder", None) is not None:
                 apply_group_offloading(pipe.image_encoder, **offload_kwargs)
         pipe.vae.to(device)
-    elif is_cuda_device(device) and offload_mode in ("model_cpu", "staged_unload"):
+    elif is_cuda_device(device) and offload_mode == "staged_unload":
+        enable_mps_staged_offload(pipe, torch, target_device=device, system=system)
+    elif is_cuda_device(device) and offload_mode == "model_cpu":
         pipe.enable_model_cpu_offload()
-    elif device.lower() == "mps" and offload_mode != "none":
-        enable_mps_staged_offload(pipe, torch)
+    elif (device.lower() == "mps" and offload_mode != "none") or getattr(pipe, "_ligma_staged_specs", None):
+        enable_mps_staged_offload(pipe, torch, target_device=device, system=system)
         if hasattr(pipe, "enable_attention_slicing"):
             try:
                 pipe.enable_attention_slicing("auto")

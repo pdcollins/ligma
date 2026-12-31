@@ -24,6 +24,7 @@ from ..common import (
     resolve_gguf_source,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
     switch_pipeline_class,
 )
 from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_image, should_use_mlx
@@ -85,9 +86,23 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     if is_kontext:
         from diffusers import FluxKontextPipeline
 
-        pipe = FluxKontextPipeline.from_pretrained(model_id, **load_kwargs)
+        pipe = staged_from_pretrained(
+            FluxKontextPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            **load_kwargs,
+        )
     else:
-        pipe = FluxPipeline.from_pretrained(model_id, **load_kwargs)
+        pipe = staged_from_pretrained(
+            FluxPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            **load_kwargs,
+        )
 
     maybe_load_lora(pipe, tuning, system)
     if not is_kontext:

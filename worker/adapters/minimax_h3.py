@@ -13,6 +13,7 @@ from ..common import (
     attach_transformer_step_hooks,
     cleanup_gpu,
     configure_torch_runtime,
+    detect_host_ram_bytes,
     emit_active_status,
     enable_mps_staged_offload,
     export_to_video_atomic,
@@ -27,7 +28,9 @@ from ..common import (
     release_pipeline_hooks,
     resolve_audio_prompt_text,
     resolve_prompt_text,
+    run_modular_pipeline_staged,
     save_wav,
+    should_use_disk_staged_unload,
     target_audio_duration,
     to_uint8_pil,
     trim_audio_leading_frame,
@@ -64,7 +67,14 @@ def _select_workflow(
 
 
 class _MiniMaxH3Handle:
-    """Lazy workflow-partitioned handle so only the needed 61.7 GB transformer partition loads."""
+    """Lazy workflow-partitioned handle for MiniMax-H3 (62.1 GB Qwen3-VL + 61.7 GB DiT + 9.7 GB VAE).
+
+    When staged load/unload is active (default on Apple Silicon MPS, `StagedUnload`, or any host
+    with < 180 GiB RAM), `ModularPipeline` is initialized with zero heavy weights resident and
+    executed stage-by-stage via `run_modular_pipeline_staged(...)` (`text_encoder` -> unload ->
+    `vae_encoder` -> unload -> `transformer`/`transformer_ref` -> unload -> `decode`), keeping
+    peak memory at ~70–77 GB instead of ~134 GB simultaneous.
+    """
 
     def __init__(self, model_id: str, system: dict[str, Any], tuning: dict[str, Any]) -> None:
         self.model_id = model_id
@@ -72,6 +82,19 @@ class _MiniMaxH3Handle:
         self.tuning = dict(tuning)
         self.workflow: str | None = None
         self.pipe: Any = None
+        self.staged: bool = False
+        self.device: str = "cpu"
+        self.dtype: Any = None
+
+    def _should_stage(self, device: str) -> bool:
+        if should_use_disk_staged_unload(self.system, device, model_id=self.model_id):
+            return True
+        if bool(self.system.get("precompute_and_unload_text_encoder", True)):
+            ram_bytes = detect_host_ram_bytes()
+            # Combined MiniMax-H3 weights are ~129-134 GB BF16; stage on any host < 180 GiB RAM.
+            if ram_bytes == 0 or ram_bytes < 180 * 1024**3:
+                return True
+        return False
 
     def get_pipe(self, workflow: str) -> Any:
         if self.pipe is not None and self.workflow == workflow:
@@ -85,29 +108,44 @@ class _MiniMaxH3Handle:
         device = pick_device(torch, self.system)
         dtype = pick_dtype(torch, self.system, device)
         configure_torch_runtime(torch, self.system, device)
+        self.device = device
+        self.dtype = dtype
 
+        use_staged = self._should_stage(device)
         mode = str(self.system.get("offload_mode", "sequential_cpu")).lower()
         load_kwargs: dict[str, Any] = {"workflow": workflow}
-        use_auto_offload = is_cuda_device(device) and mode != "none"
-        use_mps_offload = device == "mps" and mode != "none"
+        use_auto_offload = (not use_staged) and is_cuda_device(device) and mode != "none"
+        use_mps_offload = (not use_staged) and device == "mps" and mode != "none"
         if use_auto_offload:
             cm = ComponentsManager()
             cm.enable_auto_cpu_offload(device=device)
             load_kwargs["components_manager"] = cm
 
-        emit_active_status(f"Loading MiniMax-H3 ({workflow}) components...")
+        emit_active_status(
+            f"Preparing staged MiniMax-H3 ({workflow}) pipeline..."
+            if use_staged
+            else f"Loading MiniMax-H3 ({workflow}) components..."
+        )
         pipe = ModularPipeline.from_pretrained(self.model_id, **load_kwargs)
+        has_modular_blocks = hasattr(pipe, "_blocks") and hasattr(pipe._blocks, "sub_blocks")
+        if use_staged and has_modular_blocks:
+            self.pipe = pipe
+            self.workflow = workflow
+            self.staged = True
+            return pipe
+
         pipe.load_components(dtype=dtype)
         maybe_load_lora(pipe, self.tuning, self.system)
         if use_mps_offload:
             emit_active_status(f"Configuring MPS staged offload for MiniMax-H3 ({workflow})...")
-            enable_mps_staged_offload(pipe, torch)
+            enable_mps_staged_offload(pipe, torch, target_device=device, system=self.system)
         elif not use_auto_offload and hasattr(pipe, "to"):
             emit_active_status(f"Moving MiniMax-H3 ({workflow}) to {device}...")
             pipe.to(device)
         apply_vae_memory_opts(pipe, self.system)
         self.pipe = pipe
         self.workflow = workflow
+        self.staged = False
         return pipe
 
     def unload(self) -> None:
@@ -116,6 +154,7 @@ class _MiniMaxH3Handle:
             del self.pipe
             self.pipe = None
             self.workflow = None
+            self.staged = False
             cleanup_gpu()
 
 
@@ -245,29 +284,52 @@ def run_item(
         if last_paths:
             call_kwargs["last_image"] = load_image_or_video_frame(last_paths[0], which="first")
 
-    stage_handles = attach_stage_status_hooks(
-        active_pipe,
-        lambda kind, msg: on_progress(steps, steps, msg)
-        if kind == "progress"
-        else emit_active_status(msg),
-    )
-    step_handles = attach_transformer_step_hooks(
-        active_pipe,
-        steps,
-        f"MiniMax-H3 ({workflow})",
-        on_progress,
-        is_cancelled,
-        torch,
-    )
-    try:
-        with torch.inference_mode():
-            out = active_pipe(**call_kwargs)
-    finally:
-        for sh in step_handles + stage_handles:
-            try:
-                sh.remove()
-            except Exception:
-                pass
+    is_staged = isinstance(pipe, _MiniMaxH3Handle) and pipe.staged
+    if is_staged:
+        staged_kwargs = dict(call_kwargs)
+        out_keys = staged_kwargs.pop("output", ["videos", "audio", "sampling_rate"])
+        out = run_modular_pipeline_staged(
+            active_pipe,
+            staged_kwargs,
+            device=pipe.device,
+            dtype=pipe.dtype,
+            system=system,
+            tuning=tuning,
+            output=out_keys,
+            on_before_denoise=lambda p: attach_transformer_step_hooks(
+                p,
+                steps,
+                f"MiniMax-H3 ({workflow})",
+                on_progress,
+                is_cancelled,
+                torch,
+            ),
+            is_cancelled=is_cancelled,
+        )
+    else:
+        stage_handles = attach_stage_status_hooks(
+            active_pipe,
+            lambda kind, msg: on_progress(steps, steps, msg)
+            if kind == "progress"
+            else emit_active_status(msg),
+        )
+        step_handles = attach_transformer_step_hooks(
+            active_pipe,
+            steps,
+            f"MiniMax-H3 ({workflow})",
+            on_progress,
+            is_cancelled,
+            torch,
+        )
+        try:
+            with torch.inference_mode():
+                out = active_pipe(**call_kwargs)
+        finally:
+            for sh in step_handles + stage_handles:
+                try:
+                    sh.remove()
+                except Exception:
+                    pass
 
     if is_cancelled():
         raise CancelledError("cancelled after MiniMax-H3 generation")
@@ -364,38 +426,68 @@ def run_audio(
     active_pipe = pipe.get_pipe("ref2va") if isinstance(pipe, _MiniMaxH3Handle) else pipe
 
     gen = torch.Generator("cpu").manual_seed(seed)
-    stage_handles = attach_stage_status_hooks(
-        active_pipe,
-        lambda kind, msg: on_progress(steps, steps, msg)
-        if kind == "progress"
-        else emit_active_status(msg),
-    )
-    step_handles = attach_transformer_step_hooks(
-        active_pipe,
-        steps,
-        "MiniMax-H3 (ref2va audio)",
-        on_progress,
-        is_cancelled,
-        torch,
-    )
-    try:
-        with torch.inference_mode():
-            out = active_pipe(
-                prompt=prompt,
-                references=references,
-                height=448,
-                width=768,
-                num_frames=num_frames,
-                num_inference_steps=steps,
-                generator=gen,
-                output=["audio", "sampling_rate"],
-            )
-    finally:
-        for sh in step_handles + stage_handles:
-            try:
-                sh.remove()
-            except Exception:
-                pass
+    is_staged = isinstance(pipe, _MiniMaxH3Handle) and pipe.staged
+    if is_staged:
+        out = run_modular_pipeline_staged(
+            active_pipe,
+            {
+                "prompt": prompt,
+                "references": references,
+                "height": 448,
+                "width": 768,
+                "num_frames": num_frames,
+                "num_inference_steps": steps,
+                "generator": gen,
+            },
+            device=pipe.device,
+            dtype=pipe.dtype,
+            system=system,
+            tuning=audio_tuning,
+            output=["audio", "sampling_rate"],
+            skip_blocks={"decode.video"},
+            on_before_denoise=lambda p: attach_transformer_step_hooks(
+                p,
+                steps,
+                "MiniMax-H3 (ref2va audio)",
+                on_progress,
+                is_cancelled,
+                torch,
+            ),
+            is_cancelled=is_cancelled,
+        )
+    else:
+        stage_handles = attach_stage_status_hooks(
+            active_pipe,
+            lambda kind, msg: on_progress(steps, steps, msg)
+            if kind == "progress"
+            else emit_active_status(msg),
+        )
+        step_handles = attach_transformer_step_hooks(
+            active_pipe,
+            steps,
+            "MiniMax-H3 (ref2va audio)",
+            on_progress,
+            is_cancelled,
+            torch,
+        )
+        try:
+            with torch.inference_mode():
+                out = active_pipe(
+                    prompt=prompt,
+                    references=references,
+                    height=448,
+                    width=768,
+                    num_frames=num_frames,
+                    num_inference_steps=steps,
+                    generator=gen,
+                    output=["audio", "sampling_rate"],
+                )
+        finally:
+            for sh in step_handles + stage_handles:
+                try:
+                    sh.remove()
+                except Exception:
+                    pass
 
     if is_cancelled():
         raise CancelledError("cancelled after MiniMax-H3 audio generation")

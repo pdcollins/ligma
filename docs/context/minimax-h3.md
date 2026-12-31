@@ -12,7 +12,7 @@ Verified against `MiniMaxAI/MiniMax-H3` and `diffusers.modular_pipelines.minimax
 
 ## Architecture & Partitioned Workflows
 
-MiniMax-H3 denoises video and **32 kHz stereo audio** jointly in one packed transformer pass. The repo contains **two 61.7 GB transformer partitions** — **always pass `workflow=`** so Diffusers loads only the needed partition:
+MiniMax-H3 denoises video and **32 kHz stereo audio** jointly in one packed transformer pass. Combined BF16 weights for a single workflow are **~129 GB** (~134 GB on disk): `text_encoder` (Qwen3-VL-32B, **62.1 GB**) + `transformer` / `transformer_ref` (**61.7 GB**) + `vae` (**9.7 GB** FP32 / 4.85 GB BF16) + `audio_vae` (**0.56 GB**). **Always pass `workflow=`** so Diffusers targets only the needed partition, and use **`run_modular_pipeline_staged(...)`** (automatic on Apple Silicon MPS, `StagedUnload`, and hosts with `< 180 GiB` RAM) to load & unload components strictly one stage at a time (`text_encoder` → unload → `vae_encoder` → unload → `transformer`/`transformer_ref` → unload → `decode`), cutting peak memory from **~134 GB → ~70–77 GB**:
 
 | `workflow` | Partition | Inputs | Use Case |
 | --- | --- | --- | --- |

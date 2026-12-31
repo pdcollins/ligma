@@ -31,7 +31,9 @@ from ..common import (
     resolve_bnb_nf4,
     resolve_gguf_source,
     resolve_prompt_text,
+    run_modular_pipeline_staged,
     save_generated_images,
+    should_use_disk_staged_unload,
 )
 from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_image, should_use_mlx
 
@@ -92,6 +94,13 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         dtype if dtype == torch.float32 else {"vae": torch.float32, "default": dtype}
     )
 
+    use_staged = (
+        should_use_disk_staged_unload(system, device, model_id=repo_for_blocks)
+        and hasattr(pipe, "_blocks")
+        and hasattr(pipe._blocks, "sub_blocks")
+    )
+    preloaded_components: set[str] = set()
+
     if gguf_path:
         from diffusers import Flux3Transformer2DModel, GGUFQuantizationConfig
 
@@ -103,14 +112,16 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             config=base_repo,
             subfolder="transformer",
         )
-        non_tx_names = [
-            name
-            for name in getattr(pipe, "_component_specs", {}).keys()
-            if name != "transformer"
-        ]
-        emit_active_status("Loading FLUX.3 text encoder & VAE components...")
-        pipe.load_components(names=non_tx_names, dtype=comp_dtype)
         pipe.update_components(transformer=transformer)
+        preloaded_components.add("transformer")
+        if not use_staged:
+            non_tx_names = [
+                name
+                for name in getattr(pipe, "_component_specs", {}).keys()
+                if name != "transformer"
+            ]
+            emit_active_status("Loading FLUX.3 text encoder & VAE components...")
+            pipe.load_components(names=non_tx_names, dtype=comp_dtype)
     elif use_bnb_nf4:
         from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
         from diffusers import Flux3Transformer2DModel
@@ -126,24 +137,46 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             ),
             torch_dtype=dtype,
         )
-        non_tx_names = [
-            name
-            for name in getattr(pipe, "_component_specs", {}).keys()
-            if name != "transformer"
-        ]
-        emit_active_status("Loading FLUX.3 text encoder & VAE components...")
-        pipe.load_components(names=non_tx_names, dtype=comp_dtype)
         pipe.update_components(transformer=transformer)
-    else:
+        preloaded_components.add("transformer")
+        if not use_staged:
+            non_tx_names = [
+                name
+                for name in getattr(pipe, "_component_specs", {}).keys()
+                if name != "transformer"
+            ]
+            emit_active_status("Loading FLUX.3 text encoder & VAE components...")
+            pipe.load_components(names=non_tx_names, dtype=comp_dtype)
+    elif not use_staged:
         emit_active_status("Loading FLUX.3 Image Klein components...")
         pipe.load_components(dtype=comp_dtype)
+
+    if use_staged:
+        # Load lightweight guider/tokenizer/scheduler upfront so `has_guider` and guidance config
+        # work seamlessly before `run_modular_pipeline_staged` loads heavy stages on demand.
+        light_names = [
+            name
+            for name in getattr(pipe, "_component_specs", {}).keys()
+            if name not in ("text_encoder", "transformer", "vae", "prompt_upsampler")
+            and getattr(pipe, name, None) is None
+        ]
+        if light_names:
+            pipe.load_components(names=light_names, dtype=comp_dtype)
+        if preloaded_components:
+            maybe_load_lora(pipe, tuning, system)
+        pipe._ligma_flux3_staged = {
+            "device": device,
+            "dtype": comp_dtype,
+            "preloaded": preloaded_components,
+        }
+        return pipe
 
     maybe_load_lora(pipe, tuning, system)
 
     if not use_auto_offload:
         if device == "mps" and mode != "none":
             emit_active_status("Configuring Apple Silicon MPS staged offload for FLUX.3...")
-            enable_mps_staged_offload(pipe, torch)
+            enable_mps_staged_offload(pipe, torch, target_device=device, system=system)
         elif hasattr(pipe, "to"):
             emit_active_status(f"Moving FLUX.3 Image Klein to {device}...")
             pipe.to(device)
@@ -225,26 +258,51 @@ def run_item(
     # Track per-step progress and cooperative cancellation across ModularPipeline's denoise loop.
     # (Stage status hooks are already attached by `worker/main.py`.)
     passes_per_step = 2 if getattr(pipe, "requires_unconditional_embeds", False) else 1
-    step_handles = attach_transformer_step_hooks(
-        pipe,
-        steps,
-        "FLUX.3 Image Klein",
-        on_progress,
-        is_cancelled,
-        torch,
-        passes_per_step=passes_per_step,
-    )
+    staged_meta = getattr(pipe, "_ligma_flux3_staged", None)
 
     on_progress(0, steps, f"FLUX.3 Image Klein running ({steps} steps)...")
-    try:
-        with torch.inference_mode():
-            result = pipe(**call_kwargs)
-    finally:
-        for h in step_handles:
-            try:
-                h.remove()
-            except Exception:
-                pass
+    if isinstance(staged_meta, dict):
+        staged_kwargs = dict(call_kwargs)
+        out_spec = staged_kwargs.pop("output", "images")
+        result = run_modular_pipeline_staged(
+            pipe,
+            staged_kwargs,
+            device=str(staged_meta["device"]),
+            dtype=staged_meta["dtype"],
+            system=system,
+            tuning=tuning,
+            output=out_spec,
+            preloaded_components=set(staged_meta.get("preloaded") or ()),
+            on_before_denoise=lambda p: attach_transformer_step_hooks(
+                p,
+                steps,
+                "FLUX.3 Image Klein",
+                on_progress,
+                is_cancelled,
+                torch,
+                passes_per_step=passes_per_step,
+            ),
+            is_cancelled=is_cancelled,
+        )
+    else:
+        step_handles = attach_transformer_step_hooks(
+            pipe,
+            steps,
+            "FLUX.3 Image Klein",
+            on_progress,
+            is_cancelled,
+            torch,
+            passes_per_step=passes_per_step,
+        )
+        try:
+            with torch.inference_mode():
+                result = pipe(**call_kwargs)
+        finally:
+            for h in step_handles:
+                try:
+                    h.remove()
+                except Exception:
+                    pass
 
     if is_cancelled():
         raise CancelledError("cancelled after FLUX.3 generation")

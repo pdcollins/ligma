@@ -19,6 +19,7 @@ from ..common import (
     pick_device,
     pick_dtype,
     resolve_prompt_text,
+    staged_from_pretrained,
     switch_pipeline_class,
     to_uint8_pil,
 )
@@ -34,9 +35,23 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     is_i2v_repo = "i2v" in model_id.lower()
     if is_i2v_repo:
-        pipe = CogVideoXImageToVideoPipeline.from_pretrained(model_id, torch_dtype=dtype)
+        pipe = staged_from_pretrained(
+            CogVideoXImageToVideoPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            torch_dtype=dtype,
+        )
     else:
-        pipe = CogVideoXPipeline.from_pretrained(model_id, torch_dtype=dtype)
+        pipe = staged_from_pretrained(
+            CogVideoXPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            torch_dtype=dtype,
+        )
 
     maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)

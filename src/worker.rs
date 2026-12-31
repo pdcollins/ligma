@@ -85,6 +85,12 @@ struct HostRamSample {
     total_mb: u64,
     available_mb: u64,
     worker_rss_mb: u64,
+    /// macOS `kern.memorystatus_vm_pressure_level`: 1 = Normal, 2 = Warn, 4 = Critical.
+    macos_pressure_level: Option<u32>,
+    /// Swap currently in use (MiB), e.g. from macOS `sysctl -n vm.swapusage`.
+    swap_used_mb: Option<u64>,
+    /// Memory occupied by the macOS VM compressor (MiB), from `vm_stat`.
+    compressed_mb: Option<u64>,
 }
 
 /// Parses `MemTotal` and `MemAvailable` (in MiB) from Linux `/proc/meminfo` contents.
@@ -117,11 +123,143 @@ fn parse_proc_status_rss_mb(contents: &str) -> Option<u64> {
     None
 }
 
-/// Returns true when host available RAM has dropped below a critical safety floor (4% of total
-/// RAM, clamped to `[768 MiB, 2048 MiB]`) while the worker itself holds significant RSS (>= 1 GiB).
-fn is_ram_critically_low(sample: HostRamSample) -> bool {
-    if sample.total_mb == 0 || sample.worker_rss_mb < 1024 {
+/// Parses `used = <val><unit>` (in MiB) from macOS `sysctl -n vm.swapusage` output
+/// (e.g. `total = 1024.00M  used = 512.50M  free = 511.50M  (encrypted)`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_swapusage_used_mb(stdout: &str) -> Option<u64> {
+    let idx = stdout.find("used")?;
+    let after = stdout[idx + 4..].trim_start();
+    let after_eq = after.strip_prefix('=')?.trim_start();
+    let token = after_eq.split_whitespace().next()?;
+    let (num_str, mult) =
+        if let Some(s) = token.strip_suffix('G').or_else(|| token.strip_suffix('g')) {
+            (s, 1024.0_f64)
+        } else if let Some(s) = token.strip_suffix('M').or_else(|| token.strip_suffix('m')) {
+            (s, 1.0_f64)
+        } else if let Some(s) = token.strip_suffix('K').or_else(|| token.strip_suffix('k')) {
+            (s, 1.0_f64 / 1024.0_f64)
+        } else {
+            (token, 1.0_f64)
+        };
+    let val = num_str.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some((val * mult).round() as u64)
+}
+
+/// Parses macOS `sysctl -n kern.memorystatus_vm_pressure_level` (`1`=Normal, `2`=Warn, `4`=Critical).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_pressure_level(stdout: &str) -> Option<u32> {
+    stdout.trim().parse::<u32>().ok()
+}
+
+/// Parses macOS `ps -o rss= -p <pid>` output (KiB) into MiB.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_ps_rss_mb(stdout: &str) -> Option<u64> {
+    let kb = stdout.trim().parse::<u64>().ok()?;
+    Some(kb / 1024)
+}
+
+/// Parses macOS `vm_stat` output into `(available_mb, compressed_mb)` given `total_mb`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_vm_stat_watchdog(stdout: &str, total_mb: u64) -> Option<(u64, u64)> {
+    let mut page_size = 16_384u64;
+    let mut active = 0u64;
+    let mut wired = 0u64;
+    let mut compressed = 0u64;
+    let mut saw_any = false;
+    for line in stdout.lines() {
+        if let Some(pos) = line.find("page size of ") {
+            let rest = &line[pos + 13..];
+            if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                page_size = n;
+            }
+        } else if line.starts_with("Pages active:") {
+            active = line
+                .split(':')
+                .nth(1)
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0);
+            saw_any = true;
+        } else if line.starts_with("Pages wired down:") {
+            wired = line
+                .split(':')
+                .nth(1)
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0);
+            saw_any = true;
+        } else if line.starts_with("Pages occupied by compressor:") {
+            compressed = line
+                .split(':')
+                .nth(1)
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0);
+            saw_any = true;
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    let used_mb = active
+        .saturating_add(wired)
+        .saturating_add(compressed)
+        .saturating_mul(page_size)
+        / (1024 * 1024);
+    let compressed_mb = compressed.saturating_mul(page_size) / (1024 * 1024);
+    Some((total_mb.saturating_sub(used_mb), compressed_mb))
+}
+
+/// Returns true when the host is in an acute emergency state (e.g. macOS kernel Critical VM
+/// pressure or runaway swap > 32 GiB) that requires immediate worker termination before the
+/// kernel VM compressor locks up and triggers a `watchdogd` kernel panic.
+fn is_ram_emergency_abort(sample: HostRamSample) -> bool {
+    if sample.total_mb == 0 || sample.worker_rss_mb < 256 {
         return false;
+    }
+    if sample.macos_pressure_level.is_some_and(|lvl| lvl >= 4) {
+        return true;
+    }
+    if sample.swap_used_mb.is_some_and(|swap| swap >= 32_768) {
+        return true;
+    }
+    false
+}
+
+/// Returns true when host available RAM has dropped below a critical safety floor (4% of total
+/// RAM, clamped to `[768 MiB, 2048 MiB]`) while the worker holds significant RSS, OR when macOS
+/// memory pressure / swap / VM compressor usage indicates imminent swap-thrash deadlock.
+fn is_ram_critically_low(sample: HostRamSample) -> bool {
+    if sample.total_mb == 0 {
+        return false;
+    }
+    if is_ram_emergency_abort(sample) {
+        return true;
+    }
+    let is_macos_sample = sample.macos_pressure_level.is_some()
+        || sample.swap_used_mb.is_some()
+        || sample.compressed_mb.is_some();
+    // On macOS, Metal GPU allocations are tracked in `phys_footprint` rather than full POSIX RSS,
+    // so a worker using 60+ GiB of Metal memory may report a lower `ps -o rss=` value.
+    let min_worker_rss_mb = if is_macos_sample { 256 } else { 1024 };
+    if sample.worker_rss_mb < min_worker_rss_mb {
+        return false;
+    }
+    if let Some(swap_mb) = sample.swap_used_mb {
+        let swap_warn_limit = (sample.total_mb / 4).clamp(12_288, 24_576);
+        let under_pressure = sample.macos_pressure_level.is_some_and(|lvl| lvl >= 2)
+            || sample
+                .compressed_mb
+                .is_some_and(|comp| comp >= sample.total_mb / 4)
+            || sample.available_mb < (sample.total_mb / 8).clamp(2048, 8192);
+        if swap_mb >= swap_warn_limit && under_pressure {
+            return true;
+        }
+    }
+    if let Some(comp_mb) = sample.compressed_mb
+        && comp_mb >= sample.total_mb / 2
+    {
+        return true;
     }
     let floor_mb = (sample.total_mb / 25).clamp(768, 2048);
     sample.available_mb < floor_mb
@@ -138,9 +276,81 @@ fn sample_host_and_worker_ram(worker_pid: u32) -> Option<HostRamSample> {
             total_mb,
             available_mb,
             worker_rss_mb,
+            macos_pressure_level: None,
+            swap_used_mb: None,
+            compressed_mb: None,
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        static MACOS_TOTAL_RAM_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let total_mb = *MACOS_TOTAL_RAM_MB.get_or_init(|| {
+            Command::new("sysctl")
+                .args(["-n", "hw.memsize"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .map(|b| b / (1024 * 1024))
+                .unwrap_or(0)
+        });
+        if total_mb == 0 {
+            return None;
+        }
+        let pid_str = worker_pid.to_string();
+        let ps_out = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid_str])
+            .output()
+            .ok()?;
+        if !ps_out.status.success() {
+            return None;
+        }
+        let worker_rss_mb = parse_macos_ps_rss_mb(&String::from_utf8_lossy(&ps_out.stdout))?;
+
+        let sysctl_out = Command::new("sysctl")
+            .args(["-n", "kern.memorystatus_vm_pressure_level", "vm.swapusage"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let mut macos_pressure_level = None;
+        let mut swap_used_mb = None;
+        if let Some(raw) = sysctl_out {
+            let mut lines = raw.lines();
+            if let Some(l1) = lines.next() {
+                macos_pressure_level = parse_macos_pressure_level(l1);
+            }
+            if let Some(l2) = lines.next() {
+                swap_used_mb = parse_macos_swapusage_used_mb(l2);
+            }
+        }
+
+        let vm_out = Command::new("vm_stat")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let (available_mb, compressed_mb) = vm_out
+            .as_deref()
+            .and_then(|raw| parse_macos_vm_stat_watchdog(raw, total_mb))
+            .map(|(avail, comp)| (avail, Some(comp)))
+            .unwrap_or((total_mb, None));
+
+        Some(HostRamSample {
+            total_mb,
+            available_mb,
+            worker_rss_mb,
+            macos_pressure_level,
+            swap_used_mb,
+            compressed_mb,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = worker_pid;
         None
@@ -1259,28 +1469,61 @@ pub fn run_queue_blocking_with_control<F>(
                     message: "Killed by user".to_owned(),
                 });
                 break;
-            } else if last_ram_check.elapsed() >= Duration::from_millis(500) {
+            } else if last_ram_check.elapsed()
+                >= Duration::from_millis(if cfg!(target_os = "macos") { 1000 } else { 500 })
+            {
                 last_ram_check = Instant::now();
                 if let Some(pid) = w.pid()
                     && let Some(sample) = sample_host_and_worker_ram(pid)
                 {
                     if is_ram_critically_low(sample) {
                         low_ram_streak += 1;
-                        if low_ram_streak >= 2 {
+                        if is_ram_emergency_abort(sample) || low_ram_streak >= 2 {
                             w.kill_now();
                             worker_crashed = true;
                             failed += 1;
                             failed_ids.insert(item_id.clone());
-                            let summary = format!(
-                                "Aborted to prevent system OOM ({} MiB RAM left; worker RSS {} MiB)",
-                                sample.available_mb, sample.worker_rss_mb
-                            );
+                            let summary = if let Some(lvl) = sample.macos_pressure_level
+                                && lvl >= 4
+                            {
+                                format!(
+                                    "Aborted on macOS Critical memory pressure (swap {} MiB; {} MiB RAM free)",
+                                    sample.swap_used_mb.unwrap_or(0),
+                                    sample.available_mb
+                                )
+                            } else if let Some(swap_mb) = sample.swap_used_mb
+                                && swap_mb >= 12_288
+                            {
+                                format!(
+                                    "Aborted to prevent macOS swap-thrash panic ({swap_mb} MiB swap used; {} MiB RAM free)",
+                                    sample.available_mb
+                                )
+                            } else {
+                                format!(
+                                    "Aborted to prevent system OOM ({} MiB RAM left; worker RSS {} MiB)",
+                                    sample.available_mb, sample.worker_rss_mb
+                                )
+                            };
+                            let mut extra_metrics = String::new();
+                            if let Some(lvl) = sample.macos_pressure_level {
+                                extra_metrics.push_str(&format!(
+                                    "macOS VM pressure level: {lvl} (1=Normal, 2=Warn, 4=Critical)\n"
+                                ));
+                            }
+                            if let Some(swap_mb) = sample.swap_used_mb {
+                                extra_metrics.push_str(&format!("Host swap used: {swap_mb} MiB\n"));
+                            }
+                            if let Some(comp_mb) = sample.compressed_mb {
+                                extra_metrics
+                                    .push_str(&format!("VM compressor occupied: {comp_mb} MiB\n"));
+                            }
                             let details = format!(
-                                "System RAM watchdog terminated the Python worker before the OS OOM killer could terminate ligma.\n\
+                                "System RAM watchdog terminated the Python worker before the OS could OOM-kill ligma or kernel-panic.\n\
                                  Host RAM total: {} MiB\n\
                                  Host RAM available: {} MiB\n\
                                  Worker RSS: {} MiB\n\
-                                 Try lowering resolution/frame count, choosing a smaller GGUF quant, disabling CUDA stream prefetch, or disabling pipeline reuse.",
+                                 {extra_metrics}\
+                                 Try enabling Staged Unload + Precompute & Unload Text Encoder, lowering resolution/frame count, choosing a smaller GGUF/MLX quant, or disabling pipeline reuse.",
                                 sample.total_mb, sample.available_mb, sample.worker_rss_mb
                             );
                             on_event(QueueRunEvent::ItemFailed {
@@ -2016,19 +2259,88 @@ VmRSS:\t24576000 kB\n";
             total_mb: 32_000,
             available_mb: 976,
             worker_rss_mb: 24_000,
+            macos_pressure_level: None,
+            swap_used_mb: None,
+            compressed_mb: None,
         }));
         // Plenty of RAM available -> does not trigger.
         assert!(!is_ram_critically_low(HostRamSample {
             total_mb: 32_000,
             available_mb: 4_000,
             worker_rss_mb: 24_000,
+            macos_pressure_level: None,
+            swap_used_mb: None,
+            compressed_mb: None,
         }));
-        // Tiny worker (< 1 GiB RSS) -> never triggers even if another app consumed RAM.
+        // Tiny worker (< 1 GiB RSS on Linux) -> never triggers even if another app consumed RAM.
         assert!(!is_ram_critically_low(HostRamSample {
             total_mb: 32_000,
             available_mb: 500,
             worker_rss_mb: 256,
+            macos_pressure_level: None,
+            swap_used_mb: None,
+            compressed_mb: None,
         }));
+
+        // macOS parsers & emergency / swap-thrash watchdog thresholds.
+        assert_eq!(
+            parse_macos_swapusage_used_mb(
+                "total = 16384.00M  used = 15232.50M  free = 1151.50M  (encrypted)"
+            ),
+            Some(15_233)
+        );
+        assert_eq!(
+            parse_macos_swapusage_used_mb("total = 64.00G  used = 28.50G  free = 35.50G"),
+            Some(29_184)
+        );
+        assert_eq!(parse_macos_pressure_level("4\n"), Some(4));
+        assert_eq!(parse_macos_ps_rss_mb("  2097152 \n"), Some(2048));
+        let vm_stat_sample = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages active:                                3000000.
+Pages wired down:                            2000000.
+Pages occupied by compressor:                2500000.
+";
+        let (avail_mb, comp_mb) =
+            parse_macos_vm_stat_watchdog(vm_stat_sample, 131_072).expect("vm_stat");
+        assert_eq!(comp_mb, 2_500_000 * 16_384 / (1024 * 1024));
+        assert_eq!(avail_mb, 131_072 - (7_500_000u64 * 16_384 / (1024 * 1024)));
+
+        // macOS Critical VM pressure (4) triggers emergency immediate abort even with swap still small.
+        let mac_crit = HostRamSample {
+            total_mb: 131_072,
+            available_mb: 12_000,
+            worker_rss_mb: 512,
+            macos_pressure_level: Some(4),
+            swap_used_mb: Some(4_096),
+            compressed_mb: Some(20_000),
+        };
+        assert!(is_ram_emergency_abort(mac_crit));
+        assert!(is_ram_critically_low(mac_crit));
+
+        // macOS runaway swap (>= 32 GiB) triggers emergency abort well before 84 swapfiles.
+        let mac_swap_runaway = HostRamSample {
+            total_mb: 131_072,
+            available_mb: 18_000,
+            worker_rss_mb: 1_024,
+            macos_pressure_level: Some(2),
+            swap_used_mb: Some(33_000),
+            compressed_mb: Some(30_000),
+        };
+        assert!(is_ram_emergency_abort(mac_swap_runaway));
+        assert!(is_ram_critically_low(mac_swap_runaway));
+
+        // Normal macOS session with zero swap and level 1 never triggers.
+        let mac_ok = HostRamSample {
+            total_mb: 131_072,
+            available_mb: 80_000,
+            worker_rss_mb: 40_000,
+            macos_pressure_level: Some(1),
+            swap_used_mb: Some(0),
+            compressed_mb: Some(1_024),
+        };
+        assert!(!is_ram_emergency_abort(mac_ok));
+        assert!(!is_ram_critically_low(mac_ok));
     }
 
     #[test]

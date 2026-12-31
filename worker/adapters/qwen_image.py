@@ -20,6 +20,7 @@ from ..common import (
     resolve_gguf_source,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
 )
 from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_image, should_use_mlx
 
@@ -43,9 +44,23 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         try:
             from diffusers import QwenImage21Pipeline
 
-            pipe = QwenImage21Pipeline.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = staged_from_pretrained(
+                QwenImage21Pipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                torch_dtype=dtype,
+            )
         except Exception:
-            pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = staged_from_pretrained(
+                DiffusionPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                torch_dtype=dtype,
+            )
     else:
         default_base = "Qwen/Qwen-Image-2512" if "2512" in model_id.lower() else "Qwen/Qwen-Image"
         gguf_path, base_repo = resolve_gguf_source(model_id, tuning.get("gguf_file"), default_base)
@@ -63,16 +78,36 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
                 config=base_repo,
                 subfolder="transformer",
             )
-            pipe = QwenImagePipeline.from_pretrained(
-                base_repo, transformer=transformer, torch_dtype=dtype
+            pipe = staged_from_pretrained(
+                QwenImagePipeline,
+                base_repo,
+                device=device,
+                dtype=dtype,
+                system=system,
+                transformer=transformer,
+                torch_dtype=dtype,
             )
         else:
             try:
                 from diffusers import QwenImagePipeline
 
-                pipe = QwenImagePipeline.from_pretrained(model_id, torch_dtype=dtype)
+                pipe = staged_from_pretrained(
+                    QwenImagePipeline,
+                    model_id,
+                    device=device,
+                    dtype=dtype,
+                    system=system,
+                    torch_dtype=dtype,
+                )
             except Exception:
-                pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+                pipe = staged_from_pretrained(
+                    DiffusionPipeline,
+                    model_id,
+                    device=device,
+                    dtype=dtype,
+                    system=system,
+                    torch_dtype=dtype,
+                )
 
     maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)

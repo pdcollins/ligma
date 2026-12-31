@@ -26,6 +26,7 @@ from ..common import (
     resolve_bnb_nf4,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
 )
 
 _MAX_CACHED_PROMPTS = 16
@@ -163,8 +164,12 @@ class _Flux2DevStagedHandle:
         from diffusers import Flux2Pipeline
 
         emit_active_status("Loading FLUX.2-dev 32B transformer & VAE...")
-        pipe = Flux2Pipeline.from_pretrained(
+        pipe = staged_from_pretrained(
+            Flux2Pipeline,
             self.model_id,
+            device=self.device,
+            dtype=self.dtype,
+            system=self.system,
             text_encoder=None,
             tokenizer=None,
             torch_dtype=self.dtype,
@@ -224,7 +229,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             ),
         }
 
-    pipe = Flux2Pipeline.from_pretrained(model_id, **load_kwargs)
+    pipe = staged_from_pretrained(
+        Flux2Pipeline,
+        model_id,
+        device=device,
+        dtype=dtype,
+        system=system,
+        **load_kwargs,
+    )
     maybe_load_lora(pipe, tuning, system)
     if (use_bnb_nf4 or pre_4bit) and is_cuda_device(device):
         emit_active_status("Configuring 4-bit model CPU offload...")

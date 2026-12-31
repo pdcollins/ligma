@@ -19,6 +19,7 @@ from ..common import (
     pick_dtype,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
 )
 from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_image, should_use_mlx
 
@@ -35,14 +36,35 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
 
     lower = model_id.lower()
     if "kv" in lower:
-        pipe = Flux2KleinKVPipeline.from_pretrained(model_id, torch_dtype=dtype)
+        pipe = staged_from_pretrained(
+            Flux2KleinKVPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            torch_dtype=dtype,
+        )
     else:
         try:
             from diffusers import Flux2KleinPipeline
 
-            pipe = Flux2KleinPipeline.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = staged_from_pretrained(
+                Flux2KleinPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                torch_dtype=dtype,
+            )
         except Exception:
-            pipe = DiffusionPipeline.from_pretrained(model_id, torch_dtype=dtype)
+            pipe = staged_from_pretrained(
+                DiffusionPipeline,
+                model_id,
+                device=device,
+                dtype=dtype,
+                system=system,
+                torch_dtype=dtype,
+            )
     maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)
     apply_vae_memory_opts(pipe, system)

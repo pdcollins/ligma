@@ -18,6 +18,7 @@ from ..common import (
     resolve_audio_prompt_text,
     resolve_standalone_audio_context,
     save_wav,
+    staged_from_pretrained,
     target_audio_duration,
 )
 
@@ -116,7 +117,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
     configure_torch_runtime(torch, system, device)
 
     cls = _select_pipeline_class(model_id)
-    pipe = cls.from_pretrained(model_id, torch_dtype=dtype)
+    pipe = staged_from_pretrained(
+        cls,
+        model_id,
+        device=device,
+        dtype=dtype,
+        system=system,
+        torch_dtype=dtype,
+    )
     _patch_language_model_compat(pipe)
     apply_offload(pipe, torch, system, device)
     return pipe

@@ -1191,38 +1191,79 @@ pub fn evaluate_queue_compatibility(
                 }
             }
             ModelAdapter::MiniMaxH3 => {
-                // Partitioned 61.7 GB BF16 transformer + Qwen3-VL + Video/Audio VAEs.
+                // Partitioned 61.7 GB BF16 transformer + 62.1 GB Qwen3-VL + 9.7 GB VAE + 0.6 GB audio VAE
+                // (~129-134 GB simultaneous; ~70-77 GB peak with staged component load/unload).
+                let staged = system.offload_mode == OffloadMode::StagedUnload
+                    || (system.offload_mode != OffloadMode::None
+                        && system.precompute_and_unload_text_encoder);
                 if hw.backend != GpuBackend::CpuOnly {
-                    if system.offload_mode == OffloadMode::None && vram_gb < 80.0 {
+                    if system.offload_mode == OffloadMode::None && vram_gb < 140.0 {
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Critical,
                             scope: scope.clone(),
                             title: format!(
-                                "MiniMax-H3 (~62 GB transformer partition) without offload exceeds {:.0} GB VRAM",
+                                "MiniMax-H3 (~129 GB simultaneous weights) without offload exceeds {:.0} GB VRAM",
                                 vram_gb
                             ),
-                            suggestion: "Enable Model CPU / Sequential CPU / Group Leaf offload so MiniMax-H3 uses ComponentsManager auto CPU offload.".to_owned(),
+                            suggestion: if hw.backend == GpuBackend::Mps {
+                                "Switch Offload Mode to Staged Unload (Unified Memory) and keep Precompute & Unload Text Encoder enabled (~70–77 GB peak vs ~134 GB simultaneous).".to_owned()
+                            } else {
+                                "Enable Staged Unload / Model CPU / Sequential CPU offload with Precompute & Unload Text Encoder so components load and unload one stage at a time.".to_owned()
+                            },
+                        });
+                    } else if hw.backend == GpuBackend::Mps
+                        && !staged
+                        && ram_gb > 0.0
+                        && ram_gb < 160.0
+                    {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "MiniMax-H3 without staged component unload (~129 GB weights) exceeds {:.0} GB unified RAM",
+                                ram_gb
+                            ),
+                            suggestion: "Enable Staged Unload (Unified Memory) or Precompute & Unload Text Encoder so Qwen3-VL (62 GB), DiT (62 GB), and VAE (10 GB) never occupy RAM simultaneously.".to_owned(),
+                        });
+                    } else if hw.backend == GpuBackend::Mps && ram_gb > 0.0 && ram_gb < 96.0 {
+                        warnings.push(PreflightWarning {
+                            severity: WarningSeverity::Critical,
+                            scope: scope.clone(),
+                            title: format!(
+                                "MiniMax-H3 (~70–77 GB peak even with staged unload) exceeds {:.0} GB unified RAM",
+                                ram_gb
+                            ),
+                            suggestion: "MiniMax-H3 requires ~96–128 GB+ unified memory on Apple Silicon (62 GB DiT + activations). Use Wan 2.2 or LTX-2 on smaller Macs.".to_owned(),
                         });
                     } else if vram_gb < 24.0 {
                         warnings.push(PreflightWarning {
                             severity: WarningSeverity::Warning,
                             scope: scope.clone(),
                             title: format!(
-                                "MiniMax-H3 is very VRAM-intensive on {:.0} GB GPUs (24 GB+ VRAM & 64 GB+ RAM recommended)",
+                                "MiniMax-H3 is very VRAM-intensive on {:.0} GB GPUs (24 GB+ VRAM & 80 GB+ RAM recommended)",
                                 vram_gb
                             ),
-                            suggestion: "Keep CPU offload enabled and start with Small/Medium 32 px resolution and 124 frames (~5s).".to_owned(),
+                            suggestion: "Keep staged unload / CPU offload enabled and start with Small/Medium 32 px resolution and 124 frames (~5s).".to_owned(),
                         });
                     }
-                    if ram_gb > 0.0 && ram_gb < 64.0 {
+                    let min_ram_gb = if staged { 76.0 } else { 140.0 };
+                    if hw.backend != GpuBackend::Mps && ram_gb > 0.0 && ram_gb < min_ram_gb {
                         warnings.push(PreflightWarning {
-                            severity: WarningSeverity::Warning,
+                            severity: if ram_gb < 64.0 {
+                                WarningSeverity::Critical
+                            } else {
+                                WarningSeverity::Warning
+                            },
                             scope: scope.clone(),
                             title: format!(
-                                "MiniMax-H3 offloading needs ~64+ GB host RAM (detected {:.0} GB)",
+                                "MiniMax-H3 needs ~{min_ram_gb:.0}+ GB host RAM (detected {:.0} GB)",
                                 ram_gb
                             ),
-                            suggestion: "Close memory-heavy apps or expect heavy swap when offloading the 61.7 GB partition.".to_owned(),
+                            suggestion: if staged {
+                                "Close memory-heavy apps; each staged MiniMax-H3 component (Qwen3-VL / DiT) is ~62 GB.".to_owned()
+                            } else {
+                                "Enable Precompute & Unload Text Encoder / Staged Unload to cut host RAM from ~134 GB down to ~76 GB.".to_owned()
+                            },
                         });
                     }
                 }
@@ -1650,14 +1691,24 @@ pub fn evaluate_queue_compatibility(
             match audio_adapter {
                 ModelAdapter::MiniMaxH3 => {
                     if hw.backend != GpuBackend::CpuOnly {
-                        if system.offload_mode == OffloadMode::None && vram_gb < 80.0 {
+                        if system.offload_mode == OffloadMode::None && vram_gb < 140.0 {
                             warnings.push(PreflightWarning {
                                 severity: WarningSeverity::Critical,
                                 scope: audio_scope.clone(),
                                 title: format!(
-                                    "MiniMax-H3 audio extraction (ref2va, ~62 GB) without offload exceeds {vram_gb:.0} GB VRAM"
+                                    "MiniMax-H3 audio extraction (ref2va, ~129 GB un-staged) without offload exceeds {vram_gb:.0} GB VRAM"
                                 ),
-                                suggestion: "Enable CPU offload in System Config or pick a lighter dedicated audio model (AudioLDM 2, Stable Audio, MMAudio).".to_owned(),
+                                suggestion: "Enable Staged Unload / CPU offload in System Config or pick a lighter dedicated audio model (AudioLDM 2, Stable Audio, MMAudio).".to_owned(),
+                            });
+                        } else if hw.backend == GpuBackend::Mps && ram_gb > 0.0 && ram_gb < 96.0 {
+                            warnings.push(PreflightWarning {
+                                severity: WarningSeverity::Critical,
+                                scope: audio_scope,
+                                title: format!(
+                                    "MiniMax-H3 audio extraction (~70 GB staged peak) exceeds {ram_gb:.0} GB unified RAM"
+                                ),
+                                suggestion: "Use MMAudio, Stable Audio, or AudioLDM 2 on <96 GB Macs."
+                                    .to_owned(),
                             });
                         } else if vram_gb < 24.0 {
                             warnings.push(PreflightWarning {
@@ -1666,7 +1717,7 @@ pub fn evaluate_queue_compatibility(
                                 title: format!(
                                     "MiniMax-H3 audio mode runs the full 61.7 GB ref2va joint pass on {vram_gb:.0} GB VRAM"
                                 ),
-                                suggestion: "Keep CPU offload enabled, or use MMAudio / Stable Audio / AudioLDM 2 for much faster low-VRAM audio generation.".to_owned(),
+                                suggestion: "Keep staged unload / CPU offload enabled, or use MMAudio / Stable Audio / AudioLDM 2 for much faster low-VRAM audio generation.".to_owned(),
                             });
                         }
                     }

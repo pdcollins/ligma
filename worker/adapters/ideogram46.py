@@ -24,6 +24,7 @@ from ..common import (
     resolve_bnb_nf4,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
 )
 
 
@@ -56,7 +57,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             ),
         }
 
-    pipe = Ideogram46Pipeline.from_pretrained(model_id, **load_kwargs)
+    pipe = staged_from_pretrained(
+        Ideogram46Pipeline,
+        model_id,
+        device=device,
+        dtype=dtype,
+        system=system,
+        **load_kwargs,
+    )
     maybe_load_lora(pipe, tuning, system, fuse_if_unquantized=True)
     if use_bnb_nf4 and is_cuda_device(device):
         emit_active_status("Configuring 4-bit model CPU offload...")

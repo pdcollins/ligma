@@ -20,6 +20,7 @@ from ..common import (
     resolve_gguf_source,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
 )
 from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_image, should_use_mlx
 
@@ -49,11 +50,24 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
             config=base_repo,
             subfolder="transformer",
         )
-        pipe = QwenImageEditPlusPipeline.from_pretrained(
-            base_repo, transformer=transformer, torch_dtype=dtype
+        pipe = staged_from_pretrained(
+            QwenImageEditPlusPipeline,
+            base_repo,
+            device=device,
+            dtype=dtype,
+            system=system,
+            transformer=transformer,
+            torch_dtype=dtype,
         )
     else:
-        pipe = QwenImageEditPlusPipeline.from_pretrained(model_id, torch_dtype=dtype)
+        pipe = staged_from_pretrained(
+            QwenImageEditPlusPipeline,
+            model_id,
+            device=device,
+            dtype=dtype,
+            system=system,
+            torch_dtype=dtype,
+        )
 
     maybe_load_lora(pipe, tuning, system)
     apply_offload(pipe, torch, system, device)

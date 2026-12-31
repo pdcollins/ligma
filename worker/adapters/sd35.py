@@ -23,6 +23,7 @@ from ..common import (
     resolve_gguf_source,
     resolve_prompt_text,
     save_generated_images,
+    staged_from_pretrained,
     switch_pipeline_class,
 )
 from ..mlx_runtime import MlxPipelineHandle, load_mflux_pipeline, run_mflux_image, should_use_mlx
@@ -79,7 +80,14 @@ def load_pipeline(model_id: str, system: dict[str, Any], tuning: dict[str, Any])
         )
         load_kwargs["transformer"] = transformer
 
-    pipe = StableDiffusion3Pipeline.from_pretrained(model_id, **load_kwargs)
+    pipe = staged_from_pretrained(
+        StableDiffusion3Pipeline,
+        model_id,
+        device=device,
+        dtype=dtype,
+        system=system,
+        **load_kwargs,
+    )
 
     if tuning.get("flow_shift") is not None:
         pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_config(

@@ -3309,6 +3309,294 @@ class WorkerProtocolTests(unittest.TestCase):
             mlx_env.sys.platform = saved_platform
             platform.machine = saved_machine
 
+    def test_resolve_optimal_memory_fraction_dynamic_cuda_and_mps(self) -> None:
+        from types import SimpleNamespace
+        from worker.common import resolve_optimal_memory_fraction
+
+        def _fake_cuda_torch(vram_gib: int) -> Any:
+            return SimpleNamespace(
+                cuda=SimpleNamespace(
+                    is_available=lambda: True,
+                    get_device_properties=lambda _idx: SimpleNamespace(
+                        total_memory=vram_gib * (1024**3)
+                    ),
+                )
+            )
+
+        # Explicit user override always wins on CUDA and MPS.
+        self.assertAlmostEqual(
+            resolve_optimal_memory_fraction(
+                _fake_cuda_torch(80), {"cuda_memory_fraction": 0.75}, "cuda"
+            )
+            or 0.0,
+            0.75,
+        )
+
+        # Auto (None) scales up with discrete CUDA VRAM tier instead of hardcoding 0.92.
+        self.assertAlmostEqual(
+            resolve_optimal_memory_fraction(_fake_cuda_torch(8), {}, "cuda") or 0.0, 0.90
+        )
+        self.assertAlmostEqual(
+            resolve_optimal_memory_fraction(_fake_cuda_torch(12), {}, "cuda") or 0.0, 0.92
+        )
+        self.assertAlmostEqual(
+            resolve_optimal_memory_fraction(_fake_cuda_torch(24), {}, "cuda") or 0.0, 0.94
+        )
+        self.assertAlmostEqual(
+            resolve_optimal_memory_fraction(_fake_cuda_torch(48), {}, "cuda") or 0.0, 0.96
+        )
+        self.assertAlmostEqual(
+            resolve_optimal_memory_fraction(_fake_cuda_torch(80), {}, "cuda") or 0.0, 0.97
+        )
+
+        # Apple Silicon MPS dynamically bounds Metal working set while protecting OS headroom.
+        def _fake_mps_torch(rec_gib: int) -> Any:
+            return SimpleNamespace(
+                mps=SimpleNamespace(recommended_max_memory=lambda: rec_gib * (1024**3))
+            )
+
+        # 128 GB Mac (96 GB Metal working set) -> 0.90 of working set (~86.4 GB), well under 108.8 GB ceiling.
+        frac_128 = resolve_optimal_memory_fraction(
+            _fake_mps_torch(96), {}, "mps", host_ram_bytes=128 * (1024**3)
+        )
+        self.assertAlmostEqual(frac_128 or 0.0, 0.90, places=3)
+
+        # If user raised `iogpu.wired_limit_mb` to 120 GB on a 128 GB Mac, dynamic cap clamps
+        # so at least ~19.2 GB remains reserved for macOS!
+        frac_raised = resolve_optimal_memory_fraction(
+            _fake_mps_torch(120), {}, "mps", host_ram_bytes=128 * (1024**3)
+        )
+        self.assertIsNotNone(frac_raised)
+        self.assertLessEqual((frac_raised or 1.0) * 120.0, 109.5)
+
+        # 16 GB Mac (12 GB Metal working set) -> conservative 0.80 (~9.6 GB Metal, 6.4 GB OS).
+        frac_16 = resolve_optimal_memory_fraction(
+            _fake_mps_torch(12), {}, "mps", host_ram_bytes=16 * (1024**3)
+        )
+        self.assertAlmostEqual(frac_16 or 0.0, 0.80, places=3)
+
+    def test_disk_staged_evict_and_materialize_with_real_torch(self) -> None:
+        try:
+            import torch
+            import torch.nn as nn
+        except ImportError:
+            self.skipTest("torch not installed in bare stdlib test env")
+
+        from worker.common import (
+            enable_mps_staged_offload,
+            evict_module_to_meta,
+            release_pipeline_hooks,
+        )
+
+        class _BigBlock(nn.Module):
+            def __init__(self, scale: float) -> None:
+                super().__init__()
+                self.lin = nn.Linear(256, 256, bias=False)
+                with torch.no_grad():
+                    self.lin.weight.fill_(scale)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.lin(x)
+
+        class _DummyPipe:
+            def __init__(self) -> None:
+                self.text_encoder = _BigBlock(0.5)
+                self.transformer = _BigBlock(2.0)
+                self.vae = _BigBlock(1.0)
+                self.components = {
+                    "text_encoder": self.text_encoder,
+                    "transformer": self.transformer,
+                    "vae": self.vae,
+                }
+
+        def _resident_bytes(mod: nn.Module) -> int:
+            return sum(
+                p.numel() * p.element_size()
+                for p in mod.parameters()
+                if p.device.type != "meta"
+            )
+
+        pipe = _DummyPipe()
+        # Attach reload specs matching `staged_from_pretrained` (and test eviction + reload).
+        pipe._ligma_staged_specs = {
+            "text_encoder": lambda: _BigBlock(0.5),
+            "transformer": lambda: _BigBlock(2.0),
+            "vae": lambda: _BigBlock(1.0),
+        }
+        evict_module_to_meta(pipe.text_encoder, torch, staged_device=torch.device("cpu"))
+        evict_module_to_meta(pipe.transformer, torch, staged_device=torch.device("cpu"))
+        evict_module_to_meta(pipe.vae, torch, staged_device=torch.device("cpu"))
+        self.assertEqual(_resident_bytes(pipe.text_encoder), 0)
+        self.assertEqual(_resident_bytes(pipe.transformer), 0)
+        self.assertEqual(_resident_bytes(pipe.vae), 0)
+
+        enable_mps_staged_offload(
+            pipe,
+            torch,
+            target_device="cpu",
+            system={"offload_mode": "staged_unload", "precompute_and_unload_text_encoder": True},
+        )
+        try:
+            x = torch.ones(1, 256)
+            # Stage 1: text_encoder materializes; transformer & vae stay at 0 bytes.
+            y1 = pipe.text_encoder(x)
+            self.assertGreater(_resident_bytes(pipe.text_encoder), 0)
+            self.assertEqual(_resident_bytes(pipe.transformer), 0)
+            self.assertAlmostEqual(float(y1[0, 0]), 128.0, places=2)
+
+            # Stage 2: transformer materializes AND evicts text_encoder back to 0 bytes!
+            y2 = pipe.transformer(x)
+            self.assertEqual(_resident_bytes(pipe.text_encoder), 0)
+            self.assertGreater(_resident_bytes(pipe.transformer), 0)
+            self.assertAlmostEqual(float(y2[0, 0]), 512.0, places=2)
+
+            # Stage 3: mark transformer dirty (simulating LoRA fusion) and activate VAE ->
+            # transformer spills to temp disk and evicts to 0 bytes; re-activating transformer
+            # restores the exact modified weights from disk!
+            with torch.no_grad():
+                pipe.transformer.lin.weight.fill_(3.0)
+            pipe.transformer._ligma_staged_dirty = True
+            _ = pipe.vae(x)
+            self.assertEqual(_resident_bytes(pipe.transformer), 0)
+            self.assertGreater(_resident_bytes(pipe.vae), 0)
+
+            y3 = pipe.transformer(x)
+            self.assertEqual(_resident_bytes(pipe.vae), 0)
+            self.assertAlmostEqual(float(y3[0, 0]), 768.0, places=2)
+        finally:
+            release_pipeline_hooks(pipe)
+
+    def test_run_modular_pipeline_staged_never_holds_two_heavy_components(self) -> None:
+        try:
+            import torch
+            import torch.nn as nn
+            from diffusers.modular_pipelines.modular_pipeline import PipelineState
+        except ImportError:
+            self.skipTest("torch/diffusers not installed in bare stdlib test env")
+
+        from types import SimpleNamespace
+        from worker.common import run_modular_pipeline_staged
+
+        max_concurrent_heavy = [0]
+        events: list[str] = []
+
+        class _FakeComp(nn.Module):
+            def __init__(self, name: str) -> None:
+                super().__init__()
+                self.name = name
+                self.w = nn.Parameter(torch.ones(4))
+
+        class _FakeBlock:
+            def __init__(self, name: str, comps: list[str], fn: Any) -> None:
+                self.name = name
+                self.expected_components = [SimpleNamespace(name=c) for c in comps]
+                self.inputs = [SimpleNamespace(name="prompt", default=None, kwargs_type=None)]
+                self._fn = fn
+
+            def __call__(self, pipe: Any, state: PipelineState) -> tuple[Any, PipelineState]:
+                loaded_heavy = [
+                    n for n in ("text_encoder", "transformer", "vae", "audio_vae")
+                    if getattr(pipe, n, None) is not None
+                ]
+                max_concurrent_heavy[0] = max(max_concurrent_heavy[0], len(loaded_heavy))
+                events.append(f"run:{self.name}:loaded={','.join(sorted(loaded_heavy))}")
+                self._fn(pipe, state)
+                return pipe, state
+
+        class _FakeModularPipe:
+            def __init__(self) -> None:
+                self.text_encoder = None
+                self.transformer = None
+                self.vae = None
+                self.audio_vae = None
+                self.components: dict[str, Any] = {}
+                self._component_specs = {
+                    n: SimpleNamespace(
+                        default_creation_method="from_pretrained",
+                        pretrained_model_name_or_path="fake/repo",
+                    )
+                    for n in ("text_encoder", "transformer", "vae", "audio_vae")
+                }
+                self._blocks = SimpleNamespace(
+                    inputs=[SimpleNamespace(name="prompt", default=None, kwargs_type=None)],
+                    sub_blocks={
+                        "text_encoder": _FakeBlock(
+                            "text_encoder",
+                            ["text_encoder"],
+                            lambda _p, st: st.set("prompt_embeds", torch.ones(1, 4)),
+                        ),
+                        "denoise.prepare_latents": _FakeBlock(
+                            "denoise.prepare_latents",
+                            [],
+                            lambda _p, st: st.set("latents", torch.ones(1, 4)),
+                        ),
+                        "denoise.denoise": _FakeBlock(
+                            "denoise.denoise",
+                            ["transformer"],
+                            lambda _p, st: st.set("audio_latents", torch.ones(1, 2, 4)),
+                        ),
+                        "decode.video": _FakeBlock(
+                            "decode.video",
+                            ["vae"],
+                            lambda _p, st: st.set("videos", [["frame0"]]),
+                        ),
+                        "decode.audio": _FakeBlock(
+                            "decode.audio",
+                            ["audio_vae"],
+                            lambda _p, st: (
+                                st.set("audio", torch.zeros(1, 2, 16)),
+                                st.set("sampling_rate", 32000),
+                            ),
+                        ),
+                    },
+                )
+
+            def load_components(self, names: list[str] | str | None = None, **_kw: Any) -> None:
+                for n in ([names] if isinstance(names, str) else list(names or [])):
+                    c = _FakeComp(n)
+                    setattr(self, n, c)
+                    self.components[n] = c
+
+            def unload_components(self, names: list[str] | str) -> None:
+                for n in ([names] if isinstance(names, str) else list(names)):
+                    setattr(self, n, None)
+                    self.components.pop(n, None)
+
+        pipe = _FakeModularPipe()
+        out = run_modular_pipeline_staged(
+            pipe,
+            {"prompt": "ocean waves"},
+            device="cpu",
+            dtype=torch.float32,
+            system={"offload_mode": "staged_unload", "precompute_and_unload_text_encoder": True},
+            tuning={},
+            output=["videos", "audio", "sampling_rate"],
+        )
+        self.assertEqual(out["videos"], [["frame0"]])
+        self.assertEqual(out["sampling_rate"], 32000)
+        # Strictly at most 1 heavy component resident at any point across all stages!
+        self.assertEqual(max_concurrent_heavy[0], 1, f"events={events}")
+        # After run finishes, all heavy components are unloaded cleanly.
+        self.assertIsNone(pipe.text_encoder)
+        self.assertIsNone(pipe.transformer)
+        self.assertIsNone(pipe.vae)
+        self.assertIsNone(pipe.audio_vae)
+
+        # Verify `skip_blocks={"decode.video"}` (MiniMax-H3 audio-only extraction) skips loading video VAE.
+        events.clear()
+        out_aud = run_modular_pipeline_staged(
+            pipe,
+            {"prompt": "ocean waves"},
+            device="cpu",
+            dtype=torch.float32,
+            system={"offload_mode": "staged_unload"},
+            tuning={},
+            output=["audio", "sampling_rate"],
+            skip_blocks={"decode.video"},
+        )
+        self.assertEqual(out_aud["sampling_rate"], 32000)
+        self.assertFalse(any("decode.video" in e for e in events), f"events={events}")
+
 
 if __name__ == "__main__":
     unittest.main()

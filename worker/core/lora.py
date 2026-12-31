@@ -80,6 +80,12 @@ def maybe_load_ip_adapter(
             else:
                 kwargs["image_encoder_folder"] = image_encoder
 
+        if getattr(pipe, "_ligma_staged_specs", None):
+            from .device import materialize_staged_component
+
+            for cname in ("transformer", "unet", "image_encoder"):
+                if getattr(pipe, cname, None) is not None:
+                    materialize_staged_component(pipe, cname, mark_dirty=True)
         pipe.load_ip_adapter(repo, **kwargs)
         if hasattr(pipe, "set_ip_adapter_scale"):
             pipe.set_ip_adapter_scale(scale)
@@ -425,6 +431,12 @@ def maybe_load_lora(
         raise RuntimeError(
             f"Pipeline `{type(pipe).__name__}` does not support Diffusers LoRA loading."
         )
+
+    if getattr(pipe, "_ligma_staged_specs", None):
+        from .device import materialize_staged_component
+
+        for cname, _ in _iter_lora_loadable_components(pipe):
+            materialize_staged_component(pipe, cname, mark_dirty=True)
 
     is_quantized = _is_pipeline_quantized(pipe, tuning, system)
     has_transformer_2 = getattr(pipe, "transformer_2", None) is not None
